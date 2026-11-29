@@ -1,4 +1,4 @@
-import { workforceFunctions } from "jive-abstract-agentic-workforce/src/index"
+import { workforceFunctions } from "jive-abstract-agentic-workforce"
 
 /**
  * The organization's workforce: the workflows it runs, each with its component installed in `convex.config.ts`. It runs

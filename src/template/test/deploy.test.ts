@@ -3,7 +3,7 @@ import { BunServices } from "@effect/platform-bun"
 import { Effect, pipe, Redacted } from "effect"
 import { ChildProcessSpawner } from "effect/process"
 import { makeFunctionReference } from "convex/server"
-import { ConvexCliDeployer } from "jive-abstract-organization/src/deploy/convex-deployer"
+import { ConvexCliDeployer } from "jive-abstract-organization"
 import { newClient, url } from "./harness"
 
 // A real deploy runs the Convex CLI twice on a machine that queues commands behind a CPU limit.
