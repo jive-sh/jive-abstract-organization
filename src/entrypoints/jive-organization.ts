@@ -2,12 +2,12 @@
 import { BunRuntime, BunServices } from "@effect/platform-bun"
 import { Effect, FileSystem, Layer, Path, pipe, Schema } from "effect"
 import { ChildProcessSpawner } from "effect/process"
-import { runCommand } from "./command"
-import { ConvexCliDeployer, ConvexDeployer } from "./convex-deployer"
-import { DeploymentProvisioner, JiveCliDeploymentProvisioner } from "./deployment-provisioner"
-import { deploy, deployPlan } from "./hooks"
-import { decodeOrganizationManifest } from "./manifest"
-import { JiveServerOrganizationDirectory, OrganizationDirectory } from "./organization-directory"
+import { runCommand } from "../deploy/command"
+import { ConvexCliDeployer, ConvexDeployer } from "../deploy/convex-deployer"
+import { DeploymentProvisioner, JiveCliDeploymentProvisioner } from "../deploy/deployment-provisioner"
+import { deploy, deployPlan } from "../deploy/hooks"
+import { decodeOrganizationManifest } from "../deploy/manifest"
+import { JiveServerOrganizationDirectory, OrganizationDirectory } from "../deploy/organization-directory"
 
 /**
  * `jive-organization cicd <hook>`: the six CI/CD hooks of an organization package, run from its root. `get-config` and
