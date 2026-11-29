@@ -1,0 +1,73 @@
+{
+  "$schema": "./package.schema.json",
+  "license": "MIT",
+  "name": "jive-abstract-organization",
+  "description": "The Jive abstract an organization extends: an organization is a Convex server, managed by Jive or self-hosted, that runs its workforce's workflows.",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "jive-organization": "./src/deploy/cli.ts"
+  },
+  "peerDependencies": {
+    "@jive-sh/workflow-platform": "^1.4.0",
+    "convex": "^1.51.0",
+    "effect": "^4.1.7",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@effect/platform-bun": "4.1.7",
+    "@jive-sh/server-client": "0.19.0",
+    "jive-abstract-abstraction": "0.1.0"
+  },
+  "devDependencies": {
+    "@jive-sh/workflow-platform": "1.4.0",
+    "@types/bun": "1.4.4",
+    "convex": "1.51.0",
+    "effect": "4.1.7",
+    "typescript": "5.9.3",
+    "jive-abstract-agentic-workforce": "0.1.0"
+  },
+  "scripts": {
+    "jive:cicd:get-config": "jive-abstraction cicd get-config",
+    "jive:cicd:build": "jive-abstraction cicd build",
+    "jive:cicd:audit": "tsc --noEmit -p tsconfig.json && bun test ./test",
+    "jive:cicd:deploy:plan": "jive-abstraction cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-abstraction cicd upload-artifacts",
+    "jive:cicd:deploy": "jive-abstraction cicd deploy",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test ./test"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "jive": {
+    "cicd": {
+      "deploy": {
+        "verb": "Publish Tag",
+        "branches": {
+          "main": [
+            "latest"
+          ]
+        },
+        "previews": false,
+        "sequentially": true
+      },
+      "runsOnPullRequests": true,
+      "runsOn": "ubuntu-latest",
+      "requiredSecrets": [
+        "NPM_TOKEN"
+      ]
+    },
+    "library": {
+      "daemons": [],
+      "provisionWithJive": null
+    },
+    "abstract": {
+      "replacements": {
+        "example-organization": "name",
+        "example-jive-organization": "organization"
+      }
+    }
+  }
+}

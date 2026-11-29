@@ -1,0 +1,59 @@
+import { Context, Data, Effect, pipe, Redacted, Schema } from "effect"
+import type { ChildProcessSpawner } from "effect/process"
+import { runCommand } from "./command"
+import type { DeploymentTarget } from "./convex-deployer"
+
+export class ProvisionFailed extends Data.TaggedError("ProvisionFailed")<{ readonly organization: string; readonly cause: unknown }> {
+  override get message() {
+    return `Jive could not hand over the Convex server of the organization ${this.organization}: ${String(this.cause)}`
+  }
+}
+
+/**
+ * Gets the deploy job the organization's Convex server and the key that deploys to it, from `@jive-sh/server`, which
+ * holds both: a managed server's deploy key, or a self-hosted server's admin key.
+ */
+export interface IDeploymentProvisioner {
+  provision(organization: string): Effect.fn.Return<DeploymentTarget, ProvisionFailed>
+}
+
+export class DeploymentProvisioner extends Context.Service<DeploymentProvisioner, IDeploymentProvisioner>()("DeploymentProvisioner") {}
+
+/** What `jive provision convex-deployment <organization>` prints on stdout. */
+const ProvisionAnswer = Schema.Union([
+  Schema.Struct({ hosting: Schema.Literal("managed"), url: Schema.String, deployKey: Schema.String }),
+  Schema.Struct({ hosting: Schema.Literal("selfHosted"), url: Schema.String, adminKey: Schema.String }),
+])
+
+/** The jive CLI the deploy runs, by exact version so a release of jive never changes a deploy by itself. */
+export const JIVE_CLI_PACKAGE = "@jive-sh/jive@0.15.1"
+
+/**
+ * Signs the deploy job in with its GitHub Actions ID token (`jive login --cicd`), then asks for the organization's
+ * server (`jive provision convex-deployment <organization>`), through the jive CLI run by `bun x`.
+ */
+export class JiveCliDeploymentProvisioner implements IDeploymentProvisioner {
+  constructor(
+    private readonly input: {
+      readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"]
+      readonly cwd: string
+      readonly env: Readonly<Record<string, string>>
+    },
+  ) {}
+
+  *provision(organization: string) {
+    const jive = (args: ReadonlyArray<string>) =>
+      runCommand({ spawner: this.input.spawner, command: "bun", args: ["x", JIVE_CLI_PACKAGE, ...args], cwd: this.input.cwd, env: this.input.env })
+    const answer = yield* pipe(
+      jive(["login", "--cicd"]),
+      Effect.andThen(jive(["provision", "convex-deployment", organization])),
+      Effect.flatMap((result) => Schema.decodeUnknownEffect(Schema.fromJsonString(ProvisionAnswer))(result.stdout.trim())),
+      Effect.mapError((cause) => new ProvisionFailed({ organization, cause })),
+    )
+    const target: DeploymentTarget =
+      answer.hosting === "managed"
+        ? { hosting: "managed", url: answer.url, deployKey: Redacted.make(answer.deployKey) }
+        : { hosting: "selfHosted", url: answer.url, adminKey: Redacted.make(answer.adminKey) }
+    return target
+  }
+}

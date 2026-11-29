@@ -1,0 +1,8 @@
+node_modules
+dist
+package.schema.json
+.env.local
+.convex
+.home
+.files
+.scratch

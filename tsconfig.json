@@ -1,0 +1,38 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "lib": [
+      "ES2023",
+      "DOM"
+    ],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "allowJs": true,
+    "types": [
+      "bun"
+    ],
+    "paths": {
+      "jive-abstract-organization": [
+        "./src/index.ts"
+      ],
+      "jive-abstract-organization/*": [
+        "./*"
+      ],
+      "jive-abstract-agentic-workforce/*": [
+        "./node_modules/jive-abstract-agentic-workforce/*"
+      ]
+    }
+  },
+  "include": [
+    "src/**/*.ts"
+  ],
+  "exclude": [
+    "dist",
+    "node_modules",
+    "src/template"
+  ]
+}

@@ -1,0 +1,51 @@
+{
+  "$schema": "./package.schema.json",
+  "license": "MIT",
+  "name": "example-organization",
+  "description": "An organization: the Convex server its workforce runs on, deployed to the organization's Convex server on Jive.",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@effect/platform-bun": "4.1.7",
+    "@jive-sh/workflow-platform": "^1.4.3",
+    "convex": "1.51.0",
+    "effect": "4.1.7",
+    "jive-abstract-agentic-workforce": "0.1.0",
+    "jive-abstract-organization": "link:../.."
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.4",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "jive:cicd:get-config": "jive-organization cicd get-config",
+    "jive:cicd:build": "jive-organization cicd build",
+    "jive:cicd:audit": "jive-organization cicd audit",
+    "jive:cicd:deploy:plan": "jive-organization cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-organization cicd upload-artifacts",
+    "jive:cicd:deploy": "jive-organization cicd deploy",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test test"
+  },
+  "jive": {
+    "cicd": {
+      "deploy": {
+        "verb": "Deploy to",
+        "branches": {
+          "main": [
+            "Production"
+          ]
+        },
+        "previews": false,
+        "sequentially": true
+      },
+      "runsOnPullRequests": true,
+      "runsOn": "ubuntu-latest",
+      "requiredSecrets": []
+    },
+    "organization": {
+      "name": "example-jive-organization"
+    }
+  }
+}
