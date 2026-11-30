@@ -1,0 +1,6 @@
+{
+  "name": "expose-workforce-integration",
+  "private": true,
+  "type": "module",
+  "dependencies": { "convex": "1.51.0" }
+}

@@ -10,9 +10,11 @@ This package is a library: its pipeline publishes it to npm.
 ## What it provides
 
 - The CLI `jive-organization cicd <hook>`, which runs an organization package's six CI/CD hooks (below).
-- `exposeQuery`, `exposeMutation` and `exposeAction`: an organization that installs a workforce as a component (as
-  open-empires-organization does) exposes each of its functions publicly through them, since only the app that
-  installs a component can call it.
+- `exposeQuery`, `exposeMutation` and `exposeAction`: an organization that installs a workforce as a component exposes
+  each of its functions through them, since only the app that installs a component can call it. They make internal
+  functions (public ones until 0.2.0): a worker or tool calls them with the deployment's key, through
+  `ConvexHttpClient.setAdminAuth`, and nobody else can. Never export a workforce's functions as public ones; they check
+  no sign-in. `bun run test:integration` checks this on a local Convex backend.
 
 ## Making an organization
 
