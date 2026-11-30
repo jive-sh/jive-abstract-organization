@@ -35,7 +35,7 @@ const program = Effect.gen(function* () {
 
   const organization = Effect.map(decodeOrganizationManifest(manifestText), (manifest) => manifest.jive.organization.name)
   const services = Layer.mergeAll(
-    Layer.succeed(DeploymentProvisioner, new JiveCliDeploymentProvisioner({ spawner, cwd: root, env: { ...base, ...idTokenRequest } })),
+    Layer.succeed(DeploymentProvisioner, new JiveCliDeploymentProvisioner({ spawner, cwd: root, env: { ...base, ...idTokenRequest }, inGitHubActions: process.env.GITHUB_ACTIONS === "true" })),
     Layer.succeed(ConvexDeployer, new ConvexCliDeployer({ spawner, convex: path.join(root, "node_modules", ".bin", "convex"), cwd: root, base })),
     Layer.succeed(OrganizationDirectory, new JiveServerOrganizationDirectory()),
   )

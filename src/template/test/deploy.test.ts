@@ -14,7 +14,7 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
    * The push `jive-organization cicd deploy` makes once Jive has handed over a self-hosted server's address and admin
    * key, with only the variables a deploy job has: no stray `CONVEX_*` one, and `.env.local` left as it was.
    */
-  test("the deploy pushes the app and registers its workforce, which runs no workflow yet", async () => {
+  test("the deploy pushes the app and registers its workforce, and no one without the deployment's key can call any of it", async () => {
     const config = (await Bun.file(new URL("../.convex/local/default/config.json", import.meta.url)).json()) as { adminKey: string }
     const envBefore = await Bun.file(new URL("../.env.local", import.meta.url)).text()
     await Effect.runPromise(
@@ -31,8 +31,19 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
         Effect.provide(BunServices.layer),
       ),
     )
-    const counts = makeFunctionReference<"query", { workflow: string }>("workforce:counts")
-    await expect(newClient().query(counts, { workflow: "none" })).rejects.toThrow("workflow none is not installed in this workforce")
+    // Every function a workforce has: nobody without the deployment's key reaches any.
+    const names = [
+      "register", "remove", "prune", "setBudgets", "createTask", "setTaskFields", "requeueTask", "moveToFront", "task", "subWorkflowTasks", "counts",
+      "tasksAt", "stepStats", "stepRuns", "workflow", "take", "complete", "fail", "heartbeat", "findTasks", "startSubWorkflowTasks", "subWorkflowTaskEnded",
+    ]
+    for (const name of names) {
+      const path = `workforce:${name}`
+      for (const call of [
+        () => newClient().query(makeFunctionReference<"query">(path), {}),
+        () => newClient().mutation(makeFunctionReference<"mutation">(path), {}),
+        () => newClient().action(makeFunctionReference<"action">(path), {}),
+      ]) await expect(call()).rejects.toThrow("Could not find public function")
+    }
     expect(await Bun.file(new URL("../.env.local", import.meta.url)).text()).toBe(envBefore)
   })
 })

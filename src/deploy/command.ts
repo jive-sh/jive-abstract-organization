@@ -19,7 +19,7 @@ export interface CommandResult {
 
 /**
  * Runs one command to its end, with exactly the environment given (nothing is inherited, so no stray `CONVEX_*`
- * variable reaches a CLI), and fails with its output when it exits non-zero.
+ * variable reaches a CLI), and fails with its stderr when it exits non-zero: its stdout may hold a key.
  */
 export const runCommand = (input: {
   readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"]
@@ -37,7 +37,7 @@ export const runCommand = (input: {
       )
       const exitCode = yield* handle.exitCode
       if (exitCode !== 0) {
-        return yield* Effect.fail(new CommandFailed({ command: [input.command, ...input.args].join(" "), exitCode, output: `${stderr}${stdout}` }))
+        return yield* Effect.fail(new CommandFailed({ command: [input.command, ...input.args].join(" "), exitCode, output: stderr }))
       }
       const result: CommandResult = { stdout, stderr }
       return result

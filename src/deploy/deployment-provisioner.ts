@@ -25,6 +25,15 @@ const ProvisionAnswer = Schema.Union([
   Schema.Struct({ hosting: Schema.Literal("selfHosted"), url: Schema.String, adminKey: Schema.String }),
 ])
 
+const decodeAnswer = Schema.decodeUnknownEffect(Schema.fromJsonString(ProvisionAnswer))
+
+/**
+ * The commands that make a GitHub Actions runner hide the key in the rest of the job's log, printed before any other
+ * program gets it. Nothing outside GitHub Actions, where the line itself would print the key.
+ */
+export const maskCommands = (input: { readonly secret: string; readonly inGitHubActions: boolean }): ReadonlyArray<string> =>
+  input.inGitHubActions ? input.secret.split(/\r?\n/).filter((line) => line !== "").map((line) => `::add-mask::${line.replaceAll("%", "%25")}`) : []
+
 /** The jive CLI the deploy runs, by exact version so a release of jive never changes a deploy by itself. */
 export const JIVE_CLI_PACKAGE = "@jive-sh/jive@0.15.1"
 
@@ -38,6 +47,8 @@ export class JiveCliDeploymentProvisioner implements IDeploymentProvisioner {
       readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"]
       readonly cwd: string
       readonly env: Readonly<Record<string, string>>
+      /** Whether this is a GitHub Actions job, whose runner hides what it is told to mask. */
+      readonly inGitHubActions: boolean
     },
   ) {}
 
@@ -47,9 +58,16 @@ export class JiveCliDeploymentProvisioner implements IDeploymentProvisioner {
     const answer = yield* pipe(
       jive(["login", "--cicd"]),
       Effect.andThen(jive(["provision", "convex-deployment", organization])),
-      Effect.flatMap((result) => Schema.decodeUnknownEffect(Schema.fromJsonString(ProvisionAnswer))(result.stdout.trim())),
       Effect.mapError((cause) => new ProvisionFailed({ organization, cause })),
+      // The answer holds the key, so a decoding failure never repeats it.
+      Effect.flatMap((result) => Effect.mapError(
+        decodeAnswer(result.stdout.trim()),
+        () => new ProvisionFailed({ organization, cause: "its answer is not in the shape this deploy reads" }),
+      )),
     )
+    for (const line of maskCommands({ secret: answer.hosting === "managed" ? answer.deployKey : answer.adminKey, inGitHubActions: this.input.inGitHubActions })) {
+      yield* Effect.sync(() => process.stdout.write(`${line}\n`))
+    }
     const target: DeploymentTarget =
       answer.hosting === "managed"
         ? { hosting: "managed", url: answer.url, deployKey: Redacted.make(answer.deployKey) }
