@@ -54,7 +54,7 @@ export class JiveCliDeploymentProvisioner implements IDeploymentProvisioner {
 
   *provision(organization: string) {
     const jive = (args: ReadonlyArray<string>) =>
-      runCommand({ spawner: this.input.spawner, command: "bun", args: ["x", JIVE_CLI_PACKAGE, ...args], cwd: this.input.cwd, env: this.input.env })
+      runCommand({ spawner: this.input.spawner, command: "bun", args: ["x", JIVE_CLI_PACKAGE, ...args], cwd: this.input.cwd, env: this.input.env, stdoutMayBeShown: false })
     const answer = yield* pipe(
       jive(["login", "--cicd"]),
       Effect.andThen(jive(["provision", "convex-deployment", organization])),

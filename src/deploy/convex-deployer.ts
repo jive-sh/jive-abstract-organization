@@ -41,7 +41,7 @@ export class ConvexCliDeployer implements IConvexDeployer {
       target.hosting === "managed"
         ? { ...this.input.base, CONVEX_DEPLOYMENT: "", CONVEX_DEPLOY_KEY: Redacted.value(target.deployKey) }
         : { ...this.input.base, CONVEX_DEPLOYMENT: "", CONVEX_SELF_HOSTED_URL: target.url, CONVEX_SELF_HOSTED_ADMIN_KEY: Redacted.value(target.adminKey) }
-    const convex = (args: ReadonlyArray<string>) => runCommand({ spawner: this.input.spawner, command: this.input.convex, args, cwd: this.input.cwd, env })
+    const convex = (args: ReadonlyArray<string>) => runCommand({ spawner: this.input.spawner, command: this.input.convex, args, cwd: this.input.cwd, env, stdoutMayBeShown: false })
     yield* pipe(
       convex(["deploy", "--yes", "--typecheck", "disable"]),
       Effect.andThen(convex(["run", "workforce:register", "{}"])),

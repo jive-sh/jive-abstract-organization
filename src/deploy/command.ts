@@ -19,7 +19,8 @@ export interface CommandResult {
 
 /**
  * Runs one command to its end, with exactly the environment given (nothing is inherited, so no stray `CONVEX_*`
- * variable reaches a CLI), and fails with its stderr when it exits non-zero: its stdout may hold a key.
+ * variable reaches a CLI), and fails with its stderr when it exits non-zero. Its stdout is in that failure only when the
+ * caller says it may be shown: the jive CLI's holds a key.
  */
 export const runCommand = (input: {
   readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"]
@@ -27,6 +28,7 @@ export const runCommand = (input: {
   readonly args: ReadonlyArray<string>
   readonly cwd: string
   readonly env: Readonly<Record<string, string>>
+  readonly stdoutMayBeShown: boolean
 }) =>
   pipe(
     Effect.gen(function* () {
@@ -37,7 +39,7 @@ export const runCommand = (input: {
       )
       const exitCode = yield* handle.exitCode
       if (exitCode !== 0) {
-        return yield* Effect.fail(new CommandFailed({ command: [input.command, ...input.args].join(" "), exitCode, output: stderr }))
+        return yield* Effect.fail(new CommandFailed({ command: [input.command, ...input.args].join(" "), exitCode, output: input.stdoutMayBeShown ? `${stderr}${stdout}` : stderr }))
       }
       const result: CommandResult = { stdout, stderr }
       return result

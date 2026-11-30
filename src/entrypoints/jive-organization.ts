@@ -50,7 +50,7 @@ const program = Effect.gen(function* () {
     case "build":
       return yield* Effect.logInfo("Nothing to build: deploy pushes the Convex app's source")
     case "audit": {
-      const result = yield* runCommand({ spawner, command: path.join(root, "node_modules", ".bin", "tsc"), args: ["--noEmit", "-p", "tsconfig.json"], cwd: root, env: base })
+      const result = yield* runCommand({ spawner, command: path.join(root, "node_modules", ".bin", "tsc"), args: ["--noEmit", "-p", "tsconfig.json"], cwd: root, env: base, stdoutMayBeShown: true })
       return yield* Effect.sync(() => process.stderr.write(result.stdout))
     }
     case "upload-artifacts":
