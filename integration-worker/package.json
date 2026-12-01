@@ -1,0 +1,6 @@
+{
+  "name": "worker-access-integration",
+  "private": true,
+  "type": "module",
+  "dependencies": { "convex": "1.51.0" }
+}

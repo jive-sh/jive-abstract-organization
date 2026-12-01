@@ -4,5 +4,6 @@ package.schema.json
 .env.local
 .convex
 .home
+.home-worker
 .files
 .scratch
