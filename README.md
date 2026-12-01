@@ -18,11 +18,22 @@ This package is a library: its pipeline publishes it to npm.
 
 ## Making an organization
 
-`jive create organization --name <package name> --organization <Jive organization>` makes `packages/<package name>`
+`jive create organization --name <package name> --organization <Jive organization> --hosting managed` makes `packages/<package name>`
 from the template, a working sample organization at `src/template/` (`example-organization`). Its replacements are
 `"example-organization": "name"`, the package's name, and `"example-jive-organization": "organization"`, the Jive
 organization it deploys. The sample's workforce runs no workflow yet. Its test runs against a local Convex deployment
 in the package made from it, never in this repository.
+
+The create code offers `managed` and `self-hosted` for `hosting`. After rendering, it asks jive to call
+`organizations:create` as the signed-in person through `jive-daemon`. Managed creation asks Jive for the organization's
+Convex server. Self-hosted creation reads `CONVEX_SELF_HOSTED_URL` and `CONVEX_SELF_HOSTED_ADMIN_KEY` from the CLI's
+environment; neither is a command-line input. The server decides who may create an organization and refuses an
+existing name without creating a replacement server. This creates a new organization; it does not change an existing
+organization's configured deployment. It requires jive 0.21.0 or later to run the hook.
+
+`JiveAccount` passes no session or admin key to the hook. Abstract hooks run as code in the CLI process, however,
+and can read its environment. Only run an abstract whose publisher you trust. A failure leaves the rendered package
+in place and reports why; a lost response can leave the outcome unknown, so check the organization before retrying.
 
 `bun run jive:cicd:build` builds the template into `dist/base/template`, which `jive create` reads.
 
