@@ -56,8 +56,9 @@ created in the organization's own Convex team, or self-hosted, a Convex backend 
 says which, and the package needs no secret for it.
 
 - `jive-organization cicd deploy-plan` prints `{"deploy":true,"url":"<server address>"}` and nothing else on stdout,
-  reading the address from Jive's server (`organizations:convexServerUrl`, through `@jive-sh/server-client`). It runs
-  in the build job, which cannot sign in, so it asks with no session.
+  reading the address from Jive's server (`organizationBuildPlan:authenticatedUrl`) with the build job's GitHub Actions ID token as bearer authentication.
+  The shared pipeline on main after a push or manual run may read only its registered organization's recorded URL.
+  This opens no session and provisions nothing; a missing identity or foreign organization is refused.
 - `jive-organization cicd deploy` signs the deploy job in (`jive login --cicd`) and asks Jive for the server
   (`jive provision convex-deployment <organization>`), which prints `{"hosting":"managed","url",…,"deployKey"}` or
   `{"hosting":"selfHosted","url",…,"adminKey"}`. It then pushes the Convex app with the package's own `convex` CLI

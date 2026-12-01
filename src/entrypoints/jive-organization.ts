@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 import { BunRuntime, BunServices } from "@effect/platform-bun"
-import { Effect, FileSystem, Layer, Path, pipe, Schema } from "effect"
+import { Effect, FileSystem, Layer, Option, Path, pipe, Schema } from "effect"
+import { FetchHttpClient, HttpClient } from "effect/http"
+import { convexUrl } from "@jive-sh/server-client"
 import { ChildProcessSpawner } from "effect/process"
 import { runCommand } from "../deploy/command"
 import { ConvexCliDeployer, ConvexDeployer } from "../deploy/convex-deployer"
@@ -34,11 +36,19 @@ const program = Effect.gen(function* () {
   )
 
   const organization = Effect.map(decodeOrganizationManifest(manifestText), (manifest) => manifest.jive.organization.name)
-  const services = Layer.mergeAll(
+  const services = pipe(Layer.mergeAll(
     Layer.succeed(DeploymentProvisioner, new JiveCliDeploymentProvisioner({ spawner, cwd: root, env: { ...base, ...idTokenRequest }, inGitHubActions: process.env.GITHUB_ACTIONS === "true" })),
     Layer.succeed(ConvexDeployer, new ConvexCliDeployer({ spawner, convex: path.join(root, "node_modules", ".bin", "convex"), cwd: root, base })),
-    Layer.succeed(OrganizationDirectory, new JiveServerOrganizationDirectory()),
-  )
+    Layer.effect(OrganizationDirectory, Effect.gen(function* () {
+      return new JiveServerOrganizationDirectory({
+        serverUrl: convexUrl,
+        client: yield* HttpClient.HttpClient,
+        maybeIdTokenRequest: idTokenRequest.ACTIONS_ID_TOKEN_REQUEST_URL && idTokenRequest.ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          ? Option.some({ url: idTokenRequest.ACTIONS_ID_TOKEN_REQUEST_URL, token: idTokenRequest.ACTIONS_ID_TOKEN_REQUEST_TOKEN })
+          : Option.none(),
+      })
+    })),
+  ), Layer.provide(FetchHttpClient.layer))
 
   if (group !== "cicd") return yield* Effect.fail(new Error(`usage: jive-organization cicd <hook> (got ${group})`))
   switch (hook) {
