@@ -1,20 +1,62 @@
 # jive-abstract-organization
 
-The Jive abstract an organization extends. An organization is a Convex server: the Convex app its workforce runs on,
-hosted by Jive in Jive's own Convex team (managed) or by the organization (self-hosted), as the organization chose when
-it was created on `@jive-sh/server` (`organizations:create`). Its workforce, the workflows it runs, lives in the app,
-and the organization gives those workflows the implementations of the interfaces they use.
+The Jive abstract an organization extends. An organization is a Convex server, hosted by Jive in Jive's own Convex team
+(managed) or by the organization (self-hosted), as the organization chose when it was created on `@jive-sh/server`
+(`organizations:create`). It installs the workflows it runs, binds the resources they declare to its own connections,
+gives their steps to its workers, and gives those workflows the implementations of the interfaces they use.
 
 This package is a library: its pipeline publishes it to npm.
 
 ## What it provides
 
 - The CLI `jive-organization cicd <hook>`, which runs an organization package's six CI/CD hooks (below).
-- `exposeQuery`, `exposeMutation` and `exposeAction`: an organization that installs a workforce as a component exposes
-  each of its functions through them, since only the app that installs a component can call it. They make internal
-  functions (public ones until 0.2.0): a worker or tool calls them with the deployment's key, through
-  `ConvexHttpClient.setAdminAuth`, and nobody else can. Never export a workforce's functions as public ones; they check
-  no sign-in. `bun run test:integration` checks this on a local Convex backend.
+- `installWorkflows({ app, component, workflows })`, for the organization's `convex.config.ts`: it installs `component`,
+  `@jive-sh/workflow-platform`'s, which the config imports itself, once for each workflow in the organization's list,
+  under the workflow's name,
+  so each workflow has one queue, one set of budgets and one lock. A list naming a workflow twice is refused
+  (`WorkflowListedTwice`).
+- `workflowFunctions({ workflows, components })`: the Convex functions over those workflows, given the same list and the
+  app's generated `components`. Each is routed to the component of the workflow it names:
+  - registering and removing them (`register`, which each deploy runs, and `remove`), their budgets and retention
+    (`setBudgets`, `prune`);
+  - their tasks: `createTask`, `requeueTask`, `setTaskFields` and `moveToFront`, each checking the task's fields
+    against its workflow's task schema (`encodedTaskFields`), and the reads `task`, `counts`, `tasksAt`,
+    `stepStats`, `stepRuns`, `workflow`, `budgets` and `installedWorkflows` (which Jive's server reads for the
+    organization's Workflows tab);
+  - giving out work: `take` gives a worker the task that has waited longest in front of any step it asks for, across all
+    the workflows, and `complete`, `fail`, `heartbeat` and `findTasks` report on it, a run reading or writing another
+    workflow's tasks only as its step's access lists;
+  - binding resources (below).
+
+  Every one is internal: it checks no sign-in, so only the deployment's own key reaches it
+  (`ConvexHttpClient.setAdminAuth`, or `convex run`), and workers reach the few they may through `workerFunctions`.
+  A workflow is registered with no hooks into another, so a task that reaches a sub-workflow step fails there: nothing
+  hands it to the other workflow.
+- `resourceTables`, which the app's `schema.ts` spreads in for resource binding.
+
+`bun test ./test` checks these over a database in memory, and `bun run test:integration` installs two workflows on a
+local Convex backend and takes their tasks.
+
+## Resources a workflow depends on
+
+A workflow declares what it works on by provider and type, never by instance:
+`resources: { source: { provider: "git-host", type: "repository" } }`. A step names the ones it uses in
+`access.resources`. The organization binds each name to one resource of one of its connections, and a workflow with an
+unbound one starts nothing:
+
+- `createTask` and `requeueTask` refuse it (`ResourceUnbound`), naming each unbound resource and why.
+- `take` passes over its steps, so other workflows' tasks are still taken. A task already waiting waits on.
+- A timer's turns are still made, and wait; they pile up until it is bound.
+- A step already running when a resource is unbound runs to its end.
+
+Bindings are written only through four of the functions above: `setConnections` (the organization's own connections,
+replacing the list), `bindResource`, `unbindResource` and `unboundResources`. A binding to a connection not in the
+list, or that provides another provider or type, or to `"*"`, is refused. One whose connection has left the list, or
+whose declaration has changed, counts as unbound. An organization none of whose workflows declares a resource reads
+neither table.
+
+A step's run is given the bindings its access names (`resources` in what `take` returns): a connection's id, provider,
+type and instance. They are names and give no access.
 
 ## Worker access
 
@@ -22,7 +64,8 @@ This package is a library: its pipeline publishes it to npm.
 Jive's ES256 issuer, its configured JWKS and the organization's audience. A token names one organization, device,
 purpose and workflow list. `work` permits take, complete, fail, heartbeat, findTasks, budgets and file operations;
 `intake` permits only feedback. No worker helper exposes registration, budgets mutation, resource binding or arbitrary
-task creation. The existing expose helpers stay internal.
+task creation; those stay internal (`workflowFunctions`). `workerFunctions` is given references to the app's own
+internal workflow functions (`workflows`, a `WorkflowReferences`).
 
 The app spreads `workerTables` into its schema. Taking a run records its device in the same transaction. Completion,
 failure, heartbeats, task reads and file reads require that binding. File uploads check it before consuming the body
@@ -31,8 +74,9 @@ consuming the body. Files travel through authenticated HTTP routes, never public
 
 Feedback deduplicates by device and item id, refuses changed text and rate-limits each device. The workflow receives
 the item as a file. `test/worker-claims.test.ts` and `test/worker-http.test.ts` run without a backend; the separate
-`integration-worker` fixture checks signed tokens and device/run/file bindings on a local backend. It has not been
-rerun since the upload precheck was added. No live acceptance claim follows from the offline tests.
+`integration-worker` fixture checks signed tokens and device/run/file bindings on a local backend (`bun run
+test:integration` runs it with `integration`; both passed on 2026-12-02). No live acceptance claim follows from the
+offline tests.
 
 The planned tokens last ten minutes; sign-out or loss of organization access stops existing access by their expiry.
 Token issuance and key management belong to Jive's server. This library configures trust and validates worker
@@ -43,7 +87,7 @@ requests. It does not create keys or issue tokens.
 `jive create organization --name <package name> --organization <Jive organization> --hosting managed` makes `packages/<package name>`
 from the template, a working sample organization at `src/template/` (`example-organization`). Its replacements are
 `"example-organization": "name"`, the package's name, and `"example-jive-organization": "organization"`, the Jive
-organization it deploys. The sample's workforce runs no workflow yet. Its test runs against a local Convex deployment
+organization it deploys. The sample installs no workflow yet. Its test runs against a local Convex deployment
 in the package made from it, never in this repository.
 
 The create code offers `managed` and `self-hosted` for `hosting`. After rendering, it asks jive to call
@@ -73,7 +117,7 @@ says which, and the package needs no secret for it.
 - `jive-organization cicd deploy` signs the deploy job in (`jive login --cicd`) and asks Jive for the server
   (`jive provision convex-deployment <organization>`), which prints `{"hosting":"managed","url",…,"deployKey"}` or
   `{"hosting":"selfHosted","url",…,"adminKey"}`. It then pushes the Convex app with the package's own `convex` CLI
-  and registers the workforce's workflows there (`workforce:register`). Each CLI gets only the variables naming its
+  and registers its workflows there (`workflows:register`). Each CLI gets only the variables naming its
   target (the jive CLI also gets GitHub Actions' ID token request variables), so a job's stray `CONVEX_*` variable
   never redirects it.
 - `get-config` prints the package's `jive` block, `audit` type-checks it, and `build` and `upload-artifacts` have

@@ -1,5 +1,5 @@
 {
-  "name": "expose-workforce-integration",
+  "name": "workflows-integration",
   "private": true,
   "type": "module",
   "dependencies": { "convex": "1.51.0" }

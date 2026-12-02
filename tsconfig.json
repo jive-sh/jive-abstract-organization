@@ -21,9 +21,6 @@
       ],
       "jive-abstract-organization/*": [
         "./*"
-      ],
-      "jive-abstract-agentic-workforce/*": [
-        "./node_modules/jive-abstract-agentic-workforce/*"
       ]
     }
   },

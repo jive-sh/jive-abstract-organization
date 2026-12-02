@@ -2,16 +2,15 @@
   "$schema": "./package.schema.json",
   "license": "MIT",
   "name": "example-organization",
-  "description": "An organization: the Convex server its workforce runs on, deployed to the organization's Convex server on Jive.",
+  "description": "An organization: the Convex server that runs its workflows, deployed to the organization's Convex server on Jive.",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "dependencies": {
     "@effect/platform-bun": "4.1.7",
-    "@jive-sh/workflow-platform": "^1.4.3",
+    "@jive-sh/workflow-platform": "^1.5.0",
     "convex": "1.51.0",
     "effect": "4.1.7",
-    "jive-abstract-agentic-workforce": "0.1.0",
     "jive-abstract-organization": "link:../.."
   },
   "devDependencies": {

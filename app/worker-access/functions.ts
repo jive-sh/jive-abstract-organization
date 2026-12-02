@@ -24,8 +24,8 @@ import {
   refuseOver,
 } from "./limits"
 
-/** The workforce's functions, as an app that installs its component reaches them. */
-export interface WorkforceReferences {
+/** The organization's own workflow functions (`workflowFunctions`), as its app's generated `internal` names them. */
+export interface WorkflowReferences {
   readonly take: FunctionReference<"mutation", "internal", any, any>
   readonly complete: FunctionReference<"mutation", "internal", any, any>
   readonly fail: FunctionReference<"mutation", "internal", any, any>
@@ -42,7 +42,7 @@ export interface WorkerAccessInput {
   readonly organization: string
   /** The app module that exports these functions, so its own references can be made. */
   readonly module: string
-  readonly workforce: WorkforceReferences
+  readonly workflows: WorkflowReferences
   /** The workflow a feedback item becomes a task of, and the fields and file that task starts with. */
   readonly feedback: {
     readonly workflow: string
@@ -67,11 +67,11 @@ const sha256 = async (text: string): Promise<string> => {
  * The functions an organization's workers call, and nothing else it exposes to them: `take`, `complete`, `fail`,
  * `heartbeat`, `findTasks` and `budgets` (purpose `work`), and the file and feedback routes (`workerHttp`). Each checks the
  * token's identity, issuer, organization, purpose and workflows before it reads or writes anything, and a run belongs to the
- * device that took it. Exported under their own names by the app module `input.module`; every other workforce function stays
- * internal (`exposeQuery`, `exposeMutation`, `exposeAction`).
+ * device that took it. Exported under their own names by the app module `input.module`; every other workflow function stays
+ * internal (`workflowFunctions`).
  */
 export const workerFunctions = (input: WorkerAccessInput) => {
-  const { organization, workforce } = input
+  const { organization, workflows } = input
   const internal = (name: string) => makeFunctionReference<any>(`${input.module}:${name}`) as any
 
   const worker = async (ctx: AnyCtx, purpose: WorkerPurpose): Promise<Worker> => workerOf(await ctx.auth.getUserIdentity(), { organization, purpose })
@@ -93,7 +93,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         refuseMoreThan("the list of steps", args.steps.length, 200)
         for (const step of args.steps) refuseWorkflow(who, step.workflow)
         if (!Number.isFinite(args.leaseMs) || args.leaseMs < 1000 || args.leaseMs > 30 * 60_000) throw tag("WorkerRefused", "a lease is from one second to 30 minutes")
-        const taken = await ctx.runMutation(workforce.take, { worker: who.device, steps: args.steps, leaseMs: args.leaseMs })
+        const taken = await ctx.runMutation(workflows.take, { worker: who.device, steps: args.steps, leaseMs: args.leaseMs })
         if (taken === null) return null
         refuseWorkflow(who, taken.workflow)
         // The row is written in this same transaction, so a run is never without the device it belongs to.
@@ -134,7 +134,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
           const row = await fileOf(ctx, file.ref)
           if (row === null || row.task !== run.task || row.workflow !== run.workflow) throw tag("WorkerRefused", "a file the run reports wasn't stored for its task")
         }
-        await ctx.runMutation(workforce.complete, args)
+        await ctx.runMutation(workflows.complete, args)
         return null
       },
     }),
@@ -146,7 +146,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         if (run.workflow !== args.workflow) throw tag("RunNotYours", "that run isn't of this workflow")
         refuseOver("the error", args.error, MAX_ERROR_BYTES)
         refuseOver("the measurements", args.measurements ?? null, MAX_FIELDS_BYTES)
-        await ctx.runMutation(workforce.fail, args)
+        await ctx.runMutation(workflows.fail, args)
         return null
       },
     }),
@@ -157,7 +157,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         const run = await ownRun(ctx, who, args.run)
         if (run.workflow !== args.workflow) throw tag("RunNotYours", "that run isn't of this workflow")
         if (!Number.isFinite(args.leaseMs) || args.leaseMs < 1000 || args.leaseMs > 30 * 60_000) throw tag("WorkerRefused", "a lease is from one second to 30 minutes")
-        await ctx.runMutation(workforce.heartbeat, args)
+        await ctx.runMutation(workflows.heartbeat, args)
         return null
       },
     }),
@@ -170,14 +170,14 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         refuseWorkflow(who, args.in)
         refuseOver("the filter", args.where ?? null, 20_000)
         if (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 500) throw tag("WorkerRefused", "a limit is from 1 to 500")
-        return ctx.runQuery(workforce.findTasks, args)
+        return ctx.runQuery(workflows.findTasks, args)
       },
     }),
     budgets: queryGeneric({
       args: {},
       handler: async (ctx: any) => {
         const who = await worker(ctx, "work")
-        const rows = await ctx.runQuery(workforce.budgets, {})
+        const rows = await ctx.runQuery(workflows.budgets, {})
         return (rows as ReadonlyArray<{ readonly workflow: string }>).filter((row) => who.workflows.includes(row.workflow))
       },
     }),
@@ -202,7 +202,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         const file = await fileOf(ctx, args.ref)
         if (file === null) return null
         if (file.task === run.task && file.workflow === run.workflow) return { contentType: "application/octet-stream" }
-        const graph = await ctx.runQuery(workforce.workflow, { workflow: run.workflow })
+        const graph = await ctx.runQuery(workflows.workflow, { workflow: run.workflow })
         const reads: ReadonlyArray<string> = graph?.graph?.steps?.find((s: { id: string }) => s.id === run.step)?.access?.tasks?.read ?? []
         if (!reads.includes(file.workflow)) return null
         refuseWorkflow(who, file.workflow)
@@ -234,7 +234,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         const hour = await ctx.db.query("feedbackItems").withIndex("by_device_added", (q: any) => q.eq("device", who.device).gt("addedAt", Date.now() - 60 * 60_000)).collect()
         refuseMoreThan("this hour's feedback", hour.length + 1, MAX_FEEDBACK_PER_HOUR)
         const files = [{ name: input.feedback.textFile, ref: args.ref }, ...(args.earlierRef === undefined ? [] : [{ name: input.feedback.earlierTriesFile, ref: args.earlierRef }])]
-        const task: string = await ctx.runMutation(workforce.createTask, {
+        const task: string = await ctx.runMutation(workflows.createTask, {
           workflow: input.feedback.workflow,
           event: "task",
           fields: input.feedback.fieldsOf({ item: args.item, machine: who.deviceName, earlierTries: args.earlierRef !== undefined }),

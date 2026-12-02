@@ -13,7 +13,7 @@ export type DeploymentTarget =
   | { readonly hosting: "managed"; readonly url: string; readonly deployKey: Redacted.Redacted<string> }
   | { readonly hosting: "selfHosted"; readonly url: string; readonly adminKey: Redacted.Redacted<string> }
 
-/** Pushes the organization's Convex app to its deployment, then registers its workforce's workflows there. */
+/** Pushes the organization's Convex app to its deployment, then registers its workflows there (`workflows:register`). */
 export interface IConvexDeployer {
   deploy(target: DeploymentTarget): Effect.fn.Return<void, DeployFailed>
 }
@@ -44,7 +44,7 @@ export class ConvexCliDeployer implements IConvexDeployer {
     const convex = (args: ReadonlyArray<string>) => runCommand({ spawner: this.input.spawner, command: this.input.convex, args, cwd: this.input.cwd, env, stdoutMayBeShown: false })
     yield* pipe(
       convex(["deploy", "--yes", "--typecheck", "disable"]),
-      Effect.andThen(convex(["run", "workforce:register", "{}"])),
+      Effect.andThen(convex(["run", "workflows:register", "{}"])),
       Effect.mapError((cause) => new DeployFailed({ url: target.url, cause })),
     )
   }

@@ -4,8 +4,10 @@ The organization `example-jive-organization` on Jive: its Convex server, made wi
 [jive-abstract-organization](https://github.com/jive-sh/jive-abstract-organization). Jive hosts the server (managed),
 or the organization runs it (self-hosted), as the organization chose when it was created on Jive.
 
-- `src/convex/` is the Convex app. `workforce.ts` holds the organization's workforce, the workflows it runs: none yet, so
-  the server has no public function.
+- `src/convex/` is the Convex app. `installed.ts` lists the workflows the organization runs: none yet.
+  `convex.config.ts` installs the workflow platform's component once for each of them, under the workflow's name, and
+  `workflows.ts` makes the functions over them. Every one of those functions is internal, so the server has no public
+  function. A workflow joins by adding the definition its package exports from `<package>/workflows` to `installed.ts`.
 - `jive.organization.name` in `package.json` names the Jive organization whose server this app is deployed to. Its
   deploy job gets the server's address and key from Jive, so the repository holds no secret for it.
 

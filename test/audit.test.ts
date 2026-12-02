@@ -8,7 +8,7 @@ test("a failing audit shows tsc's diagnostics, which it prints to stdout", async
   rmSync(directory, { recursive: true, force: true })
   mkdirSync(resolve(directory, "node_modules/.bin"), { recursive: true })
   const tsc = resolve(directory, "node_modules/.bin/tsc")
-  writeFileSync(tsc, "#!/bin/sh\necho 'src/convex/workforce.ts(1,1): error TS2322: the diagnostic'\nexit 2\n")
+  writeFileSync(tsc, "#!/bin/sh\necho 'src/convex/workflows.ts(1,1): error TS2322: the diagnostic'\nexit 2\n")
   chmodSync(tsc, 0o755)
   writeFileSync(resolve(directory, "package.json"), JSON.stringify({ jive: { organization: { name: "acme" } } }))
   const child = Bun.spawn([process.execPath, resolve(import.meta.dir, "../src/entrypoints/jive-organization.ts"), "cicd", "audit"], { cwd: directory, stdout: "pipe", stderr: "pipe" })

@@ -1,5 +1,5 @@
 import { httpRouter } from "convex/server"
-import { workerHttp } from "../../src/worker-access/index"
+import { workerHttp } from "../../app/worker-access/index"
 import { internal } from "./_generated/api"
 import { access } from "./workers"
 

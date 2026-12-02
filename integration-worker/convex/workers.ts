@@ -1,15 +1,15 @@
-import { components } from "./_generated/api"
-import { workerFunctions, type WorkerAccessInput } from "../../src/worker-access/index"
+import { internal } from "./_generated/api"
+import { workerFunctions, type WorkerAccessInput } from "../../app/worker-access/index"
 
-const workforce = components.workforce.workforce as any
+const workflows = internal.workflows as any
 
 /** The organization the tests' tokens are for. */
 export const access: WorkerAccessInput = {
   organization: "fixture",
   module: "workers",
-  workforce: {
-    take: workforce.take, complete: workforce.complete, fail: workforce.fail, heartbeat: workforce.heartbeat, findTasks: workforce.findTasks,
-    budgets: workforce.budgets, createTask: workforce.createTask, workflow: workforce.workflow, task: workforce.task,
+  workflows: {
+    take: workflows.take, complete: workflows.complete, fail: workflows.fail, heartbeat: workflows.heartbeat, findTasks: workflows.findTasks,
+    budgets: workflows.budgets, createTask: workflows.createTask, workflow: workflows.workflow, task: workflows.task,
   },
   feedback: {
     workflow: "skillRefinement", textFile: "item.md", earlierTriesFile: "earlier-tries.md",

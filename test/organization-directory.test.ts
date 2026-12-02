@@ -3,7 +3,7 @@ import { Effect, Option, Result, pipe } from "effect"
 import { FetchHttpClient, HttpClient } from "effect/http"
 import { JiveServerOrganizationDirectory } from "../src/deploy/organization-directory"
 
-const requests: Array<{ path: string; args: unknown; authorization: string | null }> = []
+const requests: Array<{ path: string; args: unknown; format?: string; authorization: string | null }> = []
 let refuse = false
 const server = Bun.serve({
   hostname: "127.0.0.1", port: 0,
@@ -14,7 +14,7 @@ const server = Bun.serve({
       expect(request.headers.get("authorization")).toBe("Bearer request-secret")
       return Response.json({ value: "job-secret" })
     }
-    const body = await request.json() as { path: string; args: unknown }
+    const body = await request.json() as { path: string; args: unknown; format?: string }
     requests.push({ ...body, authorization: request.headers.get("authorization") })
     return Response.json({ status: "success", value: refuse ? null : "https://configured.convex.cloud" })
   },

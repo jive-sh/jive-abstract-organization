@@ -2,11 +2,11 @@
   "$schema": "./package.schema.json",
   "license": "MIT",
   "name": "jive-abstract-organization",
-  "description": "The Jive abstract an organization extends: an organization is a Convex server, managed by Jive or self-hosted, that runs its workforce's workflows.",
-  "version": "0.3.2",
+  "description": "The Jive abstract an organization extends: an organization is a Convex server, managed by Jive or self-hosted, that installs the workflows it runs, binds their resources and gives their steps to its workers.",
+  "version": "0.4.0",
   "type": "module",
   "peerDependencies": {
-    "@jive-sh/workflow-platform": "^1.4.0",
+    "@jive-sh/workflow-platform": "^1.5.0",
     "convex": "^1.51.0",
     "effect": "^4.1.7",
     "typescript": "^5.9.3"
@@ -17,23 +17,22 @@
     "jive-abstract-abstraction": "0.4.0"
   },
   "devDependencies": {
-    "@jive-sh/workflow-platform": "1.4.0",
+    "@jive-sh/workflow-platform": "1.5.0",
     "@types/bun": "1.4.4",
     "convex": "1.51.0",
     "effect": "4.1.7",
-    "typescript": "5.9.3",
-    "jive-abstract-agentic-workforce": "0.1.0"
+    "typescript": "5.9.3"
   },
   "scripts": {
     "jive:cicd:get-config": "jive-abstraction cicd get-config",
     "jive:cicd:build": "jive-abstraction cicd build",
-    "jive:cicd:audit": "tsc --noEmit -p tsconfig.json && bun test ./test",
+    "jive:cicd:audit": "tsc --noEmit -p tsconfig.check.json && bun test ./test",
     "jive:cicd:deploy:plan": "jive-abstraction cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-abstraction cicd upload-artifacts",
     "jive:cicd:deploy": "jive-abstraction cicd deploy",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.check.json",
     "test": "bun test ./test",
-    "test:integration": "bun test ./integration"
+    "test:integration": "bun test ./integration ./integration-worker"
   },
   "publishConfig": {
     "access": "public",
@@ -59,7 +58,10 @@
     },
     "library": {
       "daemons": [],
-      "copy": ["README.md"],
+      "copy": [
+        "README.md",
+        "app"
+      ],
       "provisionWithJive": null
     },
     "abstract": {

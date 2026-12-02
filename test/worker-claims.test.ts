@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { getFunctionName } from "convex/server"
-import { workerAudience, workerAuthConfig, workerFunctions, workerOf, WORKER_ISSUER } from "../src/worker-access/index"
+import { workerAudience, workerAuthConfig, workerFunctions, workerOf, WORKER_ISSUER } from "../app/worker-access/index"
 
 /** What a worker's token may claim, without a backend: the rest is `integration-worker`, which runs one. */
 const valid = { issuer: WORKER_ISSUER, organization: "org", purpose: "work", device: "d1", deviceName: "laptop", workflows: ["flow"] }
@@ -42,7 +42,7 @@ test("only Jive's issuer for this organization's audience is trusted, over ES256
 test("the worker functions' internal references name this module, so no client can be pointed elsewhere", () => {
   const functions = workerFunctions({
     organization: "org", module: "workers",
-    workforce: {} as never, feedback: { workflow: "flow", textFile: "item.md", earlierTriesFile: "earlier-tries.md", fieldsOf: () => ({}) },
+    workflows: {} as never, feedback: { workflow: "flow", textFile: "item.md", earlierTriesFile: "earlier-tries.md", fieldsOf: () => ({}) },
   })
   const names = Object.values(functions.references).map((r: any) => getFunctionName(r as never))
   expect(names.sort()).toEqual(["workers:fileAllowed", "workers:forgetFile", "workers:recordFeedback", "workers:recordFile", "workers:runAllowed"])

@@ -7,3 +7,5 @@ package.schema.json
 .home-worker
 .files
 .scratch
+app/**/*.js
+app/**/*.js.map

@@ -1,4 +1,5 @@
 import { defineSchema } from "convex/server"
-import { workerTables } from "../../src/worker-access/index"
+import { workerTables } from "../../app/worker-access/index"
+import { standInTables } from "./standInTables"
 
-export default defineSchema({ ...workerTables })
+export default defineSchema({ ...workerTables, ...standInTables })

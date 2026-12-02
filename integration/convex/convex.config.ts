@@ -1,6 +1,8 @@
 import { defineApp } from "convex/server"
-import workforce from "./components/workforce/convex.config"
+import workflowPlatform from "@jive-sh/workflow-platform/component/convex.config.js"
+import { installWorkflows } from "../../app/index"
+import { workflows } from "./installed"
 
 const app = defineApp()
-app.use(workforce)
+installWorkflows({ app, component: workflowPlatform, workflows })
 export default app

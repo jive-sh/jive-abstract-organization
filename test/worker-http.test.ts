@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test"
 import { getFunctionName } from "convex/server"
-import { workerFunctions, workerHttp, WORKER_ISSUER, type WorkerAccessInput } from "../src/worker-access/index"
+import { workerFunctions, workerHttp, WORKER_ISSUER, type WorkerAccessInput } from "../app/worker-access/index"
 
 const input: WorkerAccessInput = {
-  organization: "org", module: "workers", workforce: {} as never,
+  organization: "org", module: "workers", workflows: {} as never,
   feedback: { workflow: "flow", textFile: "item.md", earlierTriesFile: "earlier-tries.md", fieldsOf: () => ({}) },
 }
 const routes = workerHttp(input, workerFunctions(input).references)

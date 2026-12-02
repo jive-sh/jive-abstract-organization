@@ -14,7 +14,7 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
    * The push `jive-organization cicd deploy` makes once Jive has handed over a self-hosted server's address and admin
    * key, with only the variables a deploy job has: no stray `CONVEX_*` one, and `.env.local` left as it was.
    */
-  test("the deploy pushes the app and registers its workforce, and no one without the deployment's key can call any of it", async () => {
+  test("the deploy pushes the app and registers its workflows, and no one without the deployment's key can call any of it", async () => {
     const config = (await Bun.file(new URL("../.convex/local/default/config.json", import.meta.url)).json()) as { adminKey: string }
     const envBefore = await Bun.file(new URL("../.env.local", import.meta.url)).text()
     await Effect.runPromise(
@@ -31,13 +31,14 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
         Effect.provide(BunServices.layer),
       ),
     )
-    // Every function a workforce has: nobody without the deployment's key reaches any.
+    // Every function over the organization's workflows: nobody without the deployment's key reaches any.
     const names = [
-      "register", "remove", "prune", "setBudgets", "createTask", "setTaskFields", "requeueTask", "moveToFront", "task", "subWorkflowTasks", "counts",
-      "tasksAt", "stepStats", "stepRuns", "workflow", "take", "complete", "fail", "heartbeat", "findTasks", "startSubWorkflowTasks", "subWorkflowTaskEnded",
+      "register", "remove", "setBudgets", "setConnections", "bindResource", "unbindResource", "unboundResources", "createTask", "moveToFront",
+      "requeueTask", "setTaskFields", "task", "counts", "installedWorkflows", "tasksAt", "stepStats", "workflow", "budgets", "take", "complete",
+      "findTasks", "prune", "stepRuns", "fail", "heartbeat",
     ]
     for (const name of names) {
-      const path = `workforce:${name}`
+      const path = `workflows:${name}`
       for (const call of [
         () => newClient().query(makeFunctionReference<"query">(path), {}),
         () => newClient().mutation(makeFunctionReference<"mutation">(path), {}),
