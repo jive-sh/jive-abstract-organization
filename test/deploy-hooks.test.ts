@@ -106,10 +106,21 @@ describe("organization deploy (against a fake Jive server)", () => {
     expect(Exit.isFailure(await Effect.runPromiseExit(pipe(Effect.gen(() => deploy("initech")), Effect.provide(jive.layer))))).toBe(true)
     expect(jive.deployed).toEqual([])
   })
+
+  test("a binding to a connection from outside the deploy catalog fails before provisioning", async () => {
+    const jive = fakeJive()
+    const exit = await Effect.runPromiseExit(pipe(Effect.gen(() => deploy("acme", [
+      { workflow: "review", resource: "source", connection: "foreign", instance: "other/repo" },
+    ])), Effect.provide(jive.layer)))
+    expect(Exit.isFailure(exit)).toBe(true)
+    expect(jive.provisioned).toEqual([])
+    expect(jive.deployed).toEqual([])
+  })
 })
 
-test("the Convex CLI installs the catalog after deploy and before registering workflows", async () => {
+test("the Convex CLI installs the catalog and bindings together after deploy and before registering workflows", async () => {
   const calls: ReadonlyArray<unknown>[] = []
+  const bindings = [{ workflow: "review", resource: "source", connection: "gitHostGithub:second", instance: "acme/repo" }]
   await Effect.runPromise(pipe(Effect.gen(function* () {
     const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner
     const spawner = ChildProcessSpawner.make((command) => {
@@ -124,13 +135,13 @@ test("the Convex CLI installs the catalog after deploy and before registering wo
     }, Effect.sync(() => {
       calls.push(["read connections"])
       return acmeConnections
-    })))
+    }), bindings))
   }), Effect.provide(BunServices.layer)))
   expect(calls).toEqual([
     ["deploy", "--yes", "--typecheck", "disable"],
     ["run", "workflows:connectionCatalogRevision", "{}"],
     ["read connections"],
-    ["run", "workflows:setConnections", JSON.stringify({ connections: acmeConnections, expectedRevision: 4 })],
+    ["run", "workflows:setConnections", JSON.stringify({ connections: acmeConnections, expectedRevision: 4, bindings })],
     ["run", "workflows:register", "{}"],
   ])
 })

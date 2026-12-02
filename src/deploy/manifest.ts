@@ -1,12 +1,20 @@
 import { Schema } from "effect"
 
+const ResourceBinding = Schema.Struct({
+  workflow: Schema.NonEmptyString,
+  resource: Schema.NonEmptyString,
+  connection: Schema.NonEmptyString,
+  instance: Schema.NonEmptyString,
+})
+export type ResourceBinding = typeof ResourceBinding.Type
+
 /**
  * The part of an organization package's `package.json` its deploy hooks read: `jive.organization.name`, the Jive
  * organization whose Convex server the package deploys. Whether that server is managed by Jive or self-hosted is the
  * organization's choice, recorded on `@jive-sh/server` when the organization was created, never in the manifest.
  */
 export const OrganizationManifest = Schema.Struct({
-  jive: Schema.Struct({ organization: Schema.Struct({ name: Schema.String }) }),
+  jive: Schema.Struct({ organization: Schema.Struct({ name: Schema.String, resources: Schema.optionalKey(Schema.Array(ResourceBinding)) }) }),
 })
 export type OrganizationManifest = typeof OrganizationManifest.Type
 

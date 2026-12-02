@@ -11,6 +11,13 @@ export const resourceConnectionValidator = v.object({
 })
 export type ResourceConnection = Infer<typeof resourceConnectionValidator>
 
+export const resourceBindingArgs = {
+  workflow: v.string(), resource: v.string(), connection: v.string(), instance: v.string(),
+}
+const resourceBindingValidator = v.object(resourceBindingArgs)
+export const resourceBindingsValidator = v.array(resourceBindingValidator)
+type ResourceBinding = Infer<typeof resourceBindingValidator>
+
 /**
  * The tables that hold the organization's connections and what each declared resource is bound to, which its
  * `schema.ts` spreads in. Only the organization writes them through its internal workflow functions.
@@ -146,12 +153,15 @@ export class OrganizationResources {
   }
 
   /** Makes `connections` the organization's only ones; a binding to one no longer listed counts as unbound. */
-  async setConnections(ctx: Writes, connections: ReadonlyArray<ResourceConnection>, expectedRevision?: number): Promise<void> {
+  async setConnections(ctx: Writes, connections: ReadonlyArray<ResourceConnection>, expectedRevision?: number, bindings: ReadonlyArray<ResourceBinding> = []): Promise<void> {
     const ids = connections.map((one) => one.connection)
     if (new Set(ids).size !== ids.length) throw new ConvexError({ tag: "ConnectionListedTwice", message: `a connection is listed twice: ${ids.join(", ")}` })
+    const names = bindings.map(({ workflow, resource }) => JSON.stringify([workflow, resource]))
+    if (new Set(names).size !== names.length) throw new ConvexError({ tag: "ResourceBoundTwice", message: "the deployment binds the same workflow resource twice" })
     await this.advanceCatalog(ctx, expectedRevision)
     for (const row of await ctx.db.query("resourceConnections").collect()) await ctx.db.delete(row._id)
     for (const connection of connections) await ctx.db.insert("resourceConnections", connection)
+    for (const binding of bindings) await this.bind(ctx, binding)
   }
 
   private declared(input: { readonly workflow: string; readonly resource: string }): ResourceDeclaration {
@@ -162,7 +172,7 @@ export class OrganizationResources {
   }
 
   /** Binds a declared resource to one resource of one of the organization's connections, replacing what it was bound to. */
-  async bind(ctx: Writes, input: { readonly workflow: string; readonly resource: string; readonly connection: string; readonly instance: string }): Promise<void> {
+  async bind(ctx: Writes, input: ResourceBinding): Promise<void> {
     const declared = this.declared(input)
     const what = `resource ${input.resource} of ${input.workflow}`
     const connection = await this.connectionNamed(ctx, input.connection)

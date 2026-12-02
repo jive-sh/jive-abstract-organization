@@ -18,7 +18,7 @@ import {
   taskFileValidator,
 } from "@jive-sh/workflow-platform"
 import { installedByName } from "./install"
-import { OrganizationResources, resourceConnectionValidator, unboundResourceValidator } from "./resources"
+import { OrganizationResources, resourceBindingArgs, resourceBindingsValidator, resourceConnectionValidator, unboundResourceValidator } from "./resources"
 import { encodedTaskFields } from "./task-fields"
 
 /** One workflow an organization installs: its definition, and the platform's component installed in the app under the workflow's name. */
@@ -131,16 +131,16 @@ export const workflowFunctions = (input: {
      * with what Jive's server answers for the deploy's own organization, so another organization's is never among them.
      */
     setConnections: internalMutationGeneric({
-      args: { connections: v.array(resourceConnectionValidator), expectedRevision: v.optional(v.number()) },
+      args: { connections: v.array(resourceConnectionValidator), expectedRevision: v.optional(v.number()), bindings: v.optional(resourceBindingsValidator) },
       returns: v.null(),
       handler: async (ctx, args) => {
-        await resources.setConnections(ctx, args.connections, args.expectedRevision)
+        await resources.setConnections(ctx, args.connections, args.expectedRevision, args.bindings)
         return null
       },
     }),
     /** Binds a resource a workflow declares to one resource (`instance`) of one of the organization's connections. */
     bindResource: internalMutationGeneric({
-      args: { workflow: v.string(), resource: v.string(), connection: v.string(), instance: v.string() },
+      args: resourceBindingArgs,
       returns: v.null(),
       handler: async (ctx, args) => {
         await resources.bind(ctx, args)

@@ -1,6 +1,7 @@
 import { Context, Data, Effect, pipe, Redacted } from "effect"
 import type { ChildProcessSpawner } from "effect/process"
 import { runCommand } from "./command"
+import type { ResourceBinding } from "./manifest"
 import type { NoConvexServer, WorkflowConnectionCatalog } from "./organization-directory"
 
 export class DeployFailed extends Data.TaggedError("DeployFailed")<{ readonly url: string; readonly cause: unknown }> {
@@ -18,7 +19,7 @@ export type DeploymentTarget =
 export type ReadConnections = Effect.Effect<WorkflowConnectionCatalog["connections"], NoConvexServer>
 
 export interface IConvexDeployer {
-  deploy(target: DeploymentTarget, readConnections?: ReadConnections): Effect.fn.Return<void, DeployFailed>
+  deploy(target: DeploymentTarget, readConnections?: ReadConnections, bindings?: ReadonlyArray<ResourceBinding>): Effect.fn.Return<void, DeployFailed>
 }
 
 export class ConvexDeployer extends Context.Service<ConvexDeployer, IConvexDeployer>()("ConvexDeployer") {}
@@ -37,7 +38,7 @@ export class ConvexCliDeployer implements IConvexDeployer {
     },
   ) {}
 
-  *deploy(target: DeploymentTarget, readConnections?: ReadConnections) {
+  *deploy(target: DeploymentTarget, readConnections?: ReadConnections, bindings?: ReadonlyArray<ResourceBinding>) {
     // An empty CONVEX_DEPLOYMENT keeps a checkout's `.env.local` (which `convex dev` writes) from choosing the
     // deployment: the CLI loads that file without overriding variables already set.
     const env: Record<string, string> =
@@ -46,6 +47,9 @@ export class ConvexCliDeployer implements IConvexDeployer {
         : { ...this.input.base, CONVEX_DEPLOYMENT: "", CONVEX_SELF_HOSTED_URL: target.url, CONVEX_SELF_HOSTED_ADMIN_KEY: Redacted.value(target.adminKey) }
     const convex = (args: ReadonlyArray<string>) => runCommand({ spawner: this.input.spawner, command: this.input.convex, args, cwd: this.input.cwd, env, stdoutMayBeShown: false })
     const deploy = Effect.gen(function* () {
+      if (readConnections === undefined && bindings?.length) {
+        return yield* Effect.fail(new Error("workflow bindings require the organization's connection catalog"))
+      }
       yield* convex(["deploy", "--yes", "--typecheck", "disable"])
       if (readConnections !== undefined) {
         const { stdout } = yield* convex(["run", "workflows:connectionCatalogRevision", "{}"])
@@ -55,7 +59,7 @@ export class ConvexCliDeployer implements IConvexDeployer {
           return yield* Effect.fail(new Error("the deployment did not return a valid connection catalog revision"))
         }
         const connections = yield* readConnections
-        yield* convex(["run", "workflows:setConnections", JSON.stringify({ connections, expectedRevision })])
+        yield* convex(["run", "workflows:setConnections", JSON.stringify({ connections, expectedRevision, bindings })])
       }
       yield* convex(["run", "workflows:register", "{}"])
     })

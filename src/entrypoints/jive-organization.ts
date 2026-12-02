@@ -35,7 +35,7 @@ const program = Effect.gen(function* () {
     }),
   )
 
-  const organization = Effect.map(decodeOrganizationManifest(manifestText), (manifest) => manifest.jive.organization.name)
+  const organization = Effect.map(decodeOrganizationManifest(manifestText), (manifest) => manifest.jive.organization)
   const services = pipe(Layer.mergeAll(
     Layer.succeed(DeploymentProvisioner, new JiveCliDeploymentProvisioner({ spawner, cwd: root, env: { ...base, ...idTokenRequest }, inGitHubActions: process.env.GITHUB_ACTIONS === "true" })),
     Layer.succeed(ConvexDeployer, new ConvexCliDeployer({ spawner, convex: path.join(root, "node_modules", ".bin", "convex"), cwd: root, base })),
@@ -66,13 +66,13 @@ const program = Effect.gen(function* () {
     case "upload-artifacts":
       return yield* Effect.logInfo("Nothing to upload: an organization has no build artifacts")
     case "deploy-plan": {
-      const name = yield* organization
+      const { name } = yield* organization
       const plan = yield* pipe(Effect.gen(() => deployPlan(name)), Effect.provide(services))
       return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify(plan)}\n`))
     }
     case "deploy": {
-      const name = yield* organization
-      const target = yield* pipe(Effect.gen(() => deploy(name)), Effect.provide(services))
+      const { name, resources } = yield* organization
+      const target = yield* pipe(Effect.gen(() => deploy(name, resources)), Effect.provide(services))
       return yield* Effect.sync(() => process.stderr.write(`deployed the organization ${name} to its ${target.hosting} Convex server at ${target.url} and registered its workflows\n`))
     }
     default:

@@ -103,6 +103,23 @@ beforeEach(() => {
 })
 
 describe("binding a resource", () => {
+  test("installs the deployment's selected bindings with the new connection catalog", async () => {
+    await call("setConnections", { expectedRevision: 0, connections: [github, jira], bindings: [
+      { workflow: "review", resource: "source", connection: github.connection, instance: "jive-sh/docs" },
+      { workflow: "review", resource: "board", connection: jira.connection, instance: "JIVE" },
+    ] })
+    expect(await call("connectionCatalogRevision")).toBe(1)
+    expect(await call("unboundResources")).toEqual([])
+    expect(await create("review")).toBe("made")
+  })
+
+  test("refuses a manifest that binds the same workflow resource twice before changing the catalog", async () => {
+    const binding = { workflow: "review", resource: "source", connection: github.connection, instance: "jive-sh/docs" }
+    expect((await refusal(call("setConnections", { connections: [github], bindings: [binding, binding] }))).tag).toBe("ResourceBoundTwice")
+    expect(await call("connectionCatalogRevision")).toBe(0)
+    expect(db.rows.get("resourceBindings")).toBeUndefined()
+  })
+
   test("to a connection that is not the organization's is refused, and binds nothing", async () => {
     await call("setConnections", { connections: [jira] })
     expect(await refusal(bind("source", "github-of-another-organization", "other/docs"))).toEqual({
