@@ -9,14 +9,24 @@ export class NoConvexServer extends Data.TaggedError("NoConvexServer")<{ readonl
   }
 }
 
-/** Reads only the authenticated pipeline repository's organization's recorded address. */
+/** Reads the recorded target and connection metadata of the authenticated pipeline repository's organization. */
 export interface IOrganizationDirectory {
   convexServerUrl(organization: string): Effect.fn.Return<string, NoConvexServer>
+  workflowConnections(organization: string): Effect.fn.Return<WorkflowConnectionCatalog, NoConvexServer>
 }
 
 export class OrganizationDirectory extends Context.Service<OrganizationDirectory, IOrganizationDirectory>()("OrganizationDirectory") {}
 
 const IdToken = Schema.Struct({ value: Schema.NonEmptyString })
+const ConnectionCatalog = Schema.Struct({
+  url: Schema.NonEmptyString,
+  connections: Schema.Array(Schema.Struct({
+    connection: Schema.NonEmptyString,
+    system: Schema.NonEmptyString,
+    types: Schema.mutable(Schema.Array(Schema.Struct({ provider: Schema.NonEmptyString, type: Schema.NonEmptyString }))),
+  })),
+})
+export type WorkflowConnectionCatalog = typeof ConnectionCatalog.Type
 
 export class JiveServerOrganizationDirectory implements IOrganizationDirectory {
   constructor(private readonly input: {
@@ -25,8 +35,7 @@ export class JiveServerOrganizationDirectory implements IOrganizationDirectory {
     readonly maybeIdTokenRequest: Option.Option<{ readonly url: string; readonly token: string }>
   }) {}
 
-  *convexServerUrl(organization: string) {
-    const failed = () => new NoConvexServer({ organization, cause: "the authenticated build-plan read was refused or unavailable" })
+  private *authenticatedRead(path: string, organization: string, failed: () => NoConvexServer) {
     if (Option.isNone(this.input.maybeIdTokenRequest)) return yield* Effect.fail(failed())
     const request = this.input.maybeIdTokenRequest.value
     const requestUrl = yield* Effect.try({ try: () => new URL(request.url), catch: failed })
@@ -43,14 +52,25 @@ export class JiveServerOrganizationDirectory implements IOrganizationDirectory {
     )
     const client = new ConvexHttpClient(this.input.serverUrl)
     client.setAuth(githubActionsIdToken)
-    const url = yield* Effect.tryPromise({
+    return yield* Effect.tryPromise({
       try: () => client.query(
-        makeFunctionReference<"query", { name: string }, string | null>("organizationBuildPlan:authenticatedUrl"),
+        makeFunctionReference<"query", { name: string }, unknown>(path),
         { name: organization },
       ),
       catch: failed,
     })
-    if (url === null) return yield* Effect.fail(new NoConvexServer({ organization, cause: "none is recorded" }))
-    return url
+  }
+
+  *convexServerUrl(organization: string) {
+    const failed = () => new NoConvexServer({ organization, cause: "the authenticated build-plan read was refused or unavailable" })
+    const value = yield* Effect.gen(() => this.authenticatedRead("organizationBuildPlan:authenticatedUrl", organization, failed))
+    if (value === null) return yield* Effect.fail(new NoConvexServer({ organization, cause: "none is recorded" }))
+    return yield* pipe(Schema.decodeUnknownEffect(Schema.NonEmptyString)(value), Effect.mapError(failed))
+  }
+
+  *workflowConnections(organization: string) {
+    const failed = () => new NoConvexServer({ organization, cause: "the authenticated workflow connection read was refused or unavailable" })
+    const value = yield* Effect.gen(() => this.authenticatedRead("organizationBuildPlan:authenticatedConnections", organization, failed))
+    return yield* pipe(Schema.decodeUnknownEffect(ConnectionCatalog)(value), Effect.mapError(failed))
   }
 }

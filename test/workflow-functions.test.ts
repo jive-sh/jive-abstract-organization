@@ -67,7 +67,7 @@ let calls: Array<{ readonly function: string; readonly args: any }>
 /** A component whose functions are named by `<workflow>.<module>.<function>`, so a call says which it reached. */
 const componentOf = (workflow: string) => new Proxy({}, { get: (_target, module) => new Proxy({}, { get: (_inner, name) => `${workflow}.${String(module)}.${String(name)}` }) })
 /** When each workflow's oldest task entered its queue, as its component answers `oldestTakeable`. */
-const waitingSince: Record<string, number> = { review: 1, plain: 3 }
+const waitingSince: Record<string, number> = { review: 1, plain: 3, other: 4 }
 const run = async (reference: string, args: any) => {
   calls.push({ function: reference, args })
   const [workflow, module, name] = reference.split(".") as [string, string, string]
@@ -225,6 +225,57 @@ describe("a workflow whose resources are all bound", () => {
 
 test("the organization's connections can't list one twice", async () => {
   expect((await refusal(call("setConnections", { connections: [github, github] }))).tag).toBe("ConnectionListedTwice")
+})
+
+test("removing a selected connection cannot move a workflow binding to another connection of the same provider", async () => {
+  const selected = { ...github, connection: "gitHostGithub:original" }
+  const survivor = { ...github, connection: "gitHostGithub:survivor" }
+  await call("setConnections", { connections: [selected, survivor, jira] })
+  await bind("source", selected.connection, "jive-sh/docs")
+  await bind("board", jira.connection, "JIVE")
+  expect((await take("review")).resources.source.connection).toBe(selected.connection)
+
+  await call("setConnections", { connections: [survivor, jira] })
+  expect(await call("unboundResources")).toEqual([
+    { workflow: "review", resource: "source", reason: "its connection gitHostGithub:original is no longer one of the organization's" },
+  ])
+  expect((await refusal(create("review"))).tag).toBe("ResourceUnbound")
+  expect(await take("review")).toBeNull()
+  expect(db.rows.get("resourceBindings")?.find((row) => row.resource === "source")?.connection).toBe(selected.connection)
+
+  await call("setConnections", { connections: [selected, survivor, jira] })
+  expect((await take("review")).resources.source.connection).toBe(selected.connection)
+})
+
+test("a selected disconnect leaves the other binding usable and refuses a catalog read before the disconnect", async () => {
+  const selected = { ...github, connection: "gitHostGithub:original" }
+  const survivor = { ...github, connection: "gitHostGithub:survivor" }
+  const connections = [selected, survivor, jira]
+  const other = oneStep({ name: "other", resources: { source: repository }, uses: ["source"] })
+  const bound = workflowFunctions({ workflows: [review, other], components: { ...components, other: componentOf("other") } })
+  const invoke = (name: keyof typeof bound, args: unknown = {}): Promise<any> =>
+    (bound[name] as any)._handler({ db, runQuery: run, runMutation: run }, args)
+  await invoke("setConnections", { connections })
+  await invoke("bindResource", { workflow: "review", resource: "source", connection: selected.connection, instance: "acme/site" })
+  await invoke("bindResource", { workflow: "review", resource: "board", connection: jira.connection, instance: "BOARD" })
+  await invoke("bindResource", { workflow: "other", resource: "source", connection: survivor.connection, instance: "acme/other" })
+  const staleRevision = await invoke("connectionCatalogRevision")
+
+  await invoke("disconnectConnection", { connection: selected.connection })
+  expect((await refusal(invoke("setConnections", { connections, expectedRevision: staleRevision }))).tag).toBe("ConnectionCatalogChanged")
+  expect((await refusal(invoke("createTask", { workflow: "review", fields: { name: "blocked" } }))).tag).toBe("ResourceUnbound")
+  expect(await invoke("take", { worker: "worker", leaseMs: 1, steps: [{ workflow: "review", step: "work" }] })).toBeNull()
+  expect(await invoke("unboundResources")).toEqual([
+    { workflow: "review", resource: "source", reason: "its connection gitHostGithub:original is no longer one of the organization's" },
+  ])
+  expect(await invoke("take", { worker: "worker", leaseMs: 1, steps: [{ workflow: "other", step: "work" }] })).toMatchObject({
+    workflow: "other", resources: { source: { connection: survivor.connection, instance: "acme/other" } },
+  })
+  expect(db.rows.get("resourceBindings")?.find((row) => row.workflow === "review" && row.resource === "source")?.connection).toBe(selected.connection)
+
+  const currentRevision = await invoke("connectionCatalogRevision")
+  await invoke("setConnections", { connections: [survivor, jira], expectedRevision: currentRevision })
+  expect((await invoke("unboundResources"))[0]?.workflow).toBe("review")
 })
 
 describe("installing the organization's workflows", () => {

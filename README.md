@@ -49,11 +49,10 @@ unbound one starts nothing:
 - A timer's turns are still made, and wait; they pile up until it is bound.
 - A step already running when a resource is unbound runs to its end.
 
-Bindings are written only through four of the functions above: `setConnections` (the organization's own connections,
-replacing the list), `bindResource`, `unbindResource` and `unboundResources`. A binding to a connection not in the
-list, or that provides another provider or type, or to `"*"`, is refused. One whose connection has left the list, or
-whose declaration has changed, counts as unbound. An organization none of whose workflows declares a resource reads
-neither table.
+The organization manages its catalog with `setConnections` and `disconnectConnection`, and its bindings with
+`bindResource` and `unbindResource`. A binding to an unlisted connection, an unsupported provider or type, or `"*"`
+is refused. A connection leaving the catalog leaves its bindings on the same ID. `unboundResources` reports those
+bindings as unbound until that ID is present again.
 
 A step's run is given the bindings its access names (`resources` in what `take` returns): a connection's id, provider,
 type and instance. They are names and give no access.
@@ -114,14 +113,18 @@ says which, and the package needs no secret for it.
   reading the address from Jive's server (`organizationBuildPlan:authenticatedUrl`) with the build job's GitHub Actions ID token as bearer authentication.
   The shared pipeline on main after a push or manual run may read only its registered organization's recorded URL.
   This opens no session and provisions nothing; a missing identity or foreign organization is refused.
-- `jive-organization cicd deploy` signs the deploy job in (`jive login --cicd`) and asks Jive for the server
-  (`jive provision convex-deployment <organization>`), which prints `{"hosting":"managed","url",…,"deployKey"}` or
-  `{"hosting":"selfHosted","url",…,"adminKey"}`. It then pushes the Convex app with the package's own `convex` CLI
-  and registers its workflows there (`workflows:register`). Each CLI gets only the variables naming its
-  target (the jive CLI also gets GitHub Actions' ID token request variables), so a job's stray `CONVEX_*` variable
-  never redirects it.
+- `jive-organization cicd deploy` reads the signed deploy job's connection catalog from
+  `organizationBuildPlan:authenticatedConnections`. It signs the job in (`jive login --cicd`) and requests access to
+  the existing deployment (`jive provision convex-deployment <organization>`). The provisioned URL must match the
+  recorded URL. After pushing the app, it reads the target's catalog revision, fetches a fresh signed catalog, applies
+  it with `workflows:setConnections`, then calls `workflows:register`. A disconnect or newer catalog write during that
+  read makes the deploy refuse the stale catalog. Each CLI receives only the target and identity variables it needs.
 - `get-config` prints the package's `jive` block, `audit` type-checks it, and `build` and `upload-artifacts` have
   nothing to do, since the deploy pushes source.
+
+When upgrading an existing organization, spread `resourceTables` into its schema and export the internal
+`connectionCatalogRevision`, `setConnections` and `disconnectConnection` functions from `convex/workflows.ts`.
+The template already includes them. The catalog revision initializes on the first write; existing bindings keep their IDs.
 
 `bun test test` checks the deploy hooks against a fake Jive server only. A real push to a self-hosted server is tested
 by the sample's own tests, in a package made from it. The jive CLI calls themselves run first in a consumer's deploy

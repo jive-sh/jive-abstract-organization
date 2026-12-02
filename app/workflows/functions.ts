@@ -113,15 +113,28 @@ export const workflowFunctions = (input: {
       returns: v.null(),
       handler: (ctx, args) => ctx.runMutation(installed(args.workflow).component.workflows.setBudgets, args),
     }),
+    connectionCatalogRevision: internalQueryGeneric({
+      args: {},
+      returns: v.number(),
+      handler: (ctx) => resources.connectionCatalogRevision(ctx),
+    }),
+    disconnectConnection: internalMutationGeneric({
+      args: { connection: v.string() },
+      returns: v.null(),
+      handler: async (ctx, { connection }) => {
+        await resources.disconnectConnection(ctx, connection)
+        return null
+      },
+    }),
     /**
      * Makes these the organization's only connections that a resource can be bound to. The organization's deploy calls it
      * with what Jive's server answers for the deploy's own organization, so another organization's is never among them.
      */
     setConnections: internalMutationGeneric({
-      args: { connections: v.array(resourceConnectionValidator) },
+      args: { connections: v.array(resourceConnectionValidator), expectedRevision: v.optional(v.number()) },
       returns: v.null(),
       handler: async (ctx, args) => {
-        await resources.setConnections(ctx, args.connections)
+        await resources.setConnections(ctx, args.connections, args.expectedRevision)
         return null
       },
     }),

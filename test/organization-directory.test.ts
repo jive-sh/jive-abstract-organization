@@ -5,6 +5,10 @@ import { JiveServerOrganizationDirectory } from "../src/deploy/organization-dire
 
 const requests: Array<{ path: string; args: unknown; format?: string; authorization: string | null }> = []
 let refuse = false
+const catalog = {
+  url: "https://configured.convex.cloud",
+  connections: [{ connection: "gitHostGithub:one", system: "github", types: [{ provider: "git-host", type: "repository" }] }],
+}
 const server = Bun.serve({
   hostname: "127.0.0.1", port: 0,
   async fetch(request) {
@@ -16,16 +20,18 @@ const server = Bun.serve({
     }
     const body = await request.json() as { path: string; args: unknown; format?: string }
     requests.push({ ...body, authorization: request.headers.get("authorization") })
-    return Response.json({ status: "success", value: refuse ? null : "https://configured.convex.cloud" })
+    const answer = body.path === "organizationBuildPlan:authenticatedConnections" ? catalog : catalog.url
+    return Response.json({ status: "success", value: refuse ? null : answer })
   },
 })
 afterAll(() => server.stop(true))
 
-const read = (signed: boolean) => Effect.runPromise(pipe(Effect.gen(function* () {
+const read = (signed: boolean, connections = false) => Effect.runPromise(pipe(Effect.gen(function* () {
   const directory = new JiveServerOrganizationDirectory({
     serverUrl: server.url.origin, client: yield* HttpClient.HttpClient,
     maybeIdTokenRequest: signed ? Option.some({ url: `${server.url.origin}/oidc`, token: "request-secret" }) : Option.none(),
   })
+  if (connections) return yield* directory.workflowConnections("acme")
   return yield* directory.convexServerUrl("acme")
 }), Effect.result, Effect.provide(FetchHttpClient.layer)))
 
@@ -47,4 +53,15 @@ test("no identity or a refused read fails closed, without an anonymous fallback 
     expect(JSON.stringify(result)).not.toContain("request-secret")
   }
   expect(requests.every(({ path }) => path === "organizationBuildPlan:authenticatedUrl")).toBe(true)
+})
+
+test("deployment reads its connection catalog using bearer authentication", async () => {
+  refuse = false
+  expect(await read(true, true)).toEqual(Result.succeed(catalog))
+  expect(requests.at(-1)).toEqual({
+    path: "organizationBuildPlan:authenticatedConnections",
+    args: [{ name: "acme" }],
+    format: "convex_encoded_json",
+    authorization: "Bearer job-secret",
+  })
 })

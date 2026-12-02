@@ -11,6 +11,8 @@ export const {
   register,
   remove,
   setBudgets,
+  connectionCatalogRevision,
+  disconnectConnection,
   setConnections,
   bindResource,
   unbindResource,

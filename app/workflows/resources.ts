@@ -13,12 +13,12 @@ export type ResourceConnection = Infer<typeof resourceConnectionValidator>
 
 /**
  * The tables that hold the organization's connections and what each declared resource is bound to, which its
- * `schema.ts` spreads in. Only the organization writes them, through `setConnections`, `bindResource` and
- * `unbindResource`; a workflow package has no way to. An organization none of whose workflows declares a resource needs
- * neither table.
+ * `schema.ts` spreads in. Only the organization writes them through its internal workflow functions.
+ * The deploy hook uses the catalog tables even if no workflow currently declares a resource.
  */
 export const resourceTables = {
   resourceConnections: defineTable(resourceConnectionValidator).index("by_connection", ["connection"]),
+  resourceConnectionCatalog: defineTable({ revision: v.number() }),
   resourceBindings: defineTable({
     workflow: v.string(),
     resource: v.string(),
@@ -59,8 +59,30 @@ export class OrganizationResources {
       .unique()
   }
 
-  private async connectionNamed(ctx: Reads, connection: string): Promise<ResourceConnection | null> {
+  private async connectionNamed(ctx: Reads, connection: string) {
     return ctx.db.query("resourceConnections").withIndex("by_connection", (q) => q.eq("connection", connection)).unique()
+  }
+
+  async connectionCatalogRevision(ctx: Reads): Promise<number> {
+    const catalog = await ctx.db.query("resourceConnectionCatalog").unique()
+    return catalog?.revision ?? 0
+  }
+
+  private async advanceCatalog(ctx: Writes, expectedRevision?: number): Promise<void> {
+    const catalog = await ctx.db.query("resourceConnectionCatalog").unique()
+    const current = catalog?.revision ?? 0
+    if (expectedRevision !== undefined && current !== expectedRevision) {
+      throw new ConvexError({ tag: "ConnectionCatalogChanged", message: "the organization's connections changed while reading the catalog" })
+    }
+    if (catalog === null) await ctx.db.insert("resourceConnectionCatalog", { revision: current + 1 })
+    else await ctx.db.replace(catalog._id, { revision: current + 1 })
+  }
+
+  /** Makes the selected connection unavailable while retaining the bindings that refer to it. */
+  async disconnectConnection(ctx: Writes, connection: string): Promise<void> {
+    const row = await this.connectionNamed(ctx, connection)
+    await this.advanceCatalog(ctx)
+    if (row !== null) await ctx.db.delete(row._id)
   }
 
   /** What `resource` is bound to now, or why it counts as unbound. */
@@ -124,9 +146,10 @@ export class OrganizationResources {
   }
 
   /** Makes `connections` the organization's only ones; a binding to one no longer listed counts as unbound. */
-  async setConnections(ctx: Writes, connections: ReadonlyArray<ResourceConnection>): Promise<void> {
+  async setConnections(ctx: Writes, connections: ReadonlyArray<ResourceConnection>, expectedRevision?: number): Promise<void> {
     const ids = connections.map((one) => one.connection)
     if (new Set(ids).size !== ids.length) throw new ConvexError({ tag: "ConnectionListedTwice", message: `a connection is listed twice: ${ids.join(", ")}` })
+    await this.advanceCatalog(ctx, expectedRevision)
     for (const row of await ctx.db.query("resourceConnections").collect()) await ctx.db.delete(row._id)
     for (const connection of connections) await ctx.db.insert("resourceConnections", connection)
   }
