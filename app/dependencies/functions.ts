@@ -83,7 +83,8 @@ interface GitHostComponent {
       repositoryImmutableId: string; ownerImmutableId: string; branch: string
     } & LockDispatch, { status: "dispatched"; runId: string } | { status: "conflict" | "missing" } | { status: "refused"; reason: string }>
 
-    readonly archiveLink: FunctionReference<"action", "internal", { connection: string; caller: { holder: string; organization: string }; id: string; ref: string },
+    readonly archiveLink: FunctionReference<"action", "internal", { connection: string; caller: { holder: string; organization: string }; id: string; ref: string
+      pin?: { repositoryImmutableId: string; ownerImmutableId: string } },
       { status: "issued"; url: string; expiresAt: number | null } | { status: "missing" } | { status: "refused"; reason: string }>
     readonly commitSource: FunctionReference<"action", "internal", {
       connection: string; caller: { holder: string; organization: string }; id: string; repositoryImmutableId: string; ownerImmutableId: string
@@ -126,6 +127,7 @@ export const dependencyFunctions = (input: {
   readonly repositoryAccounts?: RepositoryAccounts
   readonly checkWriteAccess?: boolean
   readonly trackedLockAdd?: boolean
+  readonly sourceHead?: (repository: SourceRepository) => Promise<string | null>
   readonly installBlocked?: string
   readonly resolveBunLock?: (input: {
     readonly dispatch: LockDispatch
@@ -214,7 +216,13 @@ export const dependencyFunctions = (input: {
     const { git, repository, kind, published } = args
     const component = componentOf(git.mount)!
     const caller = { holder: DEPENDENCIES_HOLDER, organization }
-    const link = await ctx.runAction(component.repositories.archiveLink, { connection: git.connection, caller, id: repository.id, ref: repository.branch })
+    const head = input.sourceHead === undefined ? repository.branch : await input.sourceHead(repository)
+    if (head === null || (input.sourceHead !== undefined && !/^[0-9a-f]{40}$/.test(head))) return refused("Could not verify the repository’s deployment branch.")
+    const archiveArgs = {
+      connection: git.connection, caller, id: repository.id, ref: head,
+      ...(input.sourceHead === undefined ? {} : { pin: { repositoryImmutableId: repository.immutableId, ownerImmutableId: repository.ownerImmutableId } }),
+    }
+    const link = await ctx.runAction(component.repositories.archiveLink, archiveArgs)
     if (link.status !== "issued") return refused(link.status === "refused" ? link.reason : `${repository.id} has no ${repository.branch} branch the connection can read`)
     let archive: Uint8Array
     try {
@@ -226,6 +234,7 @@ export const dependencyFunctions = (input: {
     }
     const snapshot = readSourceArchive({ archive, wanted: [MANIFEST_FILE, BUN_LOCKFILE, ...kind.files] })
     if (Result.isFailure(snapshot)) return refused(snapshot.failure)
+    if (input.sourceHead !== undefined && snapshot.success.commit !== head) return refused("The archive does not match the verified deployment head.")
     const enabled = args.proof === true || trackedLockAdd()
     const lockfile = snapshot.success.paths.find((path) => LOCKFILES.includes(path) && (path !== BUN_LOCKFILE || (!enabled && input.resolveBunLock === undefined)))
     if (lockfile !== undefined) return refused(`${repository.id} commits ${lockfile}, which a commit of package.json alone would leave stale and its pipeline's frozen install would refuse`)
@@ -277,9 +286,12 @@ export const dependencyFunctions = (input: {
             }
             if (received === null) {
               // A branch can advance after the connector's dispatch preflight. Only a fresh archive proves a retry is safe.
-              const current = await ctx.runAction(component.repositories.archiveLink, {
-                connection: git.connection, caller, id: repository.id, ref: repository.branch,
-              })
+              if (input.sourceHead !== undefined) {
+                const latest = await input.sourceHead(repository)
+                if (latest !== null && latest !== dispatch.expectedHead) return "conflict"
+                return refused("the organization workflow did not return a prepared lock")
+              }
+              const current = await ctx.runAction(component.repositories.archiveLink, archiveArgs)
               if (current.status === "issued") {
                 const response = await fetch(current.url, { signal: AbortSignal.timeout(10_000) })
                 if (response.ok) {
