@@ -1,3 +1,4 @@
+import type { RepositoryAccounts } from "../connectors/repository-accounts"
 import type { GenericActionCtx, GenericDataModel } from "convex/server"
 import { actionGeneric, internalQueryGeneric, makeFunctionReference, mutationGeneric } from "convex/server"
 import { v, type GenericId } from "convex/values"
@@ -33,6 +34,7 @@ export const pipelineSiteFunctions = (input: {
   readonly components: Readonly<Record<string, object>>
   /** The app module that exports these functions (`pipelineSites`), so its own internal reference can be made. */
   readonly module: string
+  readonly repositoryAccounts?: RepositoryAccounts
 }) => {
   const { organization } = input
   const component = input.components[input.mount] as PagesComponent | undefined
@@ -46,8 +48,13 @@ export const pipelineSiteFunctions = (input: {
     if (who.caller.kind !== "job") return refused("a site is published by its repository's own deploy job, never a person")
     const connections: ReadonlyArray<{ readonly connection: string }> = await ctx.runQuery(component.connection.forOrganization, { organization })
     if (connections.length === 0) return refused("the organization has no GitHub Pages connection")
-    if (connections.length > 1) return refused("the organization has several GitHub Pages connections; a site is published through one")
-    return { status: "allowed", job: who.caller.job, caller: callerArgument(who.caller, organization), connection: connections[0]!.connection }
+    if (input.repositoryAccounts === undefined && connections.length > 1) return refused("the organization has several GitHub Pages connections; a site is published through one")
+    const { id, owner, name } = who.caller.job.repository
+    const connection = input.repositoryAccounts === undefined
+      ? (connections.length === 1 ? connections[0]!.connection : null)
+      : await input.repositoryAccounts.resolve(ctx, input.mount, { id, name: `${owner}/${name}` })
+    if (connection === null) return refused("Choose a GitHub Pages account for this repository.")
+    return { status: "allowed", job: who.caller.job, caller: callerArgument(who.caller, organization), connection }
   }
   const siteOf = (job: PipelineJob) => `${job.repository.owner}/${job.repository.name}`
 

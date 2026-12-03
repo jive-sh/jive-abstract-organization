@@ -1,3 +1,4 @@
+import type { RepositoryAccounts } from "./repository-accounts"
 import type { GenericActionCtx, GenericDataModel } from "convex/server"
 import { actionGeneric, internalActionGeneric, internalQueryGeneric, queryGeneric } from "convex/server"
 import { v } from "convex/values"
@@ -37,6 +38,7 @@ export const connectorFunctions = (input: {
    * how that variable's value becomes the connector's sign-in (`npmBlob` for npm's token). Connector-specific, so the
    * organization's app gives it from the connector's own package.
    */
+  readonly repositoryAccounts?: RepositoryAccounts
   readonly signInOf?: Readonly<Record<string, (value: string) => string>>
 }) => {
   const { organization } = input
@@ -46,7 +48,7 @@ export const connectorFunctions = (input: {
     if (connector === undefined) throw new Error(`${mount} is no connector this organization installs`)
     return connector
   }
-  const connectionModule = (mount: string) => (input.components[connectorNamed(mount).mount] as { connection: { connect: any; allow: any } }).connection
+  const connectionModule = (mount: string) => (input.components[connectorNamed(mount).mount] as { connection: { connect: any; allow: any; disconnect: any } }).connection
 
   /** The connection a caller named, if it is one of this organization's. */
   const ownConnection = async (ctx: any, connection: string): Promise<ConnectionAddress | null> =>
@@ -90,7 +92,7 @@ export const connectorFunctions = (input: {
   }
 
   const functions = {
-    ...signInFunctions({ organization, installed: input.installed, components: input.components }),
+    ...signInFunctions({ organization, installed: input.installed, components: input.components, repositoryAccounts: input.repositoryAccounts }),
     /**
      * Every connection of the organization's installed connectors, with the provider and type pairs its connector
      * provides: what a workflow's resource may be bound to. Internal: the deploy and the organization's own functions
@@ -100,6 +102,20 @@ export const connectorFunctions = (input: {
       args: {},
       returns: v.array(connectionValidator),
       handler: async (ctx) => [...(await inventory.connections(ctx))],
+    }),
+    disconnect: actionGeneric({
+      args: { connectionId: v.string() },
+      handler: async (ctx, { connectionId }) => {
+        const who = await callerOfCall(ctx, organization)
+        if (who.status !== "allowed") return refused(who.reason)
+        if (who.caller.kind !== "person" || who.caller.role !== "owner") return refused("Only an owner can disconnect an account.")
+        const address = await ownConnection(ctx, connectionId)
+        if (address === null) return refused("That account is not connected.")
+        const result = await ctx.runAction(connectionModule(address.connector.mount).disconnect, {
+          connection: address.componentConnection, organization,
+        }) as { status: string }
+        return result.status === "disconnected" ? { status: "disconnected" as const } : refused("Could not disconnect that account.")
+      },
     }),
     /**
      * The variables the organization's connectors need from this server's own address, which its deploy sets after each
@@ -151,6 +167,7 @@ export const connectorFunctions = (input: {
         const signInOf = input.signInOf?.[args.mount]
         if (signInOf === undefined) return refused(`${args.mount} is connected from no pipeline variable`)
         const connected = await ctx.runAction(connectionModule(args.mount).connect, { organization, reach: args.reach, blob: signInOf(args.value) }) as { status: string; connection?: string; reason?: string; previousNotEnded?: string }
+        if (connected.status === "connected") await input.repositoryAccounts?.reconcileSignIn(ctx, args.mount, false)
         return connected.status === "connected"
           ? { status: "connected" as const, connection: `${args.mount}:${connected.connection}`, ...(connected.previousNotEnded === undefined ? {} : { previousNotEnded: connected.previousNotEnded }) }
           : refused(connected.reason ?? "the connector refused the sign-in")

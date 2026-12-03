@@ -69,6 +69,7 @@ export const ciArguments = { string, optionalString, any, optional: () => true, 
 export const installCiHttp = (http: HttpRouter, input: {
   organization: string
   operations?: Readonly<Record<string, Operation>>
+  observeJob?: (ctx: CiContext, job: PipelineJob) => Promise<unknown>
   /** This callback alone admits a signed workflow dispatch without a deploy environment. */
   lockPreparation?: (ctx: CiContext, args: Record<string, unknown>) => Promise<unknown>
   /** Test fixture JWKS. The default always loads GitHub's published keys. */
@@ -76,9 +77,11 @@ export const installCiHttp = (http: HttpRouter, input: {
 }) => {
   const operations: Readonly<Record<string, Operation>> = {
     ...input.operations,
-    [CI_CALLER_PATH]: async (_ctx, args, job) => ciArguments.empty(args)
-      ? { status: "allowed", kind: "job", holder: jobHolder(job) }
-      : undefined,
+    [CI_CALLER_PATH]: async (ctx, args, job) => {
+      if (!ciArguments.empty(args)) return undefined
+      await input.observeJob?.(ctx, job)
+      return { status: "allowed", kind: "job", holder: jobHolder(job) }
+    },
   }
   const register = (path: string, check: (identity: UserIdentity) => { reason: string } |
     { run: (ctx: CiContext, args: Record<string, unknown>) => Promise<unknown> }) => {

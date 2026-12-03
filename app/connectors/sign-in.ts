@@ -3,6 +3,7 @@ import { v, type Infer } from "convex/values"
 import { GITHUB_OWNER_LOGIN_VARIABLE } from "../ci-gate/claims"
 import { callerOfCall } from "./caller"
 import type { InstalledConnector } from "./inventory"
+import type { RepositoryAccounts } from "./repository-accounts"
 
 /**
  * THE APP'S CONNECTORS FLOW on the organization's own server, for a person whose access token Jive's server signed: the
@@ -32,6 +33,7 @@ const groupedConnector = v.object({
   connect: v.union(connectDeclaration, v.null()),
   resourceTypes: v.array(v.string()),
   connections: v.array(linkedConnector),
+  repositories: v.optional(v.array(v.object({ id: v.string(), name: v.string(), connectionId: v.union(v.string(), v.null()) }))),
 })
 export const connectorGroupsValidator = v.object({
   canConnect: v.boolean(),
@@ -103,6 +105,7 @@ export const signInFunctions = (input: {
   readonly organization: string
   readonly installed: ReadonlyArray<InstalledConnector>
   readonly components: Readonly<Record<string, object>>
+  readonly repositoryAccounts?: RepositoryAccounts
 }) => {
   const { organization } = input
   const component = (mount: string) => input.components[mount] as { connection: { types: any; forOrganization: any }; deviceSignIn?: { start: any; poll: any; present: any } }
@@ -146,12 +149,14 @@ export const signInFunctions = (input: {
           const types: ReadonlyArray<{ readonly provider: string; readonly type: string }> = await ctx.runQuery(component(connector.mount).connection.types, {})
           const attached: ReadonlyArray<{ readonly connection: string; readonly account: { readonly id: string; readonly name: string } }> =
             await ctx.runQuery(component(connector.mount).connection.forOrganization, { organization })
+          const repositories = await input.repositoryAccounts?.list(ctx, connector.mount)
           const declaration = declarationOf(connector)
           const connect = signsInHere(declaration) ? declaration : null
           for (const kind of new Set(types.map(({ provider }) => provider))) {
             const category = categories.get(kind) ?? { kind, name: kindName(kind), connectors: [] }
             categories.set(kind, category)
             category.connectors.push({
+              ...(repositories === undefined ? {} : { repositories }),
               mount: connector.mount, system: connector.identity.system, name: connector.identity.name,
               connectHosts: connect === null ? [] : ["app"], connect,
               resourceTypes: [...new Set(types.filter(({ provider }) => provider === kind).map(({ type }) => type))].sort(),
@@ -172,6 +177,7 @@ export const signInFunctions = (input: {
         const found = deviceConnector(args.mount)
         if ("status" in found) return found
         if (!validInputs(found.declaration, args.inputs)) return refused("Enter the requested connector inputs.")
+        await input.repositoryAccounts?.reconcileSignIn(ctx, args.mount, true)
         const started = await ctx.runAction(component(args.mount).deviceSignIn!.start, {
           owner: owner.account, organization, ...(Object.keys(args.inputs).length === 0 ? {} : { inputs: args.inputs }),
         }) as DeviceStart | { status: "refused"; reason: string }
@@ -195,7 +201,9 @@ export const signInFunctions = (input: {
             return instructions?.status === "started" && instructions.requestId === args.requestId ? showDevice(instructions, result.pollAfterMs) : EXPIRED
           }
           case "connected":
-            return result.connectionId === undefined ? UNAVAILABLE : { status: "completed", step: { kind: "done", connectionId: `${args.mount}:${result.connectionId}` } }
+            if (result.connectionId === undefined) return UNAVAILABLE
+            await input.repositoryAccounts?.reconcileSignIn(ctx, args.mount, false)
+            return { status: "completed", step: { kind: "done", connectionId: `${args.mount}:${result.connectionId}` } }
           case "expired": return EXPIRED
           case "denied": return refused(result.reason)
           case "refused": return refused(result.reason)

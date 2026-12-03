@@ -1,3 +1,4 @@
+import type { RepositoryAccounts } from "../connectors/repository-accounts"
 import { actionGeneric, defineTable, internalMutationGeneric, internalQueryGeneric, makeFunctionReference, queryGeneric, type FunctionReference } from "convex/server"
 import { v } from "convex/values"
 import { Result } from "effect"
@@ -116,6 +117,8 @@ export const dependencyFunctions = (input: {
   /** Tests give fakes; unset, Jive's public index and npm. */
   readonly catalog?: PackageCatalog
   /** Dispatches a preparation run and awaits its verified result. Unset, tracked-lock Add stays disabled. */
+  readonly repositoryAccounts?: RepositoryAccounts
+  readonly trackedLockAdd?: boolean
   readonly resolveBunLock?: (input: {
     readonly dispatch: LockDispatch
     readonly source: SourceRepository
@@ -170,7 +173,7 @@ export const dependencyFunctions = (input: {
     }
     const snapshot = readSourceArchive({ archive, wanted: [MANIFEST_FILE, BUN_LOCKFILE, ...kind.files] })
     if (Result.isFailure(snapshot)) return refused(snapshot.failure)
-    const enabled = process.env["JIVE_TRACKED_LOCK_ADD"] === "enabled"
+    const enabled = process.env["JIVE_TRACKED_LOCK_ADD"] === "enabled" || input.trackedLockAdd === true
     const lockfile = snapshot.success.paths.find((path) => LOCKFILES.includes(path) && (path !== BUN_LOCKFILE || (!enabled && input.resolveBunLock === undefined)))
     if (lockfile !== undefined) return refused(`${repository.id} commits ${lockfile}, which a commit of package.json alone would leave stale and its pipeline's frozen install would refuse`)
     const manifest = snapshot.success.files[MANIFEST_FILE]
@@ -282,8 +285,16 @@ export const dependencyFunctions = (input: {
         if (Result.isFailure(repository)) return refused(repository.failure)
         const connections = await gitHostConnections(ctx)
         if (connections.length === 0) return { status: "needsGitHost", reason: `the organization has no git host connection to commit to ${repository.success.id} with` }
-        if (connections.length > 1) return refused("the organization has more than one git host connection, and this doesn't choose between them yet")
-        const git = connections[0]!
+        const accounts = input.repositoryAccounts
+        const repositoryId = { id: repository.success.immutableId, name: repository.success.id }
+        const pinned = accounts === undefined ? connections : (await Promise.all(
+          [...new Set(connections.map(({ mount }) => mount))].map(async (mount) => {
+            const connection = await accounts.resolve(ctx, mount, repositoryId)
+            return connection === null ? [] : [{ mount, connection }]
+          }),
+        )).flat()
+        if (pinned.length !== 1) return refused("Choose one GitHub account for this repository.")
+        const git = pinned[0]!
         const published = await catalog().latest(args.package)
         if (Result.isFailure(published)) return refused(published.failure)
         const pin = { instance: repository.success.id, resourceType: "repository", immutableId: repository.success.immutableId }

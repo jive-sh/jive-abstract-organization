@@ -30,3 +30,4 @@ export {
   WORKER_ISSUER, organizationAccessAudience, organizationAudience, workerOf, workerTables, workerFunctions, workerHttp,
   type Worker, type WorkerAccessInput, type WorkerHttpReferences, type WorkerPurpose, type WorkflowReferences,
 } from "./worker-access/index"
+export { repositoryAccountFunctions, repositoryAccountTables } from "./connectors/repository-accounts"
