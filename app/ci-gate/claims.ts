@@ -1,3 +1,5 @@
+import { GITHUB_OWNER_ID_VARIABLE } from "../../src/shared/organization-ci"
+
 /**
  * THE CI GATE: which GitHub Actions jobs may call this organization's server, decided from the job's own ID token, which
  * the HTTP entry point checks against GitHub's keys, GitHub's issuer, this organization's audience and the token's
