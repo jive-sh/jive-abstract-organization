@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { getFunctionName } from "convex/server"
-import { workerAudience, workerAuthConfig, workerFunctions, workerOf, WORKER_ISSUER } from "../app/worker-access/index"
+import { organizationAuthConfig } from "../app/auth-config"
+import { organizationAudience, workerFunctions, workerOf, WORKER_ISSUER } from "../app/worker-access/index"
 
 /** What a worker's token may claim, without a backend: the rest is `integration-worker`, which runs one. */
 const valid = { issuer: WORKER_ISSUER, organization: "org", purpose: "work", device: "d1", deviceName: "laptop", workflows: ["flow"] }
@@ -33,10 +34,16 @@ test("an identity of no one is refused", () => {
   expect(() => workerOf(null, { organization: "org", purpose: "work" })).toThrow("This worker's token doesn't allow this.")
 })
 
-test("only Jive's issuer for this organization's audience is trusted, over ES256", () => {
-  const provider = workerAuthConfig({ organization: "org", jwks: "https://keys.test/jwks.json" }).providers[0]!
-  expect(provider).toMatchObject({ type: "customJwt", issuer: "https://api.jive.sh", algorithm: "ES256", applicationID: "jive-organization:org", jwks: "https://keys.test/jwks.json" })
-  expect(workerAudience("org")).toBe("jive-organization:org")
+test("a worker's token is trusted only from Jive's issuer, for this organization's audience, over ES256", () => {
+  const providers = organizationAuthConfig({ organization: "org", jive: { jwks: "https://keys.test/jwks.json" } }).providers
+  expect(providers.filter(({ issuer, applicationID }) => issuer === WORKER_ISSUER && applicationID === "jive-organization:org")).toEqual([
+    { type: "customJwt", issuer: "https://api.jive.sh", algorithm: "ES256", applicationID: "jive-organization:org", jwks: "https://keys.test/jwks.json" },
+  ])
+  expect(organizationAudience("org")).toBe("jive-organization:org")
+})
+
+test("a GitHub Actions job's token is no worker, whatever else it claims", () => {
+  expect(() => accept({ issuer: "https://token.actions.githubusercontent.com" })).toThrow("This worker's token doesn't allow this.")
 })
 
 test("the worker functions' internal references name this module, so no client can be pointed elsewhere", () => {

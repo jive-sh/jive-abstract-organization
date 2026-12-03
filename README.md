@@ -2,130 +2,196 @@
 
 The Jive abstract an organization extends. An organization is a Convex server, hosted by Jive in Jive's own Convex team
 (managed) or by the organization (self-hosted), as the organization chose when it was created on `@jive-sh/server`
-(`organizations:create`). It installs the workflows it runs, binds the resources they declare to its own connections,
-gives their steps to its workers, and gives those workflows the implementations of the interfaces they use.
+(`organizations:create`). It installs the connectors and workflows it uses, keeps its connectors' connections sealed
+under its own key, binds the resources its workflows declare to those connections, lets its own repositories' deploy
+jobs use its connectors through a CI gate, gives its workflows' steps to its workers, and gives those workflows the
+implementations of the interfaces they use.
 
 This package is a library: its pipeline publishes it to npm.
+
+Jive's main server keeps accounts, sessions, organizations, memberships and roles, and never queries an organization's
+server. Everything that comes from a component dependency (connectors, workflows) lives on the organization's own
+server, built from this abstract and deployed from the organization's repository.
 
 ## What it provides
 
 - The CLI `jive-organization cicd <hook>`, which runs an organization package's six CI/CD hooks (below).
-- `installWorkflows({ app, component, workflows })`, for the organization's `convex.config.ts`: it installs `component`,
-  `@jive-sh/workflow-platform`'s, which the config imports itself, once for each workflow in the organization's list,
-  under the workflow's name,
-  so each workflow has one queue, one set of budgets and one lock. A list naming a workflow twice is refused
-  (`WorkflowListedTwice`).
-- `workflowFunctions({ workflows, components })`: the Convex functions over those workflows, given the same list and the
-  app's generated `components`. Each is routed to the component of the workflow it names:
-  - registering and removing them (`register`, which each deploy runs, and `remove`), their budgets and retention
-    (`setBudgets`, `prune`);
-  - their tasks: `createTask`, `requeueTask`, `setTaskFields` and `moveToFront`, each checking the task's fields
-    against its workflow's task schema (`encodedTaskFields`), and the reads `task`, `counts`, `tasksAt`,
-    `stepStats`, `stepRuns`, `workflow`, `budgets` and `installedWorkflows` (which Jive's server reads for the
-    organization's Workflows tab);
-  - giving out work: `take` gives a worker the task that has waited longest in front of any step it asks for, across all
-    the workflows, and `complete`, `fail`, `heartbeat` and `findTasks` report on it, a run reading or writing another
-    workflow's tasks only as its step's access lists;
-  - binding resources (below).
+- For `convex.config.ts`:
+  - `installConnectors({ app, installed, components })` mounts each connector the organization lists in `installed.ts`
+    (`{ mount, system }`, the system read from the connector package's identity) under its mount name, with the
+    component `convex.config.ts` imports for it and the environment it takes. Every connector gets this server's own
+    `CONNECTION_KEY`, and a connector that names its own is refused (`ConnectionKeyOverridden`). The app declares
+    `connectorAppEnv`: `CONNECTION_KEY`, `WORKER_REPORT_URL`, `NPM_REGISTRY_URL` and the Jira and Convex OAuth client
+    variables, all optional. A mount listed in one place and not the other, or twice, is refused.
+  - `installWorkflows({ app, component, workflows })` installs `@jive-sh/workflow-platform`'s component once for each
+    workflow in the organization's list, under the workflow's name, so each workflow has one queue, one set of budgets
+    and one lock. A list naming a workflow twice is refused (`WorkflowListedTwice`).
+- For `auth.config.ts`: `organizationAuthConfig({ organization, githubActionsJwks?, jive? })`, the only callers the
+  server knows: GitHub Actions (issuer `https://token.actions.githubusercontent.com`, GitHub's keys, RS256) and Jive's
+  server (issuer `https://api.jive.sh`, ES256, keys at `JIVE_JWKS_URL`, the main server's `/.well-known/jwks.json`), each
+  only for this organization's audience, `jive-organization:<organization>`. `jive.audiences` adds an audience Jive signs
+  for this organization (the app's token, once Jive defines it) under the same keys. Tests pass their own key sets.
+- For the app's function modules:
+  - `connectorFunctions({ organization, installed, components, signInOf? })`, the functions over the connectors (below).
+  - `computeFunctions({ organization, mount, system, components })`: `allow`, `run`, `get`, `remove`, `createVolume` and
+    `removeVolume` over the organization's compute connector, and `workerReport`, the HTTP action `http.ts` routes at
+    `workerReportPath` (`/connectors/compute/digitalocean/worker-report` for DigitalOcean).
+  - `pipelineSiteFunctions({ organization, mount, components, module })`: `archiveUploadUrl`, `publish`, `publication`
+    and the internal `archiveSize`, over the organization's GitHub Pages connector.
+  - `workflowFunctions({ workflows, components, connectors })`: the internal functions over the workflows (registering,
+    budgets, tasks, binding resources, giving out work).
+  - `workerFunctions` and `workerHttp`, the restricted interface the organization's workers use (below).
+- For `schema.ts`: `resourceTables` (what each declared resource is bound to) and `workerTables`.
 
-  Every one is internal: it checks no sign-in, so only the deployment's own key reaches it
-  (`ConvexHttpClient.setAdminAuth`, or `convex run`), and workers reach the few they may through `workerFunctions`.
-  A workflow is registered with no hooks into another, so a task that reaches a sub-workflow step fails there: nothing
-  hands it to the other workflow.
-- `resourceTables`, which the app's `schema.ts` spreads in for resource binding.
+`bun test ./test` checks these over fakes in memory, and `bun run test:integration` runs three fixtures on local Convex
+backends: two workflows' tasks (`integration`), workers' tokens (`integration-worker`), and three real connectors with
+the CI gate and the real deployer (`integration-connectors`, ports 3274 and 3275).
 
-`bun test ./test` checks these over a database in memory, and `bun run test:integration` installs two workflows on a
-local Convex backend and takes their tasks.
+## Connectors
 
-## Resources a workflow depends on
+A connector is a dependency in the organization's `package.json`, mounted with `installConnectors`. Its component keeps
+its own connections, sealed (AES-256-GCM) under this server's `CONNECTION_KEY`, its grants and its resources; the sealed
+credential never leaves the component (`jive-abstract-connector`). Every connector keeps the organization's connections
+under one name, the organization's own (`jive.organization.name`), so a connection kept for any other name is reached by
+no function here.
 
-A workflow declares what it works on by provider and type, never by instance:
-`resources: { source: { provider: "git-host", type: "repository" } }`. A step names the ones it uses in
-`access.resources`. The organization binds each name to one resource of one of its connections, and a workflow with an
-unbound one starts nothing:
+`connectorFunctions` makes:
 
-- `createTask` and `requeueTask` refuse it (`ResourceUnbound`), naming each unbound resource and why.
-- `take` passes over its steps, so other workflows' tasks are still taken. A task already waiting waits on.
-- A timer's turns are still made, and wait; they pile up until it is bound.
-- A step already running when a resource is unbound runs to its end.
+| Function | Kind | What it does |
+| --- | --- | --- |
+| `connections` | internal query, `{}` | The inventory: `[{ connection: "<mount>:<id>", system, types: [{ provider, type }] }]`, every connection of every installed connector, with no credential |
+| `serverEnvironment` | internal query, `{}` | `[{ name, value }]`: the variables the connectors need from this server's own address (a compute connector's `WORKER_REPORT_URL`), which the deploy sets |
+| `call` | public action, `{ connection, module, function, args? }` | One resource function of one of the organization's connections (`repositories.get`, `workers.create`), for a CI-gate job or a person, as the caller's holder; never the connection's or the sign-in's own functions, and the caller never names the connection or the caller in `args` |
+| `issue` | public action, `{ connection, grant, idToken? }` | A connector's credential for one grant, made for a CI-gate job (never a person), with the job's repository, environment and token |
+| `allow` | public action, `{ connection, holder, grants }` | An owner replaces a holder's grants on a connection: `{ repository: "<GitHub repository id>" }` or `{ account: "self" }` |
+| `caller` | public query, `{}` | Who the server takes the caller for (`{ status: "allowed", kind, holder }` or `{ status: "refused", reason }`); the deploy checks it with its own job's token |
+| `connectFromVariable` | internal action, `{ mount, reach, value }` | Connects a connector from a pipeline variable's value, as the app's `signInOf[mount]` makes its sign-in; the deploy calls it over HTTP with its key |
+| `sealForImport` | internal action, `{ mount, credential }` | Seals a credential moved from another server under this server's key, bound as the connector binds it: `{ status: "sealed", sealed, keyVersion, organization, system }` |
 
-The organization manages its catalog with `setConnections` and `disconnectConnection`, and its bindings with
-`bindResource` and `unbindResource`. A binding to an unlisted connection, an unsupported provider or type, or `"*"`
-is refused. A connection leaving the catalog leaves its bindings on the same ID. `unboundResources` reports those
-bindings as unbound until that ID is present again.
+A credential moved here from another server is sealed by `sealForImport`, then stored by the deployment's admin with
+the connector's own internal `connection:store` (`convex run --component <mount> connection:store '{ organization,
+system, account, reach, sealed, keyVersion, expiresAt, refreshable }'`). A component's internal functions are no app's
+to call, so no function here stores it.
 
-A step's run is given the bindings its access names (`resources` in what `take` returns): a connection's id, provider,
-type and instance. They are names and give no access.
+A resource a workflow declares (`resources: { source: { provider: "git-host", type: "repository" } }`) is bound to one
+connection of the inventory, read from the connectors each time a binding is checked, so a connection made or ended
+since the last deploy counts at once. A workflow with an unbound resource starts nothing: `createTask` and
+`requeueTask` refuse it (`ResourceUnbound`), `take` passes over its steps, and `unboundResources` and
+`resourceRequirements` say why. A binding whose connection is gone keeps its connection id and counts again once that
+connection is back; it never moves to another connection of the same connector.
+
+## The CI gate
+
+A GitHub Actions job calls the organization's server with its own ID token for the audience
+`jive-organization:<organization>`. The HTTP entry point checks the original token against GitHub's published JWKS and verifies issuer, audience and expiry. Then `pipelineJobOf`
+lets in only a job that is all of these, the checks Jive's server makes before it hands a deploy job a credential:
+
+- of a repository whose owner is the organization's GitHub owner (`repository_owner_id`, by its immutable id), which the
+  deploy sets on the server (`ORGANIZATION_GITHUB_OWNER_ID`) from its own job; unset, no job is let in;
+- running `.github/workflows/pipeline.yml`, whose steps come from Jive's shared pipeline at jive-sh/jive's `main`
+  (`job_workflow_ref` is `jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/main`);
+- on `refs/heads/main`, after a push or a manual run (never a pull request's run or `pull_request_target`);
+- on a GitHub-hosted runner, in a GitHub Actions environment (a deploy job);
+- with a token issued at most an hour ago, what a pipeline session on Jive's server lasts.
+
+A job it lets in acts as `repository:<GitHub repository id>`, and the connector refuses whatever that holder hasn't been
+granted. A person's token from Jive's server acts as `account:<account>` with the role Jive signed into it.
+
+## Publishing a repository's site
+
+A repository's deploy job publishes its own site through the organization's GitHub Pages connection. The site is always
+the job's own `repository` claim, never an argument, and its repository needs an owner's grant of `publish` on that site.
+
+The HTTP Actions origin for a recorded `https://<deployment>.convex.cloud` is
+`https://<deployment>.convex.site`. A recorded `.convex.site` origin works directly. A self-hosted deploy probe
+takes an explicit origin from `JIVE_ORGANIZATION_HTTP_URL`.
+
+Send JSON POSTs with the original GitHub bearer. Success and operation refusals return HTTP 200. Authentication
+failures return 401, signed jobs that fail the gate return 403, and malformed requests return 400. Refusals use
+`{ status: "refused", reason }`.
+
+1. `/ci/pages/archive-upload-url` takes `{}` and returns `{ status: "ready", uploadUrl }`.
+2. POST a raw gzipped tar as `application/gzip` to that one-time URL without a bearer. Success returns
+   `{ storageId }`. Expired or used URLs return 403, unsupported media returns 415, and the archive limit is 20 MiB.
+3. `/ci/pages/publish` takes `{ archive, message }` and returns `{ status: "published", revision }` on success.
+   The server verifies the archive belongs to the job's immutable repository ID before reading or cleaning it up.
+4. `/ci/pages/publication` takes `{ revision }` and returns `{ status: "building" }`, `{ status: "served" }`, or
+   `{ status: "failed", reason }` for a tracked publication.
+
+Uploads expire after ten minutes. The server cleans up unpublished archives after one hour.
+
+The same bearer and HTTP statuses apply to `/ci/caller` (`{}` → `{ status: "allowed", kind: "job", holder }`),
+`/ci/connectors/call`, `/ci/connectors/issue`, and `/ci/compute/{run,get,remove,create-volume,remove-volume}`.
+Connector and compute operations use their existing arguments and response shapes.
+
+## Compute
+
+`computeFunctions` moves Jive's server's `computeWorkers` here, with the same names and grants. `compute:run`, `get`,
+`remove`, `createVolume` and `removeVolume` act through the organization's one compute connection (or the one named, as
+`<mount>:<id>`), for a CI-gate job or a person, as their holder; `allow` is an owner's. The worker report route takes
+each worker's one report by its one-time secret and answers only 204 or 403.
 
 ## Worker access
 
-`workerFunctions` and `workerHttp` provide a separate, restricted worker interface. `workerAuthConfig` trusts only
-Jive's ES256 issuer, its configured JWKS and the organization's audience. A token names one organization, device,
-purpose and workflow list. `work` permits take, complete, fail, heartbeat, findTasks, budgets and file operations;
-`intake` permits only feedback. No worker helper exposes registration, budgets mutation, resource binding or arbitrary
-task creation; those stay internal (`workflowFunctions`). `workerFunctions` is given references to the app's own
-internal workflow functions (`workflows`, a `WorkflowReferences`).
-
-The app spreads `workerTables` into its schema. Taking a run records its device in the same transaction. Completion,
-failure, heartbeats, task reads and file reads require that binding. File uploads check it before consuming the body
-or storing anything, then check it again when recording the stored file. Feedback checks its allowed workflow before
-consuming the body. Files travel through authenticated HTTP routes, never public storage URLs.
-
-Feedback deduplicates by device and item id, refuses changed text and rate-limits each device. The workflow receives
-the item as a file. `test/worker-claims.test.ts` and `test/worker-http.test.ts` run without a backend; the separate
-`integration-worker` fixture checks signed tokens and device/run/file bindings on a local backend (`bun run
-test:integration` runs it with `integration`; both passed on 2026-12-02). No live acceptance claim follows from the
-offline tests.
-
-The planned tokens last ten minutes; sign-out or loss of organization access stops existing access by their expiry.
-Token issuance and key management belong to Jive's server. This library configures trust and validates worker
-requests. It does not create keys or issue tokens.
+`workerFunctions` and `workerHttp` provide a separate, restricted worker interface. A worker's token, signed by Jive's
+server for one machine of the organization's owner, names one organization, device, purpose and workflow list. `work`
+permits take, complete, fail, heartbeat, findTasks, budgets and file operations; `intake` permits only feedback. No
+worker helper exposes registration, budgets, resource binding, arbitrary task creation or a connector; a worker's token
+names no role, so it is no caller of the connector functions. Taking a run records its device in the same transaction,
+and completion, failure, heartbeats, task reads and file reads require that binding. Files travel through
+authenticated HTTP routes, never public storage URLs. Feedback deduplicates by device and item id, refuses changed text
+and rate-limits each device. Tokens last ten minutes; issuing them and managing their keys belong to Jive's server.
 
 ## Making an organization
 
 `jive create organization --name <package name> --organization <Jive organization> --hosting managed` makes `packages/<package name>`
 from the template, a working sample organization at `src/template/` (`example-organization`). Its replacements are
 `"example-organization": "name"`, the package's name, and `"example-jive-organization": "organization"`, the Jive
-organization it deploys. The sample installs no workflow yet. Its test runs against a local Convex deployment
-in the package made from it, never in this repository.
+organization it deploys. The sample installs no workflow and no connector yet. Its test runs against a local Convex
+deployment in the package made from it, never in this repository.
 
 The create code offers `managed` and `self-hosted` for `hosting`. After rendering, it asks jive to call
 `organizations:create` as the signed-in person through `jive-daemon`. Managed creation asks Jive for the organization's
 Convex server. Self-hosted creation reads `CONVEX_SELF_HOSTED_URL` and `CONVEX_SELF_HOSTED_ADMIN_KEY` from the CLI's
 environment; neither is a command-line input. The server decides who may create an organization and refuses an
-existing name without creating a replacement server. This creates a new organization; it does not change an existing
-organization's configured deployment. It requires jive 0.21.0 or later to run the hook.
+existing name without creating a replacement server. It requires jive 0.21.0 or later to run the hook.
 
 `JiveAccount` passes no session or admin key to the hook. Abstract hooks run as code in the CLI process, however,
-and can read its environment. Only run an abstract whose publisher you trust. A failure leaves the rendered package
-in place and reports why; a lost response can leave the outcome unknown, so check the organization before retrying.
+and can read its environment. Only run an abstract whose publisher you trust.
 
 `bun run jive:cicd:build` builds the template into `dist/base/template`, which `jive create` reads.
 
 ## Deploying an organization
 
-An organization package names its Jive organization in `jive.organization.name`. The organization's Convex server is
-recorded on `@jive-sh/server`, chosen when the organization was created there: managed, a production deployment Jive
-created in the organization's own Convex team, or self-hosted, a Convex backend the person runs. The manifest never
-says which, and the package needs no secret for it.
+An organization package names its Jive organization in `jive.organization.name`, which its app reads too
+(`installed.ts` imports `package.json`). Where its Convex server is, managed or self-hosted, is recorded on
+`@jive-sh/server` when the organization was created, never in the manifest, and the package needs no secret for it.
 
 - `jive-organization cicd deploy-plan` prints `{"deploy":true,"url":"<server address>"}` and nothing else on stdout,
-  reading the address from Jive's server (`organizationBuildPlan:authenticatedUrl`) with the build job's GitHub Actions ID token as bearer authentication.
-  The shared pipeline on main after a push or manual run may read only its registered organization's recorded URL.
-  This opens no session and provisions nothing; a missing identity or foreign organization is refused.
-- `jive-organization cicd deploy` reads the signed deploy job's connection catalog from
-  `organizationBuildPlan:authenticatedConnections`. It signs the job in (`jive login --cicd`) and requests access to
-  the existing deployment (`jive provision convex-deployment <organization>`). The provisioned URL must match the
-  recorded URL. After pushing the app, it reads the target's catalog revision, fetches a fresh signed catalog, applies
-  it with `workflows:setConnections`, then calls `workflows:register`. A disconnect or newer catalog write during that
-  read makes the deploy refuse the stale catalog. Each CLI receives only the target and identity variables it needs.
+  reading the address from Jive's server (`organizationBuildPlan:authenticatedUrl`) with the job's GitHub Actions ID
+  token for `https://api.jive.sh` as bearer authentication.
+- `jive-organization cicd deploy` signs the job in (`jive login --cicd`), asks Jive for the server and its key (`jive
+  provision convex-deployment <organization>`), and refuses a server other than the recorded one. Then, with the
+  package's own Convex CLI:
+  1. it gives a server with no `CONNECTION_KEY` its own, made here and piped in on stdin, never printed, and never
+     replaces one a server has, which seals every connection it holds;
+  2. it sets `ORGANIZATION_GITHUB_OWNER_ID` from the job's own repository's owner (`GITHUB_REPOSITORY_OWNER_ID`);
+  3. it pushes the app;
+  4. it sets each variable `connectors:serverEnvironment` names (`WORKER_REPORT_URL`);
+  5. it connects each connector `jive.organization.connect` lists (`[{ mount, variable, reach }]`) from the job's own
+     variable (`NPM_TOKEN`, which Jive's server hands the deploy job when `jive.cicd.requiredSecrets` lists it), over
+     HTTP with the server's key, never on a command line;
+  6. it binds each resource `jive.organization.resources` lists (`[{ workflow, resource, connection, instance }]`) and
+     registers the workflows;
+  7. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
+     unless the gate lets it in.
 - `get-config` prints the package's `jive` block, `audit` type-checks it, and `build` and `upload-artifacts` have
   nothing to do, since the deploy pushes source.
 
-When upgrading an existing organization, spread `resourceTables` into its schema and export the internal
-`connectionCatalogRevision`, `setConnections` and `disconnectConnection` functions from `convex/workflows.ts`.
-The template already includes them. The catalog revision initializes on the first write; existing bindings keep their IDs.
+Upgrading from 0.5: the app declares `defineApp({ env: connectorAppEnv })`, lists its connectors in `installed.ts`,
+gives `workflowFunctions` its `connectors`, exports `connectors.ts` and `auth.config.ts` as the template does, and drops
+`connectionCatalogRevision`, `disconnectConnection` and `setConnections`, whose copied catalog is gone. The template
+shows every file.
 
-`bun test test` checks the deploy hooks against a fake Jive server only. A real push to a self-hosted server is tested
-by the sample's own tests, in a package made from it. The jive CLI calls themselves run first in a consumer's deploy
-job.
+`bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
+`integration-connectors` runs the real deployer against a local backend.

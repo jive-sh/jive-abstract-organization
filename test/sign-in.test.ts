@@ -1,0 +1,162 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { GITHUB_ACTIONS_ISSUER, GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims"
+import { connectorFunctions } from "../app/connectors/functions"
+import type { InstalledConnector } from "../app/connectors/inventory"
+
+/**
+ * The app's Connectors flow on the organization's server: `groups` for any member, and a device-code sign-in for an
+ * owner, over connector components that record each call. The device sign-in itself is the connector's
+ * (`defineDeviceSignIn` in jive-abstract-connector), tested there.
+ */
+const ORGANIZATION = "jive-sh"
+const owner = { issuer: "https://api.jive.sh", subject: "account-7", organization: ORGANIZATION, role: "owner" }
+const member = { ...owner, subject: "account-8", role: "member" }
+const job = {
+  issuer: GITHUB_ACTIONS_ISSUER, repository_id: "42", repository_owner_id: "1001", repository: "jive-sh/docs",
+  workflow_ref: "jive-sh/docs/.github/workflows/pipeline.yml@refs/heads/main", job_workflow_ref: "jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/main",
+  ref: "refs/heads/main", event_name: "push", runner_environment: "github-hosted", environment: "Production", iat: Math.floor(Date.now() / 1000),
+}
+
+const device = { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] } as const
+const region = { inputs: [{ name: "region", input: { _tag: "Choice", options: ["nyc2", "ams3"] } }], steps: [{ kind: "oauth-pkce" }, { kind: "done" }] } as const
+const zone = { inputs: [{ name: "account", input: { _tag: "FreeText" } }], steps: [{ kind: "device-code" }, { kind: "done" }] } as const
+const installed: ReadonlyArray<InstalledConnector> = [
+  { mount: "gitHostGithub", identity: { system: "github", name: "GitHub", connect: device } },
+  { mount: "computeDigitalOcean", identity: { system: "digitalocean", name: "DigitalOcean", connect: region } },
+  { mount: "domainHostCloudflare", identity: { system: "cloudflare", name: "Cloudflare", connect: zone } },
+  { mount: "taskBoardJira", identity: { system: "jira", name: "Jira", connect: null } },
+]
+const types: Record<string, ReadonlyArray<{ provider: string; type: string }>> = {
+  gitHostGithub: [{ provider: "git-host", type: "repository" }, { provider: "git-host", type: "organization" }],
+  computeDigitalOcean: [{ provider: "compute", type: "worker" }, { provider: "compute", type: "volume" }],
+  domainHostCloudflare: [{ provider: "domain-host", type: "zone" }],
+  taskBoardJira: [{ provider: "task-board", type: "board" }],
+}
+
+let calls: Array<{ readonly function: string; readonly args: any }>
+let pollAnswer: unknown
+let presentAnswer: unknown
+const componentOf = (name: string) => new Proxy({}, { get: (_target, module) => new Proxy({}, { get: (_inner, fn) => `${name}.${String(module)}.${String(fn)}` }) })
+const components: Record<string, any> = Object.fromEntries(installed.map(({ mount }) => [mount, componentOf(mount)]))
+const started = { status: "started", requestId: "req-1", verificationUrl: "https://github.com/login/device", userCode: "ABCD-1234", expiresAt: 1_900_000_000_000, pollAfterMs: 5000 }
+const run = async (reference: string, args: any) => {
+  calls.push({ function: reference, args })
+  const [mount, module, name] = reference.split(".") as [string, string, string]
+  if (module === "connection" && name === "types") return types[mount]
+  if (module === "connection" && name === "forOrganization") return mount === "gitHostGithub" && args.organization === ORGANIZATION ? [{ connection: "g1", account: { id: "1", name: "alex-gh" }, expiresAt: null }] : []
+  if (module === "deviceSignIn" && name === "start") return started
+  if (module === "deviceSignIn" && name === "poll") return pollAnswer
+  if (module === "deviceSignIn" && name === "present") return presentAnswer
+  return null
+}
+const ctxOf = (identity: Record<string, unknown> | null) => ({ auth: { getUserIdentity: async () => identity }, runQuery: run, runAction: run, runMutation: run })
+const connectors = connectorFunctions({ organization: ORGANIZATION, installed, components })
+const invoke = (fn: unknown, identity: Record<string, unknown> | null, args: unknown = {}): Promise<any> => (fn as any)._handler(ctxOf(identity), args)
+const toSignIn = () => calls.filter(({ function: name }) => name.includes(".deviceSignIn."))
+
+beforeEach(() => {
+  calls = []
+  pollAnswer = { status: "pending", pollAfterMs: 7000 }
+  presentAnswer = started
+  process.env[GITHUB_OWNER_ID_VARIABLE] = "1001"
+  process.env[GITHUB_OWNER_LOGIN_VARIABLE] = "Jive-sh"
+})
+afterEach(() => {
+  delete process.env[GITHUB_OWNER_ID_VARIABLE]
+  delete process.env[GITHUB_OWNER_LOGIN_VARIABLE]
+})
+
+describe("the organization's connectors, grouped", () => {
+  test("group each connector under the providers it implements, with its mount, its connections and the sign-in the app can run", async () => {
+    const groups = await invoke(connectors.groups, owner)
+    expect(groups.canConnect).toBe(true)
+    expect(groups.categories.map(({ kind, name }: { kind: string; name: string }) => ({ kind, name }))).toEqual([
+      { kind: "git-host", name: "Git host" }, { kind: "compute", name: "Compute" }, { kind: "domain-host", name: "Domain host" }, { kind: "task-board", name: "Task board" },
+    ])
+    expect(groups.categories[0].connectors).toEqual([{
+      mount: "gitHostGithub", system: "github", name: "GitHub", connectHosts: ["app"], connect: device,
+      resourceTypes: ["organization", "repository"], connections: [{ connectionId: "gitHostGithub:g1", accountName: "alex-gh", resources: [] }],
+    }])
+  })
+
+  test("show no sign-in for a connector that needs a redirect back, or has none", async () => {
+    const groups = await invoke(connectors.groups, owner)
+    const connector = (mount: string) => groups.categories.flatMap((category: any) => category.connectors).find((one: any) => one.mount === mount)
+    expect(connector("computeDigitalOcean")).toMatchObject({ connect: null, connectHosts: [] })
+    expect(connector("taskBoardJira")).toMatchObject({ connect: null, connectHosts: [] })
+    expect(connector("domainHostCloudflare")).toMatchObject({ connect: zone, connectHosts: ["app"] })
+  })
+
+  test("a member reads them, but may not connect", async () => {
+    expect((await invoke(connectors.groups, member)).canConnect).toBe(false)
+  })
+
+  test.each([
+    { name: "a person of another organization", identity: { ...owner, organization: "other" } },
+    { name: "a job of the CI gate", identity: job },
+    { name: "no token", identity: null },
+  ])("refuses $name", async ({ identity }) => {
+    await expect(invoke(connectors.groups, identity)).rejects.toThrow("Only a member of this organization may read its connectors.")
+  })
+})
+
+describe("an owner's sign-in", () => {
+  test("starts the connector's own device sign-in as the owner's account, for this organization, and shows its code", async () => {
+    expect(await invoke(connectors.startSignIn, owner, { mount: "gitHostGithub", inputs: {} })).toEqual({
+      status: "waiting", requestId: "req-1",
+      step: { kind: "device-code", verificationUrl: "https://github.com/login/device", userCode: "ABCD-1234", expiresAt: 1_900_000_000_000, pollAfterMs: 5000 },
+    })
+    expect(toSignIn()).toEqual([{ function: "gitHostGithub.deviceSignIn.start", args: { owner: "account-7", organization: ORGANIZATION } }])
+  })
+
+  test("passes the connector's inputs, only once they are all there and valid", async () => {
+    expect((await invoke(connectors.startSignIn, owner, { mount: "domainHostCloudflare", inputs: {} })).reason).toBe("Enter the requested connector inputs.")
+    expect((await invoke(connectors.startSignIn, owner, { mount: "domainHostCloudflare", inputs: { account: "a", extra: "b" } })).reason).toBe("Enter the requested connector inputs.")
+    expect(toSignIn()).toEqual([])
+    await invoke(connectors.startSignIn, owner, { mount: "domainHostCloudflare", inputs: { account: "acme" } })
+    expect(toSignIn()).toEqual([{ function: "domainHostCloudflare.deviceSignIn.start", args: { owner: "account-7", organization: ORGANIZATION, inputs: { account: "acme" } } }])
+  })
+
+  test("polls it as the same account, serving this organization with its GitHub owner's login as the reach", async () => {
+    expect(await invoke(connectors.pollSignIn, owner, { mount: "gitHostGithub", requestId: "req-1" })).toMatchObject({ status: "waiting", requestId: "req-1", step: { pollAfterMs: 7000 } })
+    expect(toSignIn()[0]).toEqual({ function: "gitHostGithub.deviceSignIn.poll", args: { owner: "account-7", requestId: "req-1", organization: ORGANIZATION, uses: [{ organization: ORGANIZATION, reach: ["jive-sh"] }] } })
+  })
+
+  test.each([
+    { name: "connected, as the connection's id", answer: { status: "connected", account: "alex-gh", connectionId: "g2" }, result: { status: "completed", step: { kind: "done", connectionId: "gitHostGithub:g2" } } },
+    { name: "expired", answer: { status: "expired" }, result: { status: "refused", reason: "This connector sign-in expired. Start it again." } },
+    { name: "denied, with why", answer: { status: "denied", reason: "The sign-in was declined on GitHub." }, result: { status: "refused", reason: "The sign-in was declined on GitHub." } },
+    { name: "refused, with why", answer: { status: "refused", reason: "additional accounts are unavailable" }, result: { status: "refused", reason: "additional accounts are unavailable" } },
+  ])("answers a sign-in that ended $name", async ({ answer, result }) => {
+    pollAnswer = answer
+    expect(await invoke(connectors.pollSignIn, owner, { mount: "gitHostGithub", requestId: "req-1" })).toEqual(result)
+  })
+
+  test("answers expired when the waiting code is another request's", async () => {
+    presentAnswer = { ...started, requestId: "req-other" }
+    expect(await invoke(connectors.pollSignIn, owner, { mount: "gitHostGithub", requestId: "req-1" })).toEqual({ status: "refused", reason: "This connector sign-in expired. Start it again." })
+  })
+
+  test("refuses a connector that signs in by a redirect back, one with no sign-in, and one not installed, before any is asked", async () => {
+    expect((await invoke(connectors.startSignIn, owner, { mount: "computeDigitalOcean", inputs: { region: "nyc2" } })).reason).toContain("redirect back to Jive")
+    expect((await invoke(connectors.pollSignIn, owner, { mount: "computeDigitalOcean", requestId: "r" })).reason).toContain("redirect back to Jive")
+    expect((await invoke(connectors.startSignIn, owner, { mount: "taskBoardJira", inputs: {} })).reason).toBe("This connector sign-in is unavailable.")
+    expect((await invoke(connectors.startSignIn, owner, { mount: "gitLab", inputs: {} })).reason).toBe("This connector sign-in is unavailable.")
+    expect(toSignIn()).toEqual([])
+  })
+
+  test.each([
+    { name: "a member", identity: member },
+    { name: "an owner of another organization", identity: { ...owner, organization: "other" } },
+    { name: "a job of the CI gate", identity: job },
+    { name: "no token", identity: null },
+  ])("is refused to $name, and no connector is asked", async ({ identity }) => {
+    expect((await invoke(connectors.startSignIn, identity, { mount: "gitHostGithub", inputs: {} })).status).toBe("refused")
+    expect((await invoke(connectors.pollSignIn, identity, { mount: "gitHostGithub", requestId: "req-1" })).status).toBe("refused")
+    expect(toSignIn()).toEqual([])
+  })
+
+  test("all three are public, for the app's token", () => {
+    expect([(connectors.groups as any).isPublic, (connectors.startSignIn as any).isPublic, (connectors.pollSignIn as any).isPublic]).toEqual([true, true, true])
+  })
+})

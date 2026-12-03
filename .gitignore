@@ -9,3 +9,4 @@ package.schema.json
 .scratch
 app/**/*.js
 app/**/*.js.map
+.home-connectors

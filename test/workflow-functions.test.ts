@@ -3,6 +3,7 @@ import { Schema } from "effect"
 import { TaskSchema, Workflow } from "@jive-sh/workflow-platform"
 import { workflowFunctions } from "../app/workflows/functions"
 import { installWorkflows } from "../app/workflows/install"
+import { WORKER_ISSUER } from "../app/worker-access/claims"
 
 /**
  * The organization's workflow functions as Convex runs them, over a database in memory that counts what is read of it, and workflow
@@ -59,27 +60,54 @@ const board = { provider: "task-board", type: "board" }
 const review = oneStep({ name: "review", resources: { source: repository, board }, uses: ["source"] })
 const plain = oneStep({ name: "plain" })
 
-const github = { connection: "github-1", system: "github", types: [{ provider: "git-host", type: "organization" }, repository] }
-const jira = { connection: "jira-1", system: "jira", types: [board] }
+/** The organization this server is: the one name its connectors are asked about. */
+const ORGANIZATION = "acme"
+
+/**
+ * The organization's connectors as their components answer: the types each provides and the connections each holds,
+ * per organization. A connection is named `<mount>:<id>`, the id its component gives it.
+ */
+interface FakeConnector { types: Array<{ provider: string; type: string }>; held: Record<string, Array<string>> }
+let connectors: Record<string, FakeConnector>
+let inventoryReads: Array<{ readonly function: string; readonly args: any }>
+const installedConnectors = [{ mount: "github", identity: { system: "github", name: "github", connect: null } }, { mount: "jira", identity: { system: "jira", name: "jira", connect: null } }]
+/** Gives the organization exactly these connections of a connector, as its component would after a sign-in or disconnect. */
+const holds = (mount: string, ...ids: ReadonlyArray<string>) => { connectors[mount]!.held[ORGANIZATION] = [...ids] }
+const github = "github:1"
+const jira = "jira:1"
 
 let db: Database
 let calls: Array<{ readonly function: string; readonly args: any }>
-/** A component whose functions are named by `<workflow>.<module>.<function>`, so a call says which it reached. */
-const componentOf = (workflow: string) => new Proxy({}, { get: (_target, module) => new Proxy({}, { get: (_inner, name) => `${workflow}.${String(module)}.${String(name)}` }) })
+/** A component whose functions are named by `<component>.<module>.<function>`, so a call says which it reached. */
+const componentOf = (name: string) => new Proxy({}, { get: (_target, module) => new Proxy({}, { get: (_inner, fn) => `${name}.${String(module)}.${String(fn)}` }) })
 /** When each workflow's oldest task entered its queue, as its component answers `oldestTakeable`. */
 const waitingSince: Record<string, number> = { review: 1, plain: 3, other: 4 }
 const run = async (reference: string, args: any) => {
+  const [component, module, name] = reference.split(".") as [string, string, string]
+  const connector = connectors[component]
+  if (connector !== undefined && module === "connection") {
+    inventoryReads.push({ function: reference, args })
+    if (name === "types") return connector.types
+    if (name === "forOrganization") return (connector.held[args.organization] ?? []).map((id) => ({ connection: id, account: { id: "a", name: "a" }, expiresAt: null }))
+    throw new Error(`the binding code asked a connector for ${reference}`)
+  }
   calls.push({ function: reference, args })
-  const [workflow, module, name] = reference.split(".") as [string, string, string]
-  if (name === "oldestTakeable") return waitingSince[workflow]
-  if (module === "worker" && name === "take") return { run: `run-${workflow}`, workflow, step: "work", task: { id: "task-1", fields: { name: "x" }, files: [], notes: [] } }
+  if (name === "oldestTakeable") return waitingSince[component]
+  if (module === "worker" && name === "take") return { run: `run-${component}`, workflow: component, step: "work", task: { id: "task-1", fields: { name: "x" }, files: [], notes: [] } }
   if (module === "tasks" && name === "get") return { fields: { name: "x" } }
+  if (module === "workflows" && name === "get") return null
   return "made"
 }
-/** The app's generated `components`, one recording component per workflow name. */
-const components: Record<string, any> = { review: componentOf("review"), plain: componentOf("plain") }
-const functions = workflowFunctions({ workflows: [review, plain], components })
+/** The app's generated `components`: one recording component per workflow and per connector mount. */
+const components: Record<string, any> = { review: componentOf("review"), plain: componentOf("plain"), github: componentOf("github"), jira: componentOf("jira") }
+const functionsOf = (workflows: ReadonlyArray<typeof review>, over: Record<string, any> = components) =>
+  workflowFunctions({ workflows, components: over, connectors: { organization: ORGANIZATION, installed: installedConnectors } })
+const functions = functionsOf([review, plain])
 const call = (name: keyof typeof functions, args: unknown = {}): Promise<any> => (functions[name] as any)._handler({ db, runQuery: run, runMutation: run }, args)
+const appCall = (identity: Record<string, unknown> | null, name: keyof typeof functions, args: unknown = {}): Promise<any> =>
+  (functions[name] as any)._handler({ db, runQuery: run, runMutation: run, auth: { getUserIdentity: async () => identity } }, args)
+const member = { issuer: WORKER_ISSUER, subject: "account", organization: ORGANIZATION, role: "member" }
+const owner = { ...member, role: "owner" }
 const refusal = async (promise: Promise<unknown>): Promise<{ readonly tag: string; readonly message: string }> => {
   try {
     await promise
@@ -92,76 +120,144 @@ const create = (workflow: string) => call("createTask", { workflow, fields: { na
 const take = (...workflows: ReadonlyArray<string>) => call("take", { worker: "w", leaseMs: 1, steps: workflows.map((workflow) => ({ workflow, step: "work" })) })
 const bind = (resource: string, connection: string, instance: string, workflow = "review") => call("bindResource", { workflow, resource, connection, instance })
 const bindBoth = async () => {
-  await call("setConnections", { connections: [github, jira] })
-  await bind("source", "github-1", "jive-sh/docs")
-  await bind("board", "jira-1", "JIVE")
+  await bind("source", github, "jive-sh/docs")
+  await bind("board", jira, "JIVE")
 }
 
 beforeEach(() => {
   db = new Database()
   calls = []
+  inventoryReads = []
+  connectors = {
+    github: { types: [{ provider: "git-host", type: "organization" }, repository], held: { [ORGANIZATION]: ["1"], other: ["9"] } },
+    jira: { types: [board], held: { [ORGANIZATION]: ["1"] } },
+  }
 })
 
 describe("binding a resource", () => {
-  test("installs the deployment's selected bindings with the new connection catalog", async () => {
-    await call("setConnections", { expectedRevision: 0, connections: [github, jira], bindings: [
-      { workflow: "review", resource: "source", connection: github.connection, instance: "jive-sh/docs" },
-      { workflow: "review", resource: "board", connection: jira.connection, instance: "JIVE" },
-    ] })
-    expect(await call("connectionCatalogRevision")).toBe(1)
-    expect(await call("unboundResources")).toEqual([])
-    expect(await create("review")).toBe("made")
+  test("reads requirements and effective bindings from the organization's own workflow state and connectors", async () => {
+    await bind("source", github, "jive-sh/docs")
+    expect(await call("resourceRequirements", { workflow: "review" })).toEqual([
+      { name: "source", ...repository, status: "bound", binding: { ...repository, connection: github, instance: "jive-sh/docs" } },
+      { name: "board", ...board, status: "unbound", reason: "the organization bound it to nothing" },
+    ])
+    holds("github")
+    expect(await call("resourceRequirements", { workflow: "review" })).toEqual([
+      { name: "source", ...repository, status: "unbound", reason: "its connection github:1 is no longer one of the organization's" },
+      { name: "board", ...board, status: "unbound", reason: "the organization bound it to nothing" },
+    ])
   })
 
-  test("refuses a manifest that binds the same workflow resource twice before changing the catalog", async () => {
-    const binding = { workflow: "review", resource: "source", connection: github.connection, instance: "jive-sh/docs" }
-    expect((await refusal(call("setConnections", { connections: [github], bindings: [binding, binding] }))).tag).toBe("ResourceBoundTwice")
-    expect(await call("connectionCatalogRevision")).toBe(0)
-    expect(db.rows.get("resourceBindings")).toBeUndefined()
+  test("reads no resource table and asks no connector for an installed workflow with no declarations", async () => {
+    expect(await call("resourceRequirements", { workflow: "plain" })).toEqual([])
+    expect(db.reads).toBe(0)
+    expect(inventoryReads).toEqual([])
+    expect(await refusal(call("resourceRequirements", { workflow: "missing" }))).toMatchObject({ tag: "WorkflowNotRegistered" })
   })
 
-  test("to a connection that is not the organization's is refused, and binds nothing", async () => {
-    await call("setConnections", { connections: [jira] })
-    expect(await refusal(bind("source", "github-of-another-organization", "other/docs"))).toEqual({
+  test("asks a connector only about this organization's connections", async () => {
+    await bind("source", github, "jive-sh/docs")
+    expect(inventoryReads.filter(({ function: name }) => name.endsWith(".forOrganization")).map(({ args }) => args)).toEqual([{ organization: ORGANIZATION }])
+  })
+
+  test("to a connection another organization holds in the same connector is refused, and binds nothing", async () => {
+    expect(await refusal(bind("source", "github:9", "other/docs"))).toEqual({
       tag: "ConnectionNotTheOrganizations",
-      message: "resource source of review can't be bound: github-of-another-organization is not one of the organization's connections",
+      message: "resource source of review can't be bound: github:9 is not one of the organization's connections",
     })
     expect(db.rows.get("resourceBindings")).toBeUndefined()
   })
 
+  test.each([{ connection: "gitlab:1" }, { connection: "github" }, { connection: "github:" }, { connection: ":1" }])(
+    "to '$connection', which names no installed connector's connection, is refused",
+    async ({ connection }) => {
+      expect((await refusal(bind("source", connection, "jive-sh/docs"))).tag).toBe("ConnectionNotTheOrganizations")
+    },
+  )
+
   test("to a connection of another provider is refused", async () => {
-    await call("setConnections", { connections: [github, jira] })
-    expect(await refusal(bind("source", "jira-1", "JIVE"))).toEqual({
-      tag: "ResourceTypeMismatch", message: "resource source of review is a git-host repository, and jira-1 (jira) provides task-board board",
+    expect(await refusal(bind("source", jira, "JIVE"))).toEqual({
+      tag: "ResourceTypeMismatch", message: "resource source of review is a git-host repository, and jira:1 (jira) provides task-board board",
     })
   })
 
   test("to a connection with the provider but not the type is refused", async () => {
-    await call("setConnections", { connections: [{ ...github, types: [{ provider: "git-host", type: "organization" }] }] })
-    expect((await refusal(bind("source", "github-1", "jive-sh/docs"))).tag).toBe("ResourceTypeMismatch")
+    connectors.github!.types = [{ provider: "git-host", type: "organization" }]
+    expect((await refusal(bind("source", github, "jive-sh/docs"))).tag).toBe("ResourceTypeMismatch")
   })
 
   test("to a connection with the type of another provider is refused", async () => {
-    await call("setConnections", { connections: [{ ...github, types: [{ provider: "artifact-host", type: "repository" }] }] })
-    expect((await refusal(bind("source", "github-1", "jive-sh/docs"))).tag).toBe("ResourceTypeMismatch")
+    connectors.github!.types = [{ provider: "artifact-host", type: "repository" }]
+    expect((await refusal(bind("source", github, "jive-sh/docs"))).tag).toBe("ResourceTypeMismatch")
   })
 
   test.each([{ instance: "*" }, { instance: "" }, { instance: "  " }])("to the instance '$instance' is refused", async ({ instance }) => {
-    await call("setConnections", { connections: [github] })
-    expect((await refusal(bind("source", "github-1", instance))).tag).toBe("ResourceInstanceInvalid")
+    expect((await refusal(bind("source", github, instance))).tag).toBe("ResourceInstanceInvalid")
   })
 
   test("the workflow does not declare is refused", async () => {
-    await call("setConnections", { connections: [github] })
-    expect((await refusal(bind("sources", "github-1", "jive-sh/docs"))).tag).toBe("ResourceNotDeclared")
-    expect((await refusal(bind("source", "github-1", "jive-sh/docs", "plain"))).tag).toBe("ResourceNotDeclared")
-    expect((await refusal(bind("source", "github-1", "jive-sh/docs", "unknown"))).tag).toBe("WorkflowNotRegistered")
+    expect((await refusal(bind("sources", github, "jive-sh/docs"))).tag).toBe("ResourceNotDeclared")
+    expect((await refusal(bind("source", github, "jive-sh/docs", "plain"))).tag).toBe("ResourceNotDeclared")
+    expect((await refusal(bind("source", github, "jive-sh/docs", "unknown"))).tag).toBe("WorkflowNotRegistered")
   })
 
   test("again replaces what it was bound to", async () => {
     await bindBoth()
-    await bind("source", "github-1", "jive-sh/server")
+    await bind("source", github, "jive-sh/server")
     expect((db.rows.get("resourceBindings") ?? []).map((row) => row.instance).sort()).toEqual(["JIVE", "jive-sh/server"])
+  })
+})
+
+describe("app workflows", () => {
+  test("only a verified person of this organization reads workflows or checks needs", async () => {
+    for (const identity of [null, { ...member, organization: "other" }, { ...member, issuer: "https://other.example" },
+      { issuer: WORKER_ISSUER, subject: "worker", organization: ORGANIZATION }]) {
+      await expect(appCall(identity, "list")).rejects.toThrow("member of this organization")
+      await expect(appCall(identity, "requirements", { workflow: "review" })).rejects.toThrow("member of this organization")
+      await expect(appCall(identity, "checkNeeds", { workflows: [] })).rejects.toThrow("member of this organization")
+    }
+    expect(calls).toEqual([])
+    expect(inventoryReads).toEqual([])
+    expect(db.reads).toBe(0)
+    expect(await appCall(member, "list")).toEqual(await call("installedWorkflows"))
+    expect(await appCall(owner, "requirements", { workflow: "review" })).toEqual(await call("resourceRequirements", { workflow: "review" }))
+  })
+
+  test("reports installed providers, met types and missing connectors from the organization's own inventory", async () => {
+    holds("jira")
+    const resources = [
+      { name: "source", ...repository }, { name: "board", ...board },
+      { name: "path", provider: "git-host", type: "file" },
+      { name: "sandbox", provider: "compute", type: "worker" },
+    ]
+    expect(await appCall(member, "checkNeeds", { workflows: [{ name: "newWorkflow", resources }] })).toEqual([{ name: "newWorkflow", resources: [
+      { ...resources[0], connectorInstalled: true, connections: [{ connection: github, system: "github" }] },
+      { ...resources[1], connectorInstalled: true, connections: [] },
+      { ...resources[2], connectorInstalled: true, connections: [] },
+      { ...resources[3], connectorInstalled: false, connections: [] },
+    ] }])
+    expect(inventoryReads.filter(({ function: name }) => name.endsWith(".forOrganization")).map(({ args }) => args)).toEqual([
+      { organization: ORGANIZATION }, { organization: ORGANIZATION },
+    ])
+    inventoryReads = []
+    expect(await appCall(member, "checkNeeds", { workflows: [{ name: "plain", resources: [] }] })).toEqual([{ name: "plain", resources: [] }])
+    expect(inventoryReads).toEqual([])
+  })
+
+  test("only owners change bindings, and the connection must belong to this organization", async () => {
+    const args = { workflow: "review", resource: "source", connection: github, instance: "jive-sh/docs" }
+    await expect(appCall(member, "bind", args)).rejects.toThrow("Only an owner")
+    await expect(appCall({ ...owner, organization: "other" }, "bind", args)).rejects.toThrow("Only an owner")
+    await expect(appCall(owner, "bind", { ...args, connection: "github:9" })).rejects.toThrow("not one of the organization's connections")
+    expect(await appCall(owner, "bind", args)).toBeNull()
+    await expect(appCall(member, "unbind", { workflow: args.workflow, resource: args.resource })).rejects.toThrow("Only an owner")
+    expect(await appCall(member, "requirements", { workflow: "review" })).toContainEqual({
+      name: "source", ...repository, status: "bound", binding: { ...repository, connection: github, instance: "jive-sh/docs" },
+    })
+    expect(await appCall(owner, "unbind", { workflow: args.workflow, resource: args.resource })).toBeNull()
+    expect(await appCall(member, "requirements", { workflow: "review" })).toContainEqual({
+      name: "source", ...repository, status: "unbound", reason: "the organization bound it to nothing",
+    })
   })
 })
 
@@ -181,8 +277,7 @@ describe("a workflow with an unbound resource", () => {
   })
 
   test("is refused while any one of its resources is unbound", async () => {
-    await call("setConnections", { connections: [github, jira] })
-    await bind("source", "github-1", "jive-sh/docs")
+    await bind("source", github, "jive-sh/docs")
     expect((await refusal(create("review"))).message).toBe("review starts nothing: resource board of review is unbound (the organization bound it to nothing)")
   })
 
@@ -212,23 +307,39 @@ describe("a workflow whose resources are all bound", () => {
   })
 
   test("gives a worker its step's resources: those the step's access names, and no other", async () => {
-    expect((await take("review")).resources).toEqual({ source: { connection: "github-1", provider: "git-host", type: "repository", instance: "jive-sh/docs" } })
+    expect((await take("review")).resources).toEqual({ source: { connection: github, provider: "git-host", type: "repository", instance: "jive-sh/docs" } })
   })
 
-  test("starts nothing once a connection it is bound to is gone", async () => {
-    await call("setConnections", { connections: [github] })
-    expect((await refusal(create("review"))).message).toContain("resource board of review is unbound (its connection jira-1 is no longer one of the organization's)")
+  test("starts nothing once a connection it is bound to is gone from its connector, with no deploy between", async () => {
+    holds("jira")
+    expect((await refusal(create("review"))).message).toContain("resource board of review is unbound (its connection jira:1 is no longer one of the organization's)")
     expect(await take("review")).toBeNull()
   })
 
-  test("starts nothing once the connection no longer provides the type", async () => {
-    await call("setConnections", { connections: [{ ...github, types: [] }, jira] })
-    expect((await refusal(create("review"))).message).toContain("its connection github-1 (github) no longer provides a git-host repository")
+  test("starts again once the connector holds that connection again, and the binding kept its connection", async () => {
+    holds("jira")
+    expect(await take("review")).toBeNull()
+    expect(db.rows.get("resourceBindings")?.find((row) => row.resource === "board")?.connection).toBe(jira)
+    holds("jira", "1")
+    expect(await create("review")).toBe("made")
+  })
+
+  test("never moves to another connection of the same connector when its own is gone", async () => {
+    holds("github", "2")
+    expect(await call("unboundResources")).toEqual([
+      { workflow: "review", resource: "source", reason: "its connection github:1 is no longer one of the organization's" },
+    ])
+    expect(await take("review")).toBeNull()
+  })
+
+  test("starts nothing once the connector no longer provides the type", async () => {
+    connectors.github!.types = []
+    expect((await refusal(create("review"))).message).toContain("its connection github:1 (github) no longer provides a git-host repository")
   })
 
   test("starts nothing once it declares another type under the same name", async () => {
     const changed = oneStep({ name: "review", resources: { source: { provider: "git-host", type: "organization" }, board } })
-    const redeployed = workflowFunctions({ workflows: [changed], components })
+    const redeployed = functionsOf([changed])
     const args = { workflow: "review", fields: { name: "x" } }
     const refused = await refusal((redeployed.createTask as any)._handler({ db, runQuery: run, runMutation: run }, args))
     expect(refused.message).toContain("it is bound as a git-host repository, and the workflow now declares a git-host organization")
@@ -238,61 +349,6 @@ describe("a workflow whose resources are all bound", () => {
     await call("unbindResource", { workflow: "review", resource: "source" })
     expect((await refusal(create("review"))).tag).toBe("ResourceUnbound")
   })
-})
-
-test("the organization's connections can't list one twice", async () => {
-  expect((await refusal(call("setConnections", { connections: [github, github] }))).tag).toBe("ConnectionListedTwice")
-})
-
-test("removing a selected connection cannot move a workflow binding to another connection of the same provider", async () => {
-  const selected = { ...github, connection: "gitHostGithub:original" }
-  const survivor = { ...github, connection: "gitHostGithub:survivor" }
-  await call("setConnections", { connections: [selected, survivor, jira] })
-  await bind("source", selected.connection, "jive-sh/docs")
-  await bind("board", jira.connection, "JIVE")
-  expect((await take("review")).resources.source.connection).toBe(selected.connection)
-
-  await call("setConnections", { connections: [survivor, jira] })
-  expect(await call("unboundResources")).toEqual([
-    { workflow: "review", resource: "source", reason: "its connection gitHostGithub:original is no longer one of the organization's" },
-  ])
-  expect((await refusal(create("review"))).tag).toBe("ResourceUnbound")
-  expect(await take("review")).toBeNull()
-  expect(db.rows.get("resourceBindings")?.find((row) => row.resource === "source")?.connection).toBe(selected.connection)
-
-  await call("setConnections", { connections: [selected, survivor, jira] })
-  expect((await take("review")).resources.source.connection).toBe(selected.connection)
-})
-
-test("a selected disconnect leaves the other binding usable and refuses a catalog read before the disconnect", async () => {
-  const selected = { ...github, connection: "gitHostGithub:original" }
-  const survivor = { ...github, connection: "gitHostGithub:survivor" }
-  const connections = [selected, survivor, jira]
-  const other = oneStep({ name: "other", resources: { source: repository }, uses: ["source"] })
-  const bound = workflowFunctions({ workflows: [review, other], components: { ...components, other: componentOf("other") } })
-  const invoke = (name: keyof typeof bound, args: unknown = {}): Promise<any> =>
-    (bound[name] as any)._handler({ db, runQuery: run, runMutation: run }, args)
-  await invoke("setConnections", { connections })
-  await invoke("bindResource", { workflow: "review", resource: "source", connection: selected.connection, instance: "acme/site" })
-  await invoke("bindResource", { workflow: "review", resource: "board", connection: jira.connection, instance: "BOARD" })
-  await invoke("bindResource", { workflow: "other", resource: "source", connection: survivor.connection, instance: "acme/other" })
-  const staleRevision = await invoke("connectionCatalogRevision")
-
-  await invoke("disconnectConnection", { connection: selected.connection })
-  expect((await refusal(invoke("setConnections", { connections, expectedRevision: staleRevision }))).tag).toBe("ConnectionCatalogChanged")
-  expect((await refusal(invoke("createTask", { workflow: "review", fields: { name: "blocked" } }))).tag).toBe("ResourceUnbound")
-  expect(await invoke("take", { worker: "worker", leaseMs: 1, steps: [{ workflow: "review", step: "work" }] })).toBeNull()
-  expect(await invoke("unboundResources")).toEqual([
-    { workflow: "review", resource: "source", reason: "its connection gitHostGithub:original is no longer one of the organization's" },
-  ])
-  expect(await invoke("take", { worker: "worker", leaseMs: 1, steps: [{ workflow: "other", step: "work" }] })).toMatchObject({
-    workflow: "other", resources: { source: { connection: survivor.connection, instance: "acme/other" } },
-  })
-  expect(db.rows.get("resourceBindings")?.find((row) => row.workflow === "review" && row.resource === "source")?.connection).toBe(selected.connection)
-
-  const currentRevision = await invoke("connectionCatalogRevision")
-  await invoke("setConnections", { connections: [survivor, jira], expectedRevision: currentRevision })
-  expect((await invoke("unboundResources"))[0]?.workflow).toBe("review")
 })
 
 describe("installing the organization's workflows", () => {
@@ -308,11 +364,11 @@ describe("installing the organization's workflows", () => {
       "the organization lists review more than once; each workflow is installed once",
     )
     expect(used).toEqual([])
-    expect(() => workflowFunctions({ workflows: [plain, review, plain], components })).toThrow("the organization lists plain more than once")
+    expect(() => functionsOf([plain, review, plain])).toThrow("the organization lists plain more than once")
   })
 
   test("refuses a workflow the app installed no component for", () => {
-    expect(() => workflowFunctions({ workflows: [review, plain], components: { review: components.review } })).toThrow(
+    expect(() => functionsOf([review, plain], { review: components.review })).toThrow(
       "plain has no component; convex.config.ts installs it with installWorkflows",
     )
   })
@@ -340,9 +396,10 @@ describe("installing the organization's workflows", () => {
     expect(calls).toEqual([])
   })
 
-  test("every function is internal, so nobody without the deployment's key calls one", () => {
+  test("only the app reads and binding mutations are public", () => {
+    const app = new Set(["list", "requirements", "checkNeeds", "bind", "unbind"])
     for (const [name, fn] of Object.entries(functions) as ReadonlyArray<[string, { isPublic?: boolean; isInternal?: boolean }]>) {
-      expect({ name, isPublic: fn.isPublic === true, isInternal: fn.isInternal === true }).toEqual({ name, isPublic: false, isInternal: true })
+      expect({ name, isPublic: fn.isPublic === true, isInternal: fn.isInternal === true }).toEqual({ name, isPublic: app.has(name), isInternal: !app.has(name) })
     }
   })
 })

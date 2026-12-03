@@ -11,7 +11,8 @@
     "@jive-sh/workflow-platform": "^1.5.0",
     "convex": "1.51.0",
     "effect": "4.1.7",
-    "jive-abstract-organization": "link:../.."
+    "jive-abstract-organization": "link:../..",
+    "jive-connector-git-host-github": "0.3.2"
   },
   "devDependencies": {
     "@types/bun": "1.4.4",

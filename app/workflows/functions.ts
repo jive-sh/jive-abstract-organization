@@ -2,6 +2,9 @@ import {
   internalActionGeneric,
   internalMutationGeneric,
   internalQueryGeneric,
+  mutationGeneric,
+  queryGeneric,
+  type Auth,
   paginationOptsValidator,
   type GenericDataModel,
   type GenericQueryCtx,
@@ -17,8 +20,11 @@ import {
   stepMeasurementsValidator,
   taskFileValidator,
 } from "@jive-sh/workflow-platform"
+import { callerOf } from "../callers"
 import { installedByName } from "./install"
-import { OrganizationResources, resourceBindingArgs, resourceBindingsValidator, resourceConnectionValidator, unboundResourceValidator } from "./resources"
+import { checkWorkflowNeeds, workflowNeedsInput, workflowNeedsResult } from "./needs"
+import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory"
+import { OrganizationResources, resourceBindingArgs, resourceRequirementValidator, unboundResourceValidator } from "./resources"
 import { encodedTaskFields } from "./task-fields"
 
 /** One workflow an organization installs: its definition, and the platform's component installed in the app under the workflow's name. */
@@ -30,19 +36,22 @@ export interface InstalledWorkflow {
 const stepsValidator = v.array(v.object({ workflow: v.string(), step: v.string() }))
 
 /**
- * The Convex functions of an organization's workflows, each routed to the component of the workflow it names. Every one
- * is internal: it checks no sign-in, so only the deployment's own key reaches it (`ConvexHttpClient.setAdminAuth`, or
- * `convex run`), and the organization's workers reach the few they may through `workerFunctions`. Task fields are checked
+ * The Convex functions of an organization's workflows, each routed to the component of the workflow it names. The app
+ * functions verify a person's organization token. Runtime operations stay internal, and workers reach the few they may
+ * through `workerFunctions`. Task fields are checked
  * against each workflow's task schema here, at the boundary. A workflow is registered with no hooks into another: a task
  * that reaches a sub-workflow step fails there, since nothing hands it to the other workflow.
  *
  * `workflows` is the organization's list, the one `installWorkflows` installs in `convex.config.ts`, and `components` is
  * the app's `components` (generated, or `componentsGeneric()`, which needs no generated code), where each one is found
- * under its workflow's name.
+ * under its workflow's name. `connectors` is the organization's name and its connector list (`installed.ts`, the one
+ * `installConnectors` mounts): a resource is bound to one of those connectors' connections, read from them when the
+ * binding is checked.
  */
 export const workflowFunctions = (input: {
   readonly workflows: ReadonlyArray<Workflow.WorkflowDefinition<any, any>>
   readonly components: Readonly<Record<string, object>>
+  readonly connectors: { readonly organization: string; readonly installed: ReadonlyArray<InstalledConnector> }
 }) => {
   const list: ReadonlyArray<InstalledWorkflow> = input.workflows.map((definition) => {
     // Convex types `componentsGeneric()` loosely; each entry is the platform's component, installed by installWorkflows.
@@ -58,7 +67,16 @@ export const workflowFunctions = (input: {
     if (workflow === undefined) throw new ConvexError({ tag: "WorkflowNotRegistered", message: `workflow ${name} is not installed in this organization` })
     return workflow
   }
-  const resources = new OrganizationResources(byName)
+  const inventory = new ConnectorInventory({ ...input.connectors, components: input.components })
+  const resources = new OrganizationResources(byName, inventory)
+  const requirePerson = async (ctx: { auth: Auth }, ownerOnly = false) => {
+    const answer = callerOf(await ctx.auth.getUserIdentity(), { organization: input.connectors.organization, githubOwnerId: undefined, now: Date.now() })
+    if (answer.status !== "allowed" || answer.caller.kind !== "person" || (ownerOnly && answer.caller.role !== "owner")) {
+      throw new ConvexError({ tag: "WorkflowAccessRefused", message: ownerOnly
+        ? "Only an owner of this organization may change workflow bindings."
+        : "Only a member of this organization may read its workflows." })
+    }
+  }
   const checkedFields = (workflow: string, fields: unknown) => {
     const result = encodedTaskFields({ workflow: installed(workflow).definition, fields })
     if (Result.isFailure(result)) throw new ConvexError({ tag: "InvalidTaskFields", message: result.failure })
@@ -89,7 +107,78 @@ export const workflowFunctions = (input: {
     })
   }
 
+  const installedOverview = async (ctx: GenericQueryCtx<GenericDataModel>) => {
+    const rows = []
+    for (const workflow of list) {
+      const graph = workflow.definition.graph
+      const name = workflow.definition.name
+      const registered = await ctx.runQuery(workflow.component.workflows.get, { workflow: name })
+      const counts = registered === null ? null : await ctx.runQuery(workflow.component.workflows.counts, { workflow: name })
+      const queuedLines = new Set(graph.lines.filter((line) => !("end" in line.from) && !("end" in line.to)).map((line) => line.id))
+      rows.push({
+        name,
+        usesAgents: graph.steps.some((step) => step.kind === "agent"),
+        usesCode: graph.steps.some((step) => step.kind === "code"),
+        registered:
+          registered === null || counts === null
+            ? null
+            : {
+                version: registered.version,
+                queued: counts.lines.filter((line) => queuedLines.has(line.line)).reduce((sum, line) => sum + line.tasks, 0),
+                inSteps: counts.steps.reduce((sum, step) => sum + step.tasks, 0),
+                ends: counts.ends,
+                budgets: counts.budgets,
+              },
+      })
+    }
+    return rows
+  }
+
   return {
+    /** The organization's installed workflows, for a member signed in directly to this server. */
+    list: queryGeneric({
+      args: {},
+      handler: async (ctx) => {
+        await requirePerson(ctx)
+        return installedOverview(ctx)
+      },
+    }),
+    /** A member reads an installed workflow's declarations and effective bindings. */
+    requirements: queryGeneric({
+      args: { workflow: v.string() },
+      returns: v.array(resourceRequirementValidator),
+      handler: async (ctx, { workflow }) => {
+        await requirePerson(ctx)
+        return resources.requirementsFor(ctx, installed(workflow).definition.name)
+      },
+    }),
+    /** A member previews resource needs, including for a package the organization is considering installing. */
+    checkNeeds: queryGeneric({
+      args: { workflows: v.array(workflowNeedsInput) },
+      returns: v.array(workflowNeedsResult),
+      handler: async (ctx, { workflows }) => {
+        await requirePerson(ctx)
+        return checkWorkflowNeeds(ctx, inventory, workflows)
+      },
+    }),
+    bind: mutationGeneric({
+      args: resourceBindingArgs,
+      returns: v.null(),
+      handler: async (ctx, args) => {
+        await requirePerson(ctx, true)
+        await resources.bind(ctx, args)
+        return null
+      },
+    }),
+    unbind: mutationGeneric({
+      args: { workflow: v.string(), resource: v.string() },
+      returns: v.null(),
+      handler: async (ctx, args) => {
+        await requirePerson(ctx, true)
+        await resources.unbind(ctx, args)
+        return null
+      },
+    }),
     /** Registers every installed workflow, each in a transaction of its own, so many workflows never near Convex's one-second limit on one. */
     register: internalActionGeneric({
       args: {},
@@ -113,31 +202,6 @@ export const workflowFunctions = (input: {
       returns: v.null(),
       handler: (ctx, args) => ctx.runMutation(installed(args.workflow).component.workflows.setBudgets, args),
     }),
-    connectionCatalogRevision: internalQueryGeneric({
-      args: {},
-      returns: v.number(),
-      handler: (ctx) => resources.connectionCatalogRevision(ctx),
-    }),
-    disconnectConnection: internalMutationGeneric({
-      args: { connection: v.string() },
-      returns: v.null(),
-      handler: async (ctx, { connection }) => {
-        await resources.disconnectConnection(ctx, connection)
-        return null
-      },
-    }),
-    /**
-     * Makes these the organization's only connections that a resource can be bound to. The organization's deploy calls it
-     * with what Jive's server answers for the deploy's own organization, so another organization's is never among them.
-     */
-    setConnections: internalMutationGeneric({
-      args: { connections: v.array(resourceConnectionValidator), expectedRevision: v.optional(v.number()), bindings: v.optional(resourceBindingsValidator) },
-      returns: v.null(),
-      handler: async (ctx, args) => {
-        await resources.setConnections(ctx, args.connections, args.expectedRevision, args.bindings)
-        return null
-      },
-    }),
     /** Binds a resource a workflow declares to one resource (`instance`) of one of the organization's connections. */
     bindResource: internalMutationGeneric({
       args: resourceBindingArgs,
@@ -160,6 +224,12 @@ export const workflowFunctions = (input: {
       args: {},
       returns: v.array(unboundResourceValidator),
       handler: async (ctx) => [...(await resources.unbound(ctx))],
+    }),
+    /** One installed workflow's resource declarations and effective bindings on this organization server. */
+    resourceRequirements: internalQueryGeneric({
+      args: { workflow: v.string() },
+      returns: v.array(resourceRequirementValidator),
+      handler: async (ctx, { workflow }) => resources.requirementsFor(ctx, installed(workflow).definition.name),
     }),
     createTask: internalMutationGeneric({
       args: { workflow: v.string(), event: v.optional(v.string()), fields: v.any(), files: v.optional(v.array(taskFileValidator)) },
@@ -217,36 +287,11 @@ export const workflowFunctions = (input: {
      * Every installed workflow, in install order, for an overview of them all: whether it has agent steps and code steps
      * (which its agent and CPU budgets limit), and, once registered, its version, its tasks queued on lines and in steps,
      * its tasks at each end state and its budgets with what runs on them now. A task waiting at an end state counts only
-     * there, never also on the line out of it. Jive's server reads it (`@jive-sh/server`'s `organizations:workflows`).
+     * there, never also on the line out of it.
      */
     installedWorkflows: internalQueryGeneric({
       args: {},
-      handler: async (ctx) => {
-        const rows = []
-        for (const workflow of list) {
-          const graph = workflow.definition.graph
-          const name = workflow.definition.name
-          const registered = await ctx.runQuery(workflow.component.workflows.get, { workflow: name })
-          const counts = registered === null ? null : await ctx.runQuery(workflow.component.workflows.counts, { workflow: name })
-          const queuedLines = new Set(graph.lines.filter((line) => !("end" in line.from) && !("end" in line.to)).map((line) => line.id))
-          rows.push({
-            name,
-            usesAgents: graph.steps.some((step) => step.kind === "agent"),
-            usesCode: graph.steps.some((step) => step.kind === "code"),
-            registered:
-              registered === null || counts === null
-                ? null
-                : {
-                    version: registered.version,
-                    queued: counts.lines.filter((line) => queuedLines.has(line.line)).reduce((sum, line) => sum + line.tasks, 0),
-                    inSteps: counts.steps.reduce((sum, step) => sum + step.tasks, 0),
-                    ends: counts.ends,
-                    budgets: counts.budgets,
-                  },
-          })
-        }
-        return rows
-      },
+      handler: installedOverview,
     }),
     /** The tasks at one place of a workflow's diagram (a line, a step or an end state), oldest first, a page at a time. */
     tasksAt: internalQueryGeneric({

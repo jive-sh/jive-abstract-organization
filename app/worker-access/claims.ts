@@ -6,11 +6,14 @@ import { ConvexError } from "convex/values"
  * audience), then `workerOf` checks what it says. Nothing here accepts a key, a session or another purpose's token.
  */
 
-/** Jive's issuer: the only one a worker's token may have, and the one `workerAuthConfig` trusts. */
+/** Jive's issuer: the only one a worker's token may have, and the one `organizationAuthConfig` trusts. */
 export const WORKER_ISSUER = "https://api.jive.sh"
 
-/** What a worker's token is made for, so a token of one organization opens no other. */
-export const workerAudience = (organization: string): string => `jive-organization:${organization}`
+/** What a token for this organization is made for (a worker's, or a job's for the CI gate), so a token of one organization opens no other. */
+export const organizationAudience = (organization: string): string => `jive-organization:${organization}`
+
+/** What an access token for a person of this organization is made for: the app's token, signed by Jive's server with `typ` `jive-organization-access+jwt`. */
+export const organizationAccessAudience = (organization: string): string => `jive-organization-access:${organization}`
 
 /**
  * What a token may do. `work` takes tasks and reports on them; `intake` adds feedback items, nothing else. A token has

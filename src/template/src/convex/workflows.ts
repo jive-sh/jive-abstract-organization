@@ -1,22 +1,25 @@
 import { componentsGeneric } from "convex/server"
 import { workflowFunctions } from "jive-abstract-organization/app/index.js"
-import { workflows } from "./installed"
+import { connectors, organization, workflows } from "./installed"
 
 /**
- * The functions over the organization's workflows: registering them, giving out their work, binding their resources and
- * reading them. Each deploy runs `register` after its push. Every one is internal, so only the deployment's own key
- * reaches it, and nobody without that key can call any function of this server.
+ * The functions over the organization's workflows: registering them, giving out their work, binding their resources to
+ * its connectors' connections and reading them. Each deploy runs `register` after its push. Organization access
+ * tokens open the app functions.
  */
 export const {
+  list,
+  requirements,
+  checkNeeds,
+  bind,
+  unbind,
   register,
   remove,
   setBudgets,
-  connectionCatalogRevision,
-  disconnectConnection,
-  setConnections,
   bindResource,
   unbindResource,
   unboundResources,
+  resourceRequirements,
   createTask,
   moveToFront,
   requeueTask,
@@ -35,4 +38,4 @@ export const {
   stepRuns,
   fail,
   heartbeat,
-} = workflowFunctions({ workflows, components: componentsGeneric() })
+} = workflowFunctions({ workflows, components: componentsGeneric(), connectors: { organization, installed: connectors } })

@@ -1,8 +1,11 @@
-import { Context, Data, Effect, pipe, Redacted } from "effect"
+import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE, sourceRepositoryOf } from "../../app/dependencies/source-repository"
+import { ConvexHttpClient } from "convex/browser"
+import { makeFunctionReference } from "convex/server"
+import { Context, Data, Effect, Option, pipe, Redacted, Result, Schema } from "effect"
 import type { ChildProcessSpawner } from "effect/process"
+import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../../app/ci-gate/claims"
 import { runCommand } from "./command"
 import type { ResourceBinding } from "./manifest"
-import type { NoConvexServer, WorkflowConnectionCatalog } from "./organization-directory"
 
 export class DeployFailed extends Data.TaggedError("DeployFailed")<{ readonly url: string; readonly cause: unknown }> {
   override get message() {
@@ -15,18 +18,73 @@ export type DeploymentTarget =
   | { readonly hosting: "managed"; readonly url: string; readonly deployKey: Redacted.Redacted<string> }
   | { readonly hosting: "selfHosted"; readonly url: string; readonly adminKey: Redacted.Redacted<string> }
 
-/** Pushes the organization's app, installs the catalog when supplied, then registers its workflows. */
-export type ReadConnections = Effect.Effect<WorkflowConnectionCatalog["connections"], NoConvexServer>
+/** What a deploy sets up on the server besides pushing it. */
+export interface DeploySetup {
+  /**
+   * The GitHub account whose repositories are the organization's: the CI gate lets only their jobs in, by its id, and a
+   * shared GitHub sign-in reaches it, by its login.
+   */
+  readonly githubOwner: { readonly id: string; readonly login: string }
+  /** The immutable source repository that Add connector and Add workflow operate on. */
+  readonly source?: { readonly name: string; readonly id: string } | undefined
+  /** The workflow resources the manifest binds, applied after the push. */
+  readonly bindings: ReadonlyArray<ResourceBinding>
+  /** The connectors connected from the job's pipeline variables, each with the variable's value, after the push. */
+  readonly connect?: ReadonlyArray<{ readonly mount: string; readonly reach: ReadonlyArray<string>; readonly value: Redacted.Redacted<string> }>
+}
 
 export interface IConvexDeployer {
-  deploy(target: DeploymentTarget, readConnections?: ReadConnections, bindings?: ReadonlyArray<ResourceBinding>): Effect.fn.Return<void, DeployFailed>
+  deploy(target: DeploymentTarget, setup: DeploySetup): Effect.fn.Return<void, DeployFailed>
 }
 
 export class ConvexDeployer extends Context.Service<ConvexDeployer, IConvexDeployer>()("ConvexDeployer") {}
 
+/** The key every connector seals its connections under: a server's own, made once and never printed. */
+export const CONNECTION_KEY_VARIABLE = "CONNECTION_KEY"
+
+/** A new `CONNECTION_KEY`: version 1 and 32 random bytes, `<version>:<base64>`, the form every connector reads. */
+export const newConnectionKey = (): Redacted.Redacted<string> => Redacted.make(`1:${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")}`)
+
+/** What `connectors:serverEnvironment` answers: each variable the connectors need from this server's own address. */
+const ServerEnvironment = Schema.fromJsonString(Schema.Array(Schema.Struct({ name: Schema.NonEmptyString, value: Schema.NonEmptyString })))
+
+/** What `connectors:connectFromVariable` answers. */
+const Connected = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String }),
+  Schema.Struct({ status: Schema.Literal("refused"), reason: Schema.String }),
+])
+
+/**
+ * Connects one connector from a pipeline variable's value through the server's internal `connectors:connectFromVariable`,
+ * over HTTP with the deployment's key, so the value never reaches a command line, which a failure would repeat.
+ */
+const connectFromVariable = (input: { readonly url: string; readonly key: Redacted.Redacted<string>; readonly mount: string; readonly reach: ReadonlyArray<string>; readonly value: Redacted.Redacted<string> }) =>
+  pipe(
+    Effect.tryPromise({
+      try: () => {
+        const client = new ConvexHttpClient(input.url, {
+          logger: false,
+          fetch: Object.assign(
+            (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => fetch(url, { ...init, redirect: "error" }),
+            { preconnect: fetch.preconnect },
+          ),
+        })
+        ;(client as unknown as { setAdminAuth(key: string): void }).setAdminAuth(Redacted.value(input.key))
+        return client.action(makeFunctionReference<"action">("connectors:connectFromVariable"), { mount: input.mount, reach: [...input.reach], value: Redacted.value(input.value) })
+      },
+      catch: () => new Error(`connecting ${input.mount} failed`),
+    }),
+    Effect.flatMap((answer) => pipe(Schema.decodeUnknownEffect(Connected)(answer), Effect.mapError(() => new Error(`connecting ${input.mount} gave an answer this deploy can't read`)))),
+    // A provider's refusal can contain the submitted credential, just like a thrown backend error can.
+    Effect.flatMap((answer) => answer.status === "connected" ? Effect.void : Effect.fail(new Error(`${input.mount} refused the sign-in`))),
+  )
+
 /**
  * Deploys with the package's own `convex` CLI. The CLI gets only the variables naming the target, plus `PATH` and
- * `HOME`, so a `CONVEX_*` variable of the job never redirects it.
+ * `HOME`, so a `CONVEX_*` variable of the job never redirects it. Before the push it gives the server its own
+ * `CONNECTION_KEY` when it has none (piped in, so no log or failure repeats it) and the organization's GitHub owner;
+ * after it, the variables the connectors need from the server's own address, the manifest's bindings, then the
+ * workflows' registration.
  */
 export class ConvexCliDeployer implements IConvexDeployer {
   constructor(
@@ -38,29 +96,42 @@ export class ConvexCliDeployer implements IConvexDeployer {
     },
   ) {}
 
-  *deploy(target: DeploymentTarget, readConnections?: ReadConnections, bindings?: ReadonlyArray<ResourceBinding>) {
+  *deploy(target: DeploymentTarget, setup: DeploySetup) {
     // An empty CONVEX_DEPLOYMENT keeps a checkout's `.env.local` (which `convex dev` writes) from choosing the
     // deployment: the CLI loads that file without overriding variables already set.
     const env: Record<string, string> =
       target.hosting === "managed"
         ? { ...this.input.base, CONVEX_DEPLOYMENT: "", CONVEX_DEPLOY_KEY: Redacted.value(target.deployKey) }
         : { ...this.input.base, CONVEX_DEPLOYMENT: "", CONVEX_SELF_HOSTED_URL: target.url, CONVEX_SELF_HOSTED_ADMIN_KEY: Redacted.value(target.adminKey) }
-    const convex = (args: ReadonlyArray<string>) => runCommand({ spawner: this.input.spawner, command: this.input.convex, args, cwd: this.input.cwd, env, stdoutMayBeShown: false })
+    const convex = (args: ReadonlyArray<string>, maybeStdin: Option.Option<Redacted.Redacted<string>> = Option.none()) =>
+      runCommand({ spawner: this.input.spawner, command: this.input.convex, args, cwd: this.input.cwd, env, stdoutMayBeShown: false, maybeStdin })
+    const setVariable = (name: string, value: Redacted.Redacted<string>) => convex(["env", "set", name], Option.some(value))
     const deploy = Effect.gen(function* () {
-      if (readConnections === undefined && bindings?.length) {
-        return yield* Effect.fail(new Error("workflow bindings require the organization's connection catalog"))
+      if (!/^[0-9]+$/.test(setup.githubOwner.id)) return yield* Effect.fail(new Error("the organization's GitHub owner id is not a number"))
+      if (!/^[A-Za-z0-9-]{1,39}$/.test(setup.githubOwner.login)) return yield* Effect.fail(new Error("the organization's GitHub owner login is not a GitHub login"))
+      const names = (yield* convex(["env", "list", "--names-only"])).stdout.split(/\s+/)
+      if (!names.includes(CONNECTION_KEY_VARIABLE)) yield* setVariable(CONNECTION_KEY_VARIABLE, newConnectionKey())
+      yield* setVariable(GITHUB_OWNER_ID_VARIABLE, Redacted.make(setup.githubOwner.id))
+      yield* setVariable(GITHUB_OWNER_LOGIN_VARIABLE, Redacted.make(setup.githubOwner.login))
+      if (setup.source !== undefined) {
+        const source = sourceRepositoryOf({
+          [SOURCE_REPOSITORY_VARIABLE]: setup.source.name,
+          [SOURCE_REPOSITORY_ID_VARIABLE]: setup.source.id,
+          [GITHUB_OWNER_ID_VARIABLE]: setup.githubOwner.id,
+        })
+        if (Result.isFailure(source)) return yield* Effect.fail(new Error(source.failure))
+        if (source.success.id.split("/")[0] !== setup.githubOwner.login.toLowerCase()) {
+          return yield* Effect.fail(new Error("The source repository does not belong to the deploy's GitHub owner."))
+        }
+        yield* setVariable(SOURCE_REPOSITORY_VARIABLE, Redacted.make(source.success.id))
+        yield* setVariable(SOURCE_REPOSITORY_ID_VARIABLE, Redacted.make(source.success.immutableId))
       }
       yield* convex(["deploy", "--yes", "--typecheck", "disable"])
-      if (readConnections !== undefined) {
-        const { stdout } = yield* convex(["run", "workflows:connectionCatalogRevision", "{}"])
-        const answer = stdout.trim()
-        const expectedRevision = Number(answer)
-        if (!/^(0|[1-9][0-9]*)$/.test(answer) || !Number.isSafeInteger(expectedRevision)) {
-          return yield* Effect.fail(new Error("the deployment did not return a valid connection catalog revision"))
-        }
-        const connections = yield* readConnections
-        yield* convex(["run", "workflows:setConnections", JSON.stringify({ connections, expectedRevision, bindings })])
-      }
+      const { stdout } = yield* convex(["run", "connectors:serverEnvironment", "{}"])
+      const variables = yield* Schema.decodeUnknownEffect(ServerEnvironment)(stdout.trim())
+      for (const variable of variables) yield* setVariable(variable.name, Redacted.make(variable.value))
+      for (const one of setup.connect ?? []) yield* connectFromVariable({ url: target.url, key: target.hosting === "managed" ? target.deployKey : target.adminKey, ...one })
+      for (const binding of setup.bindings) yield* convex(["run", "workflows:bindResource", JSON.stringify(binding)])
       yield* convex(["run", "workflows:register", "{}"])
     })
     yield* pipe(deploy, Effect.mapError((cause) => new DeployFailed({ url: target.url, cause })))

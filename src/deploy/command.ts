@@ -1,4 +1,4 @@
-import { Data, Effect, pipe, Stream } from "effect"
+import { Data, Effect, Option, pipe, Redacted, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 
 export class CommandFailed extends Data.TaggedError("CommandFailed")<{
@@ -20,7 +20,8 @@ export interface CommandResult {
 /**
  * Runs one command to its end, with exactly the environment given (nothing is inherited, so no stray `CONVEX_*`
  * variable reaches a CLI), and fails with its stderr when it exits non-zero. Its stdout is in that failure only when the
- * caller says it may be shown: the jive CLI's holds a key.
+ * caller says it may be shown: the jive CLI's holds a key. A secret the command needs goes in on its stdin
+ * (`maybeStdin`), never in its arguments, which a failure repeats.
  */
 export const runCommand = (input: {
   readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"]
@@ -29,10 +30,18 @@ export const runCommand = (input: {
   readonly cwd: string
   readonly env: Readonly<Record<string, string>>
   readonly stdoutMayBeShown: boolean
+  readonly maybeStdin?: Option.Option<Redacted.Redacted<string>>
 }) =>
   pipe(
     Effect.gen(function* () {
-      const handle = yield* ChildProcess.make(input.command, [...input.args], { cwd: input.cwd, env: { ...input.env }, extendEnv: false })
+      const stdin = pipe(
+        input.maybeStdin ?? Option.none(),
+        Option.match({
+          onNone: () => "ignore" as const,
+          onSome: (secret) => Stream.make(new TextEncoder().encode(Redacted.value(secret))),
+        }),
+      )
+      const handle = yield* ChildProcess.make(input.command, [...input.args], { cwd: input.cwd, env: { ...input.env }, extendEnv: false, stdin })
       const { stdout, stderr } = yield* Effect.all(
         { stdout: pipe(handle.stdout, Stream.decodeText(), Stream.mkString), stderr: pipe(handle.stderr, Stream.decodeText(), Stream.mkString) },
         { concurrency: 2 },
