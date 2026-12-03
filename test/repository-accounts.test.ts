@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { afterEach, beforeEach, expect, test } from "bun:test"
 import { repositoryAccountFunctions } from "../app/connectors/repository-accounts"
 import { organizationAccessAudience, WORKER_ISSUER } from "../app/worker-access/claims"
 import { githubIdentity } from "jive-connector-git-host-github"
@@ -8,6 +8,19 @@ const organization = "acme"
 const alpha = { id: "1000", name: "acme/alpha" }
 const beta = { id: "2000", name: "acme/beta" }
 const name = "repositoryAccounts"
+const sourceVariables = ["ORGANIZATION_SOURCE_REPOSITORY", "ORGANIZATION_SOURCE_REPOSITORY_ID", "ORGANIZATION_GITHUB_OWNER_ID"] as const
+let previous: ReadonlyArray<string | undefined>
+beforeEach(() => {
+  previous = sourceVariables.map((key) => process.env[key])
+  for (const key of sourceVariables) delete process.env[key]
+})
+afterEach(() => {
+  for (const [index, key] of sourceVariables.entries()) {
+    const value = previous[index]
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+})
 
 function fixture() {
   const repo = repositoryAccountFunctions({

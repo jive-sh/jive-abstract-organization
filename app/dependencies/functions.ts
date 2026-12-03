@@ -118,7 +118,6 @@ export const dependencyFunctions = (input: {
   readonly catalog?: PackageCatalog
   /** Dispatches a preparation run and awaits its verified result. Unset, tracked-lock Add stays disabled. */
   readonly repositoryAccounts?: RepositoryAccounts
-  readonly trackedLockAdd?: boolean
   readonly resolveBunLock?: (input: {
     readonly dispatch: LockDispatch
     readonly source: SourceRepository
@@ -173,7 +172,7 @@ export const dependencyFunctions = (input: {
     }
     const snapshot = readSourceArchive({ archive, wanted: [MANIFEST_FILE, BUN_LOCKFILE, ...kind.files] })
     if (Result.isFailure(snapshot)) return refused(snapshot.failure)
-    const enabled = process.env["JIVE_TRACKED_LOCK_ADD"] === "enabled" || input.trackedLockAdd === true
+    const enabled = process.env["JIVE_TRACKED_LOCK_ADD"] === "enabled"
     const lockfile = snapshot.success.paths.find((path) => LOCKFILES.includes(path) && (path !== BUN_LOCKFILE || (!enabled && input.resolveBunLock === undefined)))
     if (lockfile !== undefined) return refused(`${repository.id} commits ${lockfile}, which a commit of package.json alone would leave stale and its pipeline's frozen install would refuse`)
     const manifest = snapshot.success.files[MANIFEST_FILE]

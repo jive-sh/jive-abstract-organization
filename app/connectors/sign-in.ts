@@ -37,6 +37,7 @@ const groupedConnector = v.object({
 })
 export const connectorGroupsValidator = v.object({
   canConnect: v.boolean(),
+  installBlocked: v.optional(v.string()),
   categories: v.array(v.object({ kind: v.string(), name: v.string(), connectors: v.array(groupedConnector) })),
 })
 type GroupedConnector = Infer<typeof groupedConnector>
@@ -106,6 +107,7 @@ export const signInFunctions = (input: {
   readonly installed: ReadonlyArray<InstalledConnector>
   readonly components: Readonly<Record<string, object>>
   readonly repositoryAccounts?: RepositoryAccounts
+  readonly installBlocked?: string
 }) => {
   const { organization } = input
   const component = (mount: string) => input.components[mount] as { connection: { types: any; forOrganization: any }; deviceSignIn?: { start: any; poll: any; present: any } }
@@ -164,7 +166,7 @@ export const signInFunctions = (input: {
             })
           }
         }
-        return { canConnect: who.caller.role === "owner", categories: [...categories.values()] }
+        return { canConnect: who.caller.role === "owner", ...(input.installBlocked === undefined ? {} : { installBlocked: input.installBlocked }), categories: [...categories.values()] }
       },
     }),
     /** Starts an owner's sign-in to one connector: the device code to approve on the system's own page. */

@@ -39,6 +39,7 @@ export const connectorFunctions = (input: {
    * organization's app gives it from the connector's own package.
    */
   readonly repositoryAccounts?: RepositoryAccounts
+  readonly installBlocked?: string
   readonly signInOf?: Readonly<Record<string, (value: string) => string>>
 }) => {
   const { organization } = input
@@ -92,7 +93,7 @@ export const connectorFunctions = (input: {
   }
 
   const functions = {
-    ...signInFunctions({ organization, installed: input.installed, components: input.components, repositoryAccounts: input.repositoryAccounts }),
+    ...signInFunctions({ organization, installed: input.installed, components: input.components, repositoryAccounts: input.repositoryAccounts, installBlocked: input.installBlocked }),
     /**
      * Every connection of the organization's installed connectors, with the provider and type pairs its connector
      * provides: what a workflow's resource may be bound to. Internal: the deploy and the organization's own functions
