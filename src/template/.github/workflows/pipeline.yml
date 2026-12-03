@@ -1,13 +1,20 @@
 name: CI/CD Pipeline
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ (inputs.package != '' || inputs.version != '' || inputs.expected_head != '') && format('-prepare-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 on:
   pull_request:
   push:
   workflow_dispatch:
+    inputs:
+      package:
+        type: string
+      version:
+        type: string
+      expected_head:
+        type: string
 
 # A reusable workflow can only reduce the caller's permissions, never raise them. The deploy job needs
 # id-token:write for trusted publishing, so the caller grants it here; without it GitHub rejects the
@@ -20,4 +27,8 @@ jobs:
   pipeline:
     name: Pipeline
     uses: jive-sh/jive/.github/workflows/reusable-pipeline.yml@main
+    with:
+      package: ${{ inputs.package || '' }}
+      version: ${{ inputs.version || '' }}
+      expected_head: ${{ inputs.expected_head || '' }}
     secrets: inherit

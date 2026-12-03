@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { getFunctionName } from "convex/server"
 import { Result } from "effect"
+import { sha256, type LockDispatch } from "../app/dependencies/lock-preparation"
+import { preparationArtifacts } from "../app/dependencies/preparation-artifacts"
 import { DEPENDENCIES_HOLDER, dependencyFunctions } from "../app/dependencies/functions"
 import { connectorKind, connectorSystemOf, CONVEX_CONFIG_FILE, INSTALLED_FILE, workflowKind, type PublishedPackage } from "../app/dependencies/kinds"
 import type { PackageCatalog } from "../app/dependencies/package-catalog"
@@ -78,6 +80,7 @@ class FakeGitHost {
   connections = [{ connection: "connection-1" }]
   /** Set to move the branch once, after the archive is read and before the commit, as a person's push would. */
   moveBeforeCommit = 0
+  filesMovedBeforeCommit: Readonly<Record<string, string>> = {}
 
   constructor(files: Readonly<Record<string, string>>) {
     git(this.folder, "init", "-q", "-b", "main")
@@ -141,7 +144,7 @@ class FakeGitHost {
       if (args.repositoryImmutableId !== REPOSITORY.immutableId || args.ownerImmutableId !== REPOSITORY.ownerImmutableId) return { status: "missing" }
       if (this.moveBeforeCommit > 0) {
         this.moveBeforeCommit -= 1
-        this.write({ "README.md": `moved ${Math.random()}\n` })
+        this.write({ "README.md": `moved ${Math.random()}\n`, ...this.filesMovedBeforeCommit })
         git(this.folder, "add", "-A")
         git(this.folder, "commit", "-q", "-m", "A person's push")
       }
@@ -197,8 +200,8 @@ let fetched: Array<string>
 
 const components = new Proxy({}, { get: (_target, mount) => new Proxy({}, { get: (_inner, module) => new Proxy({}, { get: (_last, name) => `${String(mount)}.${String(module)}.${String(name)}` }) }) }) as Record<string, object>
 
-const functionsFor = (dependencies: Record<string, string> = {}) =>
-  dependencyFunctions({ organization: ORGANIZATION, connectors: [{ mount: "gitHostGithub" }], components, dependencies, module: "dependencies", catalog })
+const functionsFor = (dependencies: Record<string, string> = {}, resolveBunLock?: Parameters<typeof dependencyFunctions>[0]["resolveBunLock"]) =>
+  dependencyFunctions({ organization: ORGANIZATION, connectors: [{ mount: "gitHostGithub" }], components, dependencies, module: "dependencies", catalog, resolveBunLock })
 
 const env = { [SOURCE_REPOSITORY_VARIABLE]: "Acme/acme-organization", [SOURCE_REPOSITORY_ID_VARIABLE]: REPOSITORY.immutableId, [SOURCE_OWNER_ID_VARIABLE]: REPOSITORY.ownerImmutableId }
 
@@ -361,6 +364,85 @@ describe("an owner adds a workflow", () => {
     expect(host.file(INSTALLED_FILE)).toContain(`import { workflows as skillRefinement } from "jive-agentic-workflow-skill-refinement/workflows"`)
     expect(host.file(INSTALLED_FILE)).toContain("= [...skillRefinement]")
     expect([...host.changedInHead()].sort()).toEqual([INSTALLED_FILE, "package.json"].sort())
+  })
+})
+
+describe("tracked Bun lockfile", () => {
+  const trackLock = () => {
+    host.write({ "bun.lock": "old lock\n" })
+    git(host.folder, "add", "bun.lock")
+    git(host.folder, "commit", "-qm", "Track lock")
+  }
+
+  const result = async (dispatch: LockDispatch, base: string, lockfile: string) => {
+    const artifacts = preparationArtifacts({ "package.json": MANIFEST, [INSTALLED_FILE]: INSTALLED, [CONVEX_CONFIG_FILE]: CONFIG },
+      catalog.registry[dispatch.package]!)
+    return { ...dispatch, ...artifacts, manifestSha256: await sha256(artifacts.manifest), baseLockSha256: await sha256(base), lockfile }
+  }
+
+  test.each([
+    ["jive-connector-task-board-jira", "0.2.1", [CONVEX_CONFIG_FILE]],
+    ["jive-agentic-workflow-skill-refinement", "0.1.2", []],
+  ] as const)("commits the lock and source edits together for %s", async (name, version, extra) => {
+    trackLock()
+    const before = host.head()
+    const { add } = functionsFor({}, async ({ dispatch, source }) => {
+      expect(dispatch).toEqual({ package: name, version, expectedHead: before })
+      expect(source).toMatchObject(REPOSITORY)
+      return Result.succeed(await result(dispatch, "old lock\n", "new lock\n"))
+    })
+    const added = await (add as any)._handler(ctxFor(person("owner")), { package: name })
+    expect(added).toMatchObject({ status: "committed", commit: host.head() })
+    expect(git(host.folder, "rev-parse", "HEAD~1")).toBe(before)
+    expect([...host.changedInHead()].sort()).toEqual(["bun.lock", "package.json", INSTALLED_FILE, ...extra].sort())
+    expect(host.file("bun.lock")).toBe("new lock")
+  })
+
+  test("resolves again from the new lock when the branch moves", async () => {
+    trackLock()
+    host.moveBeforeCommit = 1
+    host.filesMovedBeforeCommit = { "bun.lock": "moved lock\n" }
+    const heads: string[] = []
+    const { add } = functionsFor({}, async ({ dispatch }) => {
+      heads.push(dispatch.expectedHead)
+      const lockfile = heads.length === 1 ? "old lock\n" : "moved lock\n"
+      return Result.succeed(await result(dispatch, lockfile, `updated ${lockfile}`))
+    })
+    expect(await (add as any)._handler(ctxFor(person("owner")), { package: "jive-connector-task-board-jira" }))
+      .toMatchObject({ status: "committed", commit: host.head() })
+    expect(heads).toEqual([git(host.folder, "rev-parse", "HEAD~2"), git(host.folder, "rev-parse", "HEAD~1")])
+    expect(host.file("bun.lock")).toBe("updated moved lock")
+    expect(db.rows).toHaveLength(1)
+  })
+
+  test("refuses changed manifest or config bytes before issuing a source write", async () => {
+    trackLock()
+    const before = host.head()
+    for (const kind of ["manifest", "config", "extra"] as const) {
+      const { add } = functionsFor({}, async ({ dispatch }) => {
+        const value = await result(dispatch, "old lock\n", "new lock\n")
+        if (kind === "manifest") {
+          const manifest = value.manifest + "\n"
+          return Result.succeed({ ...value, manifest, manifestSha256: await sha256(manifest) })
+        }
+        return Result.succeed({ ...value, config: { ...value.config, [kind === "config" ? INSTALLED_FILE : "README.md"]: "different" } })
+      })
+      expect(await (add as any)._handler(ctxFor(person("owner")), { package: "jive-connector-task-board-jira" }))
+        .toMatchObject({ status: "refused" })
+    }
+    expect(host.calls.some(({ function: name }) => name.endsWith(".commitSource"))).toBe(false)
+    expect(host.head()).toBe(before)
+    expect(db.rows).toEqual([])
+  })
+
+  test("refuses a resolver failure before issuing a source write", async () => {
+    trackLock()
+    const before = host.head()
+    const { add } = functionsFor({}, async () => Result.fail("Bun resolution failed"))
+    expect(await (add as any)._handler(ctxFor(person("owner")), { package: "jive-connector-task-board-jira" }))
+      .toEqual({ status: "refused", reason: "Bun resolution failed" })
+    expect(host.head()).toBe(before)
+    expect(db.rows).toEqual([])
   })
 })
 

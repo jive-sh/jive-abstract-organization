@@ -41,24 +41,21 @@ export interface PipelineJob {
   readonly jobWorkflowRef: string
 }
 
-export type GateAnswer = { readonly status: "allowed"; readonly job: PipelineJob } | { readonly status: "refused"; readonly reason: string }
+type Refused = { readonly status: "refused"; readonly reason: string }
+type Gate<Job> = { readonly status: "allowed"; readonly job: Job } | Refused
+export type GateAnswer = Gate<PipelineJob>
+type JobClaims = Omit<PipelineJob, "environment">
+type Expected = { readonly githubOwnerId: string | undefined; readonly now: number }
 
-const refused = (reason: string): GateAnswer => ({ status: "refused", reason })
+const refused = (reason: string): Refused => ({ status: "refused", reason })
 
 const text = (value: unknown): string | null => (typeof value === "string" && value.length > 0 && value.length <= 400 ? value : null)
 
 /** `owner/repo/.github/workflows/pipeline.yml@refs/heads/main` → `pipeline.yml`. */
 const workflowFileOf = (workflowRef: string): string | null => workflowRef.match(/^[^/]+\/[^/]+\/\.github\/workflows\/([^@/]+)@/)?.[1] ?? null
 
-/**
- * Whether the identity is a job this organization lets in, and which: a deploy job (one with an environment) of Jive's
- * shared pipeline from jive-sh/jive's `main`, called from `pipeline.yml` on the repository's `main` after a push or a
- * manual run, on a GitHub-hosted runner, in a repository whose owner is `githubOwnerId`, with a token issued at most
- * an hour before `now`. A pull request's run, another workflow, another branch or another owner's repository is
- * refused, and so is every job while `githubOwnerId` is unknown. Every reason names what to change and none repeats
- * the token.
- */
-export const pipelineJobOf = (identity: Record<string, unknown> | null, expected: { readonly githubOwnerId: string | undefined; readonly now: number }): GateAnswer => {
+/** Runner, owner, workflow, branch and token-age checks shared by the deploy and preparation routes. */
+const pipelineClaimsOf = (identity: Record<string, unknown> | null, expected: Expected): Gate<JobClaims> => {
   if (identity === null) return refused("the call carries no GitHub Actions ID token for this organization")
   if (identity["issuer"] !== GITHUB_ACTIONS_ISSUER) return refused("the call's token is not a GitHub Actions ID token")
   if (expected.githubOwnerId === undefined || !/^[0-9]+$/.test(expected.githubOwnerId)) {
@@ -83,13 +80,28 @@ export const pipelineJobOf = (identity: Record<string, unknown> | null, expected
   if (runner !== "github-hosted") return refused("the job runs on a self-hosted runner; only GitHub-hosted runners may call")
   if (jobWorkflowRef !== SHARED_PIPELINE_WORKFLOW_REF) return refused(`only a job of Jive's shared pipeline, ${SHARED_PIPELINE_WORKFLOW_REF}, may call; this job runs ${jobWorkflowRef}`)
   if (ref !== DEFAULT_BRANCH_REF) return refused(`only a job on the default branch, ${DEFAULT_BRANCH_REF}, may call; this job runs on ${ref}`)
-  const environment = text(identity["environment"])
-  if (environment === null) return refused("the job runs in no GitHub Actions environment; only a deploy job may call")
   const issuedAt = identity["iat"]
   if (typeof issuedAt !== "number" || !Number.isFinite(issuedAt) || expected.now - issuedAt * 1000 > JOB_TOKEN_MAX_AGE_MS) {
     return refused("the job's token was issued over an hour ago; ask GitHub for a fresh one")
   }
-  return { status: "allowed", job: { repository: { id: repositoryId, owner, name }, environment, ref, eventName, jobWorkflowRef } }
+  return { status: "allowed", job: { repository: { id: repositoryId, owner, name }, ref, eventName, jobWorkflowRef } }
+}
+
+/** Normal CI routes admit only a job running in a GitHub Actions environment. */
+export const pipelineJobOf = (identity: Record<string, unknown> | null, expected: Expected): GateAnswer => {
+  const gate = pipelineClaimsOf(identity, expected)
+  if (gate.status === "refused") return gate
+  const environment = text(identity?.["environment"])
+  if (environment === null) return refused("the job runs in no GitHub Actions environment; only a deploy job may call")
+  return { status: "allowed", job: { ...gate.job, environment } }
+}
+
+/** The lock callback is a preparation step in a dispatch. The callback separately checks its bound run. */
+export const lockPreparationJobOf = (identity: Record<string, unknown>, expected: Expected): Gate<JobClaims> => {
+  const gate = pipelineClaimsOf(identity, expected)
+  if (gate.status === "refused") return gate
+  if (gate.job.eventName !== "workflow_dispatch") return refused("only a workflow_dispatch run may return a prepared lock")
+  return gate
 }
 
 /** The holder a job's grants name: its repository, by GitHub's immutable id, since a name can be reused. */

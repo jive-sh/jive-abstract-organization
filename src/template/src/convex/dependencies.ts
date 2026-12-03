@@ -8,7 +8,7 @@ import { connectors, organization } from "./installed"
  * repository through its own git host connector; the pipeline then deploys it. `dependencies` is what this server was
  * built with, which tells a deployed addition from one still deploying.
  */
-export const { add, additions, recordAddition } = dependencyFunctions({
+export const { add, additions, recordAddition, bindLockRun, readLockRun, clearLockRun, acceptLockResult } = dependencyFunctions({
   organization,
   connectors,
   components: componentsGeneric(),

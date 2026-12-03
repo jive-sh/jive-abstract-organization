@@ -1,5 +1,6 @@
 import { httpActionGeneric, type GenericActionCtx, type GenericDataModel, type HttpRouter, type UserIdentity } from "convex/server"
-import { GITHUB_ACTIONS_ISSUER, GITHUB_ACTIONS_JWKS_URL, GITHUB_OWNER_ID_VARIABLE, jobHolder, pipelineJobOf, type PipelineJob } from "./claims"
+import { GITHUB_ACTIONS_ISSUER, GITHUB_ACTIONS_JWKS_URL, GITHUB_OWNER_ID_VARIABLE, jobHolder, lockPreparationJobOf, pipelineJobOf, type PipelineJob } from "./claims"
+import { PREPARATION_CALLBACK } from "../dependencies/lock-preparation"
 import { organizationAudience } from "../worker-access/claims"
 
 import { CI_CALLER_PATH } from "../../src/shared/organization-ci"
@@ -68,6 +69,8 @@ export const ciArguments = { string, optionalString, any, optional: () => true, 
 export const installCiHttp = (http: HttpRouter, input: {
   organization: string
   operations?: Readonly<Record<string, Operation>>
+  /** This callback alone admits a signed workflow dispatch without a deploy environment. */
+  lockPreparation?: (ctx: CiContext, args: Record<string, unknown>) => Promise<unknown>
   /** Test fixture JWKS. The default always loads GitHub's published keys. */
   githubActionsJwks?: string | undefined
 }) => {
@@ -77,12 +80,13 @@ export const installCiHttp = (http: HttpRouter, input: {
       ? { status: "allowed", kind: "job", holder: jobHolder(job) }
       : undefined,
   }
-  for (const [path, operation] of Object.entries(operations)) {
+  const register = (path: string, check: (identity: UserIdentity) => { reason: string } |
+    { run: (ctx: CiContext, args: Record<string, unknown>) => Promise<unknown> }) => {
     http.route({ path, method: "POST", handler: httpActionGeneric(async (ctx, request) => {
       const identity = await verify(request.headers.get("Authorization"), input.organization, input.githubActionsJwks ?? GITHUB_ACTIONS_JWKS_URL, Date.now())
       if (identity === null) return ciRefused(401, "A valid GitHub Actions token for this organization is required.")
-      const gate = pipelineJobOf(identity, { githubOwnerId: process.env[GITHUB_OWNER_ID_VARIABLE], now: Date.now() })
-      if (gate.status === "refused") return ciRefused(403, gate.reason)
+      const admitted = check(identity)
+      if ("reason" in admitted) return ciRefused(403, admitted.reason)
       let args: Record<string, unknown> | null
       try {
         args = objectOf(await request.json())
@@ -91,8 +95,22 @@ export const installCiHttp = (http: HttpRouter, input: {
       }
       if (args === null) return ciRefused(400, "Expected a JSON object.")
       const acting = { ...ctx, auth: { getUserIdentity: async (): Promise<UserIdentity> => identity } }
-      const result = await operation(acting, args, gate.job)
+      const result = await admitted.run(acting, args)
       return result === undefined ? ciRefused(400, "Invalid arguments.") : Response.json(result, { headers: { "Cache-Control": "no-store" } })
     }) })
+  }
+  const expected = () => ({ githubOwnerId: process.env[GITHUB_OWNER_ID_VARIABLE], now: Date.now() })
+  for (const [path, operation] of Object.entries(operations)) {
+    register(path, (identity) => {
+      const gate = pipelineJobOf(identity, expected())
+      return gate.status === "refused" ? gate : { run: (ctx, args) => operation(ctx, args, gate.job) }
+    })
+  }
+  const prepare = input.lockPreparation
+  if (prepare !== undefined) {
+    register(PREPARATION_CALLBACK, (identity) => {
+      const gate = lockPreparationJobOf(identity, expected())
+      return gate.status === "refused" ? gate : { run: prepare }
+    })
   }
 }

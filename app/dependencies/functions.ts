@@ -1,6 +1,7 @@
-import { actionGeneric, defineTable, internalMutationGeneric, makeFunctionReference, queryGeneric, type FunctionReference } from "convex/server"
+import { actionGeneric, defineTable, internalMutationGeneric, internalQueryGeneric, makeFunctionReference, queryGeneric, type FunctionReference } from "convex/server"
 import { v } from "convex/values"
 import { Result } from "effect"
+import { isLockDispatch, isLockResult, matchesLockRun, sha256, type LockDispatch, type LockResult } from "./lock-preparation"
 import { kindNamed, type DependencyKind, type PublishedPackage } from "./kinds"
 import { HttpPackageCatalog, JIVE_PACKAGE_INDEX_URL, NPM_REGISTRY_URL, type PackageCatalog } from "./package-catalog"
 import { personOf } from "./person"
@@ -19,13 +20,22 @@ export const DEPENDENCIES_HOLDER = "organization-server:dependencies"
 const MANIFEST_FILE = "package.json"
 
 /** Lockfiles: a repository that commits one would fail its frozen install on a commit that changes only package.json. */
-const LOCKFILES = ["bun.lock", "bun.lockb", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"]
+const BUN_LOCKFILE = "bun.lock"
+const LOCKFILES = [BUN_LOCKFILE, "bun.lockb", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"]
 
 /** How many times a commit is tried when the branch moved between reading it and committing. */
 const ATTEMPTS = 2
 
 /** One package an owner added, and the commit that added it. Big text is never stored: these are names and ids. */
+const lockDispatchFields = { package: v.string(), version: v.string(), expectedHead: v.string() }
+const lockResult = v.object({ ...lockDispatchFields, manifest: v.string(), config: v.record(v.string(), v.string()), manifestSha256: v.string(), baseLockSha256: v.string(), lockfile: v.string() })
+const lockSource = v.object({ id: v.string(), immutableId: v.string(), ownerImmutableId: v.string(), branch: v.string() })
+const LOCK_WAIT_MS = 230_000
+
 export const dependencyTables = {
+  dependencyLockRuns: defineTable({
+    runId: v.string(), source: lockSource, dispatch: v.object(lockDispatchFields), expiresAt: v.number(), result: v.optional(lockResult),
+  }).index("by_run", ["runId"]),
   dependencyAdditions: defineTable({
     package: v.string(),
     kind: v.union(v.literal("connector"), v.literal("workflow")),
@@ -61,6 +71,11 @@ interface GitHostComponent {
     readonly allow: FunctionReference<"mutation", "internal", { connection: string; organization: string; holder: string; grants: Array<{ resourceType: string; instance: string; permission: string; immutableId?: string }> }, null>
   }
   readonly repositories: {
+    readonly dispatchLockPreparation?: FunctionReference<"action", "internal", {
+      connection: string; caller: { holder: string; organization: string }; id: string
+      repositoryImmutableId: string; ownerImmutableId: string; branch: string
+    } & LockDispatch, { status: "dispatched"; runId: string } | { status: "conflict" | "missing" } | { status: "refused"; reason: string }>
+
     readonly archiveLink: FunctionReference<"action", "internal", { connection: string; caller: { holder: string; organization: string }; id: string; ref: string },
       { status: "issued"; url: string; expiresAt: number | null } | { status: "missing" } | { status: "refused"; reason: string }>
     readonly commitSource: FunctionReference<"action", "internal", {
@@ -100,9 +115,18 @@ export const dependencyFunctions = (input: {
   readonly module: string
   /** Tests give fakes; unset, Jive's public index and npm. */
   readonly catalog?: PackageCatalog
+  /** Dispatches a preparation run and awaits its verified result. Unset, tracked-lock Add stays disabled. */
+  readonly resolveBunLock?: (input: {
+    readonly dispatch: LockDispatch
+    readonly source: SourceRepository
+  }) => Promise<Result.Result<LockResult, string>>
 }) => {
   const { organization } = input
   const record = makeFunctionReference<"mutation", typeof addition.type, null>(`${input.module}:recordAddition`)
+  const bindLockRun = makeFunctionReference<"mutation", { runId: string; source: SourceRepository; dispatch: LockDispatch; expiresAt: number }>(`${input.module}:bindLockRun`)
+  const readLockRun = makeFunctionReference<"query", { runId: string }, LockResult | null>(`${input.module}:readLockRun`)
+  const clearLockRun = makeFunctionReference<"mutation", { runId: string }>(`${input.module}:clearLockRun`)
+  const lookupRun = (ctx: any, runId: string) => ctx.db.query("dependencyLockRuns").withIndex("by_run", (q: any) => q.eq("runId", runId)).unique()
   const catalog = (): PackageCatalog => input.catalog ?? new HttpPackageCatalog({
     index: process.env["JIVE_PACKAGE_INDEX_URL"] ?? JIVE_PACKAGE_INDEX_URL,
     registry: process.env["NPM_REGISTRY_URL"] ?? NPM_REGISTRY_URL,
@@ -144,9 +168,10 @@ export const dependencyFunctions = (input: {
     } catch {
       return refused(`the git host didn't send ${repository.id}'s archive`)
     }
-    const snapshot = readSourceArchive({ archive, wanted: [MANIFEST_FILE, ...kind.files] })
+    const snapshot = readSourceArchive({ archive, wanted: [MANIFEST_FILE, BUN_LOCKFILE, ...kind.files] })
     if (Result.isFailure(snapshot)) return refused(snapshot.failure)
-    const lockfile = snapshot.success.paths.find((path) => LOCKFILES.includes(path))
+    const enabled = process.env["JIVE_TRACKED_LOCK_ADD"] === "enabled"
+    const lockfile = snapshot.success.paths.find((path) => LOCKFILES.includes(path) && (path !== BUN_LOCKFILE || (!enabled && input.resolveBunLock === undefined)))
     if (lockfile !== undefined) return refused(`${repository.id} commits ${lockfile}, which a commit of package.json alone would leave stale and its pipeline's frozen install would refuse`)
     const manifest = snapshot.success.files[MANIFEST_FILE]
     if (manifest === undefined) return refused(`${repository.id} has no ${MANIFEST_FILE}`)
@@ -154,10 +179,75 @@ export const dependencyFunctions = (input: {
     if (Result.isFailure(pinned)) return refused(pinned.failure)
     const installed = kind.install({ files: snapshot.success.files, published })
     if (Result.isFailure(installed)) return refused(installed.failure)
-    const files = { ...installed.success, [MANIFEST_FILE]: pinned.success }
+    const files: Record<string, string> = { ...installed.success, [MANIFEST_FILE]: pinned.success }
     const allowed = new Set([MANIFEST_FILE, ...kind.files])
     const outside = Object.keys(files).filter((path) => !allowed.has(path))
     if (outside.length > 0) return refused(`adding ${published.name} would change ${outside.join(", ")}, which it may not`)
+    const oldLock = snapshot.success.files[BUN_LOCKFILE]
+    if (oldLock !== undefined) {
+      // This seam accepts only two files. Refuse layouts whose resolver also needs project files or configuration.
+      const previous = JSON.parse(manifest)
+      if (previous.workspaces !== undefined || previous.patchedDependencies !== undefined ||
+          snapshot.success.paths.some((path) => path === "bunfig.toml" || path === ".npmrc")) {
+        return refused("updating bun.lock for this project requires its workspace, patches or install configuration")
+      }
+      try {
+        const dispatch = { package: published.name, version: published.version, expectedHead: snapshot.success.commit }
+        if (!isLockDispatch(dispatch)) return refused("the package or version cannot be dispatched for lock preparation")
+        let result: LockResult
+        if (input.resolveBunLock !== undefined) {
+          const resolved = await input.resolveBunLock({ dispatch, source: repository })
+          if (Result.isFailure(resolved)) return refused(resolved.failure)
+          result = resolved.success
+        } else {
+          const dispatchAction = component.repositories.dispatchLockPreparation
+          if (dispatchAction === undefined) return refused("the git host cannot dispatch lock preparation")
+          const sent = await ctx.runAction(dispatchAction, {
+            ...dispatch, connection: git.connection, caller, id: repository.id, branch: repository.branch,
+            repositoryImmutableId: repository.immutableId, ownerImmutableId: repository.ownerImmutableId,
+          })
+          if (sent.status === "conflict") return "conflict"
+          if (sent.status !== "dispatched") return refused("the organization workflow could not be dispatched")
+          const expiresAt = Date.now() + LOCK_WAIT_MS
+          await ctx.runMutation(bindLockRun, { runId: sent.runId, source: repository, dispatch, expiresAt })
+          try {
+            let received: LockResult | null = null
+            while (received === null && Date.now() < expiresAt) {
+              received = await ctx.runQuery(readLockRun, { runId: sent.runId })
+              if (received === null) await new Promise((resolve) => setTimeout(resolve, 2000))
+            }
+            if (received === null) {
+              // A branch can advance after the connector's dispatch preflight. Only a fresh archive proves a retry is safe.
+              const current = await ctx.runAction(component.repositories.archiveLink, {
+                connection: git.connection, caller, id: repository.id, ref: repository.branch,
+              })
+              if (current.status === "issued") {
+                const response = await fetch(current.url, { signal: AbortSignal.timeout(10_000) })
+                if (response.ok) {
+                  const latest = readSourceArchive({ archive: new Uint8Array(await response.arrayBuffer()), wanted: [] })
+                  if (Result.isSuccess(latest) && latest.success.commit !== dispatch.expectedHead) return "conflict"
+                }
+              }
+              return refused("the organization workflow did not return a prepared lock")
+            }
+            result = received
+          } finally {
+            await ctx.runMutation(clearLockRun, { runId: sent.runId })
+          }
+        }
+        if (!isLockResult(result) || result.package !== dispatch.package || result.version !== dispatch.version || result.expectedHead !== dispatch.expectedHead ||
+            result.manifest !== pinned.success || result.manifestSha256 !== await sha256(pinned.success) ||
+            result.baseLockSha256 !== await sha256(oldLock) ||
+            Object.keys(result.config).length !== Object.keys(installed.success).length ||
+            Object.entries(installed.success).some(([path, text]) => result.config[path] !== text)) {
+          return refused("the prepared lockfile was generated from different inputs")
+        }
+        if (result.lockfile.trim() === "" || result.lockfile === oldLock) return refused("Bun returned no updated lockfile")
+        files[BUN_LOCKFILE] = result.lockfile
+      } catch {
+        return refused("Bun couldn't update the lockfile")
+      }
+    }
     const written = await ctx.runAction(component.repositories.commitSource, {
       connection: git.connection, caller, id: repository.id,
       repositoryImmutableId: repository.immutableId, ownerImmutableId: repository.ownerImmutableId,
@@ -229,6 +319,39 @@ export const dependencyFunctions = (input: {
           status: "read" as const,
           additions: rows.map(({ _id, _creationTime, ...row }: any) => ({ ...row, deployed: input.dependencies[row.package] === row.version })),
         }
+      },
+    }),
+    bindLockRun: internalMutationGeneric({
+      args: { runId: v.string(), source: lockSource, dispatch: v.object(lockDispatchFields), expiresAt: v.number() },
+      handler: async (ctx, run) => {
+        if (await lookupRun(ctx, run.runId) !== null) throw new Error("Run already bound")
+        await ctx.db.insert("dependencyLockRuns", run)
+        await ctx.scheduler.runAt(run.expiresAt, clearLockRun, { runId: run.runId })
+      },
+    }),
+    readLockRun: internalQueryGeneric({
+      args: { runId: v.string() },
+      handler: async (ctx, { runId }) => {
+        const row = await lookupRun(ctx, runId)
+        return row?.result ?? null
+      },
+    }),
+    clearLockRun: internalMutationGeneric({
+      args: { runId: v.string() },
+      handler: async (ctx, { runId }) => {
+        const row = await lookupRun(ctx, runId)
+        if (row !== null) await ctx.db.delete(row._id)
+      },
+    }),
+    acceptLockResult: internalMutationGeneric({
+      args: { claims: v.record(v.string(), v.string()), result: lockResult },
+      handler: async (ctx, { claims, result }) => {
+        if (!isLockResult(result) || !/^\d+$/.test(claims.run_id ?? "")) return { status: "refused" }
+        const row = await lookupRun(ctx, claims.run_id!)
+        if (row === null) return { status: "unbound" }
+        if (row.expiresAt <= Date.now() || row.result !== undefined || !matchesLockRun(row, claims, result)) return { status: "refused" }
+        await ctx.db.patch(row._id, { result })
+        return { status: "accepted" }
       },
     }),
     recordAddition: internalMutationGeneric({
