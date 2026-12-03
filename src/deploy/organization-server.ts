@@ -1,4 +1,4 @@
-import { CI_CALLER_PATH, organizationHttpBase } from "../../app/ci-gate/http"
+import { CI_CALLER_PATH, organizationHttpBase } from "../shared/organization-ci"
 import { Context, Data, Effect, pipe, Redacted, Schema } from "effect"
 
 export class GateRefused extends Data.TaggedError("GateRefused")<{ readonly url: string; readonly cause: unknown }> {

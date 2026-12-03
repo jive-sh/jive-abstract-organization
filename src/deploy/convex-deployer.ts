@@ -1,9 +1,9 @@
-import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE, sourceRepositoryOf } from "../../app/dependencies/source-repository"
+import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE, sourceRepositoryOf } from "../shared/source-repository"
 import { ConvexHttpClient } from "convex/browser"
 import { makeFunctionReference } from "convex/server"
 import { Context, Data, Effect, Option, pipe, Redacted, Result, Schema } from "effect"
 import type { ChildProcessSpawner } from "effect/process"
-import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../../app/ci-gate/claims"
+import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared/organization-ci"
 import { runCommand } from "./command"
 import type { ResourceBinding } from "./manifest"
 

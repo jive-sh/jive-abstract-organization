@@ -1,5 +1,5 @@
 import { Effect, type Redacted } from "effect"
-import { organizationAudience } from "../../app/worker-access/claims"
+import { organizationAudience } from "../shared/organization-ci"
 import { ConvexDeployer, type DeploymentTarget } from "./convex-deployer"
 import { DeploymentProvisioner } from "./deployment-provisioner"
 import { GitHubActionsIdTokens } from "./github-actions-id-token"

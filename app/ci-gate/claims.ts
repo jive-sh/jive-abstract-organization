@@ -27,17 +27,7 @@ export const DEFAULT_BRANCH_REF = "refs/heads/main"
  */
 export const JOB_TOKEN_MAX_AGE_MS = 60 * 60 * 1000
 
-/**
- * The deployment variable naming the GitHub account (its immutable id) whose repositories are this organization's:
- * the organization's deploy sets it from its own job, whose repository is the organization's. Unset, no job is let in.
- */
-export const GITHUB_OWNER_ID_VARIABLE = "ORGANIZATION_GITHUB_OWNER_ID"
-
-/**
- * The deployment variable naming that GitHub account's login, which the deploy sets beside its id: what a shared GitHub
- * sign-in reaches for this organization. A job is let in by the owner's id, never its login, which can be renamed.
- */
-export const GITHUB_OWNER_LOGIN_VARIABLE = "ORGANIZATION_GITHUB_OWNER_LOGIN"
+export { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../../src/shared/organization-ci"
 
 /** A job the gate let in: the repository it runs for, as GitHub's immutable ids name it, and its own claims. */
 export interface PipelineJob {

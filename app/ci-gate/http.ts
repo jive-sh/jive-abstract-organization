@@ -2,19 +2,8 @@ import { httpActionGeneric, type GenericActionCtx, type GenericDataModel, type H
 import { GITHUB_ACTIONS_ISSUER, GITHUB_ACTIONS_JWKS_URL, GITHUB_OWNER_ID_VARIABLE, jobHolder, pipelineJobOf, type PipelineJob } from "./claims"
 import { organizationAudience } from "../worker-access/claims"
 
-export const CI_CALLER_PATH = "/ci/caller"
-
-export const organizationHttpBase = (recorded: string, explicit?: string): string => {
-  const url = new URL(explicit ?? recorded)
-  if (url.username || url.password || url.search || url.hash || url.pathname !== "/" ||
-    (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) {
-    throw new Error("Expected an organization HTTP Actions origin")
-  }
-  if (explicit !== undefined) return url.origin
-  if (url.hostname.endsWith(".convex.cloud")) url.hostname = url.hostname.replace(/\.convex\.cloud$/, ".convex.site")
-  if (!url.hostname.endsWith(".convex.site")) throw new Error("The organization needs an explicit HTTP Actions origin")
-  return url.origin
-}
+import { CI_CALLER_PATH } from "../../src/shared/organization-ci"
+export { CI_CALLER_PATH, organizationHttpBase } from "../../src/shared/organization-ci"
 
 const identifier = /^[\w-]+$/
 const decode = (part: string) => Uint8Array.from(atob(part.replaceAll("-", "+").replaceAll("_", "/")), (byte) => byte.charCodeAt(0))

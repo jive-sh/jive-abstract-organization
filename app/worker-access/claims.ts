@@ -9,8 +9,7 @@ import { ConvexError } from "convex/values"
 /** Jive's issuer: the only one a worker's token may have, and the one `organizationAuthConfig` trusts. */
 export const WORKER_ISSUER = "https://api.jive.sh"
 
-/** What a token for this organization is made for (a worker's, or a job's for the CI gate), so a token of one organization opens no other. */
-export const organizationAudience = (organization: string): string => `jive-organization:${organization}`
+export { organizationAudience } from "../../src/shared/organization-ci"
 
 /** What an access token for a person of this organization is made for: the app's token, signed by Jive's server with `typ` `jive-organization-access+jwt`. */
 export const organizationAccessAudience = (organization: string): string => `jive-organization-access:${organization}`
