@@ -118,7 +118,8 @@ failures return 401, signed jobs that fail the gate return 403, and malformed re
 4. `/ci/pages/publication` takes `{ revision }` and returns `{ status: "building" }`, `{ status: "served" }`, or
    `{ status: "failed", reason }` for a tracked publication.
 
-Uploads expire after ten minutes. The server cleans up unpublished archives after one hour.
+Uploads expire after ten minutes. The server cleans up unpublished archives after one hour. For interrupted uploads,
+it removes a stored blob only when its server-issued marker identifies exactly one file.
 
 The same bearer and HTTP statuses apply to `/ci/caller` (`{}` → `{ status: "allowed", kind: "job", holder }`),
 `/ci/connectors/call`, `/ci/connectors/issue`, and `/ci/compute/{run,get,remove,create-volume,remove-volume}`.

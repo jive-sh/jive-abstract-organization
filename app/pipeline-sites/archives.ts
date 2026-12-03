@@ -7,6 +7,9 @@ export const PAGES_UPLOAD_PATH = "/ci/pages/upload"
 const UPLOAD_AGE_MS = 10 * 60_000
 const ARCHIVE_AGE_MS = 60 * 60_000
 const PUBLISH_LEASE_MS = 15 * 60_000
+// Leave time for an in-flight HTTP action to finish before scanning for an interrupted upload.
+const ORPHAN_GRACE_MS = 45 * 60_000
+const RECOVERY_PAGE_SIZE = 64
 
 export const pipelineArchiveTables = {
   pipelineArchives: defineTable({
@@ -15,6 +18,7 @@ export const pipelineArchiveTables = {
     expiresAt: v.number(),
     status: v.union(v.literal("pending"), v.literal("uploading"), v.literal("stored"), v.literal("publishing")),
     storageId: v.optional(v.id("_storage")),
+    uploadType: v.optional(v.string()),
   }).index("by_digest", ["digest"]).index("by_storage", ["storageId"]),
 }
 
@@ -26,11 +30,11 @@ export const pipelineArchives = (module: string) => {
   type Ticket = GenericId<"pipelineArchives">
   type Storage = GenericId<"_storage">
   const reserve = reference<{ digest: string; repositoryId: string }, null>("reserveArchive")
-  const begin = reference<{ digest: string }, Ticket | null>("beginArchive")
+  const begin = reference<{ digest: string; uploadType: string }, Ticket | null>("beginArchive")
   const complete = reference<{ ticket: Ticket; storageId: Storage }, boolean>("completeArchive")
   const claim = reference<{ storageId: string; repositoryId: string }, Ticket | null>("claimArchive")
   const dispose = reference<{ ticket: Ticket }, null>("disposeArchive")
-  const expire = reference<{ ticket: Ticket }, null>("expireArchive")
+  const expire = reference<{ ticket: Ticket; cursor?: string; candidate?: Storage }, null>("expireArchive")
   const byDigest = (db: any, digest: string) => db.query("pipelineArchives").withIndex("by_digest", (q: any) => q.eq("digest", digest)).unique()
 
   return {
@@ -54,11 +58,11 @@ export const pipelineArchives = (module: string) => {
         },
       }),
       beginArchive: internalMutationGeneric({
-        args: { digest: v.string() },
-        handler: async (ctx, { digest }): Promise<Ticket | null> => {
+        args: { digest: v.string(), uploadType: v.string() },
+        handler: async (ctx, { digest, uploadType }): Promise<Ticket | null> => {
           const row = await byDigest(ctx.db, digest)
           if (row === null || row.status !== "pending" || row.expiresAt <= Date.now()) return null
-          await ctx.db.patch(row._id, { status: "uploading" })
+          await ctx.db.patch(row._id, { status: "uploading", uploadType })
           return row._id
         },
       }),
@@ -67,6 +71,7 @@ export const pipelineArchives = (module: string) => {
         handler: async (ctx, { ticket, storageId }) => {
           const row = await ctx.db.get(ticket)
           if (row?.status !== "uploading" || row.expiresAt <= Date.now()) return false
+          if (row.uploadType !== undefined && (await ctx.db.system.get(storageId))?.contentType !== row.uploadType) return false
           await ctx.db.patch(ticket, { status: "stored", storageId, expiresAt: Date.now() + ARCHIVE_AGE_MS })
           return true
         },
@@ -83,16 +88,35 @@ export const pipelineArchives = (module: string) => {
         },
       }),
       expireArchive: internalMutationGeneric({
-        args: { ticket: v.id("pipelineArchives") },
-        handler: async (ctx, { ticket }) => {
+        args: { ticket: v.id("pipelineArchives"), cursor: v.optional(v.string()), candidate: v.optional(v.id("_storage")) },
+        handler: async (ctx, { ticket, cursor, candidate }) => {
           const row = await ctx.db.get(ticket)
           if (row === null) return
-          if (row.expiresAt > Date.now()) {
-            await ctx.scheduler.runAt(row.expiresAt, expire, { ticket })
-          } else {
-            if (row.storageId !== undefined) await ctx.storage.delete(row.storageId)
-            await ctx.db.delete(ticket)
+          const expiresAt = row.status === "uploading" && row.uploadType !== undefined ? row.expiresAt + ORPHAN_GRACE_MS : row.expiresAt
+          if (expiresAt > Date.now()) {
+            await ctx.scheduler.runAt(expiresAt, expire, { ticket })
+            return
           }
+          if (row.storageId !== undefined) {
+            await ctx.storage.delete(row.storageId)
+          } else if (row.status === "uploading" && row.uploadType !== undefined) {
+            const page = await ctx.db.system.query("_storage")
+              .withIndex("by_creation_time", (q) => q.gte("_creationTime", row._creationTime).lte("_creationTime", expiresAt))
+              .paginate({ cursor: cursor ?? null, numItems: RECOVERY_PAGE_SIZE })
+            const matches = page.page.filter((file) => file.contentType === row.uploadType)
+            if (matches.length + Number(candidate !== undefined) > 1) {
+              // Ambiguous metadata cannot establish which blob this ticket owns.
+              await ctx.db.delete(ticket)
+              return
+            }
+            const match = candidate ?? matches[0]?._id
+            if (!page.isDone) {
+              await ctx.scheduler.runAfter(0, expire, { ticket, cursor: page.continueCursor, ...(match === undefined ? {} : { candidate: match }) })
+              return
+            }
+            if (match !== undefined && (await ctx.db.system.get(match))?.contentType === row.uploadType) await ctx.storage.delete(match)
+          }
+          await ctx.db.delete(ticket)
         },
       }),
       disposeArchive: internalMutationGeneric({
@@ -112,7 +136,9 @@ export const pipelineArchives = (module: string) => {
         return ciRefused(415, "Expected application/gzip.")
       }
       if (Number(request.headers.get("content-length")) > LARGEST_ARCHIVE_BYTES) return ciRefused(413, "Pages archives are limited to 20 MiB.")
-      const ticket = await ctx.runMutation(begin, { digest: await digestOf(secret) })
+      // Persist a server-only marker before the nontransactional storage write. The ticket holder never sees it.
+      const uploadType = "application/gzip; jive-upload=" + crypto.randomUUID() + crypto.randomUUID()
+      const ticket = await ctx.runMutation(begin, { digest: await digestOf(secret), uploadType })
       if (ticket === null) return ciRefused(403, "Invalid or spent Pages upload URL.")
       const body = request.body?.getReader()
       if (body === undefined) return ciRefused(400, "Expected a Pages archive.")
@@ -132,18 +158,14 @@ export const pipelineArchives = (module: string) => {
       } finally {
         body.releaseLock()
       }
-      const archive = new Blob(chunks, { type: "application/gzip" })
-      // TODO: Recover uploads interrupted between storing the blob and recording its ID on the ticket.
+      const archive = new Blob(chunks, { type: uploadType })
       const storageId = await ctx.storage.store(archive)
-      let stored = false
-      try {
-        stored = await ctx.runMutation(complete, { ticket, storageId })
-        return stored
-          ? Response.json({ storageId }, { headers: { "Cache-Control": "no-store" } })
-          : ciRefused(403, "The Pages upload URL expired.")
-      } finally {
-        if (!stored) await ctx.storage.delete(storageId)
-      }
+      const stored = await ctx.runMutation(complete, { ticket, storageId })
+      // If the action stops before completion, expiry owns cleanup. Avoid deleting a file if completion committed
+      // but the action did not receive its result.
+      return stored
+        ? Response.json({ storageId }, { headers: { "Cache-Control": "no-store" } })
+        : ciRefused(403, "The Pages upload URL expired.")
     }),
   }
 }

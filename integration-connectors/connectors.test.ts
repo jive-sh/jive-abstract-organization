@@ -387,6 +387,16 @@ describe("pipeline sites", () => {
   const archiveStored = async (archive: string) => (await runAdmin("pipelineSites:archiveSize", { archive })) !== null
   const publish = (token: string | null, archive: string) => action(token, "pipelineSites:publish", { archive, message: "docs at main" })
 
+  test.each([false, true])("interrupted upload cleanup only deletes an unambiguous marker (duplicate: %s)", async (duplicate) => {
+    const { ticket, storageId, unrelated } = await runAdmin("pipelineSites:interruptedUpload", { duplicate })
+    expect(await archiveStored(storageId)).toBe(true)
+    expect(await archiveStored(unrelated)).toBe(true)
+    await runAdmin("pipelineSites:ageInterruptedUpload", { ticket })
+    await runAdmin("pipelineSites:expireArchive", { ticket })
+    expect(await archiveStored(storageId)).toBe(duplicate)
+    expect(await archiveStored(unrelated)).toBe(true)
+  })
+
   test("gives an upload address only to a job the gate lets in", async () => {
     expect((await ci(null, "/ci/pages/archive-upload-url")).status).toBe(401)
     expect((await ci(await jobToken({ event_name: "pull_request" }), "/ci/pages/archive-upload-url")).status).toBe(403)
