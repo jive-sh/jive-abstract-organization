@@ -18,7 +18,9 @@ import { WORKER_ISSUER } from "../app/worker-access/claims"
  * commit is made only on the head it expects. The token it holds is never in what it answers.
  */
 
-const work = mkdtempSync(join(process.cwd(), ".scratch", "dependencies-test-"))
+const scratch = join(process.cwd(), ".scratch")
+mkdirSync(scratch, { recursive: true })
+const work = mkdtempSync(join(scratch, "dependencies-test-"))
 afterAll(() => rmSync(work, { recursive: true, force: true }))
 
 const git = (cwd: string, ...args: ReadonlyArray<string>): string => {
