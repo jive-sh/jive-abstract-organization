@@ -40,6 +40,7 @@ export const connectorFunctions = (input: {
    */
   readonly repositoryAccounts?: RepositoryAccounts
   readonly installBlocked?: string
+  readonly signInDiagnosticMounts?: readonly string[]
   readonly signInOf?: Readonly<Record<string, (value: string) => string>>
 }) => {
   const { organization } = input
@@ -103,6 +104,14 @@ export const connectorFunctions = (input: {
       args: {},
       returns: v.array(connectionValidator),
       handler: async (ctx) => [...(await inventory.connections(ctx))],
+    }),
+    signInDiagnostics: internalQueryGeneric({
+      args: {},
+      handler: async (ctx) => await Promise.all((input.signInDiagnosticMounts ?? []).map(async (mount) => {
+        const component = input.components[mount] as { deviceSignIn: { diagnostics: any } }
+        const rows = await ctx.runQuery(component.deviceSignIn.diagnostics, { organization })
+        return { mount, rows }
+      })),
     }),
     disconnect: actionGeneric({
       args: { connectionId: v.string() },
