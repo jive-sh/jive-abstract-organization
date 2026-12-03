@@ -105,11 +105,17 @@ export class ConvexCliDeployer implements IConvexDeployer {
         : { ...this.input.base, CONVEX_DEPLOYMENT: "", CONVEX_SELF_HOSTED_URL: target.url, CONVEX_SELF_HOSTED_ADMIN_KEY: Redacted.value(target.adminKey) }
     const convex = (args: ReadonlyArray<string>, maybeStdin: Option.Option<Redacted.Redacted<string>> = Option.none()) =>
       runCommand({ spawner: this.input.spawner, command: this.input.convex, args, cwd: this.input.cwd, env, stdoutMayBeShown: false, maybeStdin })
-    const setVariable = (name: string, value: Redacted.Redacted<string>) => convex(["env", "set", name], Option.some(value))
+    // Convex errors can echo a value even when it was passed through stdin.
+    const readVariableNames = () => convex(["env", "list", "--names-only"]).pipe(
+      Effect.mapError(() => new Error("Could not list Convex environment variable names")),
+    )
+    const setVariable = (name: string, value: Redacted.Redacted<string>) => convex(["env", "set", name], Option.some(value)).pipe(
+      Effect.mapError(() => new Error(`Could not set Convex environment variable ${name}`)),
+    )
     const deploy = Effect.gen(function* () {
       if (!/^[0-9]+$/.test(setup.githubOwner.id)) return yield* Effect.fail(new Error("the organization's GitHub owner id is not a number"))
       if (!/^[A-Za-z0-9-]{1,39}$/.test(setup.githubOwner.login)) return yield* Effect.fail(new Error("the organization's GitHub owner login is not a GitHub login"))
-      const names = (yield* convex(["env", "list", "--names-only"])).stdout.split(/\s+/)
+      const names = (yield* readVariableNames()).stdout.split(/\s+/)
       if (!names.includes(CONNECTION_KEY_VARIABLE)) yield* setVariable(CONNECTION_KEY_VARIABLE, newConnectionKey())
       yield* setVariable(GITHUB_OWNER_ID_VARIABLE, Redacted.make(setup.githubOwner.id))
       yield* setVariable(GITHUB_OWNER_LOGIN_VARIABLE, Redacted.make(setup.githubOwner.login))

@@ -123,7 +123,13 @@ describe("organization deploy (against a fake Jive server)", () => {
 })
 
 /** Runs the real deployer over a fake Convex CLI, which answers `env list` with `names` and records each call's arguments and stdin. */
-const cliRun = async (input: { readonly names: string; readonly serverEnvironment: string; readonly githubOwnerId?: string; readonly connect?: DeploySetup["connect"] }) => {
+const cliRun = async (input: {
+  readonly names: string
+  readonly serverEnvironment: string
+  readonly githubOwnerId?: string
+  readonly connect?: DeploySetup["connect"]
+  readonly failEnv?: "list" | "set"
+}) => {
   const calls: Array<{ readonly args: ReadonlyArray<unknown>; readonly stdin: string | null }> = []
   const exit = await Effect.runPromiseExit(pipe(Effect.gen(function* () {
     const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner
@@ -132,6 +138,11 @@ const cliRun = async (input: { readonly names: string; readonly serverEnvironmen
       const given = command.options.stdin
       const stdin = typeof given === "object" && given !== null && "pipe" in given ? yield* pipe(given as Stream.Stream<Uint8Array>, Stream.decodeText(), Stream.mkString) : null
       calls.push({ args: command.args, stdin })
+      if (command.args[0] === "env" && command.args[1] === input.failEnv) {
+        return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e",
+          `console.log("synthetic-env-stdout"); console.error("synthetic-env-stderr", ${JSON.stringify(stdin)}); process.exitCode = 1`,
+        ]))
+      }
       const answer = command.args[0] === "env" && command.args[1] === "list" ? input.names : command.args[1] === "connectors:serverEnvironment" ? input.serverEnvironment : ""
       return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]))
     }))
@@ -216,6 +227,26 @@ describe("the Convex CLI deploy", () => {
     const { calls } = await cliRun({ names: "CONNECTION_KEY\nORGANIZATION_GITHUB_OWNER_ID\n", serverEnvironment: "[]" })
     expect(calls.map(({ args }) => args.join(" "))).not.toContain("env set CONNECTION_KEY")
     expect(calls.map(({ args }) => args.join(" "))).toContain("env set ORGANIZATION_GITHUB_OWNER_ID")
+  })
+
+  test.each([
+    { operation: "list" as const, diagnostic: "Could not list Convex environment variable names" },
+    { operation: "set" as const, diagnostic: "Could not set Convex environment variable CONNECTION_KEY" },
+  ])("failed env $operation only reports an operation diagnostic", async ({ operation, diagnostic }) => {
+    const { calls, exit } = await cliRun({ names: "", serverEnvironment: "[]", failEnv: operation })
+    expect(Exit.isFailure(exit)).toBe(true)
+    if (Exit.isSuccess(exit)) throw new Error("Expected the env command to fail")
+    const failure = String(exit.cause)
+    expect(failure).toContain(diagnostic)
+    expect(failure).not.toContain("synthetic-env-stdout")
+    expect(failure).not.toContain("synthetic-env-stderr")
+    expect(calls.some(({ args }) => args[0] === "deploy")).toBe(false)
+    if (operation === "set") {
+      const key = calls.at(-1)?.stdin
+      expect(key).toMatch(/^1:/)
+      expect(JSON.stringify(calls.at(-1)?.args)).not.toContain(key!)
+      expect(failure).not.toContain(key!)
+    }
   })
 
   test("each new server gets a key of its own", async () => {
