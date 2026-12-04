@@ -12,6 +12,9 @@ export {
 export { CI_CALLER_PATH, organizationHttpBase } from "./ci-gate/http"
 export { installCiHttp } from "./ci-gate/http"
 export { computeFunctions } from "./compute/functions"
+export { CHECK_HOLDER, type ComputeMachines, computeLauncherFunctions, DEFAULT_MACHINE_IMAGE, type MachineNetwork, workflowHolder } from "./compute/launcher"
+export { COMPUTE_WORKER_ENTRY, machineCommand, planResource, workerNameOf } from "./compute/launcher-plan"
+export { computeLauncherTables } from "./compute/launcher-tables"
 export { COMPUTE_PROVIDER, workerReportPath } from "./compute/worker-report"
 export { dependencyFunctions, dependencyTables, DEPENDENCIES_HOLDER, SOURCE_OWNER_ID_VARIABLE, SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE } from "./dependencies/index"
 export { lockCallback } from "./dependencies/lock-callback"
@@ -30,4 +33,7 @@ export {
   WORKER_ISSUER, organizationAccessAudience, organizationAudience, workerOf, workerTables, workerFunctions, workerHttp,
   type Worker, type WorkerAccessInput, type WorkerHttpReferences, type WorkerPurpose, type WorkflowReferences,
 } from "./worker-access/index"
+export {
+  computeDevice, newWorkerSigningKey, ORGANIZATION_WORKER_JWKS_PATH, organizationWorkerAudience, organizationWorkerJwks, signWorkerToken, WORKER_SIGNING_KEY_VARIABLE, workerJwksOf,
+} from "./worker-access/organization-tokens"
 export { repositoryAccountFunctions, repositoryAccountTables } from "./connectors/repository-accounts"

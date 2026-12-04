@@ -30,7 +30,9 @@ server, built from this abstract and deployed from the organization's repository
   server knows: GitHub Actions (issuer `https://token.actions.githubusercontent.com`, GitHub's keys, RS256) and Jive's
   server (issuer `https://api.jive.sh`, ES256, keys at `JIVE_JWKS_URL`, the main server's `/.well-known/jwks.json`), each
   only for this organization's audience, `jive-organization:<organization>`. `jive.audiences` adds an audience Jive signs
-  for this organization (the app's token, once Jive defines it) under the same keys. Tests pass their own key sets.
+  for this organization (the app's token, once Jive defines it) under the same keys. Where the server knows its own
+  address (`CONVEX_SITE_URL`, which Convex sets), it also trusts itself for its compute workers (Worker access, below).
+  Tests pass their own key sets, and `own` for the server's own issuer.
 - For the app's function modules:
   - `connectorFunctions({ organization, installed, components, signInOf? })`, the functions over the connectors (below).
   - `computeFunctions({ organization, mount, system, components })`: `allow`, `run`, `get`, `remove`, `createVolume` and
@@ -40,8 +42,12 @@ server, built from this abstract and deployed from the organization's repository
     and the internal `archiveSize`, over the organization's GitHub Pages connector.
   - `workflowFunctions({ workflows, components, connectors })`: the internal functions over the workflows (registering,
     budgets, tasks, binding resources, giving out work).
+  - `computeLauncherFunctions({ organization, module, mount, workerModule, workflows, machines, connectors, components })`:
+    the compute launcher (Compute, below), with `organizationWorkerJwks`, the HTTP action `http.ts` routes at
+    `ORGANIZATION_WORKER_JWKS_PATH`.
   - `workerFunctions` and `workerHttp`, the restricted interface the organization's workers use (below).
-- For `schema.ts`: `resourceTables` (what each declared resource is bound to) and `workerTables`.
+- For `schema.ts`: `resourceTables` (what each declared resource is bound to), `workerTables` and
+  `computeLauncherTables` (the machines the launcher started).
 
 `bun test ./test` checks these over fakes in memory, and `bun run test:integration` runs three fixtures on local Convex
 backends: two workflows' tasks (`integration`), workers' tokens (`integration-worker`), and three real connectors with
@@ -132,6 +138,40 @@ Connector and compute operations use their existing arguments and response shape
 `<mount>:<id>`), for a CI-gate job or a person, as their holder; `allow` is an owner's. The worker report route takes
 each worker's one report by its one-time secret and answers only 204 or 403.
 
+### The compute launcher (0.7.0)
+
+The organization's server starts machines for its workflows' steps itself. A workflow opts a step in by declaring a
+compute worker resource and listing it in the step's access (`@jive-sh/workflow-platform` 1.6.0):
+
+```ts
+resources: { machines: { provider: "compute", type: "worker" } },
+// in the step:
+access: { resources: ["machines"] },
+```
+
+The organization binds the resource to its compute connection with the pool its machines run in as the instance
+(`jive.organization.resources: [{ workflow, resource: "machines", connection: "computeDigitalOcean:<id>", instance:
+"<pool>" }]`), and gives it `ComputeMachines` in `computeLauncherFunctions`' `machines`: the packages each machine
+installs with Bun (the platform, `convex`, `effect` and the workflow's package, each `name@version`), the module
+exporting the workflow, CPUs, memory, timeout, network and `most`, the cap on machines at once. The image is
+`oven/bun:1` unless set.
+
+Each turn of `launch`, which the organization's cron runs, for each such resource:
+
+1. it asks the connector about each machine not yet ended, and records the ones that have;
+2. it counts the tasks queued on the lines into the resource's steps and the tasks in them;
+3. with none of either, it removes every machine of the resource;
+4. otherwise it starts one machine per queued task, up to the workflow's budget for those steps' kinds (CPU for code
+   steps, agents for agent steps) and `most`, less the machines it has.
+
+A machine runs under the holder `workflow:<name>`, whose grants the launcher sets to `run` in the pool and `run` on each
+of its own machines, never on every machine. It runs the platform's compute worker with a token this server signs for
+that machine and workflow (Worker access, below), takes only the resource's steps, and exits when none is left, so the
+connector removes it. A resource that is unbound, or a workflow not registered yet, gets no machine, and `launch` says why.
+
+`check({ pool })` starts one machine in `pool` that only prints and exits, as `organization:compute-check`, to prove the
+connection boots machines and takes their reports back; `worker({ worker })` reads how any launched machine went.
+
 ## Worker access
 
 `workerFunctions` and `workerHttp` provide a separate, restricted worker interface. A worker's token, signed by Jive's
@@ -142,6 +182,19 @@ names no role, so it is no caller of the connector functions. Taking a run recor
 and completion, failure, heartbeats, task reads and file reads require that binding. Files travel through
 authenticated HTTP routes, never public storage URLs. Feedback deduplicates by device and item id, refuses changed text
 and rate-limits each device. Tokens last ten minutes; issuing them and managing their keys belong to Jive's server.
+`feedback` is optional: without it, no feedback item is taken.
+
+A compute worker the launcher starts is no machine of a person, so the organization's server signs its token itself:
+
+- issuer: the server's own HTTP address, `CONVEX_SITE_URL` (`https://<deployment>.convex.site`);
+- audience: `jive-organization-worker:<organization>`, apart from every audience Jive's server signs for;
+- key: ES256, the private JWK in the server's `WORKER_SIGNING_KEY`, which the deploy makes once; its public half is
+  served at `ORGANIZATION_WORKER_JWKS_PATH` (`/.well-known/organization-worker-jwks.json`), which `auth.config.ts` trusts;
+- claims: device `compute:<worker id>`, purpose `work`, the one workflow the machine serves, expiring at the machine's
+  deadline.
+
+`workerOf` takes such a token only for a `compute:` device and purpose `work`, and every worker function refuses it once
+the launcher has recorded the machine as ended or removed, whatever its expiry says.
 
 ## Making an organization
 
@@ -175,7 +228,8 @@ An organization package names its Jive organization in `jive.organization.name`,
   provision convex-deployment <organization>`), and refuses a server other than the recorded one. Then, with the
   package's own Convex CLI:
   1. it gives a server with no `CONNECTION_KEY` its own, made here and piped in on stdin, never printed, and never
-     replaces one a server has, which seals every connection it holds;
+     replaces one a server has, which seals every connection it holds; the same for `WORKER_SIGNING_KEY`, the ES256 key
+     its compute workers' tokens are signed with;
   2. it sets `ORGANIZATION_GITHUB_OWNER_ID` from the job's own repository's owner (`GITHUB_REPOSITORY_OWNER_ID`);
   3. it pushes the app;
   4. it sets each variable `connectors:serverEnvironment` names (`WORKER_REPORT_URL`);

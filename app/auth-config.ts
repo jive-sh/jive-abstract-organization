@@ -1,6 +1,7 @@
 import { convexSiteUrl } from "@jive-sh/server-client"
 import { GITHUB_ACTIONS_ISSUER, GITHUB_ACTIONS_JWKS_URL } from "./ci-gate/claims"
 import { WORKER_ISSUER, organizationAccessAudience, organizationAudience } from "./worker-access/claims"
+import { ORGANIZATION_WORKER_JWKS_PATH, organizationIssuer, organizationWorkerAudience } from "./worker-access/organization-tokens"
 
 /**
  * Where Jive's server publishes the keys it signs an organization's worker and access tokens with: the main server's
@@ -17,7 +18,10 @@ export const JIVE_JWKS_URL = `${convexSiteUrl}/.well-known/jwks.json`
  *   (`pipelineJobOf` decides which jobs pass);
  * - Jive's server, by its published keys, for the organization's workers (`jive-organization:<organization>`, keys
  *   `jive.jwks`) and for the access tokens the app reaches the server with (`jive-organization-access:<organization>`,
- *   keys `jive.accessJwks`): each its own audience, so a worker's token never passes as a person's or the reverse.
+ *   keys `jive.accessJwks`): each its own audience, so a worker's token never passes as a person's or the reverse;
+ * - this server itself, for the compute workers its launcher starts (`jive-organization-worker:<organization>`, issuer its
+ *   own `CONVEX_SITE_URL`, keys at `ORGANIZATION_WORKER_JWKS_PATH` there, `organizationIssuer` for tests), present
+ *   only where the server knows its own address.
  * A Convex deployment has no other identity provider: with this config, a token of another organization, another
  * issuer or another audience is no identity at all.
  */
@@ -25,7 +29,12 @@ export const organizationAuthConfig = (input: {
   readonly organization: string
   readonly githubActionsJwks?: string | undefined
   readonly jive?: { readonly jwks?: string | undefined; readonly accessJwks?: string | undefined }
-}) => ({
+  /** This server's own address as an issuer, and where its worker keys are; `CONVEX_SITE_URL` and its own route unless set. */
+  readonly own?: { readonly issuer: string; readonly jwks: string }
+}) => {
+  const ownIssuer = input.own?.issuer ?? organizationIssuer()
+  const own = input.own ?? (ownIssuer === undefined ? undefined : { issuer: ownIssuer, jwks: `${ownIssuer}${ORGANIZATION_WORKER_JWKS_PATH}` })
+  return {
   providers: [
     {
       type: "customJwt" as const,
@@ -48,5 +57,9 @@ export const organizationAuthConfig = (input: {
       algorithm: "ES256" as const,
       applicationID: organizationAccessAudience(input.organization),
     },
+    ...(own === undefined
+      ? []
+      : [{ type: "customJwt" as const, issuer: own.issuer, jwks: own.jwks, algorithm: "ES256" as const, applicationID: organizationWorkerAudience(input.organization) }]),
   ],
-})
+  }
+}

@@ -8,7 +8,9 @@ import {
   queryGeneric,
 } from "convex/server"
 import { ConvexError, v } from "convex/values"
-import { refuseWorkflow, workerOf, type Worker, type WorkerPurpose } from "./claims"
+import { isLaunchedWorkerLive } from "../compute/launcher-tables"
+import { REFUSED, refuseWorkflow, workerOf, type Worker, type WorkerPurpose } from "./claims"
+import { organizationIssuer } from "./organization-tokens"
 import {
   MAX_ERROR_BYTES,
   MAX_FEEDBACK_BYTES,
@@ -43,8 +45,8 @@ export interface WorkerAccessInput {
   /** The app module that exports these functions, so its own references can be made. */
   readonly module: string
   readonly workflows: WorkflowReferences
-  /** The workflow a feedback item becomes a task of, and the fields and file that task starts with. */
-  readonly feedback: {
+  /** The workflow a feedback item becomes a task of, and the fields and file that task starts with; absent, no item is taken. */
+  readonly feedback?: {
     readonly workflow: string
     readonly fieldsOf: (input: { readonly item: string; readonly machine: string; readonly earlierTries: boolean }) => Record<string, unknown>
     /** The name of the file holding the item's text. */
@@ -74,7 +76,15 @@ export const workerFunctions = (input: WorkerAccessInput) => {
   const { organization, workflows } = input
   const internal = (name: string) => makeFunctionReference<any>(`${input.module}:${name}`) as any
 
-  const worker = async (ctx: AnyCtx, purpose: WorkerPurpose): Promise<Worker> => workerOf(await ctx.auth.getUserIdentity(), { organization, purpose })
+  /**
+   * The worker the call's token names. A token this server signed names a compute worker its launcher started, and is
+   * refused once that worker has ended or been removed, whatever its expiry says.
+   */
+  const worker = async (ctx: AnyCtx, purpose: WorkerPurpose): Promise<Worker> => {
+    const who = workerOf(await ctx.auth.getUserIdentity(), { organization, purpose, ownIssuer: organizationIssuer() })
+    if (who.issuedBy === "organization" && !(await isLaunchedWorkerLive(ctx.db, who.device))) throw tag("WorkerRefused", REFUSED)
+    return who
+  }
 
   /** The run's row when this device took it, or a refusal: a run without a row is refused too. */
   const ownRun = async (ctx: AnyCtx, who: Worker, run: string): Promise<{ workflow: string; step: string; task: string }> => {
@@ -224,7 +234,9 @@ export const workerFunctions = (input: WorkerAccessInput) => {
       args: { item: v.string(), contentHash: v.string(), ref: v.string(), size: v.number(), earlierRef: v.optional(v.string()) },
       handler: async (ctx: any, args) => {
         const who = await worker(ctx, "intake")
-        refuseWorkflow(who, input.feedback.workflow)
+        const feedback = input.feedback
+        if (feedback === undefined) throw tag("WorkerRefused", "this organization takes no feedback items")
+        refuseWorkflow(who, feedback.workflow)
         if (args.item.length > MAX_FEEDBACK_ID || !/^[0-9A-Za-z-]{1,160}$/.test(args.item)) throw tag("WorkerRefused", "that item's name isn't one of skill-sync's")
         const before = await ctx.db.query("feedbackItems").withIndex("by_device_item", (q: any) => q.eq("device", who.device).eq("item", args.item)).unique()
         if (before !== null) {
@@ -233,15 +245,15 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         }
         const hour = await ctx.db.query("feedbackItems").withIndex("by_device_added", (q: any) => q.eq("device", who.device).gt("addedAt", Date.now() - 60 * 60_000)).collect()
         refuseMoreThan("this hour's feedback", hour.length + 1, MAX_FEEDBACK_PER_HOUR)
-        const files = [{ name: input.feedback.textFile, ref: args.ref }, ...(args.earlierRef === undefined ? [] : [{ name: input.feedback.earlierTriesFile, ref: args.earlierRef }])]
+        const files = [{ name: feedback.textFile, ref: args.ref }, ...(args.earlierRef === undefined ? [] : [{ name: feedback.earlierTriesFile, ref: args.earlierRef }])]
         const task: string = await ctx.runMutation(workflows.createTask, {
-          workflow: input.feedback.workflow,
+          workflow: feedback.workflow,
           event: "task",
-          fields: input.feedback.fieldsOf({ item: args.item, machine: who.deviceName, earlierTries: args.earlierRef !== undefined }),
+          fields: feedback.fieldsOf({ item: args.item, machine: who.deviceName, earlierTries: args.earlierRef !== undefined }),
           files,
         })
         await ctx.db.insert("feedbackItems", { device: who.device, item: args.item, contentHash: args.contentHash, task, addedAt: Date.now() })
-        for (const file of files) await ctx.db.insert("workerFiles", { ref: file.ref, name: file.name, size: args.size, workflow: input.feedback.workflow, task, device: who.device, writtenAt: Date.now() })
+        for (const file of files) await ctx.db.insert("workerFiles", { ref: file.ref, name: file.name, size: args.size, workflow: feedback.workflow, task, device: who.device, writtenAt: Date.now() })
         return { task, added: true }
       },
     }),
@@ -301,7 +313,7 @@ export const workerHttp = (input: WorkerAccessInput, references: WorkerHttpRefer
     storeFile: httpActionGeneric(async (ctx: any, request: Request) => {
       const identity = await identityOf(ctx)
       try {
-        workerOf(identity, { organization: input.organization, purpose: "work" })
+        workerOf(identity, { organization: input.organization, purpose: "work", ownIssuer: organizationIssuer() })
       } catch {
         return answer(403, refusedBody)
       }
@@ -332,7 +344,7 @@ export const workerHttp = (input: WorkerAccessInput, references: WorkerHttpRefer
       const ref = url.searchParams.get("ref") ?? ""
       let allowed: unknown = null
       try {
-        workerOf(identity, { organization: input.organization, purpose: "work" })
+        workerOf(identity, { organization: input.organization, purpose: "work", ownIssuer: organizationIssuer() })
         if (run.length === 0 || ref.length === 0) return answer(400, { refused: true, reason: "a file read needs a run and a file" })
         allowed = await ctx.runQuery(references.fileAllowed, { run, ref })
       } catch {
@@ -347,6 +359,7 @@ export const workerHttp = (input: WorkerAccessInput, references: WorkerHttpRefer
       const identity = await identityOf(ctx)
       try {
         const who = workerOf(identity, { organization: input.organization, purpose: "intake" })
+        if (input.feedback === undefined) return answer(403, refusedBody)
         refuseWorkflow(who, input.feedback.workflow)
       } catch {
         return answer(403, refusedBody)

@@ -4,6 +4,7 @@ import { makeFunctionReference } from "convex/server"
 import { Context, Data, Effect, Option, pipe, Redacted, Result, Schema } from "effect"
 import type { ChildProcessSpawner } from "effect/process"
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared/organization-ci"
+import { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../../app/worker-access/organization-tokens"
 import { runCommand } from "./command"
 import type { ResourceBinding } from "./manifest"
 
@@ -82,7 +83,7 @@ const connectFromVariable = (input: { readonly url: string; readonly key: Redact
 /**
  * Deploys with the package's own `convex` CLI. The CLI gets only the variables naming the target, plus `PATH` and
  * `HOME`, so a `CONVEX_*` variable of the job never redirects it. Before the push it gives the server its own
- * `CONNECTION_KEY` when it has none (piped in, so no log or failure repeats it) and the organization's GitHub owner;
+ * `CONNECTION_KEY` and `WORKER_SIGNING_KEY` when it has none (piped in, so no log or failure repeats it) and the organization's GitHub owner;
  * after it, the variables the connectors need from the server's own address, the manifest's bindings, then the
  * workflows' registration.
  */
@@ -117,6 +118,8 @@ export class ConvexCliDeployer implements IConvexDeployer {
       if (!/^[A-Za-z0-9-]{1,39}$/.test(setup.githubOwner.login)) return yield* Effect.fail(new Error("the organization's GitHub owner login is not a GitHub login"))
       const names = (yield* readVariableNames()).stdout.split(/\s+/)
       if (!names.includes(CONNECTION_KEY_VARIABLE)) yield* setVariable(CONNECTION_KEY_VARIABLE, newConnectionKey())
+      // The key the server signs its compute workers' tokens with: made once, never replaced, so workers running keep theirs.
+      if (!names.includes(WORKER_SIGNING_KEY_VARIABLE)) yield* setVariable(WORKER_SIGNING_KEY_VARIABLE, Redacted.make(yield* Effect.promise(newWorkerSigningKey)))
       yield* setVariable(GITHUB_OWNER_ID_VARIABLE, Redacted.make(setup.githubOwner.id))
       yield* setVariable(GITHUB_OWNER_LOGIN_VARIABLE, Redacted.make(setup.githubOwner.login))
       if (setup.source !== undefined) {

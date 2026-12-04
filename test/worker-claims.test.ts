@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import { getFunctionName } from "convex/server"
 import { organizationAuthConfig } from "../app/auth-config"
 import { organizationAudience, workerFunctions, workerOf, WORKER_ISSUER } from "../app/worker-access/index"
@@ -8,7 +8,7 @@ const valid = { issuer: WORKER_ISSUER, organization: "org", purpose: "work", dev
 const accept = (change: Record<string, unknown> = {}, purpose: "work" | "intake" = "work") => workerOf({ ...valid, ...change }, { organization: "org", purpose })
 
 test("a token of this organization and purpose, for a device and its workflows, is a worker", () => {
-  expect(accept()).toEqual({ device: "d1", deviceName: "laptop", workflows: ["flow"] })
+  expect(accept()).toEqual({ issuedBy: "jive", device: "d1", deviceName: "laptop", workflows: ["flow"] })
   expect(accept({ purpose: "intake" }, "intake").device).toBe("d1")
 })
 
@@ -55,4 +55,32 @@ test("the worker functions' internal references name this module, so no client c
   expect(names.sort()).toEqual(["workers:fileAllowed", "workers:forgetFile", "workers:recordFeedback", "workers:recordFile", "workers:runAllowed"])
   for (const name of ["take", "complete", "fail", "heartbeat", "findTasks", "budgets"] as const) expect((functions[name] as any).isPublic).toBe(true)
   for (const name of ["runAllowed", "fileAllowed", "recordFile", "recordFeedback", "forgetFile"] as const) expect((functions[name] as any).isInternal).toBe(true)
+})
+
+describe("a compute worker's token, which the organization's own server signs", () => {
+  const own = "https://org-server.convex.site"
+  const compute = { ...valid, issuer: own, device: "compute:checks/w1", deviceName: "compute worker checks/w1" }
+  const accepting = (change: Record<string, unknown> = {}, purpose: "work" | "intake" = "work") => workerOf({ ...compute, ...change }, { organization: "org", purpose, ownIssuer: own })
+
+  test("is a worker issued by the organization, for its one machine", () => {
+    expect(accepting()).toEqual({ issuedBy: "organization", device: "compute:checks/w1", deviceName: "compute worker checks/w1", workflows: ["flow"] })
+  })
+
+  test.each([
+    { name: "a device that is no compute worker", change: { device: "d1" }, purpose: "work" as const },
+    { name: "the intake purpose", change: { purpose: "intake" }, purpose: "intake" as const },
+  ])("refuses $name", ({ change, purpose }) => {
+    expect(() => accepting(change, purpose)).toThrow("This worker's token doesn't allow this.")
+  })
+
+  test("is refused by a server that names no issuer of its own", () => {
+    expect(() => workerOf(compute, { organization: "org", purpose: "work" })).toThrow("This worker's token doesn't allow this.")
+  })
+
+  test("is trusted only from the server's own issuer and keys, for the organization's worker audience, over ES256", () => {
+    const providers = organizationAuthConfig({ organization: "org", own: { issuer: own, jwks: `${own}/keys.json` } }).providers
+    expect(providers.filter(({ issuer }) => issuer === own)).toEqual([
+      { type: "customJwt", issuer: own, jwks: `${own}/keys.json`, algorithm: "ES256", applicationID: "jive-organization-worker:org" },
+    ])
+  })
 })

@@ -206,6 +206,7 @@ describe("the Convex CLI deploy", () => {
     expect(calls.map(({ args }) => args)).toEqual([
       ["env", "list", "--names-only"],
       ["env", "set", "CONNECTION_KEY"],
+      ["env", "set", "WORKER_SIGNING_KEY"],
       ["env", "set", "ORGANIZATION_GITHUB_OWNER_ID"],
       ["env", "set", "ORGANIZATION_GITHUB_OWNER_LOGIN"],
       ["deploy", "--yes", "--typecheck", "disable"],
@@ -217,15 +218,20 @@ describe("the Convex CLI deploy", () => {
     const key = calls[1]!.stdin!
     expect(key).toMatch(/^1:[A-Za-z0-9+/]{43}=$/)
     expect(Buffer.from(key.slice(2), "base64").byteLength).toBe(32)
-    expect(calls[2]!.stdin).toBe("1001")
-    expect(calls[3]!.stdin).toBe("acme-gh")
-    expect(calls[6]!.stdin).toBe("https://configured.convex.site/connectors/compute/digitalocean/worker-report")
+    const signing = JSON.parse(calls[2]!.stdin!) as Record<string, unknown>
+    expect(Object.keys(signing).sort()).toEqual(["crv", "d", "kty", "x", "y"])
+    expect(signing).toMatchObject({ kty: "EC", crv: "P-256" })
+    expect(calls[3]!.stdin).toBe("1001")
+    expect(calls[4]!.stdin).toBe("acme-gh")
+    expect(calls[7]!.stdin).toBe("https://configured.convex.site/connectors/compute/digitalocean/worker-report")
     expect(calls.flatMap(({ args }) => args).join(" ")).not.toContain(key)
+    expect(calls.flatMap(({ args }) => args).join(" ")).not.toContain(String(signing["d"]))
   })
 
   test("never replaces a server's CONNECTION_KEY, which seals every connection it holds", async () => {
-    const { calls } = await cliRun({ names: "CONNECTION_KEY\nORGANIZATION_GITHUB_OWNER_ID\n", serverEnvironment: "[]" })
+    const { calls } = await cliRun({ names: "CONNECTION_KEY\nWORKER_SIGNING_KEY\nORGANIZATION_GITHUB_OWNER_ID\n", serverEnvironment: "[]" })
     expect(calls.map(({ args }) => args.join(" "))).not.toContain("env set CONNECTION_KEY")
+    expect(calls.map(({ args }) => args.join(" "))).not.toContain("env set WORKER_SIGNING_KEY")
     expect(calls.map(({ args }) => args.join(" "))).toContain("env set ORGANIZATION_GITHUB_OWNER_ID")
   })
 
