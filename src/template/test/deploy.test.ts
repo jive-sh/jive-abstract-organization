@@ -35,7 +35,7 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
     const names = [
       "register", "remove", "setBudgets", "bindResource", "unbindResource", "unboundResources", "resourceRequirements", "createTask", "moveToFront",
       "requeueTask", "setTaskFields", "task", "counts", "installedWorkflows", "tasksAt", "stepStats", "workflow", "budgets", "take", "complete",
-      "findTasks", "prune", "stepRuns", "fail", "heartbeat",
+      "findTasks", "prune", "stepRuns", "fail", "heartbeat", "startSubWorkflowTasks", "subWorkflowTaskEnded", "sweepSubWorkflowTasks",
     ]
     for (const name of names) {
       const path = `workflows:${name}`

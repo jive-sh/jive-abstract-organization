@@ -13,9 +13,10 @@
         "nanotar": "0.3.0",
       },
       "devDependencies": {
-        "@jive-sh/workflow-platform": "1.6.0",
+        "@jive-sh/workflow-platform": "1.7.2",
         "@types/bun": "1.4.4",
         "convex": "1.51.0",
+        "convex-test": "0.0.76",
         "effect": "4.1.7",
         "jive-connector-compute-digitalocean": "0.3.3",
         "jive-connector-git-host-github": "0.3.3",
@@ -89,7 +90,7 @@
 
     "@jive-sh/server-client": ["@jive-sh/server-client@0.19.0", "", { "peerDependencies": { "convex": "^1.48.0" } }, "sha512-+PDUseEZV9WGqJVf9jQq+zWPzd3xkHH8+dXsAtx7g0RQoRrkwR8UacSqXm531CtaRpeJWiIYuxC8ua9eCpudvg=="],
 
-    "@jive-sh/workflow-platform": ["@jive-sh/workflow-platform@1.6.0", "", { "peerDependencies": { "bpmn-js": "^18.33.1", "bpmn-moddle": "^10.3.1", "convex": "^1.51.0", "diagram-js": "^15.30.1", "effect": "^4.1.7", "elkjs": "^0.12.2", "tiny-svg": "^4.1.4" }, "optionalPeers": ["bpmn-js", "bpmn-moddle", "diagram-js", "elkjs", "tiny-svg"] }, "sha512-Vivv07hfhvrZiF9Xmo4Jv9G0C712X9wttaK4woJxPXfzFvzYPcm0wnT3vslJwoErOhARUt9uVCSr29P2zl5fjQ=="],
+    "@jive-sh/workflow-platform": ["@jive-sh/workflow-platform@1.7.2", "", { "peerDependencies": { "bpmn-js": "^18.33.1", "bpmn-moddle": "^10.3.1", "convex": "^1.51.0", "diagram-js": "^15.30.1", "effect": "^4.1.7", "elkjs": "^0.12.2", "tiny-svg": "^4.1.4" }, "optionalPeers": ["bpmn-js", "bpmn-moddle", "diagram-js", "elkjs", "tiny-svg"] }, "sha512-LLErMhvHHk4PF6TdEuRhgujEo+pVz1lyG0X1/Xh/pMa+QahCoi400Mfv1Q0zFAIIy4G7TxXjfyJY5XI1TYU0nQ=="],
 
     "@types/bun": ["@types/bun@1.4.4", "", { "dependencies": { "bun-types": "1.4.4" } }, "sha512-9wkRDXUXK124pEnAutE6n/l18j+i9GC5IAHK8TmX/2nlySETmky0OU6yL5U8pW1AoKh++AN9auDCr647BfurjQ=="],
 
@@ -102,6 +103,8 @@
     "bun-types": ["bun-types@1.4.4", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-yjrJh5oGX7mMPKGd19YXyIjmEuj4G4zNC30bs7PM9Az7NQ3ndF3j6hbeRdvJTRQEhJ/FYQwW0a2moweEi2hMxQ=="],
 
     "convex": ["convex@1.51.0", "", { "dependencies": { "esbuild": "0.27.0", "prettier": "^3.0.0", "ws": "8.21.0" }, "peerDependencies": { "@auth0/auth0-react": "^2.0.1", "@clerk/clerk-react": "^4.12.8 || ^5.0.0", "@clerk/react": "^6.4.3", "react": "^18.0.0 || ^19.0.0-0 || ^19.0.0" }, "optionalPeers": ["@auth0/auth0-react", "@clerk/clerk-react", "@clerk/react", "react"], "bin": { "convex": "bin/main.js" } }, "sha512-Y5gS+JmT2JBq76S3CrQDrdL/Ijs4ZRKsvz3cu5EmHf/QxW18QrHunb5j9WC6lAbWbWc/gvmqpa5lvXzLXFQVJA=="],
+
+    "convex-test": ["convex-test@0.0.76", "", { "peerDependencies": { "convex": "^1.46.0" } }, "sha512-I0btEK1YAdqUMm056EEJOQk5IMmQvWlOg5jvPH7Q/yuw0M0RNQSmS+14s8VpAy5Lt3Ww9xUwt9JZtS7b6oAvPQ=="],
 
     "effect": ["effect@4.1.7", "", {}, "sha512-8QUe2XO3auHF5r7+bfIDWxyXlLA0sso4Sia1QYP+vrYA7qb3sq1u2eJmhyXGmKc8yZ+TY2SNxPozeMdyKmWing=="],
 

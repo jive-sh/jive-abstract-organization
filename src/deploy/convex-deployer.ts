@@ -5,6 +5,7 @@ import { Context, Data, Effect, Option, pipe, Redacted, Result, Schema } from "e
 import type { ChildProcessSpawner } from "effect/process"
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared/organization-ci"
 import { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../shared/worker-signing-key"
+import { WORKFLOW_FUNCTIONS_MODULE } from "../shared/organization-workflows"
 import { runCommand } from "./command"
 import type { ResourceBinding } from "./manifest"
 
@@ -140,8 +141,8 @@ export class ConvexCliDeployer implements IConvexDeployer {
       const variables = yield* Schema.decodeUnknownEffect(ServerEnvironment)(stdout.trim())
       for (const variable of variables) yield* setVariable(variable.name, Redacted.make(variable.value))
       for (const one of setup.connect ?? []) yield* connectFromVariable({ url: target.url, key: target.hosting === "managed" ? target.deployKey : target.adminKey, ...one })
-      for (const binding of setup.bindings) yield* convex(["run", "workflows:bindResource", JSON.stringify(binding)])
-      yield* convex(["run", "workflows:register", "{}"])
+      for (const binding of setup.bindings) yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:bindResource`, JSON.stringify(binding)])
+      yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:register`, "{}"])
     })
     yield* pipe(deploy, Effect.mapError((cause) => new DeployFailed({ url: target.url, cause })))
   }

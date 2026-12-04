@@ -1,7 +1,9 @@
 import {
+  createFunctionHandle,
   internalActionGeneric,
   internalMutationGeneric,
   internalQueryGeneric,
+  makeFunctionReference,
   mutationGeneric,
   queryGeneric,
   type Auth,
@@ -15,7 +17,9 @@ import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generat
 import type { Workflow } from "@jive-sh/workflow-platform"
 import {
   budgetsValidator,
+  parentRefValidator,
   placeRefValidator,
+  resumableEndsOf,
   type StepAccessGraph,
   stepMeasurementsValidator,
   taskFileValidator,
@@ -26,6 +30,7 @@ import { checkWorkflowNeeds, workflowNeedsInput, workflowNeedsResult } from "./n
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory"
 import { OrganizationResources, resourceBindingArgs, resourceRequirementValidator, unboundResourceValidator } from "./resources"
 import { encodedTaskFields } from "./task-fields"
+import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflows"
 
 /** One workflow an organization installs: its definition, and the platform's component installed in the app under the workflow's name. */
 export interface InstalledWorkflow {
@@ -35,12 +40,37 @@ export interface InstalledWorkflow {
 
 const stepsValidator = v.array(v.object({ workflow: v.string(), step: v.string() }))
 
+/** How many sub-workflow tasks one transaction makes: each costs two component calls, about 50 ms each on a loaded machine. */
+const SUB_WORKFLOW_TASKS_PER_TRANSACTION = 5
+
+/** The hooks a workflow's component schedules to reach another workflow's component, exported from the app's `workflows` module. */
+type SubWorkflowHook = "startSubWorkflowTasks" | "subWorkflowTaskEnded"
+const subWorkflowHook = (name: SubWorkflowHook) => makeFunctionReference<"mutation">(`${WORKFLOW_FUNCTIONS_MODULE}:${name}`)
+
+/**
+ * Each sub-workflow step that names a workflow missing from the organization's list, as "step S of W runs X". Such a
+ * step could never hand its tasks on, so registration is refused.
+ */
+const subWorkflowsNotInstalled = (workflows: ReadonlyArray<Workflow.WorkflowDefinition<any, any>>): ReadonlyArray<string> => {
+  const names = new Set(workflows.map((workflow) => workflow.name))
+  return workflows.flatMap((workflow) =>
+    workflow.graph.steps.flatMap((step) =>
+      step.workflow !== undefined && !names.has(step.workflow.name) ? [`step ${step.id} of ${workflow.name} runs ${step.workflow.name}`] : [],
+    ),
+  )
+}
+
 /**
  * The Convex functions of an organization's workflows, each routed to the component of the workflow it names. The app
  * functions verify a person's organization token. Runtime operations stay internal, and workers reach the few they may
  * through `workerFunctions`. Task fields are checked
- * against each workflow's task schema here, at the boundary. A workflow is registered with no hooks into another: a task
- * that reaches a sub-workflow step fails there, since nothing hands it to the other workflow.
+ * against each workflow's task schema here, at the boundary.
+ *
+ * These functions also carry tasks between workflows. `register` gives every workflow the handles of
+ * `startSubWorkflowTasks` and `subWorkflowTaskEnded`, which the app exports from its `workflows` module. When a task
+ * reaches a sub-workflow step, the parent's component schedules `startSubWorkflowTasks`, which creates the child tasks
+ * in the sub-workflow's component. When a child ends, its component schedules `subWorkflowTaskEnded`, which tells the
+ * parent's component.
  *
  * `workflows` is the organization's list, the one `installWorkflows` installs in `convex.config.ts`, and `components` is
  * the app's `components` (generated, or `componentsGeneric()`, which needs no generated code), where each one is found
@@ -179,12 +209,27 @@ export const workflowFunctions = (input: {
         return null
       },
     }),
-    /** Registers every installed workflow, each in a transaction of its own, so many workflows never near Convex's one-second limit on one. */
+    /**
+     * Registers every installed workflow with the hooks that carry tasks between workflows, each in a transaction of its
+     * own, so many workflows never near Convex's one-second limit on one. Refuses, registering none, when a sub-workflow
+     * step names a workflow the organization doesn't install.
+     */
     register: internalActionGeneric({
       args: {},
       returns: v.null(),
       handler: async (ctx) => {
-        for (const workflow of list) await ctx.runMutation(workflow.component.workflows.register, { graph: workflow.definition.graph })
+        const missing = subWorkflowsNotInstalled(input.workflows)
+        if (missing.length > 0) {
+          throw new ConvexError({
+            tag: "SubWorkflowNotInstalled",
+            message: `${missing.join("; ")}, which this organization does not install; add it to the organization's workflows`,
+          })
+        }
+        const hooks = {
+          startSubWorkflowTasks: await createFunctionHandle(subWorkflowHook("startSubWorkflowTasks")),
+          subWorkflowTaskEnded: await createFunctionHandle(subWorkflowHook("subWorkflowTaskEnded")),
+        }
+        for (const workflow of list) await ctx.runMutation(workflow.component.workflows.register, { graph: workflow.definition.graph, hooks })
         return null
       },
     }),
@@ -469,6 +514,79 @@ export const workflowFunctions = (input: {
       args: { workflow: v.string(), run: v.string(), leaseMs: v.number() },
       returns: v.null(),
       handler: (ctx, args) => ctx.runMutation(installed(args.workflow).component.worker.heartbeat, { run: args.run, leaseMs: args.leaseMs }),
+    }),
+    /**
+     * Scheduled by a parent's component when a task enters a sub-workflow step: creates one task in the sub-workflow's
+     * component per entry and records each one's id on the parent. A few entries per transaction, the rest scheduled
+     * after them: each entry costs two component calls, and a parent listing every function of a game (2,779 on
+     * 2026-11-29) would pass Convex's one-second limit in one, so none would ever be made.
+     */
+    startSubWorkflowTasks: internalMutationGeneric({
+      args: {
+        parent: v.object({ workflow: v.string(), step: v.string(), task: v.string(), flow: v.string() }),
+        workflow: v.string(),
+        entries: v.array(v.object({ entryIndex: v.number(), fields: v.any(), files: v.array(taskFileValidator) })),
+      },
+      returns: v.null(),
+      handler: async (ctx, args) => {
+        const child = installed(args.workflow).component
+        const parent = installed(args.parent.workflow).component
+        for (const entry of args.entries.slice(0, SUB_WORKFLOW_TASKS_PER_TRANSACTION)) {
+          // The sweep schedules a hook again for an entry it thinks lost (`sweepSubWorkflowTasks`). Read in this
+          // transaction, the record says whether the first one made the task after all, or the parent has left the step.
+          const recorded = await ctx.runQuery(parent.tasks.subWorkflowTaskOf, { flow: args.parent.flow, entryIndex: entry.entryIndex })
+          if (recorded === null || recorded.task !== undefined) continue
+          const task = await ctx.runMutation(child.tasks.create, {
+            workflow: args.workflow,
+            fields: checkedFields(args.workflow, entry.fields),
+            files: entry.files,
+            parent: { ...args.parent, entryIndex: entry.entryIndex },
+          })
+          await ctx.runMutation(parent.tasks.recordSubWorkflowTask, { flow: args.parent.flow, entryIndex: entry.entryIndex, task })
+        }
+        const rest = args.entries.slice(SUB_WORKFLOW_TASKS_PER_TRANSACTION)
+        if (rest.length > 0) await ctx.scheduler.runAfter(0, subWorkflowHook("startSubWorkflowTasks"), { ...args, entries: rest })
+        return null
+      },
+    }),
+    /**
+     * Scheduled by a sub-workflow's component when one of its tasks ends: tells the parent's component, which collects
+     * its fields or copies the ones it `returns`, and ends its step once every child has ended. A child at an end state
+     * one of its change events resumes is parked, not done, so the parent's step waits on and hears of it only when it
+     * ends for good.
+     */
+    subWorkflowTaskEnded: internalMutationGeneric({
+      args: { parent: parentRefValidator, task: v.string(), workflow: v.string(), endState: v.string(), fields: v.any() },
+      returns: v.null(),
+      handler: async (ctx, args) => {
+        if (resumableEndsOf(installed(args.workflow).definition.graph).has(args.endState)) return null
+        return ctx.runMutation(installed(args.parent.workflow).component.tasks.subWorkflowTaskEnded, {
+          flow: args.parent.flow,
+          entryIndex: args.parent.entryIndex,
+          endState: args.endState,
+          fields: args.fields,
+          task: args.task,
+          workflow: args.workflow,
+        })
+      },
+    }),
+    /**
+     * Sends again what a sub-workflow step lost, in every workflow with one, each in a transaction of its own: an entry
+     * whose task a timed-out hook never made, or a fan-out whose next batch was lost (the component's
+     * `sweepSubWorkflowSteps`). Only what has waited `olderThanMs` is sent, and nothing is made twice.
+     */
+    sweepSubWorkflowTasks: internalActionGeneric({
+      args: { olderThanMs: v.number() },
+      returns: v.array(v.object({ workflow: v.string(), restarted: v.number(), continued: v.number() })),
+      handler: async (ctx, args) => {
+        const swept = []
+        for (const workflow of list.filter((one) => one.definition.graph.steps.some((step) => step.workflow !== undefined))) {
+          const name = workflow.definition.name
+          const result = await ctx.runMutation(workflow.component.tasks.sweepSubWorkflowSteps, { workflow: name, olderThanMs: args.olderThanMs, upTo: 100 })
+          swept.push({ workflow: name, ...result })
+        }
+        return swept
+      },
     }),
   }
 }

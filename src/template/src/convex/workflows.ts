@@ -4,8 +4,8 @@ import { connectors, organization, workflows } from "./installed"
 
 /**
  * The functions over the organization's workflows: registering them, giving out their work, binding their resources to
- * its connectors' connections and reading them. Each deploy runs `register` after its push. Organization access
- * tokens open the app functions.
+ * its connectors' connections, reading them and handing a task on to the workflow a sub-workflow step names. Each deploy
+ * runs `register` after its push. Organization access tokens open the app functions.
  */
 export const {
   list,
@@ -38,4 +38,7 @@ export const {
   stepRuns,
   fail,
   heartbeat,
+  startSubWorkflowTasks,
+  subWorkflowTaskEnded,
+  sweepSubWorkflowTasks,
 } = workflowFunctions({ workflows, components: componentsGeneric(), connectors: { organization, installed: connectors } })

@@ -41,7 +41,8 @@ server, built from this abstract and deployed from the organization's repository
   - `pipelineSiteFunctions({ organization, mount, components, module })`: `archiveUploadUrl`, `publish`, `publication`
     and the internal `archiveSize`, over the organization's GitHub Pages connector.
   - `workflowFunctions({ workflows, components, connectors })`: the internal functions over the workflows (registering,
-    budgets, tasks, binding resources, giving out work).
+    budgets, tasks, binding resources, giving out work, and handing a task to the workflow a sub-workflow step names;
+    Sub-workflows, below). The app exports them from its `workflows` module, whose `register` the deploy runs.
   - `computeLauncherFunctions({ organization, module, mount, workerModule, workflows, machines, connectors, components })`:
     the compute launcher (Compute, below), with `organizationWorkerJwks`, the HTTP action `http.ts` routes at
     `ORGANIZATION_WORKER_JWKS_PATH`.
@@ -49,7 +50,8 @@ server, built from this abstract and deployed from the organization's repository
 - For `schema.ts`: `resourceTables` (what each declared resource is bound to), `workerTables` and
   `computeLauncherTables` (the machines the launcher started).
 
-`bun test ./test` checks these over fakes in memory, and `bun run test:integration` runs three fixtures on local Convex
+`bun test ./test` checks these over fakes in memory, and sub-workflows over the workflow platform's real component
+under `convex-test`; `bun run test:integration` runs three fixtures on local Convex
 backends: two workflows' tasks (`integration`), workers' tokens (`integration-worker`), and three real connectors with
 the CI gate and the real deployer (`integration-connectors`, ports 3274 and 3275).
 
@@ -85,6 +87,34 @@ since the last deploy counts at once. A workflow with an unbound resource starts
 `requeueTask` refuse it (`ResourceUnbound`), `take` passes over its steps, and `unboundResources` and
 `resourceRequirements` say why. A binding whose connection is gone keeps its connection id and counts again once that
 connection is back; it never moves to another connection of the same connector.
+
+## Sub-workflows (0.8.0)
+
+A step that is another workflow (`step.workflow`, or `step.each` with `collect`, in `@jive-sh/workflow-platform` 1.x)
+hands its task to that workflow, and the child's end comes back to the parent's step, as the platform's README
+describes under "Sub-workflows". The two workflows' components never call each other: `register` gives every workflow
+the handles of two hooks that the app's `workflows` module exports, and each component schedules them.
+
+- `startSubWorkflowTasks`: the parent's component schedules it when a task enters a sub-workflow step. It gets one
+  entry for the task itself, or one per item of the `each` list. For each entry it creates a task in the child
+  workflow's component, with the parent's reference, and records the child's id on the parent. It creates five per
+  transaction and schedules itself for the rest, so a list of thousands stays under Convex's one-second limit. An
+  entry whose child already exists, or whose parent has left the step, is skipped, so a hook sent twice creates one
+  child.
+- `subWorkflowTaskEnded`: the child's component schedules it when a child ends, and it tells the parent's component.
+  The parent's step collects the child's fields (`collect`) or copies the fields it `returns`, and ends once every
+  child has ended, with the child's end state for `step.workflow` and `ended` for `step.each`. A child at an end
+  state that one of its change events resumes is parked, not done: the parent's step waits, and hears of the child
+  only when it ends for good. When a child re-opens after its parent moved on, its new end is kept on the parent as a note.
+- `sweepSubWorkflowTasks({ olderThanMs })` sends again what a sub-workflow step lost: an entry whose child a timed-out
+  hook never created, or a fan-out batch that was lost. It covers every workflow with a sub-workflow step, only what
+  has waited `olderThanMs`, and creates nothing twice. It runs only when called; nothing schedules it.
+
+`register` refuses an organization whose sub-workflow step names a workflow the organization does not install
+(`SubWorkflowNotInstalled`, naming the step, its workflow and the missing workflow), and registers none of its
+workflows.
+
+`test/sub-workflows.test.ts` runs a parent and its child through the platform's real component under `convex-test`.
 
 ## The CI gate
 

@@ -373,14 +373,6 @@ describe("installing the organization's workflows", () => {
     )
   })
 
-  test("registers each workflow with its graph and no hooks into another workflow", async () => {
-    await call("register")
-    expect(calls).toEqual([
-      { function: "review.workflows.register", args: { graph: review.graph } },
-      { function: "plain.workflows.register", args: { graph: plain.graph } },
-    ])
-  })
-
   test("refuses a workflow it doesn't install, naming the organization", async () => {
     expect(await refusal(create("unknown"))).toEqual({ tag: "WorkflowNotRegistered", message: "workflow unknown is not installed in this organization" })
   })
