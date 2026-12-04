@@ -4,7 +4,7 @@ import { makeFunctionReference } from "convex/server"
 import { Context, Data, Effect, Option, pipe, Redacted, Result, Schema } from "effect"
 import type { ChildProcessSpawner } from "effect/process"
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared/organization-ci"
-import { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../../app/worker-access/organization-tokens"
+import { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../shared/worker-signing-key"
 import { runCommand } from "./command"
 import type { ResourceBinding } from "./manifest"
 

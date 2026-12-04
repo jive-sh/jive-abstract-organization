@@ -12,7 +12,9 @@ import { httpActionGeneric } from "convex/server"
  *   printed; its public half is served at `ORGANIZATION_WORKER_JWKS_PATH`, which `organizationAuthConfig` trusts.
  */
 
-export const WORKER_SIGNING_KEY_VARIABLE = "WORKER_SIGNING_KEY"
+import { WORKER_SIGNING_KEY_VARIABLE } from "../../src/shared/worker-signing-key"
+
+export { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../../src/shared/worker-signing-key"
 
 /** Where the server publishes the public key of its worker tokens. */
 export const ORGANIZATION_WORKER_JWKS_PATH = "/.well-known/organization-worker-jwks.json"
@@ -57,13 +59,6 @@ export const workerJwksOf = (text: string | undefined): { readonly keys: Readonl
   const jwk = signingJwkOf(text)
   if (jwk === null) return { keys: [] }
   return { keys: [{ kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y, kid: keyIdOf(jwk), alg: "ES256", use: "sig" }] }
-}
-
-/** A new ES256 private JWK for `WORKER_SIGNING_KEY`, as one line of JSON. */
-export const newWorkerSigningKey = async (): Promise<string> => {
-  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])
-  const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey)
-  return JSON.stringify({ kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y, d: jwk.d })
 }
 
 /** What a launcher-started worker's token says. */
