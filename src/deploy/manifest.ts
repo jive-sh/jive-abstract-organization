@@ -28,6 +28,7 @@ export const OrganizationManifest = Schema.Struct({
   jive: Schema.Struct({
     organization: Schema.Struct({
       name: Schema.String,
+      npmProvisionOnUnprotectedRef: Schema.optionalKey(Schema.Boolean),
       resources: Schema.optionalKey(Schema.Array(ResourceBinding)),
       connect: Schema.optionalKey(Schema.Array(ConnectFromVariable)),
     }),

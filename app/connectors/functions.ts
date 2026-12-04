@@ -40,6 +40,7 @@ export const connectorFunctions = (input: {
    * organization's app gives it from the connector's own package.
    */
   readonly repositoryAccounts?: RepositoryAccounts
+  readonly npmProvisionOnUnprotectedRef?: boolean
   readonly installBlocked?: string
   readonly signInDiagnosticMounts?: readonly string[]
   readonly signInOf?: Readonly<Record<string, (value: string) => string>>

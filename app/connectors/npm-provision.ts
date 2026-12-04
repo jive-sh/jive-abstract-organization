@@ -40,12 +40,13 @@ export const npmProvision = (input: {
   readonly installed: ReadonlyArray<InstalledConnector>
   readonly components: Readonly<Record<string, object>>
   readonly repositoryAccounts?: Pick<RepositoryAccounts, "resolve">
+  readonly npmProvisionOnUnprotectedRef?: boolean
 }) => async (ctx: GenericActionCtx<GenericDataModel>, args: Record<string, unknown>, job: PipelineJob) => {
   const { packageName } = args
   if (Object.keys(args).length !== 1 || typeof packageName !== "string" || packageName.length === 0 || packageName.length > 214) return undefined
 
   const identity = await ctx.auth.getUserIdentity()
-  if (identity?.["ref_protected"] !== true && identity?.["ref_protected"] !== "true") {
+  if (input.npmProvisionOnUnprotectedRef !== true && identity?.["ref_protected"] !== true && identity?.["ref_protected"] !== "true") {
     return refused("The deploy job must run on a protected GitHub ref to provision npm packages.")
   }
 

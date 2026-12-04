@@ -28,7 +28,7 @@ test("the npm CI route uses only the signed repository, its pinned account and t
   const calls: unknown[] = []
   let reads = 0
   const mounted = "packageRegistryNpm"
-  const connectors = connectorFunctions({
+  const config = {
     organization: "acme",
     installed: [{ mount: mounted, identity: { system: "npm", name: "npm", connect: null } as never }],
     components: {
@@ -43,11 +43,15 @@ test("the npm CI route uses only the signed repository, its pinned account and t
       observeJob: async () => null,
       reconcileSignIn: async () => null,
     },
-  })
+  } satisfies Parameters<typeof connectorFunctions>[0]
+  const connectors = connectorFunctions(config)
   const http = httpRouter()
   installCiHttp(http, { organization: "acme", githubActionsJwks: jwks, operations: connectors.ci })
-  const request = async (bearer: string, body: unknown = { packageName: "@acme/demo" }): Promise<Response> => {
-    const handler = http.lookup(CI_NPM_PROVISION_PATH, "POST")?.[0] as any
+  const optedIn = httpRouter()
+  installCiHttp(optedIn, { organization: "acme", githubActionsJwks: jwks,
+    operations: connectorFunctions({ ...config, npmProvisionOnUnprotectedRef: true }).ci })
+  const request = async (bearer: string, body: unknown = { packageName: "@acme/demo" }, router = http): Promise<Response> => {
+    const handler = router.lookup(CI_NPM_PROVISION_PATH, "POST")?.[0] as any
     return handler._handler({
       auth: { getUserIdentity: async () => { throw new Error("Use the verified bearer") } },
       runAction: async (ref: Parameters<typeof getFunctionName>[0], args: unknown) => {
@@ -97,6 +101,13 @@ test("the npm CI route uses only the signed repository, its pinned account and t
     provisioned = { status: "personNeeded", reason: "Confirm", url: "https://example.test/approval" }
     expect(await (await request(signed)).json()).toEqual({ status: "refused", reason: "npm requires interactive confirmation before provisioning can continue." })
     expect(reads).toBe(1)
+
+    const unprotected = await token({ ref_protected: false })
+    provisioned = { status: "refused", reason: "The repository has no grant." }
+    expect(await (await request(unprotected, undefined, optedIn)).json()).toEqual(provisioned)
+    expect(calls.at(-1)).toEqual(expectedArgs)
+    expect((await request(await token({ ref: "refs/heads/other", ref_protected: false }), undefined, optedIn)).status).toBe(403)
+    expect((await request(await token({ environment: undefined, ref_protected: false }), undefined, optedIn)).status).toBe(403)
   } finally {
     if (previousOwner === undefined) delete process.env[GITHUB_OWNER_ID_VARIABLE]
     else process.env[GITHUB_OWNER_ID_VARIABLE] = previousOwner
