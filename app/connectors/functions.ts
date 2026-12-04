@@ -7,6 +7,7 @@ import { seal } from "jive-abstract-connector"
 import { COMPUTE_PROVIDER, workerReportPath } from "../compute/worker-report"
 import { callerArgument, callerOfCall } from "./caller"
 import { connectionValidator, ConnectorInventory, type ConnectionAddress, type InstalledConnector } from "./inventory"
+import { CI_NPM_PROVISION_PATH, npmProvision } from "./npm-provision"
 import { signInFunctions } from "./sign-in"
 
 const refused = (reason: string) => ({ status: "refused" as const, reason })
@@ -71,6 +72,10 @@ export const connectorFunctions = (input: {
     }
     const address = await ownConnection(ctx, args.connection)
     if (address === null) return refused("that is no connection of this organization's")
+    if (address.connector.identity.system === "npm" && args.module === "packages" &&
+      (args.function === "create" || args.function === "update" && Object.hasOwn(objectOf(objectOf(own)?.["changes"]) ?? {}, "publishers"))) {
+      return refused(`Use ${CI_NPM_PROVISION_PATH} for repository-bound npm publishers.`)
+    }
     const component = input.components[address.connector.mount] as Record<string, Record<string, any>>
     const reference = component[args.module]?.[args.function]
     if (reference === undefined) return refused(`${args.module}.${args.function} is not a resource function a caller may call`)
@@ -245,6 +250,7 @@ export const connectorFunctions = (input: {
   return {
     ...functions,
     ci: {
+      [CI_NPM_PROVISION_PATH]: npmProvision(input),
       "/ci/connectors/call": ciOperation(call, {
         connection: ciArguments.string, module: ciArguments.string, function: ciArguments.string, args: ciArguments.optional,
       }),
