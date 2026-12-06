@@ -24,7 +24,7 @@ import {
   stepMeasurementsValidator,
   taskFileValidator,
 } from "@jive-sh/workflow-platform"
-import { callerOf } from "../callers"
+import { requireWorkflowPerson } from "./person"
 import { installedByName } from "./install"
 import { checkWorkflowNeeds, workflowNeedsInput, workflowNeedsResult } from "./needs"
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory"
@@ -42,6 +42,38 @@ const stepsValidator = v.array(v.object({ workflow: v.string(), step: v.string()
 
 /** How many sub-workflow tasks one transaction makes: each costs two component calls, about 50 ms each on a loaded machine. */
 const SUB_WORKFLOW_TASKS_PER_TRANSACTION = 5
+
+/**
+ * Every installed workflow, in install order: whether it has agent steps and code steps (which its agent and CPU budgets
+ * limit), and, once registered, its version, its tasks queued on lines and in steps, its tasks at each end state and its
+ * budgets with what runs on them now. A task waiting at an end state counts only there, never also on the line out of it.
+ */
+export const readInstalledOverview = async (ctx: GenericQueryCtx<GenericDataModel>, list: ReadonlyArray<InstalledWorkflow>) => {
+  const rows = []
+  for (const workflow of list) {
+    const graph = workflow.definition.graph
+    const name = workflow.definition.name
+    const registered = await ctx.runQuery(workflow.component.workflows.get, { workflow: name })
+    const counts = registered === null ? null : await ctx.runQuery(workflow.component.workflows.counts, { workflow: name })
+    const queuedLines = new Set(graph.lines.filter((line) => !("end" in line.from) && !("end" in line.to)).map((line) => line.id))
+    rows.push({
+      name,
+      usesAgents: graph.steps.some((step) => step.kind === "agent"),
+      usesCode: graph.steps.some((step) => step.kind === "code"),
+      registered:
+        registered === null || counts === null
+          ? null
+          : {
+              version: registered.version,
+              queued: counts.lines.filter((line) => queuedLines.has(line.line)).reduce((sum, line) => sum + line.tasks, 0),
+              inSteps: counts.steps.reduce((sum, step) => sum + step.tasks, 0),
+              ends: counts.ends,
+              budgets: counts.budgets,
+            },
+    })
+  }
+  return rows
+}
 
 /** The hooks a workflow's component schedules to reach another workflow's component, exported from the app's `workflows` module. */
 type SubWorkflowHook = "startSubWorkflowTasks" | "subWorkflowTaskEnded"
@@ -99,14 +131,7 @@ export const workflowFunctions = (input: {
   }
   const inventory = new ConnectorInventory({ ...input.connectors, components: input.components })
   const resources = new OrganizationResources(byName, inventory)
-  const requirePerson = async (ctx: { auth: Auth }, ownerOnly = false) => {
-    const answer = callerOf(await ctx.auth.getUserIdentity(), { organization: input.connectors.organization, githubOwnerId: undefined, now: Date.now() })
-    if (answer.status !== "allowed" || answer.caller.kind !== "person" || (ownerOnly && answer.caller.role !== "owner")) {
-      throw new ConvexError({ tag: "WorkflowAccessRefused", message: ownerOnly
-        ? "Only an owner of this organization may change workflow bindings."
-        : "Only a member of this organization may read its workflows." })
-    }
-  }
+  const requirePerson = (ctx: { auth: Auth }, ownerOnly = false) => requireWorkflowPerson(ctx, { organization: input.connectors.organization, ownerOnly })
   const checkedFields = (workflow: string, fields: unknown) => {
     const result = encodedTaskFields({ workflow: installed(workflow).definition, fields })
     if (Result.isFailure(result)) throw new ConvexError({ tag: "InvalidTaskFields", message: result.failure })
@@ -137,32 +162,7 @@ export const workflowFunctions = (input: {
     })
   }
 
-  const installedOverview = async (ctx: GenericQueryCtx<GenericDataModel>) => {
-    const rows = []
-    for (const workflow of list) {
-      const graph = workflow.definition.graph
-      const name = workflow.definition.name
-      const registered = await ctx.runQuery(workflow.component.workflows.get, { workflow: name })
-      const counts = registered === null ? null : await ctx.runQuery(workflow.component.workflows.counts, { workflow: name })
-      const queuedLines = new Set(graph.lines.filter((line) => !("end" in line.from) && !("end" in line.to)).map((line) => line.id))
-      rows.push({
-        name,
-        usesAgents: graph.steps.some((step) => step.kind === "agent"),
-        usesCode: graph.steps.some((step) => step.kind === "code"),
-        registered:
-          registered === null || counts === null
-            ? null
-            : {
-                version: registered.version,
-                queued: counts.lines.filter((line) => queuedLines.has(line.line)).reduce((sum, line) => sum + line.tasks, 0),
-                inSteps: counts.steps.reduce((sum, step) => sum + step.tasks, 0),
-                ends: counts.ends,
-                budgets: counts.budgets,
-              },
-      })
-    }
-    return rows
-  }
+  const installedOverview = (ctx: GenericQueryCtx<GenericDataModel>) => readInstalledOverview(ctx, list)
 
   return {
     /** The organization's installed workflows, for a member signed in directly to this server. */

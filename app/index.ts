@@ -37,3 +37,5 @@ export {
   computeDevice, newWorkerSigningKey, ORGANIZATION_WORKER_JWKS_PATH, organizationWorkerAudience, organizationWorkerJwks, signWorkerToken, WORKER_SIGNING_KEY_VARIABLE, workerJwksOf,
 } from "./worker-access/organization-tokens"
 export { repositoryAccountFunctions, repositoryAccountTables } from "./connectors/repository-accounts"
+export { proposalFunctions, proposalTables } from "./workflows/proposals"
+export { workflowViewFunctions } from "./workflows/view"

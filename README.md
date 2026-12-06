@@ -43,12 +43,16 @@ server, built from this abstract and deployed from the organization's repository
   - `workflowFunctions({ workflows, components, connectors })`: the internal functions over the workflows (registering,
     budgets, tasks, binding resources, giving out work, and handing a task to the workflow a sub-workflow step names;
     Sub-workflows, below). The app exports them from its `workflows` module, whose `register` the deploy runs.
+  - `workflowViewFunctions({ organization, workflows, components })`: what a member sees of the workflows (Workflow
+    views, below). The app exports them from its `workflowView` module.
+  - `proposalFunctions({ organization })`: proposed versions of its workflows (Proposals, below). The app exports them
+    from its `proposals` module.
   - `computeLauncherFunctions({ organization, module, mount, workerModule, workflows, machines, connectors, components })`:
     the compute launcher (Compute, below), with `organizationWorkerJwks`, the HTTP action `http.ts` routes at
     `ORGANIZATION_WORKER_JWKS_PATH`.
   - `workerFunctions` and `workerHttp`, the restricted interface the organization's workers use (below).
-- For `schema.ts`: `resourceTables` (what each declared resource is bound to), `workerTables` and
-  `computeLauncherTables` (the machines the launcher started).
+- For `schema.ts`: `resourceTables` (what each declared resource is bound to), `workerTables`,
+  `computeLauncherTables` (the machines the launcher started) and `proposalTables` (proposed versions).
 
 `bun test ./test` checks these over fakes in memory, and sub-workflows over the workflow platform's real component
 under `convex-test`; `bun run test:integration` runs three fixtures on local Convex
@@ -87,6 +91,45 @@ since the last deploy counts at once. A workflow with an unbound resource starts
 `requeueTask` refuse it (`ResourceUnbound`), `take` passes over its steps, and `unboundResources` and
 `resourceRequirements` say why. A binding whose connection is gone keeps its connection id and counts again once that
 connection is back; it never moves to another connection of the same connector.
+
+## Workflow views (0.9.0)
+
+A member of the organization reads its workflows directly from its server, with the token Jive's server signs for
+them (`jive-organization-access:<organization>`, through the app's organization client). `workflowViewFunctions`
+makes public queries under the names and arguments `@jive-sh/workflow-platform`'s dashboard reads (`WorkforceQueries`),
+so the app passes the `workflowView` module's references to `mountWorkflowView` as they are:
+
+| Function | What it answers |
+| --- | --- |
+| `list` | Every installed workflow, in install order: whether it has agent and code steps, and once registered its version, its tasks queued on lines, in steps and at each end state, and its budgets |
+| `workflow` | `{ workflow }`: the graph it runs and its version |
+| `counts` | `{ workflow }`: its tasks on each line, in each step and at each end state |
+| `tasksAt` | `{ workflow, place, paginationOpts }`: the tasks at a line, a step, the queue in front of a step or an end state, oldest first |
+| `stepStats` | `{ workflow, step, since, until? }`: a step's runs, spend, end states and time per task |
+| `stepRuns` | `{ workflow, step, since?, paginationOpts }`: a step's runs, newest first |
+| `task` | `{ workflow, task }`: one task's record |
+
+Each answers only a person of this organization, owner or member; no token, a worker's, a CI job's or another
+organization's member's is refused (`WorkflowAccessRefused`), and a workflow the organization doesn't install is
+`WorkflowNotRegistered`. They change nothing.
+
+## Proposals (0.9.0)
+
+A proposal is another definition of one of the organization's workflows, kept beside the one it runs so a member can see
+both and comment on either; it is only drawn, never run. `workflowProposals` keeps one row per `{ workflow, ref }`,
+where `ref` is a branch name or `pull/<number>`, with its `title`, its `source` (where it came from, in words or a link)
+and its `graph`. A proposal may name a workflow the organization doesn't install yet, such as a new sub-workflow.
+Comments on a proposal name it as `version: { kind: "proposal", ref }`.
+
+- `list({ workflow })` and `get({ workflow, ref })` answer a member, as the workflow views do: the proposals newest
+  first without their graphs, and one proposal with its graph or null.
+- `put({ workflow, ref, title, source, graph })` and `remove({ workflow, ref })` are internal: only the deployment's own
+  key writes a proposal. `put` replaces a proposal under the same ref, and refuses (`ProposalRefused`) a graph the
+  platform's `problemsOf` finds a problem in, a graph of another workflow, and a ref with spaces. Removing a proposal
+  keeps its comments.
+
+Where proposals come from (a pull request's build, a branch the server reads through its git-host connection, or an
+agent's design) is not decided yet; each of those ends in `put`.
 
 ## Sub-workflows (0.8.0)
 
