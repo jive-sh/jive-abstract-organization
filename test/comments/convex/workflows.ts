@@ -1,0 +1,10 @@
+import { componentsGeneric } from "convex/server"
+import { workflowFunctions } from "../../../app/workflows/functions"
+import { commentAnswering, reviewing } from "../definitions"
+
+/** The organization's `workflows` module, over the workflow that answers comments and another one. */
+export const { register, createTask, take, complete, fail, heartbeat, findTasks, budgets, workflow, task } = workflowFunctions({
+  workflows: [commentAnswering, reviewing],
+  components: componentsGeneric(),
+  connectors: { organization: "acme", installed: [] },
+})

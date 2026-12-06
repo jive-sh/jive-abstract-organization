@@ -6,6 +6,10 @@
 export { organizationAuthConfig, JIVE_JWKS_URL } from "./auth-config"
 export { callerOf, type Caller, type CallerAnswer } from "./callers"
 export {
+  commentTables, workflowCommentFunctions, WORKFLOW_COMMENTS_SERVICE,
+  type CommentAuthor, type CommentTaskFields, type Reactor, type WorkflowCommentsInput, type WorkflowVersion,
+} from "./comments/index"
+export {
   GITHUB_ACTIONS_ISSUER, GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE, JOB_TOKEN_MAX_AGE_MS, SHARED_PIPELINE_WORKFLOW_REF, jobHolder, pipelineJobOf,
   type GateAnswer, type PipelineJob,
 } from "./ci-gate/claims"

@@ -8,8 +8,8 @@ import {
   queryGeneric,
 } from "convex/server"
 import { ConvexError, v } from "convex/values"
-import { isLaunchedWorkerLive } from "../compute/launcher-tables"
-import { REFUSED, refuseWorkflow, workerOf, type Worker, type WorkerPurpose } from "./claims"
+import { refuseWorkflow, workerOf } from "./claims"
+import { workerChecks } from "./checks"
 import { organizationIssuer } from "./organization-tokens"
 import {
   MAX_ERROR_BYTES,
@@ -75,24 +75,7 @@ const sha256 = async (text: string): Promise<string> => {
 export const workerFunctions = (input: WorkerAccessInput) => {
   const { organization, workflows } = input
   const internal = (name: string) => makeFunctionReference<any>(`${input.module}:${name}`) as any
-
-  /**
-   * The worker the call's token names. A token this server signed names a compute worker its launcher started, and is
-   * refused once that worker has ended or been removed, whatever its expiry says.
-   */
-  const worker = async (ctx: AnyCtx, purpose: WorkerPurpose): Promise<Worker> => {
-    const who = workerOf(await ctx.auth.getUserIdentity(), { organization, purpose, ownIssuer: organizationIssuer() })
-    if (who.issuedBy === "organization" && !(await isLaunchedWorkerLive(ctx.db, who.device))) throw tag("WorkerRefused", REFUSED)
-    return who
-  }
-
-  /** The run's row when this device took it, or a refusal: a run without a row is refused too. */
-  const ownRun = async (ctx: AnyCtx, who: Worker, run: string): Promise<{ workflow: string; step: string; task: string }> => {
-    const row = await ctx.db.query("workerRuns").withIndex("by_run", (q: any) => q.eq("run", run)).unique()
-    if (row === null || row.device !== who.device) throw tag("RunNotYours", "that run isn't this device's")
-    refuseWorkflow(who, row.workflow)
-    return row
-  }
+  const { worker, ownRun } = workerChecks({ organization })
 
   return {
     /** Takes the oldest task this worker may run, under its device's own name: the `worker` argument of the platform's call is not taken. */

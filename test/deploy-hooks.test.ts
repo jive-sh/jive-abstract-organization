@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test"
+import { describe, expect, mock, spyOn, test } from "bun:test"
 import { BunServices } from "@effect/platform-bun"
 import { Effect, Exit, Layer, pipe, Redacted, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
@@ -159,7 +159,10 @@ describe("the Convex CLI deploy", () => {
     const credential = "fixture-npm-variable"
     const echo = credential + " and test-only"
     const log = spyOn(console, "log").mockImplementation(() => {})
-    const fetcher = spyOn(globalThis, "fetch")
+    // Assigned, not spied on: once any convex-test handler has run in this process, `fetch` is its accessor, which `spyOn` can't wrap.
+    const realFetch = globalThis.fetch
+    const fetcher = mock(realFetch)
+    globalThis.fetch = Object.assign(fetcher, { preconnect: realFetch.preconnect })
     const connect = [{ mount: "packageRegistryNpm", reach: ["*"], value: Redacted.make(credential) }]
     try {
       const cases = [
@@ -195,7 +198,7 @@ describe("the Convex CLI deploy", () => {
       }
       expect(JSON.stringify(log.mock.calls)).not.toContain(credential)
     } finally {
-      fetcher.mockRestore()
+      globalThis.fetch = realFetch
       log.mockRestore()
     }
   })

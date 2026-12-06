@@ -51,11 +51,14 @@ server, built from this abstract and deployed from the organization's repository
     the compute launcher (Compute, below), with `organizationWorkerJwks`, the HTTP action `http.ts` routes at
     `ORGANIZATION_WORKER_JWKS_PATH`.
   - `workerFunctions` and `workerHttp`, the restricted interface the organization's workers use (below).
+  - `workflowCommentFunctions({ organization, workflows, answeredBy?, linkOf })`: comments on the elements of a
+    workflow's diagram, which members add and a workflow answers (Workflow comments, below).
 - For `schema.ts`: `resourceTables` (what each declared resource is bound to), `workerTables`,
-  `computeLauncherTables` (the machines the launcher started) and `proposalTables` (proposed versions).
+  `computeLauncherTables` (the machines the launcher started), `proposalTables` (proposed versions) and `commentTables`
+  (workflow comments and their reactions).
 
-`bun test ./test` checks these over fakes in memory, and sub-workflows over the workflow platform's real component
-under `convex-test`; `bun run test:integration` runs three fixtures on local Convex
+`bun test ./test` checks these over fakes in memory, and sub-workflows and workflow comments over the workflow
+platform's real component under `convex-test`; `bun run test:integration` runs three fixtures on local Convex
 backends: two workflows' tasks (`integration`), workers' tokens (`integration-worker`), and three real connectors with
 the CI gate and the real deployer (`integration-connectors`, ports 3274 and 3275).
 
@@ -159,6 +162,118 @@ workflows.
 
 `test/sub-workflows.test.ts` runs a parent and its child through the platform's real component under `convex-test`.
 
+## Workflow comments (0.10.0)
+
+People comment on the elements of a workflow's diagram in the Jive app, the way they comment on a document, and a
+workflow answers them. The organization's server keeps the comments, and each new comment becomes a task of the
+workflow the organization names to answer comments, so nobody has to watch for them. That workflow's steps read the
+conversation and reply, react and edit as named agents.
+
+The app exports the member functions from a `workflowComments` module and the worker functions from its `workers` module, where the platform's compute worker calls them beside `take` and `complete`. The schema spreads the tables:
+
+```ts
+// src/convex/comments.ts
+import { workflowCommentFunctions } from "jive-abstract-organization/app/index.js"
+import { internal } from "./_generated/api"
+
+const encode = encodeURIComponent
+export const comments = workflowCommentFunctions({
+  organization: "acme",
+  workflows: { createTask: internal.workflows.createTask, workflow: internal.workflows.workflow },
+  answeredBy: "commentAnswering",
+  linkOf: ({ organization, workflow, version, element, comment }) =>
+    `https://jive.sh/organizations?name=${encode(organization)}&tab=workflows&workflow=${encode(workflow)}&version=${encode(version.kind === "current" ? "current" : version.ref)}&element=${encode(element)}&comment=${encode(comment)}`,
+})
+
+// src/convex/workflowComments.ts
+export const { list, add, react, edit } = comments
+// src/convex/workers.ts, beside take, complete and the rest
+export const { commentGet, commentReact, commentReply, commentEdit } = comments
+
+// src/convex/schema.ts
+export default defineSchema({ ...resourceTables, ...workerTables, ...commentTables })
+```
+
+### What it stores
+
+- `workflowComments`: one row per comment. `workflow` is the workflow's name. `version` is `{ kind: "current" }` or
+  `{ kind: "proposal", ref }`, where `ref` is a proposal's ref. `element` is a key in the workflow's graph:
+  `step:<id>`, `decision:<id>`, `event:<id>`, `line:<id>` or `end:<state>`, at most 200 characters. `conversation`
+  is the id of the conversation's first comment, and null on that first comment itself. `author` is
+  `{ kind: "person", account }` or `{ kind: "agent", agent, workflow, run }`. The row also holds `text` (1 to 8000
+  characters, not blank), `createdAt` and `editedAt`. On an agent's reply, `key` is unique within its conversation.
+  Comments on an element that a later version drops stay readable.
+- `workflowCommentReactions`: one row per comment, emoji and reactor. `by` is `{ kind: "person", account }` or
+  `{ kind: "agent", agent }`. The emoji is at most 16 characters.
+
+Each row has one writer, the person or agent it names. A person's comments and reactions are written only by that
+person's own calls to `add`, `react` and `edit`. An agent's replies and reactions are written only by runs of the
+answering workflow, through the worker functions. A person can't edit an agent's reply, and a run can't edit a
+person's comment.
+
+### Member functions
+
+A member calls these with a person's token from Jive's server (`callerOf`, owner or member). Every other caller is
+refused with `CommentAccessRefused`: no token, a worker's token, another organization's member, or a CI job.
+
+- query `list({ workflow, version })` answers with each element's conversations on that version, elements in the order
+  their first comment was added: `[{ element, conversations: [{ conversation, comments }] }]`. Each conversation's
+  comments run first comment first, then replies oldest first. Each comment is
+  `{ id, author, text, createdAt, editedAt?, reactions: [{ emoji, by }] }`.
+- mutation `add({ workflow, version, element, conversation?, text })` answers `{ comment }`. A reply's
+  `conversation` must be a conversation's first comment, on the same workflow, version and element.
+- mutation `react({ comment, emoji, on })` puts the person's own reaction on or takes it off. Putting one on twice, or
+  taking off one that isn't there, changes nothing.
+- mutation `edit({ comment, text })` replaces the text of the person's own comment and sets `editedAt`.
+
+### The task a comment makes
+
+When `answeredBy` is set, `add` makes a task in that workflow in the same transaction as the comment, so a comment is
+never stored without reaching it. `react` does the same when it newly puts on a 👍 (with or without a skin tone). The
+task starts at the workflow's `task` event, through `workflowFunctions`' `createTask`, with these fields:
+
+```ts
+{ source: "workflow-diagram", comment: "<the comment's id>", event: "comment" } // from add
+{ source: "workflow-diagram", comment: "<the reacted comment's id>", event: "reaction" } // from a newly put 👍
+```
+
+A 👍 put on again, a 👍 taken off, any other emoji, and anything an agent posts or reacts make no task. Agent posts
+are not new work. When `answeredBy` is not set, comments and reactions are still stored, no task is made, and no run
+may use the worker functions.
+
+### Worker functions
+
+A workflow's steps call these through `@jive-sh/workflow-platform`'s `WorkflowComments` service, with a worker's
+`work` token, as one run. Each takes `run`, and it is refused unless all of these hold:
+
+- this device took the run, which is the same check `workerFunctions` makes (`RunNotYours` otherwise);
+- the run is of the `answeredBy` workflow (`WorkerRefused` otherwise);
+- the run's step lists `WorkflowComments` in `access.services` in the graph the workflow registered (`WorkerRefused`
+  otherwise).
+
+The functions:
+
+- query `commentGet({ run, comment })` answers `{ place, conversation, comment, comments }`. `place` is
+  `{ workflow, version, element, link, graph }`. `link` is `linkOf`'s address for the comment. `graph` is the graph of
+  that version: the registered graph for the current version, or the `graph` of the `workflowProposals` row with that
+  workflow and `ref` for a proposal. It is null when neither exists, for example when the workflow is no longer
+  installed or the organization keeps no proposals. `comments` is the whole conversation, first comment first, in
+  `list`'s comment shape.
+- mutation `commentReact({ run, comment, agent, emoji, on })` puts the agent's reaction on or takes it off. Doing either
+  twice changes nothing.
+- mutation `commentReply({ run, conversation, agent, text, key })` answers `{ comment, created }`. The author is
+  `{ kind: "agent", agent, workflow: <the run's workflow>, run }`. The same `key` in the same conversation answers the
+  reply already posted, with `created: false`, and writes nothing.
+- mutation `commentEdit({ run, comment, text })` replaces the text of a comment posted by an agent of the run's own
+  workflow, and sets `editedAt`. Any other comment is refused.
+
+The limits are in `app/worker-access/limits.ts`, counted in Unicode code points: text up to 8000, emoji up to 16, an
+agent's name up to 64 (`^[a-z][a-z0-9-]*$`), and a reply's key up to 200. Input outside them is refused with
+`CommentRefused`.
+
+`test/workflow-comments.test.ts` runs all of this through the platform's real component under `convex-test`, with
+workers taking real runs through `workerFunctions`' `take`.
+
 ## The CI gate
 
 A GitHub Actions job calls the organization's server with its own ID token for the audience
@@ -255,7 +370,9 @@ names no role, so it is no caller of the connector functions. Taking a run recor
 and completion, failure, heartbeats, task reads and file reads require that binding. Files travel through
 authenticated HTTP routes, never public storage URLs. Feedback deduplicates by device and item id, refuses changed text
 and rate-limits each device. Tokens last ten minutes; issuing them and managing their keys belong to Jive's server.
-`feedback` is optional: without it, no feedback item is taken.
+`feedback` is optional: without it, no feedback item is taken. The worker functions of the workflow comments (above)
+let a worker in by the same token and run checks (`workerChecks`), and only for runs of the workflow that answers
+comments.
 
 A compute worker the launcher starts is no machine of a person, so the organization's server signs its token itself:
 
