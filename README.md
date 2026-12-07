@@ -40,9 +40,11 @@ server, built from this abstract and deployed from the organization's repository
     `workerReportPath` (`/connectors/compute/digitalocean/worker-report` for DigitalOcean).
   - `pipelineSiteFunctions({ organization, mount, components, module })`: `archiveUploadUrl`, `publish`, `publication`
     and the internal `archiveSize`, over the organization's GitHub Pages connector.
-  - `workflowFunctions({ workflows, components, connectors })`: the internal functions over the workflows (registering,
-    budgets, tasks, binding resources, giving out work, and handing a task to the workflow a sub-workflow step names;
-    Sub-workflows, below). The app exports them from its `workflows` module, whose `register` the deploy runs.
+  - `workflowFunctions({ workflows, components, connectors, otherUses? })`: the internal functions over the workflows
+    (registering, budgets, tasks, binding resources, giving out work, and handing a task to the workflow a sub-workflow
+    step names; Sub-workflows, below), and `requirements`, what a member reads of each workflow's resources. The app
+    exports them from its `workflows` module, whose `register` the deploy runs. `otherUses` adds records of uses of
+    the resources beside the workflows' own step runs: `[machineLaunchUses]` with the compute launcher.
   - `workflowViewFunctions({ organization, workflows, components })`: what a member sees of the workflows (Workflow
     views, below). The app exports them from its `workflowView` module.
   - `proposalFunctions({ organization })`: proposed versions of its workflows (Proposals, below). The app exports them
@@ -82,6 +84,7 @@ no function here.
 | `caller` | public query, `{}` | Who the server takes the caller for (`{ status: "allowed", kind, holder }` or `{ status: "refused", reason }`); the deploy checks it with its own job's token |
 | `connectFromVariable` | internal action, `{ mount, reach, value }` | Connects a connector from a pipeline variable's value, as the app's `signInOf[mount]` makes its sign-in; the deploy calls it over HTTP with its key |
 | `sealForImport` | internal action, `{ mount, credential }` | Seals a credential moved from another server under this server's key, bound as the connector binds it: `{ status: "sealed", sealed, keyVersion, organization, system }` |
+| `groups` | public query, `{}` | A member's view of the connectors, grouped by the provider each implements, with each connection's account. Each connection's `resources` is null: no connector's listing runs here yet, so the app shows them as unknown, never as none |
 
 A credential moved here from another server is sealed by `sealForImport`, then stored by the deployment's admin with
 the connector's own internal `connection:store` (`convex run --component <mount> connection:store '{ organization,
@@ -94,6 +97,20 @@ since the last deploy counts at once. A workflow with an unbound resource starts
 `requeueTask` refuse it (`ResourceUnbound`), `take` passes over its steps, and `unboundResources` and
 `resourceRequirements` say why. A binding whose connection is gone keeps its connection id and counts again once that
 connection is back; it never moves to another connection of the same connector.
+
+A member reads each workflow's resources with `requirements({ workflow })` (`resourceRequirements` is the same, for
+the deployment's key). A bound resource also carries `use`, how its latest use ended, so the app can say whether the
+binding works without guessing:
+
+- `{ status: "worked", at, step, endState }`: the newest ended run of a step whose access names the resource reached
+  an end state;
+- `{ status: "failed", at, by: "step", name, reason }`: that run failed, with the step's error;
+- `{ status: "failed", at, by: "machine", name, reason }`: a machine the compute launcher started for the resource
+  ended after that run without working: never started, failed, timed out, passed its deadline or vanished at the
+  connector (`machineLaunchUses`; a machine removed or exited cleanly says nothing about the resource);
+- `{ status: "unused" }`: no such use has ended yet.
+
+Whichever of those ended last wins. Only this read pays for it: starting work reads bindings without uses.
 
 ## Workflow views (0.9.0)
 
@@ -356,6 +373,8 @@ A machine runs under the holder `workflow:<name>`, whose grants the launcher set
 of its own machines, never on every machine. It runs the platform's compute worker with a token this server signs for
 that machine and workflow (Worker access, below), takes only the resource's steps, and exits when none is left, so the
 connector removes it. A resource that is unbound, or a workflow not registered yet, gets no machine, and `launch` says why.
+Pass `machineLaunchUses` in `workflowFunctions`' `otherUses`, so a machine that never starts or fails shows on the
+resource's `use` (Connectors, above).
 
 `check({ pool })` starts one machine in `pool` that only prints and exits, as `organization:compute-check`, to prove the
 connection boots machines and takes their reports back; `worker({ worker })` reads how any launched machine went.

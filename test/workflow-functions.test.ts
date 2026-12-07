@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test"
 import { Schema } from "effect"
 import { TaskSchema, Workflow } from "@jive-sh/workflow-platform"
+import { machineLaunchUses } from "../app/compute/launcher-tables"
 import { workflowFunctions } from "../app/workflows/functions"
 import { installWorkflows } from "../app/workflows/install"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
@@ -77,6 +78,8 @@ const github = "github:1"
 const jira = "jira:1"
 
 let db: Database
+/** The newest runs of each step, newest first, as its component answers `stepRuns`: keyed `<workflow>.<step>`. */
+let stepRuns: Record<string, Array<{ status: string; startedAt: number; endedAt?: number; endState?: string; error?: string }>>
 let calls: Array<{ readonly function: string; readonly args: any }>
 /** A component whose functions are named by `<component>.<module>.<function>`, so a call says which it reached. */
 const componentOf = (name: string) => new Proxy({}, { get: (_target, module) => new Proxy({}, { get: (_inner, fn) => `${name}.${String(module)}.${String(fn)}` }) })
@@ -96,6 +99,7 @@ const run = async (reference: string, args: any) => {
   if (module === "worker" && name === "take") return { run: `run-${component}`, workflow: component, step: "work", task: { id: "task-1", fields: { name: "x" }, files: [], notes: [] } }
   if (module === "tasks" && name === "get") return { fields: { name: "x" } }
   if (module === "workflows" && name === "get") return null
+  if (module === "steps" && name === "stepRuns") return { page: stepRuns[`${component}.${args.step}`] ?? [], isDone: true, continueCursor: "" }
   return "made"
 }
 /** The app's generated `components`: one recording component per workflow and per connector mount. */
@@ -128,6 +132,7 @@ beforeEach(() => {
   db = new Database()
   calls = []
   inventoryReads = []
+  stepRuns = {}
   connectors = {
     github: { types: [{ provider: "git-host", type: "organization" }, repository], held: { [ORGANIZATION]: ["1"], other: ["9"] } },
     jira: { types: [board], held: { [ORGANIZATION]: ["1"] } },
@@ -138,7 +143,7 @@ describe("binding a resource", () => {
   test("reads requirements and effective bindings from the organization's own workflow state and connectors", async () => {
     await bind("source", github, "jive-sh/docs")
     expect(await call("resourceRequirements", { workflow: "review" })).toEqual([
-      { name: "source", ...repository, status: "bound", binding: { ...repository, connection: github, instance: "jive-sh/docs" } },
+      { name: "source", ...repository, status: "bound", binding: { ...repository, connection: github, instance: "jive-sh/docs" }, use: { status: "unused" } },
       { name: "board", ...board, status: "unbound", reason: "the organization bound it to nothing" },
     ])
     holds("github")
@@ -252,12 +257,76 @@ describe("app workflows", () => {
     expect(await appCall(owner, "bind", args)).toBeNull()
     await expect(appCall(member, "unbind", { workflow: args.workflow, resource: args.resource })).rejects.toThrow("Only an owner")
     expect(await appCall(member, "requirements", { workflow: "review" })).toContainEqual({
-      name: "source", ...repository, status: "bound", binding: { ...repository, connection: github, instance: "jive-sh/docs" },
+      name: "source", ...repository, status: "bound", binding: { ...repository, connection: github, instance: "jive-sh/docs" }, use: { status: "unused" },
     })
     expect(await appCall(owner, "unbind", { workflow: args.workflow, resource: args.resource })).toBeNull()
     expect(await appCall(member, "requirements", { workflow: "review" })).toContainEqual({
       name: "source", ...repository, status: "unbound", reason: "the organization bound it to nothing",
     })
+  })
+})
+
+describe("a bound resource's latest use", () => {
+  const launching = workflowFunctions({ workflows: [review, plain], components, connectors: { organization: ORGANIZATION, installed: installedConnectors }, otherUses: [machineLaunchUses] })
+  const useOf = async (name = "source"): Promise<unknown> => {
+    const read = await (launching.resourceRequirements as any)._handler({ db, runQuery: run, runMutation: run }, { workflow: "review" })
+    return read.find((one: { name: string }) => one.name === name).use
+  }
+  const launch = (row: Record<string, unknown>) => db.insert("computeLaunches", {
+    worker: "pool/m", connection: "1", holder: "workflow:review", workflow: "review", resource: "source", state: "ended", startedAt: 1, deadline: 99, ...row,
+  })
+  beforeEach(() => bind("source", github, "jive-sh/docs"))
+
+  test("is unused while no step run that names it, and no machine started for it, has ended", async () => {
+    stepRuns["review.work"] = [{ status: "running", startedAt: 5 }]
+    await launch({ state: "running", endedAt: undefined })
+    expect(await useOf()).toEqual({ status: "unused" })
+  })
+
+  test("worked when the newest ended run of a step naming it reached an end state, skipping a run still under way", async () => {
+    stepRuns["review.work"] = [{ status: "running", startedAt: 9 }, { status: "ended", startedAt: 6, endedAt: 7, endState: "done" }, { status: "failed", startedAt: 2, endedAt: 3, error: "old" }]
+    expect(await useOf()).toEqual({ status: "worked", at: 7, step: "work", endState: "done" })
+  })
+
+  test("failed when that run failed, with the step's own error", async () => {
+    stepRuns["review.work"] = [{ status: "failed", startedAt: 6, endedAt: 7, error: "a file read back differs" }]
+    expect(await useOf()).toEqual({ status: "failed", at: 7, by: "step", name: "work", reason: "a file read back differs" })
+  })
+
+  test("failed when a machine started for it ended badly after the step last worked, with how it ended", async () => {
+    stepRuns["review.work"] = [{ status: "ended", startedAt: 6, endedAt: 7, endState: "done" }]
+    await launch({ worker: "pool/old", endedAt: 5, result: "failed", exitCode: 1 })
+    expect(await useOf()).toEqual({ status: "worked", at: 7, step: "work", endState: "done" })
+    await launch({ worker: "pool/new", endedAt: 8, result: "not started: the connection was refused", exitCode: null })
+    expect(await useOf()).toEqual({ status: "failed", at: 8, by: "machine", name: "pool/new", reason: "not started: the connection was refused" })
+    await launch({ worker: "pool/newer", endedAt: 9, result: "timedOut", exitCode: 137 })
+    expect(await useOf()).toEqual({ status: "failed", at: 9, by: "machine", name: "pool/newer", reason: "timedOut (exit 137)" })
+  })
+
+  test.each([{ result: "removed" }, { result: "succeeded" }])("takes no account of a machine that ended $result", async ({ result }) => {
+    await launch({ endedAt: 8, result, exitCode: 0 })
+    expect(await useOf()).toEqual({ status: "unused" })
+  })
+
+  test("takes no account of another workflow's or another resource's machines", async () => {
+    await launch({ holder: "workflow:plain", workflow: "plain", endedAt: 8, result: "failed" })
+    await launch({ resource: "board", endedAt: 8, result: "failed" })
+    expect(await useOf()).toEqual({ status: "unused" })
+  })
+
+  test("is unused for a bound resource no step names, and an unbound one reports no use", async () => {
+    await bind("board", jira, "JIVE")
+    stepRuns["review.work"] = [{ status: "ended", startedAt: 6, endedAt: 7, endState: "done" }]
+    expect(await useOf("board")).toEqual({ status: "unused" })
+    holds("jira")
+    expect(await useOf("board")).toBeUndefined()
+  })
+
+  test("is read only for a member's read, never when work starts", async () => {
+    await bind("board", jira, "JIVE")
+    await create("review")
+    expect(calls.some(({ function: name }) => name.endsWith(".tasks.create"))).toBe(true)
+    expect(calls.some(({ function: name }) => name.endsWith(".stepRuns"))).toBe(false)
   })
 })
 

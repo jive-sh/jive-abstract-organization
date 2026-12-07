@@ -23,7 +23,8 @@ const connectDeclaration = v.object({
 const linkedConnector = v.object({
   connectionId: v.string(),
   accountName: v.union(v.string(), v.null()),
-  resources: v.array(v.object({ type: v.string(), id: v.string(), name: v.string(), url: v.optional(v.string()) })),
+  /** The connection's resources, or null while nothing lists them: no connector's listing runs here yet, so the app shows them as unknown. */
+  resources: v.union(v.array(v.object({ type: v.string(), id: v.string(), name: v.string(), url: v.optional(v.string()) })), v.null()),
 })
 const groupedConnector = v.object({
   mount: v.string(),
@@ -162,7 +163,7 @@ export const signInFunctions = (input: {
               mount: connector.mount, system: connector.identity.system, name: connector.identity.name,
               connectHosts: connect === null ? [] : ["app"], connect,
               resourceTypes: [...new Set(types.filter(({ provider }) => provider === kind).map(({ type }) => type))].sort(),
-              connections: attached.map(({ connection, account }) => ({ connectionId: `${connector.mount}:${connection}`, accountName: account.name, resources: [] })),
+              connections: attached.map(({ connection, account }) => ({ connectionId: `${connector.mount}:${connection}`, accountName: account.name, resources: null })),
             })
           }
         }

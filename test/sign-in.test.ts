@@ -75,7 +75,7 @@ describe("the organization's connectors, grouped", () => {
     ])
     expect(groups.categories[0].connectors).toEqual([{
       mount: "gitHostGithub", system: "github", name: "GitHub", connectHosts: ["app"], connect: device,
-      resourceTypes: ["organization", "repository"], connections: [{ connectionId: "gitHostGithub:g1", accountName: "alex-gh", resources: [] }],
+      resourceTypes: ["organization", "repository"], connections: [{ connectionId: "gitHostGithub:g1", accountName: "alex-gh", resources: null }],
     }])
   })
 

@@ -4,6 +4,7 @@ import { v } from "convex/values"
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory"
 import { OrganizationResources } from "../workflows/resources"
 import { organizationIssuer, signWorkerToken, WORKER_SIGNING_KEY_VARIABLE } from "../worker-access/organization-tokens"
+import { workflowHolder } from "./launcher-tables"
 import { machineCommand, planResource, workerNameOf, type WorkflowCounts } from "./launcher-plan"
 
 /** The network a machine's container may reach, as the compute provider names it. */
@@ -36,8 +37,6 @@ export interface ComputeMachines {
 /** The image a machine runs unless its organization names another: Bun, which installs and runs the worker. */
 export const DEFAULT_MACHINE_IMAGE = "oven/bun:1"
 
-/** The holder a workflow's machines run under on the compute connection. */
-export const workflowHolder = (workflow: string): string => `workflow:${workflow}`
 /** The holder of the launcher's checks of the compute connection. */
 export const CHECK_HOLDER = "organization:compute-check"
 

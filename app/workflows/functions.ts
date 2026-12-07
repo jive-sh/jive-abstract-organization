@@ -28,7 +28,7 @@ import { requireWorkflowPerson } from "./person"
 import { installedByName } from "./install"
 import { checkWorkflowNeeds, workflowNeedsInput, workflowNeedsResult } from "./needs"
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory"
-import { OrganizationResources, resourceBindingArgs, resourceRequirementValidator, unboundResourceValidator } from "./resources"
+import { OrganizationResources, resourceBindingArgs, resourceRequirementWithUseValidator, type ResourceUseRecords, unboundResourceValidator } from "./resources"
 import { encodedTaskFields } from "./task-fields"
 import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflows"
 
@@ -114,6 +114,8 @@ export const workflowFunctions = (input: {
   readonly workflows: ReadonlyArray<Workflow.WorkflowDefinition<any, any>>
   readonly components: Readonly<Record<string, object>>
   readonly connectors: { readonly organization: string; readonly installed: ReadonlyArray<InstalledConnector> }
+  /** Where uses of the workflows' resources are recorded beside their step runs (`machineLaunchUses` with the compute launcher), read for `requirements`. */
+  readonly otherUses?: ReadonlyArray<ResourceUseRecords>
 }) => {
   const list: ReadonlyArray<InstalledWorkflow> = input.workflows.map((definition) => {
     // Convex types `componentsGeneric()` loosely; each entry is the platform's component, installed by installWorkflows.
@@ -130,7 +132,7 @@ export const workflowFunctions = (input: {
     return workflow
   }
   const inventory = new ConnectorInventory({ ...input.connectors, components: input.components })
-  const resources = new OrganizationResources(byName, inventory)
+  const resources = new OrganizationResources(byName, inventory, input.otherUses)
   const requirePerson = (ctx: { auth: Auth }, ownerOnly = false) => requireWorkflowPerson(ctx, { organization: input.connectors.organization, ownerOnly })
   const checkedFields = (workflow: string, fields: unknown) => {
     const result = encodedTaskFields({ workflow: installed(workflow).definition, fields })
@@ -176,10 +178,10 @@ export const workflowFunctions = (input: {
     /** A member reads an installed workflow's declarations and effective bindings. */
     requirements: queryGeneric({
       args: { workflow: v.string() },
-      returns: v.array(resourceRequirementValidator),
+      returns: v.array(resourceRequirementWithUseValidator),
       handler: async (ctx, { workflow }) => {
         await requirePerson(ctx)
-        return resources.requirementsFor(ctx, installed(workflow).definition.name)
+        return resources.requirementsWithUse(ctx, installed(workflow).definition.name)
       },
     }),
     /** A member previews resource needs, including for a package the organization is considering installing. */
@@ -273,8 +275,8 @@ export const workflowFunctions = (input: {
     /** One installed workflow's resource declarations and effective bindings on this organization server. */
     resourceRequirements: internalQueryGeneric({
       args: { workflow: v.string() },
-      returns: v.array(resourceRequirementValidator),
-      handler: async (ctx, { workflow }) => resources.requirementsFor(ctx, installed(workflow).definition.name),
+      returns: v.array(resourceRequirementWithUseValidator),
+      handler: async (ctx, { workflow }) => resources.requirementsWithUse(ctx, installed(workflow).definition.name),
     }),
     createTask: internalMutationGeneric({
       args: { workflow: v.string(), event: v.optional(v.string()), fields: v.any(), files: v.optional(v.array(taskFileValidator)) },

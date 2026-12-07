@@ -31,12 +31,38 @@ export const resourceTables = {
 export const unboundResourceValidator = v.object({ workflow: v.string(), resource: v.string(), reason: v.string() })
 export type UnboundResource = Infer<typeof unboundResourceValidator>
 
+/**
+ * The latest use of a bound resource that ended, by the time it ended: a run of a step whose access names the resource,
+ * or a machine the compute launcher started for it. `worked` is a step run that reached an end state; `failed` is a step
+ * run that failed, or a machine that never started, failed, timed out or vanished. `unused` is a resource no such record
+ * names yet. A use still under way counts once it ends.
+ */
+export const resourceUseValidator = v.union(
+  v.object({ status: v.literal("worked"), at: v.number(), step: v.string(), endState: v.string() }),
+  v.object({ status: v.literal("failed"), at: v.number(), by: v.union(v.literal("step"), v.literal("machine")), name: v.string(), reason: v.string() }),
+  v.object({ status: v.literal("unused") }),
+)
+export type ResourceUse = Infer<typeof resourceUseValidator>
+export type EndedResourceUse = Exclude<ResourceUse, { status: "unused" }>
+
+/** One place the organization records uses of its workflows' resources; `latest` is its most recent ended use of one. */
+export interface ResourceUseRecords {
+  latest(ctx: Reads, input: { readonly workflow: string; readonly resource: string }): Promise<EndedResourceUse | null>
+}
+
 const requirement = { name: v.string(), ...resourceDeclarationValidator.fields }
-export const resourceRequirementValidator = v.union(
+const resourceRequirementValidator = v.union(
   v.object({ ...requirement, status: v.literal("bound"), binding: boundResourceValidator }),
   v.object({ ...requirement, status: v.literal("unbound"), reason: v.string() }),
 )
 type ResourceRequirement = Infer<typeof resourceRequirementValidator>
+
+/** A requirement as a member reads it: a bound one also says how its latest use ended. */
+export const resourceRequirementWithUseValidator = v.union(
+  v.object({ ...requirement, status: v.literal("bound"), binding: boundResourceValidator, use: resourceUseValidator }),
+  v.object({ ...requirement, status: v.literal("unbound"), reason: v.string() }),
+)
+type ResourceRequirementWithUse = Infer<typeof resourceRequirementWithUseValidator>
 
 const resourceSchema = defineSchema(resourceTables)
 type DataModel = DataModelFromSchemaDefinition<typeof resourceSchema>
@@ -55,6 +81,8 @@ export class OrganizationResources {
   constructor(
     private readonly byName: ReadonlyMap<string, InstalledWorkflow>,
     private readonly inventory: ConnectorInventory,
+    /** Where uses of the resources are recorded beside the workflows' own step runs, such as the compute launcher's machines. */
+    private readonly otherUses: ReadonlyArray<ResourceUseRecords> = [],
   ) {}
 
   private declaredBy(workflow: string): ReadonlyArray<readonly [string, ResourceDeclaration]> {
@@ -104,6 +132,28 @@ export class OrganizationResources {
         : { name, ...declared, status: "unbound", reason: state.reason })
     }
     return requirements
+  }
+
+  /**
+   * The requirements as a member reads them: each bound one with its latest ended use, from the workflow's step runs and
+   * every other record of uses, whichever ended last. Only the app's read calls this, so starting work never pays for it.
+   */
+  async requirementsWithUse(ctx: Reads, workflow: string): Promise<ResourceRequirementWithUse[]> {
+    const records = [new StepRunUses(this.byName), ...this.otherUses]
+    const read: ResourceRequirementWithUse[] = []
+    for (const one of await this.requirementsFor(ctx, workflow)) {
+      if (one.status === "unbound") {
+        read.push(one)
+        continue
+      }
+      let latest: EndedResourceUse | null = null
+      for (const record of records) {
+        const use = await record.latest(ctx, { workflow, resource: one.name })
+        if (use !== null && (latest === null || use.at > latest.at)) latest = use
+      }
+      read.push({ ...one, use: latest ?? { status: "unused" } })
+    }
+    return read
   }
 
   /** Every unbound resource of the organization's workflows. */
@@ -172,5 +222,30 @@ export class OrganizationResources {
   async unbind(ctx: Writes, input: { readonly workflow: string; readonly resource: string }): Promise<void> {
     const existing = await this.bindingOf(ctx, input)
     if (existing !== null) await ctx.db.delete(existing._id)
+  }
+}
+
+/** How many of a step's newest runs are read for its latest ended one; runs still under way come first. */
+const STEP_RUNS_READ = 10
+
+/** The workflows' own record of uses: the newest ended run of each step whose access names the resource. */
+class StepRunUses implements ResourceUseRecords {
+  constructor(private readonly byName: ReadonlyMap<string, InstalledWorkflow>) {}
+
+  async latest(ctx: Reads, input: { readonly workflow: string; readonly resource: string }): Promise<EndedResourceUse | null> {
+    const installed = this.byName.get(input.workflow)
+    if (installed === undefined) return null
+    let latest: EndedResourceUse | null = null
+    for (const step of installed.definition.graph.steps) {
+      if (!(step.access?.resources ?? []).includes(input.resource)) continue
+      const runs: { readonly page: ReadonlyArray<{ readonly status: string; readonly endedAt?: number; readonly endState?: string; readonly error?: string }> } =
+        await ctx.runQuery(installed.component.steps.stepRuns as any, { workflow: input.workflow, step: step.id, paginationOpts: { numItems: STEP_RUNS_READ, cursor: null } })
+      const ended = runs.page.find((run) => run.endedAt !== undefined && run.status !== "running")
+      if (ended === undefined || ended.endedAt === undefined || (latest !== null && ended.endedAt <= latest.at)) continue
+      latest = ended.status === "ended"
+        ? { status: "worked", at: ended.endedAt, step: step.id, endState: ended.endState ?? "unknown" }
+        : { status: "failed", at: ended.endedAt, by: "step", name: step.id, reason: ended.error ?? "unknown" }
+    }
+    return latest
   }
 }
