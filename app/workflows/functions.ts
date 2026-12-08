@@ -18,6 +18,7 @@ import type { Workflow } from "@jive-sh/workflow-platform"
 import {
   budgetsValidator,
   parentRefValidator,
+  SpendingLimit,
   placeRefValidator,
   resumableEndsOf,
   type StepAccessGraph,
@@ -31,6 +32,7 @@ import { ConnectorInventory, type InstalledConnector } from "../connectors/inven
 import { resourceFunctionOf } from "../connectors/resource-function"
 import { OrganizationResources, resourceBindingArgs, resourceRequirementWithUseValidator, type ResourceUseRecords, unboundResourceValidator, workflowHolder } from "./resources"
 import { encodedTaskFields } from "./task-fields"
+import { readSpendingLimit, recordSpendingReading, spendingReadArgs } from "./spending-limit"
 import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflows"
 
 /** One workflow an organization installs: its definition, and the platform's component installed in the app under the workflow's name. */
@@ -167,6 +169,10 @@ export const workflowFunctions = (input: {
       message: `step ${input.run.step} of ${input.run.workflow} may not ${verb} tasks of ${input.workflow}: its access ${lists}`,
     })
   }
+
+  /** Whether a worker's step is an agent step of its workflow, by the workflow's definition. */
+  const isAgentStep = (step: { readonly workflow: string; readonly step: string }): boolean =>
+    installed(step.workflow).definition.graph.steps.some((candidate) => candidate.id === step.step && candidate.kind === "agent")
 
   const installedOverview = (ctx: GenericQueryCtx<GenericDataModel>) => readInstalledOverview(ctx, list)
 
@@ -403,26 +409,45 @@ export const workflowFunctions = (input: {
         return rows
       },
     }),
+    /** The organization's spending limit against its newest reading (`SpendingLimit`), for the organization's own code. */
+    spendingLimit: internalQueryGeneric({
+      args: {},
+      returns: SpendingLimit.spendingLimitStateValidator,
+      handler: (ctx) => readSpendingLimit(ctx),
+    }),
+    /** Records a reading of what the organization has spent, or a read that failed, for the spending limit to judge. */
+    recordSpendingReading: internalMutationGeneric({
+      args: spendingReadArgs,
+      returns: v.null(),
+      handler: async (ctx, args) => {
+        await recordSpendingReading(ctx, args)
+        return null
+      },
+    }),
     /**
      * Gives a worker the task that has waited longest in front of any of its steps, across every installed workflow: each
      * component says when its candidate entered its queue, and the oldest is taken, in one transaction. A workflow with an
-     * unbound resource is passed over rather than refused, so the others' tasks are still taken.
+     * unbound resource is passed over rather than refused, so the others' tasks are still taken. While the organization's
+     * spending limit holds, no agent step is given out, so only code steps are taken; a step already running goes on.
      */
     take: internalMutationGeneric({
       args: { worker: v.string(), steps: stepsValidator, leaseMs: v.number() },
       handler: async (ctx, args) => {
+        // Only a take that asks for agent steps reads the limit, so recording a reading never makes a code step's take retry.
+        const held = args.steps.some(isAgentStep) && (await readSpendingLimit(ctx)).holds
+        const steps = held ? args.steps.filter((step) => !isAgentStep(step)) : args.steps
         let oldest: { readonly workflow: InstalledWorkflow; readonly enteredAt: number } | null = null
-        for (const name of new Set(args.steps.map((step) => step.workflow))) {
+        for (const name of new Set(steps.map((step) => step.workflow))) {
           const workflow = installed(name)
           if ((await resources.unboundFor(ctx, name)).length > 0) continue
           const enteredAt = await ctx.runMutation(workflow.component.worker.oldestTakeable, {
-            steps: args.steps.filter((step) => step.workflow === name),
+            steps: steps.filter((step) => step.workflow === name),
           })
           if (enteredAt !== null && (oldest === null || enteredAt < oldest.enteredAt)) oldest = { workflow, enteredAt }
         }
         if (oldest === null) return null
         const name = oldest.workflow.definition.name
-        const taken = await ctx.runMutation(oldest.workflow.component.worker.take, { ...args, steps: args.steps.filter((step) => step.workflow === name) })
+        const taken = await ctx.runMutation(oldest.workflow.component.worker.take, { ...args, steps: steps.filter((step) => step.workflow === name) })
         if (taken === null) return null
         const bound = await resources.boundFor(ctx, { workflow: taken.workflow, step: taken.step })
         return { ...taken, ...(bound !== undefined ? { resources: bound } : {}) }

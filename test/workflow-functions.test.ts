@@ -89,7 +89,7 @@ let calls: Array<{ readonly function: string; readonly args: any }>
 /** A component whose functions are named by `<component>.<module>.<function>`, so a call says which it reached. */
 const componentOf = (name: string) => new Proxy({}, { get: (_target, module) => new Proxy({}, { get: (_inner, fn) => `${name}.${String(module)}.${String(fn)}` }) })
 /** When each workflow's oldest task entered its queue, as its component answers `oldestTakeable`. */
-const waitingSince: Record<string, number> = { review: 1, plain: 3, other: 4 }
+const waitingSince: Record<string, number> = { review: 1, plain: 3, other: 4, thinking: 0 }
 const run = async (reference: string, args: any) => {
   const [component, module, name] = reference.split(".") as [string, string, string]
   const connector = connectors[component]
@@ -569,5 +569,62 @@ describe("a run's call on its resource", () => {
     await (readingFunctions.bindResource as any)._handler({ db, runQuery: run, runMutation: run }, { workflow: "reading", resource: "source", connection: github, instance: "jive-sh/docs" })
     expect(await callResource(call)).toEqual({ status: "refused", reason })
     expect(resourceCalls).toEqual([])
+  })
+})
+
+describe("the organization's spending limit", () => {
+  const thinking = Workflow.make({
+    name: "thinking", task, endStates: ["done"], budgets: { agents: 1, cpu: 1 },
+    events: { arrive: { kind: "task" } },
+    steps: (step) => ({ work: step.agent({ endStates: ["done"], run: done }) }),
+    lines: [{ from: { event: "arrive" }, to: { step: "work" } }, { from: { step: "work", endState: "done" }, to: { end: "done" } }],
+  })
+  const withAgents = functionsOf([plain, thinking], { ...components, thinking: componentOf("thinking") })
+  const callWith = (name: keyof typeof withAgents, args: unknown = {}): Promise<any> => (withAgents[name] as any)._handler({ db, runQuery: run, runMutation: run }, args)
+  const takeFrom = (...workflows: ReadonlyArray<string>) => callWith("take", { worker: "w", leaseMs: 1, steps: workflows.map((workflow) => ({ workflow, step: "work" })) })
+  const record = (read: unknown) => callWith("recordSpendingReading", { read })
+  const setLimit = async (limit: number) => db.insert("spendingLimit", { limit: { limit, setAt: 1 } })
+  const takenFrom = () => calls.filter((made) => made.function.endsWith(".worker.take")).map((made) => made.function)
+
+  test("gives out agent steps while nothing is spent past the limit", async () => {
+    await setLimit(95)
+    await record({ kind: "read", reading: { used: 94, readAt: 10 } })
+    expect(await takeFrom("plain", "thinking")).toMatchObject({ workflow: "thinking" })
+  })
+
+  test("holds back every agent step at the limit, and still gives out code steps", async () => {
+    await setLimit(95)
+    await record({ kind: "read", reading: { used: 95, readAt: 10 } })
+    expect(await takeFrom("thinking")).toBeNull()
+    expect(await takeFrom("plain", "thinking")).toMatchObject({ workflow: "plain" })
+    expect(takenFrom()).toEqual(["plain.worker.take"])
+  })
+
+  test("a read that fails after a reading at the limit keeps the hold; a good reading below it lifts it", async () => {
+    await setLimit(95)
+    await record({ kind: "read", reading: { used: 96, readAt: 10 } })
+    await record({ kind: "failed", failure: { error: "the usage endpoint answered 500", at: 20 } })
+    expect(await callWith("spendingLimit")).toEqual({
+      limit: { limit: 95, setAt: 1 },
+      reading: { used: 96, readAt: 10 },
+      failedSince: { error: "the usage endpoint answered 500", at: 20 },
+      holds: true,
+    })
+    expect(await takeFrom("thinking")).toBeNull()
+    await record({ kind: "read", reading: { used: 3, readAt: 30, resetsAt: 40 } })
+    expect(await callWith("spendingLimit")).toMatchObject({ reading: { used: 3, readAt: 30, resetsAt: 40 }, failedSince: null, holds: false })
+    expect(await takeFrom("thinking")).toMatchObject({ workflow: "thinking" })
+  })
+
+  test("a reading older than the stored one changes nothing", async () => {
+    await record({ kind: "read", reading: { used: 50, readAt: 30 } })
+    await record({ kind: "read", reading: { used: 99, readAt: 20 } })
+    await record({ kind: "failed", failure: { error: "late", at: 25 } })
+    expect(await callWith("spendingLimit")).toMatchObject({ reading: { used: 50, readAt: 30 }, failedSince: null })
+  })
+
+  test("holds nothing with no limit set or no reading yet", async () => {
+    await record({ kind: "read", reading: { used: 1000, readAt: 10 } })
+    expect(await takeFrom("thinking")).toMatchObject({ workflow: "thinking" })
   })
 })

@@ -10,23 +10,25 @@ import { workflowViewFunctions } from "../app/workflows/view"
 class Database {
   readonly rows: Array<Record<string, unknown> & { readonly _id: string }> = []
   private ids = 0
-  query(_table: string) {
+  query(table: string) {
+    const inTable = () => this.rows.filter((row) => row._table === table)
     return {
+      unique: async () => inTable()[0] ?? null,
       withIndex: (_name: string, range: (q: unknown) => unknown) => {
         const equal: Array<{ readonly field: string; readonly value: unknown }> = []
         const q = { eq: (field: string, value: unknown) => (equal.push({ field, value }), q) }
         range(q)
-        const matching = () => this.rows.filter((row) => equal.every(({ field, value }) => row[field] === value))
+        const matching = () => inTable().filter((row) => equal.every(({ field, value }) => row[field] === value))
         return { collect: async () => matching(), unique: async () => matching()[0] ?? null }
       },
     }
   }
-  async insert(_table: string, value: Record<string, unknown>) {
-    this.rows.push({ ...value, _id: `row-${(this.ids += 1)}` })
+  async insert(table: string, value: Record<string, unknown>) {
+    this.rows.push({ ...value, _table: table, _id: `row-${(this.ids += 1)}` })
   }
   async replace(id: string, value: Record<string, unknown>) {
     const index = this.rows.findIndex((row) => row._id === id)
-    this.rows[index] = { ...value, _id: id }
+    this.rows[index] = { ...value, _table: this.rows[index]!._table, _id: id }
   }
   async delete(id: string) {
     this.rows.splice(this.rows.findIndex((row) => row._id === id), 1)
@@ -122,6 +124,35 @@ describe("setting a workflow's limits", () => {
 
   test("refuses a workflow the organization doesn't install", async () => {
     expect(await refusal(handlerOf(view.setBudgets)(as(owner), { workflow: "other", budgets: { agents: 1, cpu: 1 } }))).toBe("WorkflowNotRegistered")
+  })
+})
+
+describe("the organization's spending limit", () => {
+  const owner = { ...member, role: "owner" }
+  test("an owner sets it and a member reads it, with no reading yet holding nothing", async () => {
+    const db = new Database()
+    expect(await handlerOf(view.spendingLimit)(as(member, db), {})).toEqual({ limit: null, reading: null, failedSince: null, holds: false })
+    expect(await handlerOf(view.setSpendingLimit)(as(owner, db), { limit: 95 })).toBeNull()
+    expect(await handlerOf(view.spendingLimit)(as(member, db), {})).toMatchObject({ limit: { limit: 95 }, reading: null, holds: false })
+    expect(await handlerOf(view.setSpendingLimit)(as(owner, db), { limit: 80 })).toBeNull()
+    expect(db.rows.filter((row) => row._table === "spendingLimit").length).toBe(1)
+    expect(await handlerOf(view.spendingLimit)(as(member, db), {})).toMatchObject({ limit: { limit: 80 } })
+  })
+
+  test.each(callers)("refuses $name a read", async ({ identity }) => {
+    expect(await refusal(handlerOf(view.spendingLimit)(as(identity), {}))).toBe("WorkflowAccessRefused")
+  })
+
+  test.each([...callers, { name: "a member who isn't an owner", identity: member }])("refuses $name a change", async ({ identity }) => {
+    const db = new Database()
+    expect(await refusal(handlerOf(view.setSpendingLimit)(as(identity, db), { limit: 1 }))).toBe("WorkflowAccessRefused")
+    expect(db.rows).toEqual([])
+  })
+
+  test.each([{ name: "a negative limit", limit: -1 }, { name: "NaN", limit: Number.NaN }, { name: "infinity", limit: Number.POSITIVE_INFINITY }])("refuses $name", async ({ limit }) => {
+    const db = new Database()
+    expect(await refusal(handlerOf(view.setSpendingLimit)(as(owner, db), { limit }))).toBe("InvalidSpendingLimit")
+    expect(db.rows).toEqual([])
   })
 })
 

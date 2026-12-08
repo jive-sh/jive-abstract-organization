@@ -34,7 +34,7 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
     // Every function over the organization's workflows: nobody without the deployment's key reaches any.
     const names = [
       "register", "remove", "setBudgets", "bindResource", "unbindResource", "unboundResources", "resourceRequirements", "createTask", "moveToFront",
-      "requeueTask", "setTaskFields", "task", "counts", "installedWorkflows", "tasksAt", "stepStats", "workflow", "budgets", "take", "complete",
+      "requeueTask", "setTaskFields", "task", "counts", "installedWorkflows", "tasksAt", "stepStats", "workflow", "budgets", "spendingLimit", "recordSpendingReading", "take", "complete",
       "findTasks", "prune", "stepRuns", "fail", "heartbeat", "startSubWorkflowTasks", "subWorkflowTaskEnded", "sweepSubWorkflowTasks",
     ]
     for (const name of names) {

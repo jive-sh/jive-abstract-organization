@@ -32,6 +32,8 @@ export const {
   stepStats,
   workflow,
   budgets,
+  spendingLimit,
+  recordSpendingReading,
   take,
   complete,
   findTasks,

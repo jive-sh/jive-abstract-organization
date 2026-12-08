@@ -2,10 +2,11 @@ import { mutationGeneric, paginationOptsValidator, queryGeneric } from "convex/s
 import { ConvexError, v } from "convex/values"
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
 import type { Workflow } from "@jive-sh/workflow-platform"
-import { budgetsValidator, placeRefValidator } from "@jive-sh/workflow-platform"
+import { budgetsValidator, placeRefValidator, SpendingLimit } from "@jive-sh/workflow-platform"
 import { type InstalledWorkflow, readInstalledOverview } from "./functions"
 import { installedByName } from "./install"
 import { requireWorkflowPerson } from "./person"
+import { readSpendingLimit, setSpendingLimit } from "./spending-limit"
 
 /**
  * WHAT A MEMBER SEES of the organization's workflows: the reads `@jive-sh/workflow-platform`'s dashboard makes
@@ -13,7 +14,8 @@ import { requireWorkflowPerson } from "./person"
  * arguments, and `list`, every installed workflow with its counts. The app exports them from its `workflowView` module
  * and hands that module's references to `mountWorkflowView` as they are. Each answers only a person of this
  * organization, by the token Jive's server signed for them; a worker's or a CI job's token reads nothing. They change
- * nothing, except `setBudgets`, which only an owner may call: how many of a workflow's agent and code steps run at once.
+ * nothing, except `setBudgets` and `setSpendingLimit`, which only an owner may call: how many of a workflow's agent and
+ * code steps run at once, and the organization's one spending limit across every workflow.
  *
  * `workflows` and `components` are the ones `workflowFunctions` is given: the organization's list, and the app's
  * components, each found under its workflow's name.
@@ -98,6 +100,27 @@ export const workflowViewFunctions = (input: {
           throw new ConvexError({ tag: "InvalidBudgets", message: "Each limit is a whole number, 0 or more." })
         }
         await ctx.runMutation(componentOf(args.workflow).workflows.setBudgets, args)
+        return null
+      },
+    }),
+    /** The organization's spending limit, its newest reading and whether it holds every agent step back now. */
+    spendingLimit: queryGeneric({
+      args: {},
+      returns: SpendingLimit.spendingLimitStateValidator,
+      handler: async (ctx) => {
+        await member(ctx)
+        return readSpendingLimit(ctx)
+      },
+    }),
+    setSpendingLimit: mutationGeneric({
+      args: { limit: v.number() },
+      returns: v.null(),
+      handler: async (ctx, args) => {
+        await requireWorkflowPerson(ctx, { organization: input.organization, ownerOnly: true })
+        if (!SpendingLimit.isValidSpendingLimit(args.limit)) {
+          throw new ConvexError({ tag: "InvalidSpendingLimit", message: "The spending limit is a number, 0 or more." })
+        }
+        await setSpendingLimit(ctx, { limit: args.limit, at: Date.now() })
         return null
       },
     }),

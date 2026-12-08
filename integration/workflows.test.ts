@@ -57,7 +57,7 @@ const mutation = (name: string) => makeFunctionReference<"mutation">(`workflows:
 const query = (name: string) => makeFunctionReference<"query">(`workflows:${name}`)
 
 test("nobody without the deployment's key calls any function over the organization's workflows", async () => {
-  for (const name of ["register", "createTask", "take", "complete", "installedWorkflows", "budgets", "task"]) {
+  for (const name of ["register", "createTask", "take", "complete", "installedWorkflows", "budgets", "task", "spendingLimit", "recordSpendingReading"]) {
     for (const call of [
       () => new ConvexHttpClient(url).query(query(name), {}),
       () => new ConvexHttpClient(url).mutation(mutation(name), {}),
@@ -85,4 +85,16 @@ test("each listed workflow is installed once, registered, and given out oldest f
 
 test("a task's fields are checked against its workflow's task schema", async () => {
   await expect(withKey().mutation(mutation("createTask"), { workflow: "first", fields: { name: 7 } })).rejects.toThrow("fields of a first task are invalid")
+})
+
+test("the spending limit's readings are kept on the backend, a failed read beside the last good one", async () => {
+  expect(await withKey().query(query("spendingLimit"), {})).toEqual({ limit: null, reading: null, failedSince: null, holds: false })
+  await withKey().mutation(mutation("recordSpendingReading"), { read: { kind: "read", reading: { used: 42, readAt: 10, resetsAt: 99 } } })
+  await withKey().mutation(mutation("recordSpendingReading"), { read: { kind: "failed", failure: { error: "the usage endpoint answered 500", at: 20 } } })
+  expect(await withKey().query(query("spendingLimit"), {})).toEqual({
+    limit: null,
+    reading: { used: 42, readAt: 10, resetsAt: 99 },
+    failedSince: { error: "the usage endpoint answered 500", at: 20 },
+    holds: false,
+  })
 })
