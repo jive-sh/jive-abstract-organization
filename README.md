@@ -103,9 +103,13 @@ nothing here: on the compute connection, the launcher's grants for the workflow'
 
 A run of a step that lists a resource reaches it through that connector's API, never with its credential (Resource
 calls, below). A workflow with an unbound resource starts nothing: `createTask` and
-`requeueTask` refuse it (`ResourceUnbound`), `take` passes over its steps, and `unboundResources` and
+`requeueTask` refuse it (`ResourceUnbound`), timer turns skip it, `take` passes over its steps, and `unboundResources` and
 `resourceRequirements` say why. A binding whose connection is gone keeps its connection id and counts again once that
 connection is back; it never moves to another connection of the same connector.
+
+When upgrading an existing organization to 0.16.0, export `timerTurnDue` from its Convex `workflows` module and run
+`register` again after deploying. The hook checks resource bindings and the organization's agent spending hold before
+the platform creates a timer task.
 
 A member reads each workflow's resources with `requirements({ workflow })` (`resourceRequirements` is the same, for
 the deployment's key). A bound resource also carries `use`, how its latest use ended, so the app can say whether the

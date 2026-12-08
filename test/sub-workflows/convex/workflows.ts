@@ -1,12 +1,12 @@
 import { componentsGeneric } from "convex/server"
 import { workflowFunctions } from "../../../app/workflows/functions"
-import { answerQuestion, askEach, delegate } from "../definitions"
+import { answerQuestion, askEach, delegate, timed, timedWithResource } from "../definitions"
 
 /** The organization's `workflows` module, as the template exports it, over a child workflow and two parents of it. */
 export const {
-  register, createTask, setTaskFields, requeueTask, task, tasksAt, take, complete, startSubWorkflowTasks, subWorkflowTaskEnded, sweepSubWorkflowTasks,
+  register, createTask, setTaskFields, requeueTask, task, tasksAt, take, complete, startSubWorkflowTasks, subWorkflowTaskEnded, sweepSubWorkflowTasks, timerTurnDue,
 } = workflowFunctions({
-  workflows: [answerQuestion, delegate, askEach],
+  workflows: [answerQuestion, delegate, askEach, timed, timedWithResource],
   components: componentsGeneric(),
   connectors: { organization: "acme", installed: [] },
 })

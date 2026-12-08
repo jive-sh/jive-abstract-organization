@@ -17,6 +17,7 @@ import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generat
 import type { Workflow } from "@jive-sh/workflow-platform"
 import {
   budgetsValidator,
+  entryStepOfEvent,
   parentRefValidator,
   SpendingLimit,
   placeRefValidator,
@@ -81,9 +82,9 @@ export const readInstalledOverview = async (ctx: GenericQueryCtx<GenericDataMode
 /** The run lookup `callResource` reads its binding through, exported from the app's `workflows` module. */
 const resourceOfRunReference = makeFunctionReference<"query">(`${WORKFLOW_FUNCTIONS_MODULE}:resourceOfRun`)
 
-/** The hooks a workflow's component schedules to reach another workflow's component, exported from the app's `workflows` module. */
-type SubWorkflowHook = "startSubWorkflowTasks" | "subWorkflowTaskEnded"
-const subWorkflowHook = (name: SubWorkflowHook) => makeFunctionReference<"mutation">(`${WORKFLOW_FUNCTIONS_MODULE}:${name}`)
+/** The hooks a workflow's component schedules in the organization's `workflows` module. */
+type WorkflowHook = "startSubWorkflowTasks" | "subWorkflowTaskEnded" | "timerTurnDue"
+const workflowHook = (name: WorkflowHook) => makeFunctionReference<"mutation">(`${WORKFLOW_FUNCTIONS_MODULE}:${name}`)
 
 /**
  * Each sub-workflow step that names a workflow missing from the organization's list, as "step S of W runs X". Such a
@@ -238,10 +239,16 @@ export const workflowFunctions = (input: {
           })
         }
         const hooks = {
-          startSubWorkflowTasks: await createFunctionHandle(subWorkflowHook("startSubWorkflowTasks")),
-          subWorkflowTaskEnded: await createFunctionHandle(subWorkflowHook("subWorkflowTaskEnded")),
+          startSubWorkflowTasks: await createFunctionHandle(workflowHook("startSubWorkflowTasks")),
+          subWorkflowTaskEnded: await createFunctionHandle(workflowHook("subWorkflowTaskEnded")),
         }
-        for (const workflow of list) await ctx.runMutation(workflow.component.workflows.register, { graph: workflow.definition.graph, hooks })
+        const timerTurnDue = list.some(({ definition }) => definition.graph.events.some((event) => event.kind === "timer"))
+          ? await createFunctionHandle(workflowHook("timerTurnDue"))
+          : undefined
+        for (const { component, definition: { graph } } of list) {
+          const timerHooks = timerTurnDue !== undefined && graph.events.some((event) => event.kind === "timer") ? { ...hooks, timerTurnDue } : hooks
+          await ctx.runMutation(component.workflows.register, { graph, hooks: timerHooks })
+        }
         return null
       },
     }),
@@ -320,6 +327,21 @@ export const workflowFunctions = (input: {
       handler: async (ctx, args) => {
         await resources.refuseUnbound(ctx, args.workflow)
         return ctx.runMutation(installed(args.workflow).component.tasks.create, { ...args, fields: checkedFields(args.workflow, args.fields) })
+      },
+    }),
+    /** Scheduled by the platform to check organization-wide admission before a timer creates its task. */
+    timerTurnDue: internalMutationGeneric({
+      args: { workflow: v.string(), event: v.string(), generation: v.optional(v.number()) },
+      returns: v.null(),
+      handler: async (ctx, args) => {
+        const { component, definition } = installed(args.workflow)
+        const unbound = await resources.unboundReason(ctx, args.workflow)
+        if (unbound !== null) return ctx.runMutation(component.events.refuseTimerTurn, { ...args, reason: unbound })
+        const step = entryStepOfEvent(definition.graph, args.event)
+        if (step?.kind === "agent" && (await readSpendingLimit(ctx)).holds) {
+          return ctx.runMutation(component.events.refuseTimerTurn, { ...args, reason: "the organization's spending limit holds agent steps" })
+        }
+        return ctx.runMutation(component.events.startTimerTurn, args)
       },
     }),
     /** Moves these tasks of `workflow` to the front of the queues they wait in, in this order, with `note` as why. */
@@ -602,7 +624,7 @@ export const workflowFunctions = (input: {
           await ctx.runMutation(parent.tasks.recordSubWorkflowTask, { flow: args.parent.flow, entryIndex: entry.entryIndex, task })
         }
         const rest = args.entries.slice(SUB_WORKFLOW_TASKS_PER_TRANSACTION)
-        if (rest.length > 0) await ctx.scheduler.runAfter(0, subWorkflowHook("startSubWorkflowTasks"), { ...args, entries: rest })
+        if (rest.length > 0) await ctx.scheduler.runAfter(0, workflowHook("startSubWorkflowTasks"), { ...args, entries: rest })
         return null
       },
     }),

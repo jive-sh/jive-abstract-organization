@@ -22,6 +22,7 @@ export const {
   unboundResources,
   resourceRequirements,
   createTask,
+  timerTurnDue,
   moveToFront,
   requeueTask,
   setTaskFields,

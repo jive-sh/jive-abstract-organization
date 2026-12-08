@@ -382,6 +382,19 @@ describe("a workflow with an unbound resource", () => {
   })
 })
 
+test("a timer refuses the same unbound resources as createTask and starts its turn once they are bound", async () => {
+  const tick = { workflow: "review", event: "tick", generation: 7 }
+  const { message } = await refusal(create("review"))
+
+  await call("timerTurnDue", tick)
+  expect(calls).toEqual([{ function: "review.events.refuseTimerTurn", args: { ...tick, reason: message } }])
+
+  await bindBoth()
+  calls.length = 0
+  await call("timerTurnDue", tick)
+  expect(calls).toEqual([{ function: "review.events.startTimerTurn", args: tick }])
+})
+
 describe("a workflow whose resources are all bound", () => {
   beforeEach(bindBoth)
 
@@ -574,10 +587,14 @@ describe("a run's call on its resource", () => {
 
 describe("the organization's spending limit", () => {
   const thinking = Workflow.make({
-    name: "thinking", task, endStates: ["done"], budgets: { agents: 1, cpu: 1 },
-    events: { arrive: { kind: "task" } },
+    name: "thinking", task: TaskSchema.make({ fields: Schema.Struct({}) }), endStates: ["done"], budgets: { agents: 1, cpu: 1 },
+    events: { arrive: { kind: "task" }, tick: { kind: "timer", everyMs: 60_000 } },
     steps: (step) => ({ work: step.agent({ endStates: ["done"], run: done }) }),
-    lines: [{ from: { event: "arrive" }, to: { step: "work" } }, { from: { step: "work", endState: "done" }, to: { end: "done" } }],
+    lines: [
+      { from: { event: "arrive" }, to: { step: "work" } },
+      { from: { event: "tick" }, to: { step: "work" } },
+      { from: { step: "work", endState: "done" }, to: { end: "done" } },
+    ],
   })
   const withAgents = functionsOf([plain, thinking], { ...components, thinking: componentOf("thinking") })
   const callWith = (name: keyof typeof withAgents, args: unknown = {}): Promise<any> => (withAgents[name] as any)._handler({ db, runQuery: run, runMutation: run }, args)
@@ -598,6 +615,16 @@ describe("the organization's spending limit", () => {
     expect(await takeFrom("thinking")).toBeNull()
     expect(await takeFrom("plain", "thinking")).toMatchObject({ workflow: "plain" })
     expect(takenFrom()).toEqual(["plain.worker.take"])
+  })
+
+  test("at the spending limit a timer cannot create a turn that starts with an agent step", async () => {
+    await setLimit(95)
+    await record({ kind: "read", reading: { used: 95, readAt: 10 } })
+    const tick = { workflow: "thinking", event: "tick", generation: 7 }
+    await callWith("timerTurnDue", tick)
+    expect(calls).toEqual([
+      { function: "thinking.events.refuseTimerTurn", args: { ...tick, reason: "the organization's spending limit holds agent steps" } },
+    ])
   })
 
   test("a read that fails after a reading at the limit keeps the hold; a good reading below it lifts it", async () => {

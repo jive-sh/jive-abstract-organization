@@ -171,14 +171,16 @@ export class OrganizationResources {
     return this.unboundAmong(ctx, [workflow])
   }
 
+  /** Why `workflow` cannot start with its current resource bindings, or null if it can. */
+  async unboundReason(ctx: Reads, workflow: string): Promise<string | null> {
+    const unbound = await this.unboundFor(ctx, workflow)
+    return unbound.length === 0 ? null : `${workflow} starts nothing: ${unbound.map((one) => `resource ${one.resource} of ${one.workflow} is unbound (${one.reason})`).join("; ")}`
+  }
+
   /** Refuses to start anything in `workflow` while a resource it depends on is unbound, naming each. */
   async refuseUnbound(ctx: Reads, workflow: string): Promise<void> {
-    const unbound = await this.unboundFor(ctx, workflow)
-    if (unbound.length === 0) return
-    throw new ConvexError({
-      tag: "ResourceUnbound",
-      message: `${workflow} starts nothing: ${unbound.map((one) => `resource ${one.resource} of ${one.workflow} is unbound (${one.reason})`).join("; ")}`,
-    })
+    const message = await this.unboundReason(ctx, workflow)
+    if (message !== null) throw new ConvexError({ tag: "ResourceUnbound", message })
   }
 
   /** The bound resources a step's access names, or undefined for a step that names none. */

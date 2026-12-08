@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test"
 import { convexTest } from "convex-test"
-import { componentsGeneric, makeFunctionReference } from "convex/server"
+import { componentsGeneric, makeFunctionReference, queryGeneric } from "convex/server"
 import schema from "./sub-workflows/convex/schema"
 
 /**
@@ -14,6 +14,12 @@ const componentModules: Record<string, () => Promise<any>> = Object.fromEntries(
     .filter((path) => !path.endsWith(".test.ts"))
     .map((path) => [`./component/${path}`, () => import(platformComponent + path)]),
 )
+componentModules["./component/testTimers.ts"] = async () => ({
+  generation: queryGeneric({
+    args: {},
+    handler: async (ctx) => (await ctx.db.query("workflows").unique())?.timerGeneration,
+  }),
+})
 const platformSchema = (await import(platformComponent + "schema.ts")).default
 const appModules: Record<string, () => Promise<any>> = {
   "./convex/_generated/api.ts": async () => ({}),
@@ -47,9 +53,34 @@ const completeChild = async (run: string, endState: string, fields?: unknown) =>
 
 beforeEach(async () => {
   t = convexTest(schema, appModules)
-  for (const name of ["answerQuestion", "delegate", "askEach", "delegateToMissing"]) t.registerComponent(name, platformSchema, componentModules)
+  for (const name of ["answerQuestion", "delegate", "askEach", "delegateToMissing", "timed", "timedWithResource"]) t.registerComponent(name, platformSchema, componentModules)
   await t.action(makeFunctionReference<"action">("workflows:register"), {})
   await settle()
+})
+
+test("the organization admits a timer turn only when its resource bindings and first step allow it", async () => {
+  const timer = async (workflow: "timed" | "timedWithResource") => {
+    const component = componentsGeneric()[workflow]!
+    const generation = await t.query(component.testTimers.generation as any, {})
+    expect(generation).toEqual(expect.any(Number))
+    await t.mutation(component.events.timerTick as any, { workflow, event: "tick", generation })
+    await settle()
+    return t.query(component.events.skippedTimerTurns as any, { workflow })
+  }
+  const take = (workflow: string) => t.mutation(mutation("take"), { worker: "worker-1", steps: [{ workflow, step: "work" }], leaseMs: 60_000 })
+  const counts = (workflow: string) => t.query(componentsGeneric()[workflow]!.workflows.counts as any, { workflow })
+
+  expect(await timer("timedWithResource")).toEqual([
+    { event: "tick", reason: expect.stringContaining("resource source of timedWithResource is unbound"), skipped: 1, at: expect.any(Number) },
+  ])
+  expect(await counts("timedWithResource")).toMatchObject({ lines: [{ tasks: 0 }, { tasks: 0 }] })
+
+  expect(await timer("timed")).toEqual([])
+  expect(await take("timed")).toMatchObject({ task: { fields: {} } })
+  expect(await timer("timed")).toEqual([
+    { event: "tick", reason: "work uses 1 of its cpu budget of 1", skipped: 1, at: expect.any(Number) },
+  ])
+  expect(await counts("timed")).toMatchObject({ lines: [{ tasks: 0 }, { tasks: 0 }], steps: [{ step: "work", tasks: 1 }] })
 })
 
 describe("a sub-workflow step", () => {

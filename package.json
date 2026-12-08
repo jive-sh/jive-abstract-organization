@@ -3,10 +3,10 @@
   "license": "MIT",
   "name": "jive-abstract-organization",
   "description": "The Jive abstract an organization extends: an organization is a Convex server, managed by Jive or self-hosted, that installs the workflows it runs, binds their resources and gives their steps to its workers.",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "type": "module",
   "peerDependencies": {
-    "@jive-sh/workflow-platform": "^1.13.0",
+    "@jive-sh/workflow-platform": "^1.14.0",
     "convex": "^1.51.0",
     "effect": "^4.1.7",
     "typescript": "^5.9.3"
@@ -20,7 +20,7 @@
     "jive-abstract-connector": "0.8.2"
   },
   "devDependencies": {
-    "@jive-sh/workflow-platform": "1.13.0",
+    "@jive-sh/workflow-platform": "1.14.0",
     "@types/bun": "1.4.4",
     "convex": "1.51.0",
     "convex-test": "0.0.76",
