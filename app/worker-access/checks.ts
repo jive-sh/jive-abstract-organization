@@ -27,7 +27,7 @@ export const workerChecks = (input: { readonly organization: string }) => {
    */
   const worker = async (ctx: WorkerCtx, purpose: WorkerPurpose): Promise<Worker> => {
     const who = workerOf(await ctx.auth.getUserIdentity(), { organization: input.organization, purpose, ownIssuer: organizationIssuer() })
-    if (who.issuedBy === "organization" && !(await isLaunchedWorkerLive(ctx.db, who.device))) throw new ConvexError({ tag: "WorkerRefused", message: REFUSED })
+    if (who.issuedBy === "organization" && who.device.startsWith("compute:") && !(await isLaunchedWorkerLive(ctx.db, who.device))) throw new ConvexError({ tag: "WorkerRefused", message: REFUSED })
     return who
   }
 

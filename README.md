@@ -405,6 +405,14 @@ A compute worker the launcher starts is no machine of a person, so the organizat
 `workerOf` takes such a token only for a `compute:` device and purpose `work`, and every worker function refuses it once
 the launcher has recorded the machine as ended or removed, whatever its expiry says.
 
+`managedWorkerIssuer` prepares grants for long-lived workers using that same deployment key. It signs one purpose
+and its server-configured workflow list. The token expires at the deadline returned by the device authority or after
+ten minutes, whichever comes first. The issuer calls `ManagedWorkerAuthority.authorize` with the same proof before
+and after signing, then compares the account, membership, device, device key, expiry and issuer key.
+`managedWorkerTokenHttp` supplies an authority based on the three-minute device-bound Jive access token. The
+machine signs the organization, purpose, time and access-token digest. The grant cannot outlive that access token.
+Membership changes and key replacements after Jive issued the access token take effect when it expires.
+
 ## Making an organization
 
 `jive create organization --name <package name> --organization <Jive organization> --hosting managed` makes `packages/<package name>`

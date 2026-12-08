@@ -60,8 +60,10 @@ export const workerOf = (
   const workflows = strings(identity["workflows"])
   const issuedBy = identity["issuer"] === WORKER_ISSUER ? "jive" : expected.ownIssuer !== undefined && identity["issuer"] === expected.ownIssuer ? "organization" : null
   if (issuedBy === null) return refuse()
-  // The server signs only for the compute workers its launcher starts, and only to take tasks.
-  if (issuedBy === "organization" && (typeof identity["device"] !== "string" || !identity["device"].startsWith("compute:") || expected.purpose !== "work")) return refuse()
+  if (issuedBy === "organization") {
+    const compute = typeof identity["device"] === "string" && identity["device"].startsWith("compute:")
+    if (compute ? expected.purpose !== "work" || identity["workerKind"] !== undefined : identity["workerKind"] !== "managed") return refuse()
+  }
   if (identity["organization"] !== expected.organization) return refuse()
   if (identity["purpose"] !== expected.purpose) return refuse()
   const device = identity["device"]

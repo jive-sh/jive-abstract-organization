@@ -1,4 +1,5 @@
 import { httpActionGeneric } from "convex/server"
+import type { WorkerPurpose } from "./claims"
 
 /**
  * TOKENS THE ORGANIZATION'S OWN SERVER SIGNS, for the compute workers its launcher starts (`compute/launcher.ts`). A
@@ -79,12 +80,8 @@ export interface WorkerTokenClaims {
  * worker started without a token could do nothing, so none is started.
  */
 export const signWorkerToken = async (input: WorkerTokenClaims & { readonly issuer: string; readonly signingKey: string | undefined }): Promise<string> => {
-  const jwk = signingJwkOf(input.signingKey)
-  if (jwk === null) throw new Error(`the server has no ${WORKER_SIGNING_KEY_VARIABLE}; its deploy makes one`)
-  const key = await crypto.subtle.importKey("jwk", { ...jwk, ext: true }, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"])
   const device = computeDevice(input.worker)
-  const header = base64urlJson({ alg: "ES256", typ: "JWT", kid: keyIdOf(jwk) })
-  const payload = base64urlJson({
+  return signOrganizationWorkerJwt(input.signingKey, {
     iss: input.issuer,
     aud: organizationWorkerAudience(input.organization),
     sub: device,
@@ -96,6 +93,27 @@ export const signWorkerToken = async (input: WorkerTokenClaims & { readonly issu
     deviceName: `compute worker ${input.worker}`,
     workflows: [input.workflow],
   })
+}
+
+/** Shares the deployment key and JWKS between token issuers. Callers own the authorization policy. */
+export const signOrganizationWorkerJwt = async (signingKey: string | undefined, claims: {
+  readonly iss: string
+  readonly aud: string
+  readonly sub: string
+  readonly iat: number
+  readonly exp: number
+  readonly organization: string
+  readonly purpose: WorkerPurpose
+  readonly device: string
+  readonly deviceName: string
+  readonly workflows: ReadonlyArray<string>
+  readonly workerKind?: "managed"
+}): Promise<string> => {
+  const jwk = signingJwkOf(signingKey)
+  if (jwk === null) throw new Error(`the server has no ${WORKER_SIGNING_KEY_VARIABLE}; its deploy makes one`)
+  const key = await crypto.subtle.importKey("jwk", { ...jwk, ext: true }, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"])
+  const header = base64urlJson({ alg: "ES256", typ: "JWT", kid: keyIdOf(jwk) })
+  const payload = base64urlJson(claims)
   const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, new TextEncoder().encode(`${header}.${payload}`))
   return `${header}.${payload}.${base64url(new Uint8Array(signature))}`
 }

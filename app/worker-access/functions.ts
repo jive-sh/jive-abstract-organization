@@ -341,7 +341,7 @@ export const workerHttp = (input: WorkerAccessInput, references: WorkerHttpRefer
     addFeedback: httpActionGeneric(async (ctx: any, request: Request) => {
       const identity = await identityOf(ctx)
       try {
-        const who = workerOf(identity, { organization: input.organization, purpose: "intake" })
+        const who = workerOf(identity, { organization: input.organization, purpose: "intake", ownIssuer: organizationIssuer() })
         if (input.feedback === undefined) return answer(403, refusedBody)
         refuseWorkflow(who, input.feedback.workflow)
       } catch {
