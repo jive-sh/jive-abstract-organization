@@ -73,6 +73,7 @@ export const readInstalledOverview = async (ctx: GenericQueryCtx<GenericDataMode
               inSteps: counts.steps.reduce((sum, step) => sum + step.tasks, 0),
               ends: counts.ends,
               budgets: counts.budgets,
+              ...(counts.runLimit === undefined ? {} : { runLimit: counts.runLimit }),
             },
     })
   }

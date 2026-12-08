@@ -56,6 +56,7 @@ const review = Workflow.make({
 
 /** The platform's component for `review`: each query answers with the call it was given, so a test sees what was asked. */
 const calls: Array<{ readonly reference: string; readonly args: unknown }> = []
+const runLimit = { inProgress: 2, limit: 3, overridden: true, per: null }
 const component = new Proxy({}, { get: (_target, module) => new Proxy({}, { get: (_inner, fn) => `review.${String(module)}.${String(fn)}` }) })
 const runMutation = async (reference: string, args: unknown) => {
   calls.push({ reference, args })
@@ -63,7 +64,9 @@ const runMutation = async (reference: string, args: unknown) => {
 }
 const runQuery = async (reference: string, args: unknown) => {
   calls.push({ reference, args })
-  return reference === "review.workflows.get" ? { graph: review.graph, version: "v1" } : reference === "review.workflows.counts" ? { lines: [], steps: [], ends: [], budgets: [] } : { page: [], isDone: true, continueCursor: "" }
+  return reference === "review.workflows.get" ? { graph: review.graph, version: "v1" }
+    : reference === "review.workflows.counts" ? { lines: [], steps: [], ends: [], budgets: [], runLimit }
+    : { page: [], isDone: true, continueCursor: "" }
 }
 
 const view = workflowViewFunctions({ organization: ORGANIZATION, workflows: [review], components: { review: component } })
@@ -89,6 +92,7 @@ describe("the member reads", () => {
     expect(calls.at(-1)).toEqual({ reference: "review.tasks.get", args: { task: "t1" } })
     const listed = await handlerOf(view.list)(ctx, {})
     expect(listed.map((row: { name: string }) => row.name)).toEqual(["review"])
+    expect(listed[0].registered.runLimit).toEqual(runLimit)
   })
 
   test.each(callers)("refuse $name", async ({ identity }) => {
@@ -105,6 +109,11 @@ describe("the member reads", () => {
 
 describe("setting a workflow's limits", () => {
   const owner = { ...member, role: "owner" }
+  test.each([3, null])("passes an owner's run limit %s to the workflow's component", async (limit) => {
+    const args = { workflow: "review", limit }
+    expect(await handlerOf(view.setRunLimit)(as(owner), args)).toBeNull()
+    expect(calls.at(-1)).toEqual({ reference: "review.workflows.setRunLimit", args })
+  })
   test("passes an owner's limits to the workflow's component", async () => {
     expect(await handlerOf(view.setBudgets)(as(owner), { workflow: "review", budgets: { agents: 2, cpu: 0 } })).toBeNull()
     expect(calls.at(-1)).toEqual({ reference: "review.workflows.setBudgets", args: { workflow: "review", budgets: { agents: 2, cpu: 0 } } })
@@ -112,6 +121,7 @@ describe("setting a workflow's limits", () => {
 
   test.each([...callers, { name: "a member who isn't an owner", identity: member }])("refuses $name", async ({ identity }) => {
     const before = calls.length
+    expect(await refusal(handlerOf(view.setRunLimit)(as(identity), { workflow: "review", limit: 2 }))).toBe("WorkflowAccessRefused")
     expect(await refusal(handlerOf(view.setBudgets)(as(identity), { workflow: "review", budgets: { agents: 1, cpu: 1 } }))).toBe("WorkflowAccessRefused")
     expect(calls.length).toBe(before)
   })
