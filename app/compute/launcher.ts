@@ -1,11 +1,11 @@
 import { computeResourcesOf, type Workflow } from "@jive-sh/workflow-platform"
 import { internalActionGeneric, internalMutationGeneric, internalQueryGeneric, makeFunctionReference } from "convex/server"
 import { v } from "convex/values"
-import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory"
+import { type ConnectorGrant, ConnectorInventory, type InstalledConnector } from "../connectors/inventory"
 import { OrganizationResources } from "../workflows/resources"
 import { organizationIssuer, signWorkerToken, WORKER_SIGNING_KEY_VARIABLE } from "../worker-access/organization-tokens"
 import { workflowHolder } from "./launcher-tables"
-import { machineCommand, planResource, workerNameOf, type WorkflowCounts } from "./launcher-plan"
+import { machineCommand, machineGrants, planResource, workerNameOf, type WorkflowCounts } from "./launcher-plan"
 
 /** The network a machine's container may reach, as the compute provider names it. */
 export type MachineNetwork =
@@ -97,14 +97,15 @@ export const computeLauncherFunctions = (input: {
 
   /**
    * Makes the holder's grants exactly: `run` in `pool`, to start machines there, and `run` on each of its machines whose
-   * deadline is not long past, so it can read and remove them. Never `run` on every machine.
+   * deadline is not long past, so it can read and remove them, never `run` on every machine; and `bound`, what the
+   * workflow's other resources bound to this connection grant it, since one holder's grants on a connection are one list.
    */
-  const grant = async (ctx: any, args: { readonly connection: string; readonly holder: string; readonly pool: string; readonly workers: ReadonlyArray<string> }) =>
+  const grant = async (ctx: any, args: { readonly connection: string; readonly holder: string; readonly pool: string; readonly workers: ReadonlyArray<string>; readonly bound: ReadonlyArray<ConnectorGrant> }) =>
     ctx.runMutation(compute.connection.allow, {
       connection: args.connection,
       organization,
       holder: args.holder,
-      grants: [args.pool, ...args.workers].map((instance) => ({ resourceType: "worker", instance, permission: "run" })),
+      grants: [...machineGrants({ pool: args.pool, workers: args.workers, bound: args.bound })],
     })
 
   /** Starts one machine: records it first, so its token is good from its first call, then grants and creates it. */
@@ -117,6 +118,7 @@ export const computeLauncherFunctions = (input: {
     readonly name: string
     readonly spec: (worker: string, deadline: number) => Promise<Record<string, unknown>>
     readonly timeoutSeconds: number
+    readonly bound: ReadonlyArray<ConnectorGrant>
   }): Promise<{ readonly worker: string; readonly status: string; readonly reason?: string }> => {
     const worker = `${args.pool}/${args.name}`
     const now = Date.now()
@@ -124,7 +126,7 @@ export const computeLauncherFunctions = (input: {
     const spec = await args.spec(worker, deadline)
     await ctx.runMutation(own("recordStart"), { worker, connection: args.connection, holder: args.holder, workflow: args.workflow, resource: args.resource, startedAt: now, deadline })
     const held: ReadonlyArray<string> = await ctx.runQuery(own("grantedWorkers"), { holder: args.holder, since: now - GRANT_AFTER_DEADLINE_MS })
-    await grant(ctx, { connection: args.connection, holder: args.holder, pool: args.pool, workers: held })
+    await grant(ctx, { connection: args.connection, holder: args.holder, pool: args.pool, workers: held, bound: args.bound })
     const created = await ctx.runAction(compute.workers.create, { connection: args.connection, caller: caller(args.holder), spec }) as { readonly status: string; readonly reason?: string }
     if (created.status === "refused" || created.status === "personNeeded") {
       await ctx.runMutation(own("recordEnd"), { worker, result: `not started: ${created.reason ?? created.status}`, exitCode: null })
@@ -184,6 +186,7 @@ export const computeLauncherFunctions = (input: {
               resource: plan.resource,
               name: workerNameOf({ workflow: plan.workflow, unique: unique() }),
               timeoutSeconds: machines.timeoutSeconds,
+              bound: plan.bound,
               spec: async (worker, deadline) => {
                 const issuer = organizationIssuer()
                 const url = process.env["CONVEX_CLOUD_URL"]
@@ -237,6 +240,7 @@ export const computeLauncherFunctions = (input: {
           resource: null,
           name: workerNameOf({ workflow: "check", unique: unique() }),
           timeoutSeconds: 600,
+          bound: [],
           spec: async (worker) => ({
             pool: args.pool,
             name: worker.slice(args.pool.length + 1),
@@ -293,7 +297,8 @@ export const computeLauncherFunctions = (input: {
               continue
             }
             const counts: WorkflowCounts = await ctx.runQuery(installed.component.workflows.counts, { workflow })
-            plans.push({ ...base, status: "ready", connection, pool: requirement.binding.instance, counts })
+            const bound = await resources.grantsOn(ctx, { workflow, connection: requirement.binding.connection })
+            plans.push({ ...base, status: "ready", connection, pool: requirement.binding.instance, counts, bound })
           }
         }
         // A check's machines are refreshed with the rest, so they end here too.

@@ -1,4 +1,5 @@
 import {
+  actionGeneric,
   type FunctionReference,
   httpActionGeneric,
   internalMutationGeneric,
@@ -37,6 +38,11 @@ export interface WorkflowReferences {
   readonly createTask: FunctionReference<"mutation", "internal", any, any>
   readonly workflow: FunctionReference<"query", "internal", any, any>
   readonly task: FunctionReference<"query", "internal", any, any>
+  /**
+   * One resource function of the connector a run's resource is bound to (`workflowFunctions`' `callResource`); absent,
+   * `resourceCall` refuses every call, and no step of these workers may use `Resources`.
+   */
+  readonly callResource?: FunctionReference<"action", "internal", any, any>
 }
 
 export interface WorkerAccessInput {
@@ -67,7 +73,7 @@ const sha256 = async (text: string): Promise<string> => {
 
 /**
  * The functions an organization's workers call, and nothing else it exposes to them: `take`, `complete`, `fail`,
- * `heartbeat`, `findTasks` and `budgets` (purpose `work`), and the file and feedback routes (`workerHttp`). Each checks the
+ * `heartbeat`, `findTasks`, `budgets` and `resourceCall` (purpose `work`), and the file and feedback routes (`workerHttp`). Each checks the
  * token's identity, issuer, organization, purpose and workflows before it reads or writes anything, and a run belongs to the
  * device that took it. Exported under their own names by the app module `input.module`; every other workflow function stays
  * internal (`workflowFunctions`).
@@ -175,14 +181,30 @@ export const workerFunctions = (input: WorkerAccessInput) => {
       },
     }),
 
-    // Internal: the file and feedback routes call these, and no client reaches them.
+    /**
+     * One resource function of the connector the run's resource is bound to, made as the run's workflow: the run must be
+     * this device's, and `callResource` then checks that its step lists the resource and that it is bound. Answers the
+     * connector's own answer, or `{ status: "refused", reason }`.
+     */
+    resourceCall: actionGeneric({
+      args: { run: v.string(), resource: v.string(), module: v.string(), function: v.string(), args: v.optional(v.any()) },
+      handler: async (ctx: any, args): Promise<unknown> => {
+        const run: { readonly workflow: string; readonly step: string } = await ctx.runQuery(internal("runAllowed"), { run: args.run })
+        if (workflows.callResource === undefined) return { status: "refused", reason: "this organization gives its workers no resource calls" }
+        refuseOver("the call's arguments", args.args ?? null, MAX_FIELDS_BYTES)
+        return await ctx.runAction(workflows.callResource, { workflow: run.workflow, step: run.step, resource: args.resource, module: args.module, function: args.function, args: args.args ?? {} })
+      },
+    }),
 
+    // Internal: the file and feedback routes and `resourceCall` call these, and no client reaches them.
+
+    /** The run's workflow and step, when it is this device's. */
     runAllowed: internalQueryGeneric({
       args: { run: v.string() },
       handler: async (ctx: any, args) => {
         const who = await worker(ctx, "work")
-        await ownRun(ctx, who, args.run)
-        return null
+        const run = await ownRun(ctx, who, args.run)
+        return { workflow: run.workflow, step: run.step }
       },
     }),
 

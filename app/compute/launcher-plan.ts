@@ -1,4 +1,5 @@
 import { budgetOfStepKind, type WorkflowGraph } from "@jive-sh/workflow-platform"
+import type { ConnectorGrant } from "../connectors/inventory"
 
 /** A workflow's task counts as its component's `workflows.counts` answers them. */
 export interface WorkflowCounts {
@@ -50,6 +51,16 @@ export const planResource = (input: {
     removeAll: queued === 0 && inSteps === 0,
   }
 }
+
+/**
+ * A workflow's grants on its compute connection, one list since a holder's grants on a connection are replaced whole:
+ * `run` in its pool and on each of its own machines, never on every machine, and what its other resources bound to
+ * that connection grant it (`bound`). Pure.
+ */
+export const machineGrants = (input: { readonly pool: string; readonly workers: ReadonlyArray<string>; readonly bound: ReadonlyArray<ConnectorGrant> }): ReadonlyArray<ConnectorGrant> => [
+  ...[input.pool, ...input.workers].map((instance) => ({ resourceType: "worker", instance, permission: "run" })),
+  ...input.bound,
+]
 
 /** A worker's name in its pool: the workflow's name in the connector's spelling, then a unique part; at most 40 characters. */
 export const workerNameOf = (input: { readonly workflow: string; readonly unique: string }): string => {

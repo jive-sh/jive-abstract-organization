@@ -1,6 +1,8 @@
 import { defineTable } from "convex/server"
 import { v } from "convex/values"
-import type { EndedResourceUse, ResourceUseRecords } from "../workflows/resources"
+import { type EndedResourceUse, type ResourceUseRecords, workflowHolder } from "../workflows/resources"
+
+export { workflowHolder }
 
 /** The table the compute launcher keeps, which an organization's schema spreads: `defineSchema({ ...computeLauncherTables })`. */
 export const computeLauncherTables = {
@@ -37,8 +39,6 @@ export const isLaunchedWorkerLive = async (db: { query: (table: "computeLaunches
   return row !== null && row.state !== "ended" && row.deadline > Date.now()
 }
 
-/** The holder a workflow's machines run under on the compute connection. */
-export const workflowHolder = (workflow: string): string => `workflow:${workflow}`
 
 /** How a launched machine ended that says nothing about its resource: the launcher removed it, or it exited cleanly. */
 const NEUTRAL_ENDS: ReadonlySet<string> = new Set(["removed", "succeeded"])

@@ -158,6 +158,23 @@ test("a run belongs to the device that took it: another device, with its own val
   expect(await own.mutation("complete", { workflow: "skillRefinement", run: mine.run, endState: "done" })).toBeNull()
 })
 
+test("a resource call is made as the run's own workflow and step, and only by the device that took the run", async () => {
+  const mine = await takeRun("device-resource")
+  const action = (token: string | null, args: Record<string, unknown>) => {
+    const client = new ConvexHttpClient(url)
+    if (token !== null) client.setAuth(token)
+    return client.action(makeFunctionReference<"action">("workers:resourceCall"), args)
+  }
+  const args = { run: mine.run, resource: "source", module: "repositories", function: "get", args: { id: "jive-sh/docs" } }
+  expect(await action(await tokenOf({ device: "device-resource" }), args)).toEqual({
+    status: "found",
+    asked: { workflow: "skillRefinement", step: "reader", resource: "source", module: "repositories", function: "get", args: { id: "jive-sh/docs" } },
+  })
+  expect(await refusal(action(await tokenOf({ device: "device-other" }), args))).toContain("isn't this device's")
+  expect(await refusal(action(await tokenOf({ device: "device-resource", purpose: "intake" }), args))).not.toBe("answered")
+  expect(await refusal(action(null, args))).not.toBe("answered")
+})
+
 test("a run nobody took through these functions is refused, even by a valid token", async () => {
   const client = await as(await tokenOf())
   expect(await refusal(client.mutation("heartbeat", { workflow: "skillRefinement", run: "r-unknown", leaseMs: 60_000 }))).toContain("isn't this device's")

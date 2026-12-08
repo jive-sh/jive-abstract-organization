@@ -1,7 +1,7 @@
 import { type DataModelFromSchemaDefinition, defineSchema, defineTable, type GenericMutationCtx, type GenericQueryCtx } from "convex/server"
 import { ConvexError, v, type Infer } from "convex/values"
-import { boundResourceValidator, resourceDeclarationValidator, type BoundResource, type ResourceDeclaration } from "@jive-sh/workflow-platform"
-import type { ConnectorInventory, InventoryReader } from "../connectors/inventory"
+import { boundResourceValidator, computeWorker, resourceDeclarationValidator, type BoundResource, type ResourceDeclaration } from "@jive-sh/workflow-platform"
+import type { ConnectorGrant, ConnectorInventory, InventoryReader, InventoryWriter } from "../connectors/inventory"
 import type { InstalledWorkflow } from "./functions"
 
 export const resourceBindingArgs = {
@@ -67,9 +67,14 @@ type ResourceRequirementWithUse = Infer<typeof resourceRequirementWithUseValidat
 const resourceSchema = defineSchema(resourceTables)
 type DataModel = DataModelFromSchemaDefinition<typeof resourceSchema>
 type Reads = Pick<GenericQueryCtx<DataModel>, "db"> & InventoryReader
-type Writes = Pick<GenericMutationCtx<DataModel>, "db"> & InventoryReader
+type Writes = Pick<GenericMutationCtx<DataModel>, "db"> & InventoryReader & InventoryWriter
 
 const inWords = (resource: ResourceDeclaration) => `${resource.provider} ${resource.type}`
+
+/** The holder a workflow's grants name at its connectors: what its runs and its launcher's machines act as. */
+export const workflowHolder = (workflow: string): string => `workflow:${workflow}`
+
+const isComputeWorker = (declared: ResourceDeclaration) => declared.provider === computeWorker.provider && declared.type === computeWorker.type
 
 /**
  * Which resources the organization's workflows depend on, and what the organization bound each to. `byName` is every
@@ -197,7 +202,45 @@ export class OrganizationResources {
     return declared[1]
   }
 
-  /** Binds a declared resource to one resource of one of the organization's connections, replacing what it was bound to. */
+  /**
+   * What `workflow`'s bindings on `connection` grant it there: each bound resource's declared permissions on its bound
+   * instance. A compute worker resource grants nothing here: the launcher grants its machines (`computeLauncherFunctions`),
+   * and adds these to what it grants on its own connection.
+   */
+  async grantsOn(ctx: Reads, input: { readonly workflow: string; readonly connection: string }): Promise<ReadonlyArray<ConnectorGrant>> {
+    const grants: Array<ConnectorGrant> = []
+    for (const [resource, declared] of this.declaredBy(input.workflow)) {
+      if (isComputeWorker(declared)) continue
+      const binding = await this.bindingOf(ctx, { workflow: input.workflow, resource })
+      if (binding === null || binding.connection !== input.connection || binding.provider !== declared.provider || binding.type !== declared.type) continue
+      for (const permission of declared.permissions ?? []) grants.push({ resourceType: declared.type, instance: binding.instance, permission })
+    }
+    return grants
+  }
+
+  /**
+   * Makes the workflow's grants on `connection` exactly what its bindings there grant. A connection the workflow's
+   * launcher runs machines on is left to the launcher, which grants both on each start, so this never takes away the
+   * grants its machines hold. A connection the organization no longer holds keeps nothing to take away; `checked` says
+   * the caller has just read that it holds it.
+   */
+  private async regrant(ctx: Writes, input: { readonly workflow: string; readonly connection: string; readonly checked: boolean }): Promise<void> {
+    for (const [resource, declared] of this.declaredBy(input.workflow)) {
+      if (!isComputeWorker(declared)) continue
+      const binding = await this.bindingOf(ctx, { workflow: input.workflow, resource })
+      if (binding?.connection === input.connection) return
+    }
+    if (this.inventory.addressOf(input.connection) === null) return
+    if (!input.checked && (await this.inventory.connection(ctx, input.connection)) === null) return
+    await this.inventory.allow(ctx, { connection: input.connection, holder: workflowHolder(input.workflow), grants: await this.grantsOn(ctx, input) })
+  }
+
+  /**
+   * Binds a declared resource to one resource of one of the organization's connections, replacing what it was bound to,
+   * and grants the workflow the declared permissions on it at the connector, in the same transaction: the organization's
+   * binding is its consent to the workflow using that resource. The grant on a connection it was bound to before is
+   * taken away. A permission the connector doesn't have refuses the binding.
+   */
   async bind(ctx: Writes, input: ResourceBinding): Promise<void> {
     const declared = this.declared(input)
     const what = `resource ${input.resource} of ${input.workflow}`
@@ -212,16 +255,35 @@ export class OrganizationResources {
     if (input.instance.trim() === "" || input.instance === "*") {
       throw new ConvexError({ tag: "ResourceInstanceInvalid", message: `${what} is bound to one resource, named by its id, never to ${input.instance === "*" ? "every one" : "none"}` })
     }
-    const row = { ...input, provider: declared.provider, type: declared.type }
+    const row = { workflow: input.workflow, resource: input.resource, connection: input.connection, instance: input.instance, provider: declared.provider, type: declared.type }
     const existing = await this.bindingOf(ctx, input)
     if (existing === null) await ctx.db.insert("resourceBindings", row)
     else await ctx.db.replace(existing._id, row)
+    await this.regrant(ctx, { workflow: input.workflow, connection: input.connection, checked: true })
+    if (existing !== null && existing.connection !== input.connection) await this.regrant(ctx, { workflow: input.workflow, connection: existing.connection, checked: false })
   }
 
-  /** Takes a binding away, declared still or not, so one left from a removed declaration can go too. */
+  /** Takes a binding away, declared still or not, so one left from a removed declaration can go too, and the grant it made. */
   async unbind(ctx: Writes, input: { readonly workflow: string; readonly resource: string }): Promise<void> {
     const existing = await this.bindingOf(ctx, input)
-    if (existing !== null) await ctx.db.delete(existing._id)
+    if (existing === null) return
+    await ctx.db.delete(existing._id)
+    await this.regrant(ctx, { workflow: input.workflow, connection: existing.connection, checked: false })
+  }
+
+  /**
+   * The connection and instance a run of `step` reaches `resource` on: refused unless the step's access lists it and the
+   * organization bound it. Answers why otherwise, in words a step's record can keep.
+   */
+  async ofRun(ctx: Reads, input: { readonly workflow: string; readonly step: string; readonly resource: string }): Promise<{ readonly status: "bound"; readonly bound: BoundResource } | { readonly status: "refused"; readonly reason: string }> {
+    const step = this.byName.get(input.workflow)?.definition.graph.steps.find((candidate) => candidate.id === input.step)
+    if (step === undefined) return { status: "refused", reason: `${input.workflow} has no step ${input.step} on this organization's server` }
+    if (!(step.access?.resources ?? []).includes(input.resource)) return { status: "refused", reason: `step ${input.step} of ${input.workflow} does not list the resource ${input.resource} in its access` }
+    const declared = this.declaredBy(input.workflow).find(([name]) => name === input.resource)?.[1]
+    if (declared === undefined) return { status: "refused", reason: `${input.workflow} declares no resource ${input.resource}` }
+    if (isComputeWorker(declared)) return { status: "refused", reason: `${input.resource} is the machines the step runs on, which have no functions to call` }
+    const state = await this.stateOf(ctx, { workflow: input.workflow, resource: input.resource, declared })
+    return "bound" in state ? { status: "bound", bound: state.bound } : { status: "refused", reason: `resource ${input.resource} of ${input.workflow} is unbound: ${state.reason}` }
   }
 }
 

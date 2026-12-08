@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { TaskSchema, Workflow } from "@jive-sh/workflow-platform"
 import { Schema } from "effect"
-import { machineCommand, planResource, workerNameOf, type WorkflowCounts } from "../app/compute/launcher-plan"
+import { machineCommand, machineGrants, planResource, workerNameOf, type WorkflowCounts } from "../app/compute/launcher-plan"
 import { newWorkerSigningKey, signWorkerToken, workerJwksOf } from "../app/worker-access/organization-tokens"
 
 const run = function* () {
@@ -49,6 +49,16 @@ describe("planResource", () => {
 
   test("never counts tasks waiting for a step that runs elsewhere", () => {
     expect(planResource({ graph, steps: ["build"], counts: counts({ intoBuild: 0, inBuild: 0, intoLocal: 4 }), most: 5, live: 0 })).toMatchObject({ queued: 0, start: 0, removeAll: true })
+  })
+})
+
+describe("machineGrants", () => {
+  test("runs in the pool and on each machine, and keeps what the workflow's other bindings on the connection grant it", () => {
+    expect(machineGrants({ pool: "pool", workers: ["pool/a"], bound: [{ resourceType: "volume", instance: "data", permission: "read" }] })).toEqual([
+      { resourceType: "worker", instance: "pool", permission: "run" },
+      { resourceType: "worker", instance: "pool/a", permission: "run" },
+      { resourceType: "volume", instance: "data", permission: "read" },
+    ])
   })
 })
 

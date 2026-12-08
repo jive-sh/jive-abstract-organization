@@ -23,15 +23,28 @@ export const connectionValidator = v.object({
 })
 export type Connection = Infer<typeof connectionValidator>
 
-/** What the inventory calls on a connector component: its public `connection.types` and `connection.forOrganization`. */
+/** One grant on a connector, as its `connection.allow` takes it. */
+export interface ConnectorGrant {
+  readonly resourceType: string
+  readonly instance: string
+  readonly permission: string
+}
+
+/** What the inventory calls on a connector component: its public `connection.types`, `connection.forOrganization` and `connection.allow`. */
 interface ConnectionModule {
   readonly types: FunctionReference<"query", "public", Record<string, never>, ReadonlyArray<{ readonly provider: string; readonly type: string }>>
   readonly forOrganization: FunctionReference<"query", "public", { organization: string }, ReadonlyArray<{ readonly connection: string }>>
+  readonly allow: FunctionReference<"mutation", "public", { connection: string; organization: string; holder: string; grants: ReadonlyArray<ConnectorGrant> }, null>
 }
 
 /** A query's or mutation's `runQuery`, the only thing the inventory reads through. */
 export interface InventoryReader {
   runQuery(reference: FunctionReference<"query", "public", any, any>, args: any): Promise<any>
+}
+
+/** A mutation's `runMutation`, which the inventory writes grants through. */
+export interface InventoryWriter {
+  runMutation(reference: FunctionReference<"mutation", "public", any, any>, args: any): Promise<any>
 }
 
 /** A connection id read into its mount and the component's own id, or null when it names no installed connector. */
@@ -87,6 +100,21 @@ export class ConnectorInventory {
   /** Every connection of every installed connector. */
   async connections(ctx: InventoryReader): Promise<ReadonlyArray<Connection>> {
     return (await Promise.all(this.input.installed.map((connector) => this.ofConnector(ctx, connector)))).flat()
+  }
+
+  /**
+   * Makes `grants` the only ones `holder` has on `connection`, one of the organization's connections (`<mount>:<id>`);
+   * an empty list takes them all away. The connector refuses a type, permission or instance it doesn't have.
+   */
+  async allow(ctx: InventoryWriter, input: { readonly connection: string; readonly holder: string; readonly grants: ReadonlyArray<ConnectorGrant> }): Promise<void> {
+    const address = this.addressOf(input.connection)
+    if (address === null) throw new Error(`${input.connection} is no connection of an installed connector`)
+    await ctx.runMutation(this.moduleOf(address.connector.mount).allow, {
+      connection: address.componentConnection,
+      organization: this.input.organization,
+      holder: input.holder,
+      grants: input.grants.map(({ resourceType, instance, permission }) => ({ resourceType, instance, permission })),
+    })
   }
 
   /** One connection, reading only its own connector; null when it is no connection of this organization's. */

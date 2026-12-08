@@ -9,7 +9,7 @@ export const access: WorkerAccessInput = {
   module: "workers",
   workflows: {
     take: workflows.take, complete: workflows.complete, fail: workflows.fail, heartbeat: workflows.heartbeat, findTasks: workflows.findTasks,
-    budgets: workflows.budgets, createTask: workflows.createTask, workflow: workflows.workflow, task: workflows.task,
+    budgets: workflows.budgets, createTask: workflows.createTask, workflow: workflows.workflow, task: workflows.task, callResource: workflows.callResource,
   },
   feedback: {
     workflow: "skillRefinement", textFile: "item.md", earlierTriesFile: "earlier-tries.md",
@@ -18,4 +18,4 @@ export const access: WorkerAccessInput = {
 }
 
 const functions = workerFunctions(access)
-export const { take, complete, fail, heartbeat, findTasks, budgets, runAllowed, fileAllowed, recordFile, recordFeedback, forgetFile } = functions
+export const { take, complete, fail, heartbeat, findTasks, budgets, resourceCall, runAllowed, fileAllowed, recordFile, recordFeedback, forgetFile } = functions

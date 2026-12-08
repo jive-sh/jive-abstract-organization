@@ -28,7 +28,8 @@ import { requireWorkflowPerson } from "./person"
 import { installedByName } from "./install"
 import { checkWorkflowNeeds, workflowNeedsInput, workflowNeedsResult } from "./needs"
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory"
-import { OrganizationResources, resourceBindingArgs, resourceRequirementWithUseValidator, type ResourceUseRecords, unboundResourceValidator } from "./resources"
+import { resourceFunctionOf } from "../connectors/resource-function"
+import { OrganizationResources, resourceBindingArgs, resourceRequirementWithUseValidator, type ResourceUseRecords, unboundResourceValidator, workflowHolder } from "./resources"
 import { encodedTaskFields } from "./task-fields"
 import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflows"
 
@@ -74,6 +75,9 @@ export const readInstalledOverview = async (ctx: GenericQueryCtx<GenericDataMode
   }
   return rows
 }
+
+/** The run lookup `callResource` reads its binding through, exported from the app's `workflows` module. */
+const resourceOfRunReference = makeFunctionReference<"query">(`${WORKFLOW_FUNCTIONS_MODULE}:resourceOfRun`)
 
 /** The hooks a workflow's component schedules to reach another workflow's component, exported from the app's `workflows` module. */
 type SubWorkflowHook = "startSubWorkflowTasks" | "subWorkflowTaskEnded"
@@ -264,6 +268,32 @@ export const workflowFunctions = (input: {
       handler: async (ctx, args) => {
         await resources.unbind(ctx, args)
         return null
+      },
+    }),
+    /** The connection and instance a run of `step` reaches `resource` on, or why it may not (`OrganizationResources.ofRun`). */
+    resourceOfRun: internalQueryGeneric({
+      args: { workflow: v.string(), step: v.string(), resource: v.string() },
+      handler: (ctx, args) => resources.ofRun(ctx, args),
+    }),
+    /**
+     * One resource function of the connector a run's resource is bound to, as the run's workflow (`workflow:<name>`):
+     * the worker functions' `resourceCall` calls it once it has checked that the run is the worker's. It refuses a
+     * resource the step doesn't list or the organization didn't bind, and a function no caller may call
+     * (`resourceFunctionOf`); the connector refuses whatever the binding's grant doesn't cover. Answers the connector's
+     * own answer, or `{ status: "refused", reason }`.
+     */
+    callResource: internalActionGeneric({
+      args: { workflow: v.string(), step: v.string(), resource: v.string(), module: v.string(), function: v.string(), args: v.optional(v.any()) },
+      handler: async (ctx, args): Promise<unknown> => {
+        const run = await ctx.runQuery(resourceOfRunReference as any, { workflow: args.workflow, step: args.step, resource: args.resource }) as Awaited<ReturnType<OrganizationResources["ofRun"]>>
+        if (run.status === "refused") return run
+        const target = await resourceFunctionOf({ addressOf: async () => inventory.addressOf(run.bound.connection), components: input.components, module: args.module, function: args.function, args: args.args })
+        if (target.status === "refused") return target
+        return await ctx.runAction(target.reference, {
+          ...target.args,
+          connection: target.address.componentConnection,
+          caller: { holder: workflowHolder(args.workflow), organization: input.connectors.organization },
+        })
       },
     }),
     /** Every declared resource that is unbound, with why. A workflow with one starts nothing. */

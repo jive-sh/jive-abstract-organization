@@ -8,21 +8,11 @@ import { COMPUTE_PROVIDER, workerReportPath } from "../compute/worker-report"
 import { callerArgument, callerOfCall } from "./caller"
 import { connectionValidator, ConnectorInventory, type ConnectionAddress, type InstalledConnector } from "./inventory"
 import { CI_NPM_PROVISION_PATH, npmProvision } from "./npm-provision"
+import { resourceFunctionOf } from "./resource-function"
 import { signInFunctions } from "./sign-in"
 
 const refused = (reason: string) => ({ status: "refused" as const, reason })
 
-/**
- * The modules of a connector component a caller never reaches through `call`: the connection's own functions
- * (connecting, granting, disconnecting, opening) and the sign-in's. Every other public function of a connector is a
- * resource type's, which takes the `caller` this server names and checks that caller's grant before it opens anything.
- */
-const CONNECTION_MODULES = ["connection", "deviceSignIn"]
-
-const NAME = /^[A-Za-z][A-Za-z0-9]{0,60}$/
-
-/** The arguments a connector's function is given by this server, never by the caller. */
-const SERVER_ARGUMENTS = ["connection", "caller"]
 
 
 /**
@@ -61,26 +51,9 @@ export const connectorFunctions = (input: {
   const call = async (ctx: GenericActionCtx<GenericDataModel>, args: { connection: string; module: string; function: string; args?: unknown }): Promise<unknown> => {
     const who = await callerOfCall(ctx, organization)
     if (who.status !== "allowed") return refused(who.reason)
-    if (!NAME.test(args.module) || !NAME.test(args.function) || CONNECTION_MODULES.includes(args.module)) {
-      return refused(`${args.module}.${args.function} is not a resource function a caller may call`)
-    }
-    if (args.module === "sites" && (args.function === "publish" || args.function === "publication")) {
-      return refused(`Use /ci/pages/${args.function} for repository-bound Pages operations.`)
-    }
-    const own = args.args ?? {}
-    if (typeof own !== "object" || own === null || Array.isArray(own) || SERVER_ARGUMENTS.some((name) => name in own)) {
-      return refused("a call's arguments are an object, and never name the connection or the caller: this server does")
-    }
-    const address = await ownConnection(ctx, args.connection)
-    if (address === null) return refused("that is no connection of this organization's")
-    if (address.connector.identity.system === "npm" && args.module === "packages" &&
-      (args.function === "create" || args.function === "update" && Object.hasOwn(objectOf(objectOf(own)?.["changes"]) ?? {}, "publishers"))) {
-      return refused(`Use ${CI_NPM_PROVISION_PATH} for repository-bound npm publishers.`)
-    }
-    const component = input.components[address.connector.mount] as Record<string, Record<string, any>>
-    const reference = component[args.module]?.[args.function]
-    if (reference === undefined) return refused(`${args.module}.${args.function} is not a resource function a caller may call`)
-    return await ctx.runAction(reference, { ...own, connection: address.componentConnection, caller: callerArgument(who.caller, organization) })
+    const target = await resourceFunctionOf({ addressOf: () => ownConnection(ctx, args.connection), components: input.components, module: args.module, function: args.function, args: args.args })
+    if (target.status === "refused") return target
+    return await ctx.runAction(target.reference, { ...target.args, connection: target.address.componentConnection, caller: callerArgument(who.caller, organization) })
   }
 
   const issue = async (ctx: GenericActionCtx<GenericDataModel>, args: { connection: string; grant: { resourceType: string; instance: string; permission: string }; idToken?: string }): Promise<unknown> => {

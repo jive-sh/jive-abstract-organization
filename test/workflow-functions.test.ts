@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test"
+import { getFunctionName } from "convex/server"
 import { Schema } from "effect"
 import { TaskSchema, Workflow } from "@jive-sh/workflow-platform"
 import { machineLaunchUses } from "../app/compute/launcher-tables"
@@ -47,7 +48,7 @@ const task = TaskSchema.make({ fields: Schema.Struct({ name: Schema.String }) })
 const done = function* () {
   return { endState: "done" as const }
 }
-const oneStep = (input: { readonly name: string; readonly resources?: Record<string, { provider: string; type: string }>; readonly uses?: ReadonlyArray<string> }) =>
+const oneStep = (input: { readonly name: string; readonly resources?: Record<string, { provider: string; type: string; permissions?: Array<string> }>; readonly uses?: ReadonlyArray<string> }) =>
   Workflow.make({
     name: input.name, task, endStates: ["done"], budgets: { agents: 0, cpu: 1 },
     ...(input.resources !== undefined ? { resources: input.resources } : {}),
@@ -71,6 +72,10 @@ const ORGANIZATION = "acme"
 interface FakeConnector { types: Array<{ provider: string; type: string }>; held: Record<string, Array<string>> }
 let connectors: Record<string, FakeConnector>
 let inventoryReads: Array<{ readonly function: string; readonly args: any }>
+/** Each `connection.allow` a connector was asked for: the holder's grants on one connection, replacing what it held. */
+let grantsWritten: Array<{ readonly function: string; readonly args: any }>
+/** The resource functions connectors ran, with the connection and caller this server named. */
+let resourceCalls: Array<{ readonly function: string; readonly args: any }>
 const installedConnectors = [{ mount: "github", identity: { system: "github", name: "github", connect: null } }, { mount: "jira", identity: { system: "jira", name: "jira", connect: null } }]
 /** Gives the organization exactly these connections of a connector, as its component would after a sign-in or disconnect. */
 const holds = (mount: string, ...ids: ReadonlyArray<string>) => { connectors[mount]!.held[ORGANIZATION] = [...ids] }
@@ -88,11 +93,19 @@ const waitingSince: Record<string, number> = { review: 1, plain: 3, other: 4 }
 const run = async (reference: string, args: any) => {
   const [component, module, name] = reference.split(".") as [string, string, string]
   const connector = connectors[component]
+  if (connector !== undefined && module === "connection" && name === "allow") {
+    grantsWritten.push({ function: reference, args })
+    return null
+  }
   if (connector !== undefined && module === "connection") {
     inventoryReads.push({ function: reference, args })
     if (name === "types") return connector.types
     if (name === "forOrganization") return (connector.held[args.organization] ?? []).map((id) => ({ connection: id, account: { id: "a", name: "a" }, expiresAt: null }))
     throw new Error(`the binding code asked a connector for ${reference}`)
+  }
+  if (connector !== undefined) {
+    resourceCalls.push({ function: reference, args })
+    return { status: "found", resource: { id: args.id } }
   }
   calls.push({ function: reference, args })
   if (name === "oldestTakeable") return waitingSince[component]
@@ -132,6 +145,8 @@ beforeEach(() => {
   db = new Database()
   calls = []
   inventoryReads = []
+  grantsWritten = []
+  resourceCalls = []
   stepRuns = {}
   connectors = {
     github: { types: [{ provider: "git-host", type: "organization" }, repository], held: { [ORGANIZATION]: ["1"], other: ["9"] } },
@@ -470,4 +485,89 @@ test("a workflow that depends on no resource reads neither table, and its worker
   await call("requeueTask", { workflow: "plain", task: "task-1", event: "arrive", note: "again" })
   expect(await take("plain")).not.toHaveProperty("resources")
   expect(db.reads).toBe(0)
+})
+
+
+describe("a binding's grant", () => {
+  const reading = oneStep({ name: "reading", resources: { source: { ...repository, permissions: ["read", "write"] }, board: { ...board, permissions: ["read"] } }, uses: ["source"] })
+  const readingFunctions = functionsOf([reading], { ...components, reading: componentOf("reading") })
+  const callReading = (name: keyof typeof readingFunctions, args: unknown): Promise<any> => (readingFunctions[name] as any)._handler({ db, runQuery: run, runMutation: run }, args)
+  const bindReading = (resource: string, connection: string, instance: string) => callReading("bindResource", { workflow: "reading", resource, connection, instance })
+  const holder = "workflow:reading"
+
+  test("gives the workflow exactly its declared permissions on the bound instance, at that connection's connector", async () => {
+    await bindReading("source", github, "jive-sh/docs")
+    expect(grantsWritten).toEqual([{
+      function: "github.connection.allow",
+      args: { connection: "1", organization: ORGANIZATION, holder, grants: [{ resourceType: "repository", instance: "jive-sh/docs", permission: "read" }, { resourceType: "repository", instance: "jive-sh/docs", permission: "write" }] },
+    }])
+  })
+
+  test("names only the resources bound to that connection: another connector's binding is its own grant", async () => {
+    await bindReading("source", github, "jive-sh/docs")
+    await bindReading("board", jira, "JIVE")
+    expect(grantsWritten.at(-1)).toEqual({ function: "jira.connection.allow", args: { connection: "1", organization: ORGANIZATION, holder, grants: [{ resourceType: "board", instance: "JIVE", permission: "read" }] } })
+  })
+
+  test("moves with the binding: a new instance replaces the grant, and a connection left behind loses it", async () => {
+    connectors.github!.held[ORGANIZATION] = ["1", "2"]
+    await bindReading("source", github, "jive-sh/docs")
+    await bindReading("source", github, "jive-sh/app")
+    expect(grantsWritten.at(-1)!.args.grants.map((grant: { instance: string }) => grant.instance)).toEqual(["jive-sh/app", "jive-sh/app"])
+    await bindReading("source", "github:2", "jive-sh/app")
+    expect(grantsWritten.slice(-2).map(({ args }) => ({ connection: args.connection, grants: args.grants.length }))).toEqual([{ connection: "2", grants: 2 }, { connection: "1", grants: 0 }])
+  })
+
+  test("is taken away with the binding", async () => {
+    await bindReading("source", github, "jive-sh/docs")
+    await callReading("unbindResource", { workflow: "reading", resource: "source" })
+    expect(grantsWritten.at(-1)).toEqual({ function: "github.connection.allow", args: { connection: "1", organization: ORGANIZATION, holder, grants: [] } })
+  })
+
+  test("is no grant at all for a resource that declares no permissions", async () => {
+    await bind("source", github, "jive-sh/docs")
+    expect(grantsWritten).toEqual([{ function: "github.connection.allow", args: { connection: "1", organization: ORGANIZATION, holder: "workflow:review", grants: [] } }])
+  })
+})
+
+describe("a run's call on its resource", () => {
+  const reading = oneStep({ name: "reading", resources: { source: { ...repository, permissions: ["read"] }, board: { ...board, permissions: ["read"] } }, uses: ["source"] })
+  const readingFunctions = functionsOf([reading], { ...components, reading: componentOf("reading") })
+  const ctx = {
+    db: undefined as unknown as Database,
+    runMutation: run,
+    runAction: run,
+    // The action reads its binding through the app's own `workflows:resourceOfRun`, which the app exports from these functions.
+    runQuery: (reference: unknown, args: any) =>
+      typeof reference !== "string" && getFunctionName(reference as never) === "workflows:resourceOfRun" ? (readingFunctions.resourceOfRun as any)._handler({ db: ctx.db, runQuery: run }, args) : run(reference as string, args),
+  }
+  const callResource = (args: Record<string, unknown>): Promise<any> => {
+    ctx.db = db
+    return (readingFunctions.callResource as any)._handler(ctx, { workflow: "reading", step: "work", resource: "source", module: "repositories", function: "get", ...args })
+  }
+
+  test("runs the connector's function on the bound connection, as the workflow, with the step's own arguments", async () => {
+    await (readingFunctions.bindResource as any)._handler({ db, runQuery: run, runMutation: run }, { workflow: "reading", resource: "source", connection: github, instance: "jive-sh/docs" })
+    expect(await callResource({ args: { id: "jive-sh/docs" } })).toEqual({ status: "found", resource: { id: "jive-sh/docs" } })
+    expect(resourceCalls).toEqual([{ function: "github.repositories.get", args: { id: "jive-sh/docs", connection: "1", caller: { holder: "workflow:reading", organization: ORGANIZATION } } }])
+  })
+
+  test("is refused for a resource its step doesn't list, a resource left unbound, and the machines it runs on, and reaches no connector", async () => {
+    await (readingFunctions.bindResource as any)._handler({ db, runQuery: run, runMutation: run }, { workflow: "reading", resource: "board", connection: jira, instance: "JIVE" })
+    expect(await callResource({ resource: "board" })).toEqual({ status: "refused", reason: "step work of reading does not list the resource board in its access" })
+    expect(await callResource({})).toEqual({ status: "refused", reason: "resource source of reading is unbound: the organization bound it to nothing" })
+    expect(await callResource({ step: "other" })).toEqual({ status: "refused", reason: "reading has no step other on this organization's server" })
+    expect(resourceCalls).toEqual([])
+  })
+
+  test.each([
+    { name: "a connection's own function", call: { module: "connection", function: "allow" }, reason: "connection.allow is not a resource function a caller may call" },
+    { name: "the sign-in's", call: { module: "deviceSignIn", function: "start" }, reason: "deviceSignIn.start is not a resource function a caller may call" },
+    { name: "arguments naming the caller", call: { args: { caller: { holder: "account:owner" } } }, reason: "a call's arguments are an object, and never name the connection or the caller: this server does" },
+    { name: "arguments naming the connection", call: { args: { connection: "2" } }, reason: "a call's arguments are an object, and never name the connection or the caller: this server does" },
+  ])("is refused for $name, and reaches no connector", async ({ call, reason }) => {
+    await (readingFunctions.bindResource as any)._handler({ db, runQuery: run, runMutation: run }, { workflow: "reading", resource: "source", connection: github, instance: "jive-sh/docs" })
+    expect(await callResource(call)).toEqual({ status: "refused", reason })
+    expect(resourceCalls).toEqual([])
+  })
 })

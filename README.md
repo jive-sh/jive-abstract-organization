@@ -91,9 +91,18 @@ the connector's own internal `connection:store` (`convex run --component <mount>
 system, account, reach, sealed, keyVersion, expiresAt, refreshable }'`). A component's internal functions are no app's
 to call, so no function here stores it.
 
-A resource a workflow declares (`resources: { source: { provider: "git-host", type: "repository" } }`) is bound to one
-connection of the inventory, read from the connectors each time a binding is checked, so a connection made or ended
-since the last deploy counts at once. A workflow with an unbound resource starts nothing: `createTask` and
+A resource a workflow declares (`resources: { source: { provider: "git-host", type: "repository", permissions: ["read"] } }`)
+is bound to one connection of the inventory, read from the connectors each time a binding is checked, so a connection
+made or ended since the last deploy counts at once.
+
+Binding a resource also grants the workflow, as the holder `workflow:<name>`, exactly the permissions it declares on the
+bound instance, at that connection's connector, in the same transaction (0.14.0). The organization's binding is its
+consent to the workflow using the resource, so no owner grants it separately. Binding it elsewhere moves the grant, and
+unbinding takes it away. A permission the connector doesn't have refuses the binding. A compute worker resource grants
+nothing here: on the compute connection, the launcher's grants for the workflow's machines include these.
+
+A run of a step that lists a resource reaches it through that connector's API, never with its credential (Resource
+calls, below). A workflow with an unbound resource starts nothing: `createTask` and
 `requeueTask` refuse it (`ResourceUnbound`), `take` passes over its steps, and `unboundResources` and
 `resourceRequirements` say why. A binding whose connection is gone keeps its connection id and counts again once that
 connection is back; it never moves to another connection of the same connector.
@@ -371,7 +380,10 @@ Each turn of `launch`, which the organization's cron runs, for each such resourc
    steps, agents for agent steps) and `most`, less the machines it has.
 
 A machine runs under the holder `workflow:<name>`, whose grants the launcher sets to `run` in the pool and `run` on each
-of its own machines, never on every machine. It runs the platform's compute worker with a token this server signs for
+of its own machines, never on every machine, together with what the workflow's other resources bound to the compute
+connection grant it (Connectors, above), since a holder's grants on a connection are one list. The machine's image holds
+what the machine itself provides, such as a toolchain; everything else a step uses is a resource it reaches through its
+connector (Resource calls, above). It runs the platform's compute worker with a token this server signs for
 that machine and workflow (Worker access, below), takes only the resource's steps, and exits when none is left, so the
 connector removes it. A resource that is unbound, or a workflow not registered yet, gets no machine, and `launch` says why.
 Pass `machineLaunchUses` in `workflowFunctions`' `otherUses`, so a machine that never starts or fails shows on the
@@ -380,13 +392,33 @@ resource's `use` (Connectors, above).
 `check({ pool })` starts one machine in `pool` that only prints and exits, as `organization:compute-check`, to prove the
 connection boots machines and takes their reports back; `worker({ worker })` reads how any launched machine went.
 
+## Resource calls (0.14.0)
+
+A step that lists `Resources` and a declared resource (`@jive-sh/workflow-platform` 1.12.0) calls one resource
+function of the connector the resource is bound to, as its run:
+
+1. The worker calls `resourceCall({ run, resource, module, function, args })` (`workerFunctions`) with its token.
+   `runAllowed` checks that the run is this device's and answers its workflow and step.
+2. `callResource` (`workflowFunctions`) reads, through `resourceOfRun`, whether the step's access lists the resource and
+   which connection and instance the organization bound it to. A step that doesn't list it, a resource left unbound and
+   the machines the step runs on are each refused with why.
+3. The function must be one a caller may call: never a connection's or sign-in's own function, and arguments that name
+   neither the connection nor the caller (`resourceFunctionOf`, the same rule `call` holds a CI job or a person to).
+4. The connector's function runs on the bound connection with the caller `workflow:<name>`. The connector checks the
+   binding's grant, opens its sealed credential and answers; the credential never leaves it.
+
+Every refusal before the connector answers `{ status: "refused", reason }`, the same shape a connector refuses with.
+The app exports `resourceCall` from its `workers` module and `resourceOfRun` and `callResource` from its `workflows`
+module, and passes `callResource` in `WorkerAccessInput.workflows`. Without it, `resourceCall` refuses every call.
+
 ## Worker access
 
 `workerFunctions` and `workerHttp` provide a separate, restricted worker interface. A worker's token, signed by Jive's
 server for one machine of the organization's owner, names one organization, device, purpose and workflow list. `work`
-permits take, complete, fail, heartbeat, findTasks, budgets and file operations; `intake` permits only feedback. No
-worker helper exposes registration, budgets, resource binding, arbitrary task creation or a connector; a worker's token
-names no role, so it is no caller of the connector functions. Taking a run records its device in the same transaction,
+permits take, complete, fail, heartbeat, findTasks, budgets, resourceCall and file operations; `intake` permits only
+feedback. No worker helper exposes registration, budgets, resource binding or arbitrary task creation; a worker's token
+names no role, so it is no caller of the connector functions, and reaches a connector only through `resourceCall`, as
+one of its runs, for a resource that run's step lists (Resource calls, above). Taking a run records its device in the same transaction,
 and completion, failure, heartbeats, task reads and file reads require that binding. Files travel through
 authenticated HTTP routes, never public storage URLs. Feedback deduplicates by device and item id, refuses changed text
 and rate-limits each device. Tokens last ten minutes; issuing them and managing their keys belong to Jive's server.
