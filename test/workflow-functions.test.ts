@@ -117,7 +117,7 @@ const run = async (reference: string, args: any) => {
 }
 /** The app's generated `components`: one recording component per workflow and per connector mount. */
 const components: Record<string, any> = { review: componentOf("review"), plain: componentOf("plain"), github: componentOf("github"), jira: componentOf("jira") }
-const functionsOf = (workflows: ReadonlyArray<typeof review>, over: Record<string, any> = components) =>
+const functionsOf = (workflows: Parameters<typeof workflowFunctions>[0]["workflows"], over: Record<string, any> = components) =>
   workflowFunctions({ workflows, components: over, connectors: { organization: ORGANIZATION, installed: installedConnectors } })
 const functions = functionsOf([review, plain])
 const call = (name: keyof typeof functions, args: unknown = {}): Promise<any> => (functions[name] as any)._handler({ db, runQuery: run, runMutation: run }, args)
