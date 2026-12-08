@@ -11,7 +11,7 @@ export const requireWorkflowPerson = async (ctx: { readonly auth: Auth }, input:
   if (answer.status !== "allowed" || answer.caller.kind !== "person" || (input.ownerOnly && answer.caller.role !== "owner")) {
     throw new ConvexError({
       tag: "WorkflowAccessRefused",
-      message: input.ownerOnly ? "Only an owner of this organization may change workflow bindings." : "Only a member of this organization may read its workflows.",
+      message: input.ownerOnly ? "Only an owner of this organization may change its workflows." : "Only a member of this organization may read its workflows.",
     })
   }
 }

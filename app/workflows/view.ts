@@ -1,8 +1,8 @@
-import { paginationOptsValidator, queryGeneric } from "convex/server"
+import { mutationGeneric, paginationOptsValidator, queryGeneric } from "convex/server"
 import { ConvexError, v } from "convex/values"
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
 import type { Workflow } from "@jive-sh/workflow-platform"
-import { placeRefValidator } from "@jive-sh/workflow-platform"
+import { budgetsValidator, placeRefValidator } from "@jive-sh/workflow-platform"
 import { type InstalledWorkflow, readInstalledOverview } from "./functions"
 import { installedByName } from "./install"
 import { requireWorkflowPerson } from "./person"
@@ -13,7 +13,7 @@ import { requireWorkflowPerson } from "./person"
  * arguments, and `list`, every installed workflow with its counts. The app exports them from its `workflowView` module
  * and hands that module's references to `mountWorkflowView` as they are. Each answers only a person of this
  * organization, by the token Jive's server signed for them; a worker's or a CI job's token reads nothing. They change
- * nothing.
+ * nothing, except `setBudgets`, which only an owner may call: how many of a workflow's agent and code steps run at once.
  *
  * `workflows` and `components` are the ones `workflowFunctions` is given: the organization's list, and the app's
  * components, each found under its workflow's name.
@@ -86,6 +86,19 @@ export const workflowViewFunctions = (input: {
       handler: async (ctx, args) => {
         await member(ctx)
         return ctx.runQuery(componentOf(args.workflow).steps.stepRuns, args)
+      },
+    }),
+    /** Sets how many of a workflow's agent steps and code steps may run at once; an owner's call only. */
+    setBudgets: mutationGeneric({
+      args: { workflow: v.string(), budgets: budgetsValidator },
+      returns: v.null(),
+      handler: async (ctx, args) => {
+        await requireWorkflowPerson(ctx, { organization: input.organization, ownerOnly: true })
+        if (!(Number.isInteger(args.budgets.agents) && Number.isInteger(args.budgets.cpu) && args.budgets.agents >= 0 && args.budgets.cpu >= 0)) {
+          throw new ConvexError({ tag: "InvalidBudgets", message: "Each limit is a whole number, 0 or more." })
+        }
+        await ctx.runMutation(componentOf(args.workflow).workflows.setBudgets, args)
+        return null
       },
     }),
     /** One task's record, for its name in a panel. */

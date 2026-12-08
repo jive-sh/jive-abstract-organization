@@ -55,6 +55,10 @@ const review = Workflow.make({
 /** The platform's component for `review`: each query answers with the call it was given, so a test sees what was asked. */
 const calls: Array<{ readonly reference: string; readonly args: unknown }> = []
 const component = new Proxy({}, { get: (_target, module) => new Proxy({}, { get: (_inner, fn) => `review.${String(module)}.${String(fn)}` }) })
+const runMutation = async (reference: string, args: unknown) => {
+  calls.push({ reference, args })
+  return null
+}
 const runQuery = async (reference: string, args: unknown) => {
   calls.push({ reference, args })
   return reference === "review.workflows.get" ? { graph: review.graph, version: "v1" } : reference === "review.workflows.counts" ? { lines: [], steps: [], ends: [], budgets: [] } : { page: [], isDone: true, continueCursor: "" }
@@ -63,7 +67,7 @@ const runQuery = async (reference: string, args: unknown) => {
 const view = workflowViewFunctions({ organization: ORGANIZATION, workflows: [review], components: { review: component } })
 const proposals = proposalFunctions({ organization: ORGANIZATION })
 const handlerOf = (fn: unknown) => (fn as { _handler: (ctx: unknown, args: unknown) => Promise<any> })._handler
-const as = (identity: Record<string, unknown> | null, db: Database = new Database()) => ({ db, runQuery, auth: { getUserIdentity: async () => identity } })
+const as = (identity: Record<string, unknown> | null, db: Database = new Database()) => ({ db, runQuery, runMutation, auth: { getUserIdentity: async () => identity } })
 const refusal = async (promise: Promise<unknown>) => {
   try {
     await promise
@@ -94,6 +98,30 @@ describe("the member reads", () => {
 
   test("refuse a workflow the organization doesn't install", async () => {
     expect(await refusal(handlerOf(view.counts)(as(member), { workflow: "other" }))).toBe("WorkflowNotRegistered")
+  })
+})
+
+describe("setting a workflow's limits", () => {
+  const owner = { ...member, role: "owner" }
+  test("passes an owner's limits to the workflow's component", async () => {
+    expect(await handlerOf(view.setBudgets)(as(owner), { workflow: "review", budgets: { agents: 2, cpu: 0 } })).toBeNull()
+    expect(calls.at(-1)).toEqual({ reference: "review.workflows.setBudgets", args: { workflow: "review", budgets: { agents: 2, cpu: 0 } } })
+  })
+
+  test.each([...callers, { name: "a member who isn't an owner", identity: member }])("refuses $name", async ({ identity }) => {
+    const before = calls.length
+    expect(await refusal(handlerOf(view.setBudgets)(as(identity), { workflow: "review", budgets: { agents: 1, cpu: 1 } }))).toBe("WorkflowAccessRefused")
+    expect(calls.length).toBe(before)
+  })
+
+  test.each([{ agents: -1, cpu: 1 }, { agents: 1, cpu: 1.5 }])("refuses limits that aren't whole numbers from 0: %o", async (budgets) => {
+    const before = calls.length
+    expect(await refusal(handlerOf(view.setBudgets)(as(owner), { workflow: "review", budgets }))).toBe("InvalidBudgets")
+    expect(calls.length).toBe(before)
+  })
+
+  test("refuses a workflow the organization doesn't install", async () => {
+    expect(await refusal(handlerOf(view.setBudgets)(as(owner), { workflow: "other", budgets: { agents: 1, cpu: 1 } }))).toBe("WorkflowNotRegistered")
   })
 })
 

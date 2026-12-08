@@ -128,10 +128,11 @@ so the app passes the `workflowView` module's references to `mountWorkflowView` 
 | `stepStats` | `{ workflow, step, since, until? }`: a step's runs, spend, end states and time per task |
 | `stepRuns` | `{ workflow, step, since?, paginationOpts }`: a step's runs, newest first |
 | `task` | `{ workflow, task }`: one task's record |
+| `setBudgets` | `{ workflow, budgets: { agents, cpu } }`, an owner's call only (0.13.0): how many of its agent steps and code steps may run at once, each a whole number from 0; others get `InvalidBudgets` |
 
 Each answers only a person of this organization, owner or member; no token, a worker's, a CI job's or another
 organization's member's is refused (`WorkflowAccessRefused`), and a workflow the organization doesn't install is
-`WorkflowNotRegistered`. They change nothing.
+`WorkflowNotRegistered`. They change nothing, except `setBudgets`, which a member who isn't an owner is also refused.
 
 ## Proposals (0.9.0)
 
