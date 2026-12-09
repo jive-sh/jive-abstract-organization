@@ -245,6 +245,29 @@ describe("the Convex CLI deploy", () => {
     expect(calls.map(({ args }) => args.join(" "))).toContain("env set ORGANIZATION_GITHUB_OWNER_ID")
   })
 
+  test("a failed spec read allows registration only when Convex confirms the migration plan is absent", async () => {
+    const fetch = globalThis.fetch
+    const absent = "[Request ID: fixture] Server Error\nCould not find function for 'connectors:connectionMovePlan'."
+    try {
+      for (const { answer, canRegister } of [
+        { answer: { status: "error", errorMessage: absent }, canRegister: true },
+        { answer: { status: "success", value: [] }, canRegister: false },
+        { answer: { status: "error", errorMessage: "Permission denied" }, canRegister: false },
+      ]) {
+        globalThis.fetch = Object.assign(async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          expect(url).toBe("https://configured.convex.cloud/api/function")
+          expect(JSON.parse(String(init?.body)).path).toBe("connectors:connectionMovePlan")
+          return Response.json(answer)
+        }, { preconnect: fetch.preconnect })
+        const { calls, exit } = await cliRun({ names: "CONNECTION_KEY\nWORKER_SIGNING_KEY", serverEnvironment: "[]", functionSpec: "" })
+        expect(Exit.isSuccess(exit)).toBe(canRegister)
+        expect(calls.some(({ args }) => args[1] === "workflows:register")).toBe(canRegister)
+      }
+    } finally {
+      globalThis.fetch = fetch
+    }
+  })
+
   test("registers workflows and reads a migration plan only when all its internal Convex exports exist", async () => {
     // Convex 1.51.0 reports identifiers with .js and omits them for HTTP actions.
     const functions = [

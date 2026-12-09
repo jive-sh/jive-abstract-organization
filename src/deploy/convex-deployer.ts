@@ -98,6 +98,21 @@ const adminClient = (input: { readonly url: string; readonly key: Redacted.Redac
   return admin
 }
 
+/** A deployment without the plan export cannot opt in to connector migration. */
+const confirmMigrationPlanAbsent = (input: { readonly url: string; readonly key: Redacted.Redacted<string> }) =>
+  Effect.tryPromise({
+    try: async () => {
+      try {
+        await adminClient(input).function("connectors:connectionMovePlan", undefined, {})
+      } catch (error) {
+        if (error instanceof Error && /(?:^|\n)Could not find function for 'connectors:connectionMovePlan'\./.test(error.message)) return false
+        throw error
+      }
+      throw new Error("The migration plan exists")
+    },
+    catch: () => new Error("Could not read the deployed Convex function spec"),
+  })
+
 /**
  * Connects one connector from a pipeline variable's value through the server's internal `connectors:connectFromVariable`,
  * over HTTP with the deployment's key, so the value never reaches a command line, which a failure would repeat.
@@ -197,14 +212,14 @@ export class ConvexCliDeployer implements IConvexDeployer {
       for (const one of setup.connect ?? []) yield* connectFromVariable({ url: target.url, key: target.hosting === "managed" ? target.deployKey : target.adminKey, ...one })
       for (const binding of setup.bindings) yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:bindResource`, JSON.stringify(binding)])
       // Organizations opt in by exporting the complete migration API. Older organizations still register normally.
-      const spec = yield* pipe(
+      const supportsMoves = yield* pipe(
         convex(["function-spec"]),
         Effect.flatMap(({ stdout }) => Schema.decodeUnknownEffect(FunctionSpec)(stdout)),
-        Effect.mapError(() => new Error("Could not read the deployed Convex function spec")),
+        Effect.map((spec) => requiredMoveExports.every((required) => spec.functions.some(
+          (fn) => "identifier" in fn && fn.identifier === required.identifier && fn.functionType === required.functionType && fn.visibility.kind === "internal",
+        ))),
+        Effect.catch(() => confirmMigrationPlanAbsent({ url: target.url, key })),
       )
-      const supportsMoves = requiredMoveExports.every((required) => spec.functions.some(
-        (fn) => "identifier" in fn && fn.identifier === required.identifier && fn.functionType === required.functionType && fn.visibility.kind === "internal",
-      ))
       // Apply the manifest's bindings first so the migration can move bindings that still name a replaced connector.
       if (supportsMoves) yield* moveConnections({ organization: setup.organization, access: deploymentAccess })
       yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:register`, "{}"])
