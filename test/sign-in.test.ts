@@ -32,6 +32,8 @@ const types: Record<string, ReadonlyArray<{ provider: string; type: string }>> =
   domainHostCloudflare: [{ provider: "domain-host", type: "zone" }],
   taskBoardJira: [{ provider: "task-board", type: "board" }],
 }
+const selectedResource = { provider: "git-host", resourceType: "repository" }
+const offeredResource = { ...selectedResource, label: "Repositories", description: "Git repositories", permissions: ["read"] }
 
 let calls: Array<{ readonly function: string; readonly args: any }>
 let pollAnswer: unknown
@@ -43,7 +45,9 @@ const run = async (reference: string, args: any) => {
   calls.push({ function: reference, args })
   const [mount, module, name] = reference.split(".") as [string, string, string]
   if (module === "connection" && name === "types") return types[mount]
-  if (module === "connection" && name === "forOrganization") return mount === "gitHostGithub" && args.organization === ORGANIZATION ? [{ connection: "g1", account: { id: "1", name: "alex-gh" }, expiresAt: null }] : []
+  if (module === "connection" && name === "forOrganization") return mount === "gitHostGithub" && args.organization === ORGANIZATION ? [{ connection: "g1", account: { id: "1", name: "alex-gh" }, expiresAt: null, resources: [selectedResource] }] : []
+  if (module === "connection" && name === "offers") return [offeredResource]
+  if (module === "connection" && name === "request") return { status: "ready", warning: "Can read repositories." }
   if (module === "deviceSignIn" && name === "start") return started
   if (module === "deviceSignIn" && name === "poll") return pollAnswer
   if (module === "deviceSignIn" && name === "present") return presentAnswer
@@ -75,7 +79,31 @@ describe("the organization's connectors, grouped", () => {
     ])
     expect(groups.categories[0].connectors).toEqual([{
       mount: "gitHostGithub", system: "github", name: "GitHub", connectHosts: ["app"], connect: device,
-      resourceTypes: ["organization", "repository"], connections: [{ connectionId: "gitHostGithub:g1", accountName: "alex-gh", resources: null }],
+      resourceTypes: ["organization", "repository"], offers: [],
+      connections: [{ connectionId: "gitHostGithub:g1", accountName: "alex-gh", resources: null, enabled: [selectedResource] }],
+    }])
+  })
+
+  test("lists enabled resources separately and passes only the owner's selected resources to a new sign-in", async () => {
+    const mount = "gitHostGithub"
+    const modern = connectorFunctions({
+      organization: ORGANIZATION,
+      installed: installed.map((connector) => connector.mount === mount ? { ...connector, requestedResources: true } : connector),
+      components,
+    })
+    const groups = await invoke(modern.groups, owner)
+    expect(groups.categories[0].connectors[0]).toMatchObject({
+      offers: [offeredResource],
+      connections: [{ enabled: [selectedResource] }],
+    })
+    const requested = [selectedResource]
+    expect(await invoke(modern.request, owner, { mount, requested })).toEqual({ warning: "Can read repositories." })
+    expect(await invoke(modern.startSignIn, owner, { mount, inputs: {}, requested: [] })).toMatchObject({ status: "refused" })
+    expect(toSignIn()).toEqual([])
+    expect(await invoke(modern.startSignIn, owner, { mount, inputs: {}, requested })).toMatchObject({ status: "waiting" })
+    expect(toSignIn()).toEqual([{
+      function: "gitHostGithub.deviceSignIn.start",
+      args: { owner: owner.subject, organization: ORGANIZATION, requested },
     }])
   })
 

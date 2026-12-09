@@ -24,6 +24,7 @@ export { dependencyFunctions, dependencyTables, DEPENDENCIES_HOLDER, SOURCE_OWNE
 export { lockCallback } from "./dependencies/lock-callback"
 export { PREPARATION_CALLBACK } from "./dependencies/lock-preparation"
 export { connectorFunctions } from "./connectors/functions"
+export { connectionMoveTables } from "./connectors/connection-moves"
 export { connectorGroupsValidator, signInResultValidator } from "./connectors/sign-in"
 export { pipelineArchiveTables, PAGES_UPLOAD_PATH } from "./pipeline-sites/archives"
 export { LARGEST_ARCHIVE_BYTES, pipelineSiteFunctions } from "./pipeline-sites/functions"

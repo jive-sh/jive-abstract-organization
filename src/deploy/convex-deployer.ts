@@ -7,6 +7,7 @@ import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared
 import { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../shared/worker-signing-key"
 import { WORKFLOW_FUNCTIONS_MODULE } from "../shared/organization-workflows"
 import { runCommand } from "./command"
+import { type DeploymentAccess, moveConnections } from "./connection-moves"
 import type { ResourceBinding } from "./manifest"
 
 export class DeployFailed extends Data.TaggedError("DeployFailed")<{ readonly url: string; readonly cause: unknown }> {
@@ -22,6 +23,8 @@ export type DeploymentTarget =
 
 /** What a deploy sets up on the server besides pushing it. */
 export interface DeploySetup {
+  /** The organization, the name its connectors keep its connections under. */
+  readonly organization: string
   /**
    * The GitHub account whose repositories are the organization's: the CI gate lets only their jobs in, by its id, and a
    * shared GitHub sign-in reaches it, by its login.
@@ -56,6 +59,42 @@ const Connected = Schema.Union([
   Schema.Struct({ status: Schema.Literal("refused"), reason: Schema.String }),
 ])
 
+/** The root functions listed by the deployment's `convex function-spec`. HTTP actions have no function identifier. */
+const FunctionSpec = Schema.fromJsonString(Schema.Struct({
+  functions: Schema.Array(Schema.Union([
+    Schema.Struct({ functionType: Schema.Literal("HttpAction") }),
+    Schema.Struct({
+      identifier: Schema.String,
+      functionType: Schema.Literals(["Query", "Mutation", "Action"]),
+      visibility: Schema.Struct({ kind: Schema.Literals(["public", "internal"]) }),
+    }),
+  ])),
+}))
+
+const requiredMoveExports = [
+  { identifier: "connectors.js:connectionMovePlan", functionType: "Query" },
+  { identifier: "connectors.js:recordConnectionMove", functionType: "Mutation" },
+  { identifier: `${WORKFLOW_FUNCTIONS_MODULE}.js:moveBindings`, functionType: "Mutation" },
+]
+
+/** A Convex HTTP client acting as the deployment's admin, which may run any function, a component's internal ones included. */
+const adminClient = (input: { readonly url: string; readonly key: Redacted.Redacted<string> }) => {
+  const client = new ConvexHttpClient(input.url, {
+    logger: false,
+    fetch: Object.assign(
+      (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => fetch(url, { ...init, redirect: "error" }),
+      { preconnect: fetch.preconnect },
+    ),
+  })
+  // Both are the admin half of ConvexHttpClient, marked internal: `convex run --component` calls `function` the same way.
+  const admin = client as unknown as ConvexHttpClient & {
+    setAdminAuth(key: string): void
+    function(name: string, componentPath: string | undefined, args: Record<string, unknown>): Promise<unknown>
+  }
+  admin.setAdminAuth(Redacted.value(input.key))
+  return admin
+}
+
 /**
  * Connects one connector from a pipeline variable's value through the server's internal `connectors:connectFromVariable`,
  * over HTTP with the deployment's key, so the value never reaches a command line, which a failure would repeat.
@@ -64,14 +103,7 @@ const connectFromVariable = (input: { readonly url: string; readonly key: Redact
   pipe(
     Effect.tryPromise({
       try: () => {
-        const client = new ConvexHttpClient(input.url, {
-          logger: false,
-          fetch: Object.assign(
-            (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => fetch(url, { ...init, redirect: "error" }),
-            { preconnect: fetch.preconnect },
-          ),
-        })
-        ;(client as unknown as { setAdminAuth(key: string): void }).setAdminAuth(Redacted.value(input.key))
+        const client = adminClient(input)
         return client.action(makeFunctionReference<"action">("connectors:connectFromVariable"), { mount: input.mount, reach: [...input.reach], value: Redacted.value(input.value) })
       },
       catch: () => new Error(`connecting ${input.mount} failed`),
@@ -107,6 +139,18 @@ export class ConvexCliDeployer implements IConvexDeployer {
         : { ...this.input.base, CONVEX_DEPLOYMENT: "", CONVEX_SELF_HOSTED_URL: target.url, CONVEX_SELF_HOSTED_ADMIN_KEY: Redacted.value(target.adminKey) }
     const convex = (args: ReadonlyArray<string>, maybeStdin: Option.Option<Redacted.Redacted<string>> = Option.none()) =>
       runCommand({ spawner: this.input.spawner, command: this.input.convex, args, cwd: this.input.cwd, env, stdoutMayBeShown: false, maybeStdin })
+    const key = target.hosting === "managed" ? target.deployKey : target.adminKey
+    // A component's tables and internal functions, as the deployment's admin. Neither a table's rows nor a function's error
+    // reaches a log: the rows hold sealed credentials, and Convex repeats the arguments a validator refused.
+    const deploymentAccess: DeploymentAccess = {
+      *readTable({ component, table }) {
+        const { stdout } = yield* convex(["data", table, "--component", component, "--format", "jsonl", "--limit", "1000000"])
+        return yield* Effect.try({ try: () => stdout.split("\n").filter((line) => line.trim() !== "").map((line): unknown => JSON.parse(line)), catch: () => new Error(`${component}'s ${table} isn't JSON lines`) })
+      },
+      *call({ component, name, args }) {
+        return yield* Effect.tryPromise({ try: () => adminClient({ url: target.url, key }).function(name, component === "" ? undefined : component, args), catch: () => new Error(`${component === "" ? "" : `${component}'s `}${name} failed`) })
+      },
+    }
     // Convex errors can echo a value even when it was passed through stdin.
     const readVariableNames = () => convex(["env", "list", "--names-only"]).pipe(
       Effect.mapError(() => new Error("Could not list Convex environment variable names")),
@@ -142,6 +186,17 @@ export class ConvexCliDeployer implements IConvexDeployer {
       for (const variable of variables) yield* setVariable(variable.name, Redacted.make(variable.value))
       for (const one of setup.connect ?? []) yield* connectFromVariable({ url: target.url, key: target.hosting === "managed" ? target.deployKey : target.adminKey, ...one })
       for (const binding of setup.bindings) yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:bindResource`, JSON.stringify(binding)])
+      // Organizations opt in by exporting the complete migration API. Older organizations still register normally.
+      const spec = yield* pipe(
+        convex(["function-spec"]),
+        Effect.flatMap(({ stdout }) => Schema.decodeUnknownEffect(FunctionSpec)(stdout)),
+        Effect.mapError(() => new Error("Could not read the deployed Convex function spec")),
+      )
+      const supportsMoves = requiredMoveExports.every((required) => spec.functions.some(
+        (fn) => "identifier" in fn && fn.identifier === required.identifier && fn.functionType === required.functionType && fn.visibility.kind === "internal",
+      ))
+      // Apply the manifest's bindings first so the migration can move bindings that still name a replaced connector.
+      if (supportsMoves) yield* moveConnections({ organization: setup.organization, access: deploymentAccess })
       yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:register`, "{}"])
     })
     yield* pipe(deploy, Effect.mapError((cause) => new DeployFailed({ url: target.url, cause })))

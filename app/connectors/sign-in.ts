@@ -20,11 +20,17 @@ const connectDeclaration = v.object({
   inputs: v.array(input),
   steps: v.array(v.object({ kind: v.union(v.literal("device-code"), v.literal("oauth-pkce"), v.literal("done")) })),
 })
+const requestedResource = v.object({ provider: v.string(), resourceType: v.string() })
+const offer = v.object({
+  ...requestedResource.fields, label: v.string(), description: v.string(), permissions: v.array(v.string()),
+})
+type RequestedResource = Infer<typeof requestedResource>
 const linkedConnector = v.object({
   connectionId: v.string(),
   accountName: v.union(v.string(), v.null()),
   /** The connection's resources, or null while nothing lists them: no connector's listing runs here yet, so the app shows them as unknown. */
   resources: v.union(v.array(v.object({ type: v.string(), id: v.string(), name: v.string(), url: v.optional(v.string()) })), v.null()),
+  enabled: v.array(requestedResource),
 })
 const groupedConnector = v.object({
   mount: v.string(),
@@ -33,6 +39,7 @@ const groupedConnector = v.object({
   connectHosts: v.array(v.union(v.literal("app"), v.literal("extension"))),
   connect: v.union(connectDeclaration, v.null()),
   resourceTypes: v.array(v.string()),
+  offers: v.array(offer),
   connections: v.array(linkedConnector),
   repositories: v.optional(v.array(v.object({ id: v.string(), name: v.string(), connectionId: v.union(v.string(), v.null()) }))),
 })
@@ -111,7 +118,10 @@ export const signInFunctions = (input: {
   readonly installBlocked?: string
 }) => {
   const { organization } = input
-  const component = (mount: string) => input.components[mount] as { connection: { types: any; forOrganization: any }; deviceSignIn?: { start: any; poll: any; present: any } }
+  const component = (mount: string) => input.components[mount] as {
+    connection: { types: any; forOrganization: any; offers: any; request: any }
+    deviceSignIn?: { start: any; poll: any; present: any }
+  }
 
   /** The owner signing in, as the account their access token names; anyone else is refused. */
   const ownerOf = async (ctx: any): Promise<{ readonly account: string } | SignInResult> => {
@@ -150,8 +160,11 @@ export const signInFunctions = (input: {
         const categories = new Map<string, { kind: string; name: string; connectors: Array<GroupedConnector> }>()
         for (const connector of input.installed) {
           const types: ReadonlyArray<{ readonly provider: string; readonly type: string }> = await ctx.runQuery(component(connector.mount).connection.types, {})
-          const attached: ReadonlyArray<{ readonly connection: string; readonly account: { readonly id: string; readonly name: string } }> =
+          const attached: ReadonlyArray<{ readonly connection: string; readonly account: { readonly id: string; readonly name: string }; readonly resources?: Array<RequestedResource> }> =
             await ctx.runQuery(component(connector.mount).connection.forOrganization, { organization })
+          const offers = connector.requestedResources === true
+            ? await ctx.runQuery(component(connector.mount).connection.offers, {}) as Array<Infer<typeof offer>>
+            : []
           const repositories = await input.repositoryAccounts?.list(ctx, connector.mount)
           const declaration = declarationOf(connector)
           const connect = signsInHere(declaration) ? declaration : null
@@ -163,16 +176,34 @@ export const signInFunctions = (input: {
               mount: connector.mount, system: connector.identity.system, name: connector.identity.name,
               connectHosts: connect === null ? [] : ["app"], connect,
               resourceTypes: [...new Set(types.filter(({ provider }) => provider === kind).map(({ type }) => type))].sort(),
-              connections: attached.map(({ connection, account }) => ({ connectionId: `${connector.mount}:${connection}`, accountName: account.name, resources: null })),
+              offers,
+              connections: attached.map(({ connection, account, resources }) => ({
+                connectionId: `${connector.mount}:${connection}`, accountName: account.name, resources: null, enabled: resources ?? [],
+              })),
             })
           }
         }
         return { canConnect: who.caller.role === "owner", ...(input.installBlocked === undefined ? {} : { installBlocked: input.installBlocked }), categories: [...categories.values()] }
       },
     }),
+    /** The connector's warning for a new credential before its sign-in starts. */
+    request: queryGeneric({
+      args: { mount: v.string(), requested: v.array(requestedResource) },
+      returns: v.object({ warning: v.string() }),
+      handler: async (ctx, { mount, requested }) => {
+        const who = await callerOfCall(ctx, organization)
+        if (who.status !== "allowed" || who.caller.kind !== "person") throw new Error("Only a member of this organization may read its connectors.")
+        const connector = input.installed.find((one) => one.mount === mount)
+        if (connector?.requestedResources !== true) throw new Error("This connector does not offer resource selection.")
+        const answer: { status: "ready"; warning: string } | { status: "refused"; reason: string } =
+          await ctx.runQuery(component(mount).connection.request, { requested })
+        if (answer.status === "refused") throw new Error(answer.reason)
+        return { warning: answer.warning }
+      },
+    }),
     /** Starts an owner's sign-in to one connector: the device code to approve on the system's own page. */
     startSignIn: actionGeneric({
-      args: { mount: v.string(), inputs: v.record(v.string(), v.string()) },
+      args: { mount: v.string(), inputs: v.record(v.string(), v.string()), requested: v.optional(v.array(requestedResource)) },
       returns: signInResultValidator,
       handler: async (ctx, args): Promise<SignInResult> => {
         const owner = await ownerOf(ctx)
@@ -180,9 +211,13 @@ export const signInFunctions = (input: {
         const found = deviceConnector(args.mount)
         if ("status" in found) return found
         if (!validInputs(found.declaration, args.inputs)) return refused("Enter the requested connector inputs.")
+        const requested = args.requested ?? []
+        if (found.connector.requestedResources === true && requested.length === 0) return refused("Select at least one resource to enable.")
+        if (found.connector.requestedResources !== true && requested.length > 0) return refused("This connector does not offer resource selection.")
         await input.repositoryAccounts?.reconcileSignIn(ctx, args.mount, true)
         const started = await ctx.runAction(component(args.mount).deviceSignIn!.start, {
           owner: owner.account, organization, ...(Object.keys(args.inputs).length === 0 ? {} : { inputs: args.inputs }),
+          ...(found.connector.requestedResources === true ? { requested } : {}),
         }) as DeviceStart | { status: "refused"; reason: string }
         return started.status === "refused" ? refused(started.reason) : showDevice(started)
       },
