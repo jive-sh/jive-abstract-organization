@@ -41,7 +41,7 @@ export const deploy = function* (input: {
     return yield* Effect.fail(new NoConvexServer({ organization, cause: "the recorded server changed while preparing the deploy" }))
   }
   const deployer = yield* ConvexDeployer
-  yield* deployer.deploy(target, { githubOwner: input.githubOwner, ...(input.source === undefined ? {} : { source: input.source }), bindings: input.bindings ?? [], connect: input.connect ?? [] })
+  yield* deployer.deploy(target, { organization, githubOwner: input.githubOwner, ...(input.source === undefined ? {} : { source: input.source }), bindings: input.bindings ?? [], connect: input.connect ?? [] })
   const idTokens = yield* GitHubActionsIdTokens
   const idToken = yield* idTokens.idToken(organizationAudience(organization))
   const server = yield* OrganizationServer

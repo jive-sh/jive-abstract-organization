@@ -6,6 +6,7 @@ import { ciArguments, ciOperation, objectOf } from "../ci-gate/http"
 import { seal } from "jive-abstract-connector"
 import { COMPUTE_PROVIDER, workerReportPath } from "../compute/worker-report"
 import { callerArgument, callerOfCall } from "./caller"
+import { connectionMoveFunctions } from "./connection-moves"
 import { connectionValidator, ConnectorInventory, type ConnectionAddress, type InstalledConnector } from "./inventory"
 import { CI_NPM_PROVISION_PATH, npmProvision } from "./npm-provision"
 import { resourceFunctionOf } from "./resource-function"
@@ -74,6 +75,7 @@ export const connectorFunctions = (input: {
 
   const functions = {
     ...signInFunctions({ organization, installed: input.installed, components: input.components, repositoryAccounts: input.repositoryAccounts, installBlocked: input.installBlocked }),
+    ...connectionMoveFunctions({ installed: input.installed, components: input.components }),
     /**
      * Every connection of the organization's installed connectors, with the provider and type pairs its connector
      * provides: what a workflow's resource may be bound to. Internal: the deploy and the organization's own functions

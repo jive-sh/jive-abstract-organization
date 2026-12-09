@@ -287,6 +287,12 @@ export const workflowFunctions = (input: {
         return null
       },
     }),
+    /** Points every binding on a moved connection at the one it moved to (`OrganizationResources.moveBindings`), answering how many. */
+    moveBindings: internalMutationGeneric({
+      args: { from: v.string(), to: v.string() },
+      returns: v.number(),
+      handler: (ctx, args) => resources.moveBindings(ctx, args),
+    }),
     unbindResource: internalMutationGeneric({
       args: { workflow: v.string(), resource: v.string() },
       returns: v.null(),
