@@ -1,6 +1,7 @@
 import { defineTable, internalMutationGeneric, internalQueryGeneric } from "convex/server"
 import { v, type Infer } from "convex/values"
 import type { InstalledConnector } from "./inventory"
+import type { RepositoryAccounts } from "./repository-accounts"
 
 const providedResource = v.object({ provider: v.string(), resourceType: v.string() })
 
@@ -70,6 +71,7 @@ export const checkConnectionMoveSources = (installed: ReadonlyArray<InstalledCon
 export const connectionMoveFunctions = (input: {
   readonly installed: ReadonlyArray<InstalledConnector>
   readonly components: Readonly<Record<string, object>>
+  readonly repositoryAccounts?: RepositoryAccounts
 }) => {
   const typesOf = (mount: string) => (input.components[mount] as TypesModule).connection.types
 
@@ -100,15 +102,20 @@ export const connectionMoveFunctions = (input: {
         return steps
       },
     }),
-    /** Records how one connection moved, replacing what an earlier try recorded for it. */
+    /** Records all source connections represented by one import before the deploy rewrites any workflow bindings. */
     recordConnectionMove: internalMutationGeneric({
-      args: connectionMoveValidator.fields,
+      args: { moves: v.array(connectionMoveValidator) },
       returns: v.null(),
-      handler: async (ctx, args) => {
-        const existing = await ctx.db.query("connectionMoves").withIndex("by_from", (q) => q.eq("from", args.from)).unique()
-        const row = { ...args, at: Date.now() }
-        if (existing === null) await ctx.db.insert("connectionMoves", row)
-        else await ctx.db.replace(existing._id, row)
+      handler: async (ctx, { moves }) => {
+        for (const move of moves) {
+          const existing = await ctx.db.query("connectionMoves").withIndex("by_from", (q) => q.eq("from", move.from)).unique()
+          if (move.to !== null && existing?.to !== move.to) {
+            await input.repositoryAccounts?.movePins?.(ctx, { from: move.from, to: move.to })
+          }
+          const row = { ...move, at: Date.now() }
+          if (existing === null) await ctx.db.insert("connectionMoves", row)
+          else await ctx.db.replace(existing._id, row)
+        }
         return null
       },
     }),

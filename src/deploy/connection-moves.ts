@@ -227,8 +227,11 @@ export const moveConnections = function* (input: { readonly organization: string
         yield* Effect.mapError(Effect.gen(() => access.call({ component: one.to.mount, name: "connection:allow", args: { connection: imported.connection, organization, holder, grants: grants.map((grant) => ({ ...grant })) } })), failed(`copying ${holder}'s grants into ${one.to.mount}`))
       }
     }
+    yield* Effect.mapError(Effect.gen(() => access.call({
+      component: "", name: "connectors:recordConnectionMove",
+      args: { moves: moved.map((result) => ({ ...result, lacks: result.lacks.map((lack) => ({ ...lack })) })) },
+    })), failed(`recording the move from ${one.fromMount}`))
     for (const result of moved) {
-      yield* Effect.mapError(Effect.gen(() => access.call({ component: "", name: "connectors:recordConnectionMove", args: { ...result, lacks: result.lacks.map((lack) => ({ ...lack })) } })), failed(`recording the move of ${result.from}`))
       if (result.to !== null) yield* moveBindings({ from: result.from, to: result.to })
       results.push(result)
     }
