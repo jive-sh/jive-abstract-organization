@@ -45,7 +45,7 @@ function fixture() {
             let selected = read
             const builder = { eq(field: string, value: string) { selected = selected.filter((row) => row[field] === value); return builder } }
             filter(builder)
-            return { unique: async () => selected[0] ?? null }
+            return { unique: async () => selected[0] ?? null, collect: async () => selected }
           },
         }
       },
@@ -65,9 +65,34 @@ function fixture() {
   return {
     invoke, attached: (...values: string[]) => { accounts = values },
     active: () => active,
-    list: () => repo.list(ctx as never, mount),
+    list: (selectedMount = mount) => repo.list(ctx as never, selectedMount),
+    seedPin: (row: { mount: string; repositoryId: string; connection: string }) =>
+      ctx.db.insert("repositoryConnectorAccounts", row),
+    movePins: (input: { from: string; to: string }) => repo.movePins(ctx as never, input),
   }
 }
+
+test("moves the saved Pages account without changing the old choice or a conflicting destination choice", async () => {
+  const f = fixture()
+  const pages = "staticSiteHostGithubPages"
+  await f.invoke("observe", alpha)
+  await f.invoke("observe", beta)
+  await f.seedPin({ mount: pages, repositoryId: alpha.id, connection: "selected" })
+  await f.seedPin({ mount: pages, repositoryId: beta.id, connection: "fallback" })
+  await f.seedPin({ mount: "github", repositoryId: beta.id, connection: "different" })
+  const move = { from: `${pages}:selected`, to: "github:migrated" }
+  await f.movePins(move)
+  await f.movePins(move)
+  await expect(f.movePins({ from: `${pages}:fallback`, to: "github:fallback-migrated" })).rejects.toThrow("different account saved")
+  expect(await f.list(pages)).toEqual([
+    { ...alpha, connectionId: `${pages}:selected` },
+    { ...beta, connectionId: `${pages}:fallback` },
+  ])
+  expect(await f.list("github")).toEqual([
+    { ...alpha, connectionId: "github:migrated" },
+    { ...beta, connectionId: "github:different" },
+  ])
+})
 
 test("observed repositories are pinned to the first account before another is admitted", async () => {
   const f = fixture()

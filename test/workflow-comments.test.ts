@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test"
+import { fileURLToPath } from "node:url"
 import { convexTest } from "convex-test"
 import { makeFunctionReference } from "convex/server"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
@@ -11,7 +12,7 @@ import { commentAnswering, reviewing } from "./comments/definitions"
  * react and edit; a comment or 👍 makes a task in `commentAnswering`, which a worker takes with `workers:take`, and that
  * run then reads and writes the comments as an agent.
  */
-const platformComponent = new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url).pathname
+const platformComponent = fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url))
 const componentModules: Record<string, () => Promise<any>> = Object.fromEntries(
   [...new Bun.Glob("**/*.ts").scanSync(platformComponent)]
     .filter((path) => !path.endsWith(".test.ts"))

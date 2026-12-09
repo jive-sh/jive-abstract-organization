@@ -1,4 +1,5 @@
 import { ConvexError, v } from "convex/values"
+import { checkConnectionMoveSources } from "./connection-moves"
 import type { InstalledConnector } from "./inventory"
 
 /**
@@ -56,6 +57,8 @@ export const installConnectors = <const Mounts extends Readonly<Record<string, C
       message: `installed.ts and convex.config.ts list different connectors: ${[...unmounted.map((mount) => `${mount} has no component`), ...unlisted.map((mount) => `${mount} is not in installed.ts`)].join("; ")}`,
     })
   }
+  const moveProblems = checkConnectionMoveSources(input.installed)
+  if (moveProblems.length > 0) throw new ConvexError({ tag: "ConnectionMoveSourcesInvalid", message: `installed.ts names connectors to replace wrongly: ${moveProblems.join("; ")}` })
   for (const mount of listed) {
     const { component, env } = input.components[mount as keyof Mounts]!
     if (env !== undefined && "CONNECTION_KEY" in env) {

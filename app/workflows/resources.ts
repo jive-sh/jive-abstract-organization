@@ -265,6 +265,24 @@ export class OrganizationResources {
     if (existing !== null && existing.connection !== input.connection) await this.regrant(ctx, { workflow: input.workflow, connection: existing.connection, checked: false })
   }
 
+  /**
+   * Points every binding on `from` at `to` instead, the connection `from` moved to when the organization replaced its
+   * connector (`connectionMoveFunctions`), as `bind` does: the workflow's grants follow it to `to` and leave `from`. A
+   * binding whose workflow no longer declares it keeps nothing to grant, so only its connection changes.
+   */
+  async moveBindings(ctx: Writes, input: { readonly from: string; readonly to: string }): Promise<number> {
+    const bindings = (await ctx.db.query("resourceBindings").collect()).filter((binding) => binding.connection === input.from)
+    for (const binding of bindings) {
+      const declared = this.declaredBy(binding.workflow).find(([name]) => name === binding.resource)?.[1]
+      if (declared === undefined || declared.provider !== binding.provider || declared.type !== binding.type) {
+        await ctx.db.patch(binding._id, { connection: input.to })
+        continue
+      }
+      await this.bind(ctx, { workflow: binding.workflow, resource: binding.resource, connection: input.to, instance: binding.instance })
+    }
+    return bindings.length
+  }
+
   /** Takes a binding away, declared still or not, so one left from a removed declaration can go too, and the grant it made. */
   async unbind(ctx: Writes, input: { readonly workflow: string; readonly resource: string }): Promise<void> {
     const existing = await this.bindingOf(ctx, input)

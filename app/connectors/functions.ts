@@ -6,6 +6,7 @@ import { ciArguments, ciOperation, objectOf } from "../ci-gate/http"
 import { seal } from "jive-abstract-connector"
 import { COMPUTE_PROVIDER, workerReportPath } from "../compute/worker-report"
 import { callerArgument, callerOfCall } from "./caller"
+import { connectionMoveFunctions } from "./connection-moves"
 import { connectionValidator, ConnectorInventory, type ConnectionAddress, type InstalledConnector } from "./inventory"
 import { CI_NPM_PROVISION_PATH, npmProvision } from "./npm-provision"
 import { resourceFunctionOf } from "./resource-function"
@@ -74,6 +75,7 @@ export const connectorFunctions = (input: {
 
   const functions = {
     ...signInFunctions({ organization, installed: input.installed, components: input.components, repositoryAccounts: input.repositoryAccounts, installBlocked: input.installBlocked }),
+    ...connectionMoveFunctions({ installed: input.installed, components: input.components, repositoryAccounts: input.repositoryAccounts }),
     /**
      * Every connection of the organization's installed connectors, with the provider and type pairs its connector
      * provides: what a workflow's resource may be bound to. Internal: the deploy and the organization's own functions
@@ -108,14 +110,17 @@ export const connectorFunctions = (input: {
     }),
     /**
      * The variables the organization's connectors need from this server's own address, which its deploy sets after each
-     * push: a compute connector's `WORKER_REPORT_URL`, this server's worker report route. One compute connector at most,
-     * since the variable is one.
+     * push: a compute connector's `WORKER_REPORT_URL`, this server's worker report route. A migration leaves that
+     * route on the source mount until its existing workers have finished and the mount is retired.
      */
     serverEnvironment: internalQueryGeneric({
       args: {},
       returns: v.array(v.object({ name: v.string(), value: v.string() })),
       handler: async (ctx) => {
-        const compute = await inventory.providing(ctx, COMPUTE_PROVIDER)
+        const installedCompute = await inventory.providing(ctx, COMPUTE_PROVIDER)
+        const compute = installedCompute.filter((connector) => !connector.movesFrom?.some(
+          ({ mount }) => installedCompute.some((source) => source.mount === mount),
+        ))
         if (compute.length > 1) throw new Error(`the organization installs ${compute.length} compute connectors; WORKER_REPORT_URL names one route`)
         const site = process.env["CONVEX_SITE_URL"]
         if (compute.length === 0 || site === undefined || site === "") return []

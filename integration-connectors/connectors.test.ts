@@ -98,7 +98,7 @@ const runAdmin = async (fn: string, args: unknown, component?: string) =>
 
 const deploy = () => Effect.runPromise(pipe(Effect.gen(function* () {
   const deployer = new ConvexCliDeployer({ spawner: yield* ChildProcessSpawner.ChildProcessSpawner, convex: convexCli, cwd: directory, base: { PATH: environment.PATH, HOME: home } })
-  yield* Effect.gen(() => deployer.deploy({ hosting: "selfHosted", url, adminKey: Redacted.make(adminKey) }, { githubOwner: { id: OWNER_ID, login: "fixture-gh" }, bindings: [] }))
+  yield* Effect.gen(() => deployer.deploy({ hosting: "selfHosted", url, adminKey: Redacted.make(adminKey) }, { organization: ORGANIZATION, githubOwner: { id: OWNER_ID, login: "fixture-gh" }, bindings: [] }))
 }), Effect.provide(BunServices.layer)))
 
 beforeAll(async () => {

@@ -9,6 +9,26 @@ import type { ConnectorIdentity } from "jive-abstract-connector"
 export interface InstalledConnector {
   readonly mount: string
   readonly identity: ConnectorIdentity
+  /** The mounted component implements the requested-resource sign-in and offers APIs. */
+  readonly requestedResources?: true
+  /**
+   * The connectors this one replaces, which the organization still installs until their connections have moved here:
+   * each one's mount, and the resource types (this connector's own names) its sign-in already covers. The deploy moves
+   * each of their connections here without opening its credential (`connectionMovePlan`).
+   */
+  readonly movesFrom?: ReadonlyArray<ConnectionMoveSource>
+}
+
+/** A resource type of one provider, as a connector's offers and a connection's resources name it. */
+export interface ProvidedResource {
+  readonly provider: string
+  readonly resourceType: string
+}
+
+/** One connector a connector replaces, and what that connector's sign-in covers of the new one's resource types. */
+export interface ConnectionMoveSource {
+  readonly mount: string
+  readonly covers: ReadonlyArray<ProvidedResource>
 }
 
 /**

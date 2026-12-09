@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test"
+import { fileURLToPath } from "node:url"
 import { convexTest } from "convex-test"
 import { componentsGeneric, makeFunctionReference, queryGeneric } from "convex/server"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
@@ -9,7 +10,7 @@ import schema from "./sub-workflows/convex/schema"
  * `workflowFunctions` registers them with its hooks, the parent's component schedules `startSubWorkflowTasks`, the
  * child's schedules `subWorkflowTaskEnded`, and a worker's `take` and `complete` drive the child's code step.
  */
-const platformComponent = new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url).pathname
+const platformComponent = fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url))
 const componentModules: Record<string, () => Promise<any>> = Object.fromEntries(
   [...new Bun.Glob("**/*.ts").scanSync(platformComponent)]
     .filter((path) => !path.endsWith(".test.ts"))

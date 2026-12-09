@@ -10,7 +10,9 @@ const repository = { id: v.string(), name: v.string() }
 const connectorAccount = { mount: v.string(), repositoryId: v.string(), connection: v.string() }
 export const repositoryAccountTables = {
   automationRepositories: defineTable(repository).index("by_repository_id", ["id"]),
-  repositoryConnectorAccounts: defineTable(connectorAccount).index("by_repository_and_mount", ["repositoryId", "mount"]),
+  repositoryConnectorAccounts: defineTable(connectorAccount)
+    .index("by_repository_and_mount", ["repositoryId", "mount"])
+    .index("by_mount_and_connection", ["mount", "connection"]),
 }
 
 const schema = defineSchema(repositoryAccountTables)
@@ -77,6 +79,22 @@ export function repositoryAccountFunctions(input: {
   const reconcileRef = makeFunctionReference<"mutation", { mount: string; activate: boolean }, null>(`${input.module}:reconcile`)
 
   return {
+    /** Copies an explicit repository choice to the imported connection while its old mount remains installed. */
+    async movePins(ctx: Writer, input: { readonly from: string; readonly to: string }) {
+      const [oldMount, oldConnection] = input.from.split(":")
+      const [mount, connection] = input.to.split(":")
+      if (!oldMount || !oldConnection || !mount || !connection) throw new Error("A repository account move needs two mounted connection IDs.")
+      const pins = await readDb(ctx).query("repositoryConnectorAccounts")
+        .withIndex("by_mount_and_connection", (q) => q.eq("mount", oldMount).eq("connection", oldConnection)).collect()
+      for (const { repositoryId } of pins) {
+        const existing = await pin(ctx, mount, repositoryId)
+        if (existing === null) {
+          await writeDb(ctx).insert("repositoryConnectorAccounts", { mount, connection, repositoryId })
+        } else if (existing.connection !== connection) {
+          throw new Error(`Repository ${repositoryId} has a different account saved for ${mount}.`)
+        }
+      }
+    },
     ensure: internalMutationGeneric({
       args: { ...repository, mount: v.string() },
       returns: v.union(v.string(), v.null()),
@@ -141,4 +159,6 @@ export function repositoryAccountFunctions(input: {
   }
 }
 
-export type RepositoryAccounts = Pick<ReturnType<typeof repositoryAccountFunctions>, "list" | "resolve" | "observeJob" | "reconcileSignIn">
+type AccountFunctions = ReturnType<typeof repositoryAccountFunctions>
+export type RepositoryAccounts = Pick<AccountFunctions, "list" | "resolve" | "observeJob" | "reconcileSignIn">
+  & Partial<Pick<AccountFunctions, "movePins">>

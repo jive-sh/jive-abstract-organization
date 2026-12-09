@@ -26,7 +26,7 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
             cwd: new URL("..", import.meta.url).pathname,
             base: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" },
           })
-          yield* Effect.gen(() => deployer.deploy({ hosting: "selfHosted", url, adminKey: Redacted.make(config.adminKey) }, { githubOwner: { id: "1", login: "example-gh" }, bindings: [] }))
+          yield* Effect.gen(() => deployer.deploy({ hosting: "selfHosted", url, adminKey: Redacted.make(config.adminKey) }, { organization: "example-jive-organization", githubOwner: { id: "1", login: "example-gh" }, bindings: [] }))
         }),
         Effect.provide(BunServices.layer),
       ),

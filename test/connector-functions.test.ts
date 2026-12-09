@@ -101,6 +101,21 @@ describe("the organization's connection inventory", () => {
     ])
     expect(workerReportPath("digitalocean")).toBe("/connectors/compute/digitalocean/worker-report")
   })
+
+  test("a compute migration preserves the worker report route of the installed source", async () => {
+    const replacement = {
+      mount: "nextCompute", identity: { system: "next-compute", name: "Next compute", connect: null },
+      movesFrom: [{ mount: "computeDigitalOcean", covers: [{ provider: "compute", resourceType: "volume" }] }],
+    }
+    const configured = connectorFunctions({
+      organization: ORGANIZATION,
+      installed: [...installed, replacement],
+      components: { ...components, nextCompute: componentOf("nextCompute") },
+    })
+    expect(await invoke(configured.serverEnvironment, null)).toEqual([
+      { name: "WORKER_REPORT_URL", value: `https://happy-otter-123.convex.site${workerReportPath("digitalocean")}` },
+    ])
+  })
 })
 
 describe("calling a connector through the CI gate", () => {
