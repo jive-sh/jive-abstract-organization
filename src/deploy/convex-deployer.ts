@@ -77,6 +77,9 @@ const requiredMoveExports = [
   { identifier: `${WORKFLOW_FUNCTIONS_MODULE}.js:moveBindings`, functionType: "Mutation" },
 ]
 
+// Convex's CLI requests one extra document and silently truncates JSONL output at this limit.
+const migrationTableReadLimit = 1_000
+
 /** A Convex HTTP client acting as the deployment's admin, which may run any function, a component's internal ones included. */
 const adminClient = (input: { readonly url: string; readonly key: Redacted.Redacted<string> }) => {
   const client = new ConvexHttpClient(input.url, {
@@ -144,8 +147,15 @@ export class ConvexCliDeployer implements IConvexDeployer {
     // reaches a log: the rows hold sealed credentials, and Convex repeats the arguments a validator refused.
     const deploymentAccess: DeploymentAccess = {
       *readTable({ component, table }) {
-        const { stdout } = yield* convex(["data", table, "--component", component, "--format", "jsonl", "--limit", "1000000"])
-        return yield* Effect.try({ try: () => stdout.split("\n").filter((line) => line.trim() !== "").map((line): unknown => JSON.parse(line)), catch: () => new Error(`${component}'s ${table} isn't JSON lines`) })
+        const { stdout } = yield* pipe(
+          convex(["data", table, "--component", component, "--format", "jsonl", "--limit", String(migrationTableReadLimit)]),
+          Effect.mapError(() => new Error(`Could not read ${component}'s ${table}`)),
+        )
+        const lines = stdout.split("\n").filter((line) => line.trim() !== "")
+        if (lines.length >= migrationTableReadLimit) {
+          return yield* Effect.fail(new Error(`${component}'s ${table} reaches the migration read limit of ${migrationTableReadLimit} rows`))
+        }
+        return yield* Effect.try({ try: () => lines.map((line): unknown => JSON.parse(line)), catch: () => new Error(`${component}'s ${table} isn't JSON lines`) })
       },
       *call({ component, name, args }) {
         return yield* Effect.tryPromise({ try: () => adminClient({ url: target.url, key }).function(name, component === "" ? undefined : component, args), catch: () => new Error(`${component === "" ? "" : `${component}'s `}${name} failed`) })

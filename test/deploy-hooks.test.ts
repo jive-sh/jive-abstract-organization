@@ -130,6 +130,7 @@ const cliRun = async (input: {
   readonly connect?: DeploySetup["connect"]
   readonly failEnv?: "list" | "set"
   readonly functionSpec?: string
+  readonly componentData?: string
 }) => {
   const calls: Array<{ readonly args: ReadonlyArray<unknown>; readonly stdin: string | null }> = []
   const exit = await Effect.runPromiseExit(pipe(Effect.gen(function* () {
@@ -148,6 +149,7 @@ const cliRun = async (input: {
       if (command.args[0] === "env" && command.args[1] === "list") answer = input.names
       if (command.args[1] === "connectors:serverEnvironment") answer = input.serverEnvironment
       if (command.args[0] === "function-spec") answer = input.functionSpec ?? JSON.stringify({ functions: [] })
+      if (command.args[0] === "data") answer = input.componentData ?? ""
       return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]))
     }))
     const deployer = new ConvexCliDeployer({ spawner, convex: "convex", cwd: process.cwd(), base: { PATH: "", HOME: "" } })
@@ -252,9 +254,10 @@ describe("the Convex CLI deploy", () => {
     ]
     const realFetch = globalThis.fetch
     const requestPaths: Array<string> = []
+    let plan: ReadonlyArray<unknown> = []
     globalThis.fetch = Object.assign(async (_url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       requestPaths.push(JSON.parse(String(init?.body)).path)
-      return Response.json({ status: "success", value: [], logLines: [] })
+      return Response.json({ status: "success", value: plan, logLines: [] })
     }, { preconnect: realFetch.preconnect })
     try {
       const cases = [
@@ -272,6 +275,21 @@ describe("the Convex CLI deploy", () => {
         expect(requestPaths).toEqual(supported ? ["connectors:connectionMovePlan"] : [])
         expect(calls.at(-1)?.args).toEqual(["run", "workflows:register", "{}"])
       }
+      plan = [{ from: { mount: "old", system: "github", offered: [] }, to: { mount: "new", system: "github" }, covers: [], done: [] }]
+      requestPaths.length = 0
+      const full = await cliRun({
+        names: "CONNECTION_KEY\nWORKER_SIGNING_KEY",
+        serverEnvironment: "[]",
+        functionSpec: JSON.stringify({ functions }),
+        componentData: '{"sealed":"fixture-ciphertext"}\n'.repeat(1_000),
+      })
+      expect(Exit.isFailure(full.exit)).toBe(true)
+      if (Exit.isFailure(full.exit)) {
+        expect(String(full.exit.cause)).toContain("reaches the migration read limit of 1000 rows")
+        expect(String(full.exit.cause)).not.toContain("fixture-ciphertext")
+      }
+      expect(requestPaths).toEqual(["connectors:connectionMovePlan"])
+      expect(full.calls.at(-1)?.args).toEqual(["data", "connections", "--component", "old", "--format", "jsonl", "--limit", "1000"])
     } finally {
       globalThis.fetch = realFetch
     }
