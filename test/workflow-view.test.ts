@@ -30,6 +30,10 @@ class Database {
     const index = this.rows.findIndex((row) => row._id === id)
     this.rows[index] = { ...value, _table: this.rows[index]!._table, _id: id }
   }
+  async patch(id: string, value: Record<string, unknown>) {
+    const index = this.rows.findIndex((row) => row._id === id)
+    this.rows[index] = { ...this.rows[index]!, ...value }
+  }
   async delete(id: string) {
     this.rows.splice(this.rows.findIndex((row) => row._id === id), 1)
   }
@@ -134,6 +138,32 @@ describe("setting a workflow's limits", () => {
 
   test("refuses a workflow the organization doesn't install", async () => {
     expect(await refusal(handlerOf(view.setBudgets)(as(owner), { workflow: "other", budgets: { agents: 1, cpu: 1 } }))).toBe("WorkflowNotRegistered")
+  })
+})
+
+describe("the organization's workflow admission", () => {
+  const owner = { ...member, role: "owner" }
+  test("persists an owner's stop and resume and applies them to the installed workflow", async () => {
+    const db = new Database()
+    expect(await handlerOf(view.workflowPause)(as(member, db), {})).toBe(false)
+    for (const paused of [true, false]) {
+      expect(await handlerOf(view.setWorkflowPause)(as(owner, db), { paused })).toBeNull()
+      expect(await handlerOf(view.workflowPause)(as(member, db), {})).toBe(paused)
+      expect(calls.at(-1)).toEqual({ reference: "review.workflows.setPaused", args: { workflow: "review", paused } })
+    }
+    expect(db.rows.filter((row) => row._table === "workflowAdmission")).toHaveLength(1)
+  })
+
+  test.each(callers)("refuses $name a read", async ({ identity }) => {
+    expect(await refusal(handlerOf(view.workflowPause)(as(identity), {}))).toBe("WorkflowAccessRefused")
+  })
+
+  test.each([...callers, { name: "a member who isn't an owner", identity: member }])("refuses $name a change", async ({ identity }) => {
+    const db = new Database()
+    const before = calls.length
+    expect(await refusal(handlerOf(view.setWorkflowPause)(as(identity, db), { paused: true }))).toBe("WorkflowAccessRefused")
+    expect(db.rows).toEqual([])
+    expect(calls.length).toBe(before)
   })
 })
 

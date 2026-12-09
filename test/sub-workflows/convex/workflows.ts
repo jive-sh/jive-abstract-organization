@@ -4,7 +4,7 @@ import { answerQuestion, askEach, delegate, timed, timedWithResource } from "../
 
 /** The organization's `workflows` module, as the template exports it, over a child workflow and two parents of it. */
 export const {
-  register, createTask, setTaskFields, requeueTask, task, tasksAt, take, complete, startSubWorkflowTasks, subWorkflowTaskEnded, sweepSubWorkflowTasks, timerTurnDue,
+  register, registerOne, createTask, setTaskFields, requeueTask, task, tasksAt, take, complete, startSubWorkflowTasks, subWorkflowTaskEnded, sweepSubWorkflowTasks, timerTurnDue,
 } = workflowFunctions({
   workflows: [answerQuestion, delegate, askEach, timed, timedWithResource],
   components: componentsGeneric(),

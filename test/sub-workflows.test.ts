@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test"
 import { convexTest } from "convex-test"
 import { componentsGeneric, makeFunctionReference, queryGeneric } from "convex/server"
+import { WORKER_ISSUER } from "../app/worker-access/claims"
 import schema from "./sub-workflows/convex/schema"
 
 /**
@@ -25,6 +26,7 @@ const appModules: Record<string, () => Promise<any>> = {
   "./convex/_generated/api.ts": async () => ({}),
   "./convex/schema.ts": () => import("./sub-workflows/convex/schema"),
   "./convex/workflows.ts": () => import("./sub-workflows/convex/workflows"),
+  "./convex/workflowView.ts": () => import("./sub-workflows/convex/workflowView"),
   "./convex/orphans.ts": () => import("./sub-workflows/convex/orphans"),
 }
 
@@ -84,6 +86,34 @@ test("the organization admits a timer turn only when its resource bindings and f
 })
 
 describe("a sub-workflow step", () => {
+  test("the owner's stop holds admission across components and survives re-registration", async () => {
+    const owner = t.withIdentity({ issuer: WORKER_ISSUER, subject: "account", organization: "acme", role: "owner" })
+    const setPause = (paused: boolean) => owner.mutation(makeFunctionReference<"mutation">("workflowView:setWorkflowPause"), { paused })
+
+    const first = await createTask("delegate", { name: "already started" })
+    const taken = await takeChild()
+    expect(taken?.task.fields.name).toBe("already started")
+    await setPause(true)
+    await completeChild(taken!.run, "done")
+    expect(await placesOf("delegate", first)).toEqual(["end:done"])
+
+    const second = await createTask("delegate", { name: "waiting to start" })
+    await t.action(makeFunctionReference<"action">("workflows:register"), {})
+    await settle()
+    expect(await placesOf("delegate", second)).not.toContain("step:ask")
+    expect(await takeChild()).toBeNull()
+
+    const child = await createTask("answerQuestion", { name: "already queued" })
+    expect(await takeChild()).toBeNull()
+    await setPause(false)
+    await settle()
+    expect(await placesOf("delegate", second)).toEqual(["step:ask"])
+    const next = await takeChild()
+    expect(next).not.toBeNull()
+    await completeChild(next!.run, "done")
+    expect([next!.task.id, (await takeChild())?.task.id]).toContain(child)
+  })
+
   test("hands its task to the child workflow, and the child's end resumes the parent with the fields it returns", async () => {
     const parent = await createTask("delegate", { name: "what is six times seven" })
     expect(await placesOf("delegate", parent)).toEqual(["step:ask"])

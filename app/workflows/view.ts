@@ -7,6 +7,7 @@ import { type InstalledWorkflow, readInstalledOverview } from "./functions"
 import { installedByName } from "./install"
 import { requireWorkflowPerson } from "./person"
 import { readSpendingLimit, setSpendingLimit } from "./spending-limit"
+import { workflowsPaused, writeWorkflowPause } from "./admission"
 
 /**
  * WHAT A MEMBER SEES of the organization's workflows: the reads `@jive-sh/workflow-platform`'s dashboard makes
@@ -14,7 +15,7 @@ import { readSpendingLimit, setSpendingLimit } from "./spending-limit"
  * arguments, and `list`, every installed workflow with its counts. The app exports them from its `workflowView` module
  * and hands that module's references to `mountWorkflowView` as they are. Each answers only a person of this
  * organization, by the token Jive's server signed for them; a worker's or a CI job's token reads nothing. They change
- * nothing, except `setRunLimit`, `setBudgets`, and `setSpendingLimit`, which only an owner may call.
+ * nothing, except the owner controls that change run limits, budgets, spending limits, or pause workflow admission.
  *
  * `workflows` and `components` are the ones `workflowFunctions` is given: the organization's list, and the app's
  * components, each found under its workflow's name.
@@ -41,6 +42,27 @@ export const workflowViewFunctions = (input: {
   const member = (ctx: Parameters<typeof requireWorkflowPerson>[0]) => requireWorkflowPerson(ctx, { organization: input.organization, ownerOnly: false })
 
   return {
+    workflowPause: queryGeneric({
+      args: {},
+      returns: v.boolean(),
+      handler: async (ctx) => {
+        await member(ctx)
+        return workflowsPaused(ctx)
+      },
+    }),
+    /** The flag and all registered component gates change in the same transaction. */
+    setWorkflowPause: mutationGeneric({
+      args: { paused: v.boolean() },
+      returns: v.null(),
+      handler: async (ctx, { paused }) => {
+        await requireWorkflowPerson(ctx, { organization: input.organization, ownerOnly: true })
+        await writeWorkflowPause(ctx, paused)
+        for (const { component, definition } of list) {
+          await ctx.runMutation(component.workflows.setPaused, { workflow: definition.name, paused })
+        }
+        return null
+      },
+    }),
     /** Every installed workflow, in install order, with its version, its tasks queued, in steps and at each end state, and its budgets. */
     list: queryGeneric({
       args: {},

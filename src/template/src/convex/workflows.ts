@@ -15,6 +15,7 @@ export const {
   bind,
   unbind,
   register,
+  registerOne,
   remove,
   setBudgets,
   bindResource,

@@ -57,7 +57,8 @@ server, built from this abstract and deployed from the organization's repository
     workflow's diagram, which members add and a workflow answers (Workflow comments, below).
 - For `schema.ts`: `resourceTables` (what each declared resource is bound to), `workerTables`,
   `computeLauncherTables` (the machines the launcher started), `proposalTables` (proposed versions), `commentTables`
-  (workflow comments and their reactions) and `spendingLimitTables` (the organization's spending limit, 0.15.0).
+  (workflow comments and their reactions), `spendingLimitTables` (the organization's spending limit, 0.15.0),
+  and `workflowAdmissionTables` (the organization's workflow pause, 0.18.0).
 
 `bun test ./test` checks these over fakes in memory, and sub-workflows and workflow comments over the workflow
 platform's real component under `convex-test`; `bun run test:integration` runs three fixtures on local Convex
@@ -141,13 +142,20 @@ so the app passes the `workflowView` module's references to `mountWorkflowView` 
 | `stepStats` | `{ workflow, step, since, until? }`: a step's runs, spend, end states and time per task |
 | `stepRuns` | `{ workflow, step, since?, paginationOpts }`: a step's runs, newest first |
 | `task` | `{ workflow, task }`: one task's record |
+| `workflowPause` | `{}` (0.18.0): whether the organization stopped admission to every workflow |
+| `setWorkflowPause` | `{ paused }`, an owner's call only (0.18.0): stops or resumes admission to every workflow |
 | `setBudgets` | `{ workflow, budgets: { agents, cpu } }`, an owner's call only (0.13.0): how many of its agent steps and code steps may run at once, each a whole number from 0; others get `InvalidBudgets` |
 | `spendingLimit` | `{}` (0.15.0): the organization's one spending limit across every workflow (`{ limit, setAt }` or null), its newest good reading (`{ used, readAt, resetsAt? }` or null), the newest read that failed after it, and whether it holds every agent step back now (`holds`) |
 | `setSpendingLimit` | `{ limit }`, an owner's call only (0.15.0): sets the spending limit, a finite number from 0; others get `InvalidSpendingLimit` |
 
 Each answers only a person of this organization, owner or member; no token, a worker's, a CI job's or another
 organization's member's is refused (`WorkflowAccessRefused`), and a workflow the organization doesn't install is
-`WorkflowNotRegistered`. They change nothing, except `setBudgets` and `setSpendingLimit`, which a member who isn't an owner is also refused.
+`WorkflowNotRegistered`. The mutations require an owner.
+
+While admission is stopped, new agent, code and sub-workflow steps wait on their queues, and timer turns are skipped.
+Steps already running can finish. Resume wakes queued sub-workflow steps and existing limits still apply.
+When upgrading to 0.18.0, spread `workflowAdmissionTables` in `schema.ts` and export `registerOne` alongside
+`register` from the organization's `workflows` module so deployment applies the current pause to each registered workflow.
 
 While the spending limit holds, `take` gives out no agent step of any workflow and still gives out code steps; a step
 already running runs to its end. Each reading is recorded through the internal `recordSpendingReading({ read })`, as

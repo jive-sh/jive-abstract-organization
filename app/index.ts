@@ -33,6 +33,7 @@ export { encodedTaskFields } from "./workflows/task-fields"
 export { type InstalledWorkflow, workflowFunctions } from "./workflows/functions"
 export { installWorkflows } from "./workflows/install"
 export { readSpendingLimit, recordSpendingReading, spendingLimitTables } from "./workflows/spending-limit"
+export { workflowAdmissionTables } from "./workflows/admission"
 export { resourceTables, resourceUseValidator, type ResourceUse, type ResourceUseRecords } from "./workflows/resources"
 export {
   WORKER_ISSUER, organizationAccessAudience, organizationAudience, workerOf, workerTables, workerFunctions, workerHttp,

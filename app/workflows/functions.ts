@@ -25,6 +25,7 @@ import {
   type StepAccessGraph,
   stepMeasurementsValidator,
   taskFileValidator,
+  workforceHooksValidator,
 } from "@jive-sh/workflow-platform"
 import { requireWorkflowPerson } from "./person"
 import { installedByName } from "./install"
@@ -34,6 +35,7 @@ import { resourceFunctionOf } from "../connectors/resource-function"
 import { OrganizationResources, resourceBindingArgs, resourceRequirementWithUseValidator, type ResourceUseRecords, unboundResourceValidator, workflowHolder } from "./resources"
 import { encodedTaskFields } from "./task-fields"
 import { readSpendingLimit, recordSpendingReading, spendingReadArgs } from "./spending-limit"
+import { workflowsPaused } from "./admission"
 import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflows"
 
 /** One workflow an organization installs: its definition, and the platform's component installed in the app under the workflow's name. */
@@ -246,11 +248,20 @@ export const workflowFunctions = (input: {
         const timerTurnDue = list.some(({ definition }) => definition.graph.events.some((event) => event.kind === "timer"))
           ? await createFunctionHandle(workflowHook("timerTurnDue"))
           : undefined
-        for (const { component, definition: { graph } } of list) {
+        for (const { definition: { graph } } of list) {
           const timerHooks = timerTurnDue !== undefined && graph.events.some((event) => event.kind === "timer") ? { ...hooks, timerTurnDue } : hooks
-          await ctx.runMutation(component.workflows.register, { graph, hooks: timerHooks })
+          await ctx.runMutation(makeFunctionReference<"mutation">(`${WORKFLOW_FUNCTIONS_MODULE}:registerOne`), { workflow: graph.name, hooks: timerHooks })
         }
         return null
+      },
+    }),
+    /** Reads the pause state and registers the component in one transaction, including during a rollout. */
+    registerOne: internalMutationGeneric({
+      args: { workflow: v.string(), hooks: workforceHooksValidator },
+      returns: v.null(),
+      handler: async (ctx, { workflow, hooks }) => {
+        const { component, definition } = installed(workflow)
+        return ctx.runMutation(component.workflows.register, { graph: definition.graph, hooks, paused: await workflowsPaused(ctx) })
       },
     }),
     /** Deletes the installed workflows with all their tasks and records, each in a transaction of its own. */
