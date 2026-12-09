@@ -86,13 +86,13 @@ export const workerFunctions = (input: WorkerAccessInput) => {
   return {
     /** Takes the oldest task this worker may run, under its device's own name: the `worker` argument of the platform's call is not taken. */
     take: mutationGeneric({
-      args: { worker: v.optional(v.string()), steps: v.array(v.object({ workflow: v.string(), step: v.string() })), leaseMs: v.number() },
+      args: { worker: v.optional(v.string()), modelPriority: v.optional(v.boolean()), steps: v.array(v.object({ workflow: v.string(), step: v.string() })), leaseMs: v.number() },
       handler: async (ctx: any, args) => {
         const who = await worker(ctx, "work")
         refuseMoreThan("the list of steps", args.steps.length, 200)
         for (const step of args.steps) refuseWorkflow(who, step.workflow)
         if (!Number.isFinite(args.leaseMs) || args.leaseMs < 1000 || args.leaseMs > 30 * 60_000) throw tag("WorkerRefused", "a lease is from one second to 30 minutes")
-        const taken = await ctx.runMutation(workflows.take, { worker: who.device, steps: args.steps, leaseMs: args.leaseMs })
+        const taken = await ctx.runMutation(workflows.take, { worker: who.device, steps: args.steps, leaseMs: args.leaseMs, ...(args.modelPriority === true ? { modelPriority: true } : {}) })
         if (taken === null) return null
         refuseWorkflow(who, taken.workflow)
         // The row is written in this same transaction, so a run is never without the device it belongs to.
@@ -192,7 +192,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         const run: { readonly workflow: string; readonly step: string } = await ctx.runQuery(internal("runAllowed"), { run: args.run })
         if (workflows.callResource === undefined) return { status: "refused", reason: "this organization gives its workers no resource calls" }
         refuseOver("the call's arguments", args.args ?? null, MAX_FIELDS_BYTES)
-        return await ctx.runAction(workflows.callResource, { workflow: run.workflow, step: run.step, resource: args.resource, module: args.module, function: args.function, args: args.args ?? {} })
+        return await ctx.runAction(workflows.callResource, { run: args.run, workflow: run.workflow, step: run.step, resource: args.resource, module: args.module, function: args.function, args: args.args ?? {} })
       },
     }),
 

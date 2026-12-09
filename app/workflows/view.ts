@@ -1,9 +1,11 @@
-import { mutationGeneric, paginationOptsValidator, queryGeneric } from "convex/server"
+import { makeFunctionReference, mutationGeneric, paginationOptsValidator, queryGeneric } from "convex/server"
 import { ConvexError, v } from "convex/values"
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
 import type { Workflow } from "@jive-sh/workflow-platform"
 import { budgetsValidator, placeRefValidator, SpendingLimit } from "@jive-sh/workflow-platform"
 import { type InstalledWorkflow, readInstalledOverview } from "./functions"
+import { generativeResourceNames } from "./resources"
+import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflows"
 import { installedByName } from "./install"
 import { requireWorkflowPerson } from "./person"
 import { readSpendingLimit, setSpendingLimit } from "./spending-limit"
@@ -84,7 +86,12 @@ export const workflowViewFunctions = (input: {
       args: { workflow: v.string() },
       handler: async (ctx, args) => {
         await member(ctx)
-        return ctx.runQuery(componentOf(args.workflow).workflows.counts, args)
+        const component = componentOf(args.workflow)
+        const graph = byName.get(args.workflow)!.definition.graph
+        if (graph.steps.some((step) => generativeResourceNames(graph, step).length > 0)) {
+          return ctx.runQuery(makeFunctionReference<"query">(`${WORKFLOW_FUNCTIONS_MODULE}:counts`), args)
+        }
+        return ctx.runQuery(component.workflows.counts, args)
       },
     }),
     /** The tasks at one place of a workflow's diagram (a line, a step, the queue in front of a step or an end state), oldest first, a page at a time. */

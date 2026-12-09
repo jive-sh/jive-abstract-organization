@@ -164,6 +164,15 @@ already running runs to its end. Each reading is recorded through the internal `
 which still decides. Nothing records readings yet: what a reading measures is open (`@jive-sh/workflow-platform`'s
 MIGRATION.md, P14). An organization made before 0.15.0 adds `...spendingLimitTables` to its `schema.ts`.
 
+For an agent step with a generative resource priority, `take` checks all workflow bindings and the spending limit
+before selecting a model. The connector must expose a transactional `inference.capacity` query accepting
+`{ connection, caller, id }`. It checks the workflow grant on that installed ID and returns `{ available: boolean }`
+from its capacity records. The organization allows one active step run per bound connection and instance, including
+when different workflows bind the same account. The claim is made with the take and becomes reusable when that
+run ends or its lease expires. A worker using this protocol advertises `modelPriority: true`.
+The worker passes the selected declaration to its connector-backed runner. A generative resource call uses the
+selected instance as the connector operation's `id`.
+
 ## Proposals (0.9.0)
 
 A proposal is another definition of one of the organization's workflows, kept beside the one it runs so a member can see

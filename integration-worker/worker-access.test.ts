@@ -168,7 +168,7 @@ test("a resource call is made as the run's own workflow and step, and only by th
   const args = { run: mine.run, resource: "source", module: "repositories", function: "get", args: { id: "jive-sh/docs" } }
   expect(await action(await tokenOf({ device: "device-resource" }), args)).toEqual({
     status: "found",
-    asked: { workflow: "skillRefinement", step: "reader", resource: "source", module: "repositories", function: "get", args: { id: "jive-sh/docs" } },
+    asked: { run: mine.run, workflow: "skillRefinement", step: "reader", resource: "source", module: "repositories", function: "get", args: { id: "jive-sh/docs" } },
   })
   expect(await refusal(action(await tokenOf({ device: "device-other" }), args))).toContain("isn't this device's")
   expect(await refusal(action(await tokenOf({ device: "device-resource", purpose: "intake" }), args))).not.toBe("answered")

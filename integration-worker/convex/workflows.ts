@@ -7,7 +7,7 @@ const record = async (ctx: any, name: string, args: unknown) => { await ctx.db.i
 
 /** A take gives a task of the first step asked for, and says which step it is. */
 export const take = internalMutationGeneric({
-  args: { worker: v.string(), steps: v.any(), leaseMs: v.number() },
+  args: { worker: v.string(), modelPriority: v.optional(v.boolean()), steps: v.any(), leaseMs: v.number() },
   handler: async (ctx: any, args) => {
     await record(ctx, "take", args)
     const step = args.steps[0]
@@ -25,5 +25,5 @@ export const createTask = internalMutationGeneric({ args: { workflow: v.string()
 export const workflow = internalQueryGeneric({ args: { workflow: v.string() }, handler: async () => ({ graph: { steps: [{ id: "reader", access: { tasks: { read: ["skillRefinement"], write: [] } } }, { id: "lonely", access: { services: [] } }] } }) })
 export const task = internalQueryGeneric({ args: { workflow: v.string(), task: v.string() }, handler: async (ctx: any, args) => { const row = await ctx.db.query("tasks").collect(); return row.find((r: any) => r._id === args.task) ?? null } })
 /** Answers what it was asked, so the test sees which run's workflow and step the worker function named. */
-export const callResource = internalActionGeneric({ args: { workflow: v.string(), step: v.string(), resource: v.string(), module: v.string(), function: v.string(), args: v.optional(v.any()) }, handler: async (_ctx: any, args) => ({ status: "found", asked: args }) })
+export const callResource = internalActionGeneric({ args: { run: v.string(), workflow: v.string(), step: v.string(), resource: v.string(), module: v.string(), function: v.string(), args: v.optional(v.any()) }, handler: async (_ctx: any, args) => ({ status: "found", asked: args }) })
 export const calls = internalQueryGeneric({ args: {}, handler: async (ctx: any) => (await ctx.db.query("calls").collect()).map((c: any) => ({ name: c.name, args: c.args })) })

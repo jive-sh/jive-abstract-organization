@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test"
 import { getFunctionName } from "convex/server"
 import { Schema } from "effect"
-import { TaskSchema, Workflow } from "@jive-sh/workflow-platform"
+import { AgentRunner, TaskSchema, Workflow } from "@jive-sh/workflow-platform"
 import { machineLaunchUses } from "../app/compute/launcher-tables"
 import { workflowFunctions } from "../app/workflows/functions"
 import { installWorkflows } from "../app/workflows/install"
@@ -653,5 +653,191 @@ describe("the organization's spending limit", () => {
   test("holds nothing with no limit set or no reading yet", async () => {
     await record({ kind: "read", reading: { used: 1000, readAt: 10 } })
     expect(await takeFrom("thinking")).toMatchObject({ workflow: "thinking" })
+  })
+})
+
+describe("model account priority for an agent step", () => {
+  const generate = { provider: "agentic", type: "generative-inference", permissions: ["generate"] }
+  const classify = { provider: "classifier", type: "classifier", permissions: ["classify"] }
+  const agentWorkflow = (name: string) => Workflow.make({
+    name, task, endStates: ["done"], budgets: { agents: 3, cpu: 0 },
+    // Neither declaration order nor a classification grant decides the generative fallback order.
+    resources: { backup: generate, classifier: classify, primary: generate },
+    events: { arrive: { kind: "task" } },
+    steps: (step) => ({
+      work: step.agent({
+        endStates: ["done"],
+        access: { services: [AgentRunner.AgentRunner], resources: ["primary", "classifier", "backup"] },
+        run: done,
+      }),
+    }),
+    lines: [
+      { from: { event: "arrive" }, to: { step: "work" } },
+      { from: { step: "work", endState: "done" }, to: { end: "done" } },
+    ],
+  })
+  const workflow = agentWorkflow("thinking")
+  const other = agentWorkflow("other")
+  const installed = ["generator", "jev"].map((mount) => ({ mount, identity: { system: mount, name: mount, connect: null } }))
+  const functions = workflowFunctions({
+    workflows: [workflow, other, plain],
+    components: { ...components, thinking: componentOf("thinking"), other: componentOf("other"), generator: componentOf("generator"), jev: componentOf("jev") },
+    connectors: { organization: ORGANIZATION, installed },
+  })
+  let capacity: Map<string, boolean>
+  let running: Set<string>
+  let nextRun: number
+  const componentCall = async (reference: string, args: any) => {
+    if (reference === "generator.inference.capacity") {
+      resourceCalls.push({ function: reference, args })
+      return { available: capacity.get(args.id) === true }
+    }
+    if (reference.startsWith("jev.") && !reference.startsWith("jev.connection.")) throw new Error("a classifier was asked to generate")
+    if (reference === "thinking.workflows.counts") return {
+      lines: workflow.graph.lines.map((line) => ({ line: line.id, tasks: "event" in line.from ? 1 : 0 })),
+      steps: [{ step: "work", tasks: running.size }],
+    }
+    if (reference === "thinking.worker.runOf") return { step: "work", status: running.has(args.run) ? "running" : "completed" }
+    if (reference === "thinking.worker.complete") running.delete(args.run)
+    if (reference === "thinking.worker.take" || reference === "other.worker.take") {
+      const id = `run-${++nextRun}`
+      running.add(id)
+      calls.push({ function: reference, args })
+      return { run: id, workflow: args.steps[0].workflow, step: "work", task: { id: `task-${nextRun}`, fields: { name: "x" }, files: [], notes: [] } }
+    }
+    return run(reference, args)
+  }
+  const callFor = (name: keyof typeof functions, args: unknown = {}) =>
+    (functions[name] as any)._handler({ db, runQuery: componentCall, runMutation: componentCall }, args)
+  const takeAgent = (workflow = "thinking") => callFor("take", { modelPriority: true, worker: "worker", steps: [{ workflow, step: "work" }], leaseMs: 60_000 })
+
+  beforeEach(async () => {
+    capacity = new Map([["installed-primary", true], ["installed-backup", true]])
+    running = new Set()
+    nextRun = 0
+    connectors.generator = { types: [generate], held: { [ORGANIZATION]: ["first", "second"] } }
+    connectors.jev = { types: [classify], held: { [ORGANIZATION]: ["classify"] } }
+    await bindModels("thinking")
+  })
+
+  const bindModels = async (workflow: string) => {
+    for (const [resource, connection, instance] of [
+      ["primary", "generator:first", "installed-primary"],
+      ["backup", "generator:second", "installed-backup"],
+      ["classifier", "jev:classify", "installed-classifier"],
+    ]) {
+      await callFor("bindResource", { workflow, resource, connection, instance })
+    }
+  }
+
+  test("prefers the first available account and probes it under the workflow's grant", async () => {
+    expect(await takeAgent()).toMatchObject({ modelResource: "primary", resources: {
+      primary: { connection: "generator:first", instance: "installed-primary" },
+    } })
+    expect(resourceCalls[0]).toEqual({
+      function: "generator.inference.capacity",
+      args: { connection: "first", caller: { organization: ORGANIZATION, holder: "workflow:thinking" }, id: "installed-primary" },
+    })
+  })
+
+  test("uses the backup when the primary is exhausted and resumes the blocked step when capacity returns", async () => {
+    capacity.set("installed-primary", false)
+    expect(await takeAgent()).toMatchObject({ modelResource: "backup" })
+    capacity.set("installed-backup", false)
+    expect(await takeAgent()).toBeNull()
+    expect(nextRun).toBe(1)
+    expect((await callFor("counts", { workflow: "thinking" })).steps).toEqual([
+      { step: "work", tasks: 1, modelPriority: ["installed-primary", "installed-backup"], blockedReason: "Waiting for model account capacity" },
+    ])
+    capacity.set("installed-primary", true)
+    expect((await callFor("counts", { workflow: "thinking" })).steps).toEqual([{ step: "work", tasks: 1, modelPriority: ["installed-primary", "installed-backup"] }])
+    expect(await takeAgent()).toMatchObject({ modelResource: "primary" })
+    expect(nextRun).toBe(2)
+  })
+
+  test("busy accounts hold new work until a running claim finishes, even when both report capacity", async () => {
+    const first = await takeAgent()
+    const second = await takeAgent()
+    expect([first?.modelResource, second?.modelResource]).toEqual(["primary", "backup"])
+    expect(await takeAgent()).toBeNull()
+    expect([...running]).toEqual([first.run, second.run])
+    await callFor("complete", { workflow: "thinking", run: second.run, endState: "done" })
+    expect(await takeAgent()).toMatchObject({ modelResource: "backup" })
+    expect(running.has(first.run)).toBe(true)
+  })
+
+  test("another workflow bound to the same installed accounts shares their running claims", async () => {
+    await bindModels("other")
+    expect(await takeAgent()).toMatchObject({ workflow: "thinking", modelResource: "primary" })
+    expect(await takeAgent("other")).toMatchObject({ workflow: "other", modelResource: "backup" })
+  })
+
+  test("the inference connector receives the selected installed instance from the run's claim", async () => {
+    const taken = await takeAgent()
+    const actionContext = {
+      runQuery: (reference: Parameters<typeof getFunctionName>[0], args: unknown) => {
+        expect(getFunctionName(reference)).toBe("workflows:resourceOfRun")
+        return callFor("resourceOfRun", args)
+      },
+      runAction: componentCall,
+    }
+    expect(await (functions.callResource as any)._handler(actionContext, {
+      workflow: "thinking", step: "work", run: taken.run, resource: "classifier",
+      module: "inference", function: "generate", args: { prompt: "hello" },
+    })).toMatchObject({ status: "refused" })
+    await (functions.callResource as any)._handler(actionContext, {
+      workflow: "thinking", step: "work", run: taken.run, resource: "primary",
+      module: "inference", function: "generate", args: { id: "installed-backup", prompt: "hello" },
+    })
+    expect(resourceCalls.at(-1)).toEqual({
+      function: "generator.inference.generate",
+      args: { id: "installed-primary", prompt: "hello", connection: "first", caller: { organization: ORGANIZATION, holder: "workflow:thinking" } },
+    })
+  })
+
+  test("generation needs an admitted agent run even for a code step with a connector binding", async () => {
+    const code = oneStep({ name: "thinking", resources: { primary: generate }, uses: ["primary"] })
+    const cpu = workflowFunctions({ workflows: [code], components: { thinking: componentOf("thinking"), generator: componentOf("generator") },
+      connectors: { organization: ORGANIZATION, installed } })
+    const args = { workflow: "thinking", step: "work", resource: "primary", generation: true }
+    const ctx = { db, runQuery: componentCall }
+    expect(await (cpu.resourceOfRun as any)._handler(ctx, args)).toMatchObject({ status: "refused" })
+    expect(await (cpu.resourceOfRun as any)._handler(ctx, { ...args, run: "unclaimed" })).toMatchObject({ status: "refused" })
+  })
+
+  test("a running step keeps its chosen account through a spending hold and checks the binding on use", async () => {
+    const first = await takeAgent()
+    const resolve = (resource: string) => callFor("resourceOfRun", { workflow: "thinking", step: "work", resource, run: first.run })
+    await db.insert("spendingLimit", { limit: { limit: 95, setAt: 1 }, reading: { used: 96, readAt: 2 } })
+    expect(await resolve("primary")).toMatchObject({ status: "bound", bound: { connection: "generator:first", instance: "installed-primary" } })
+    expect(await resolve("backup")).toMatchObject({ status: "refused" })
+    await callFor("bindResource", { workflow: "thinking", resource: "primary", connection: "generator:second", instance: "installed-backup" })
+    expect(await resolve("primary")).toMatchObject({ status: "refused" })
+  })
+
+  test("a claim whose run has expired stops holding its account on the next take", async () => {
+    const first = await takeAgent()
+    expect(first?.modelResource).toBe("primary")
+    // The workflow component's lease check ends the run without an organization-level complete or fail call.
+    running.delete(first.run)
+    expect(await takeAgent()).toMatchObject({ modelResource: "primary" })
+  })
+
+  test("a worker unable to honor the selected account leaves the task queued", async () => {
+    expect(await callFor("take", { worker: "legacy", steps: [{ workflow: "thinking", step: "work" }], leaseMs: 60_000 })).toBeNull()
+    expect(nextRun).toBe(0)
+  })
+
+  test("withholds the step when its primary binding disappears even if the backup still exists", async () => {
+    holds("generator", "second")
+    expect(await takeAgent()).toBeNull()
+    expect(calls.filter(({ function: name }) => name.endsWith(".worker.take"))).toEqual([])
+  })
+
+  test("an organization at its spending limit keeps both accounts from starting an agent step", async () => {
+    await db.insert("spendingLimit", { limit: { limit: 95, setAt: 1 }, reading: { used: 95, readAt: 2 } })
+    expect(await takeAgent()).toBeNull()
+    expect(calls.filter(({ function: name }) => name.endsWith(".worker.take"))).toEqual([])
+    expect(resourceCalls).toEqual([])
   })
 })

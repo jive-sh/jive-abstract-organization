@@ -137,6 +137,19 @@ export class ConnectorInventory {
     })
   }
 
+  /** Capacity reported by the bound inference connector for this installed instance and workflow grant. */
+  async inferenceAvailable(ctx: InventoryReader, bound: { connection: string; instance: string }, holder: string): Promise<boolean> {
+    const address = this.addressOf(bound.connection)
+    if (address === null) return false
+    const component = this.input.components[address.connector.mount] as {
+      inference: { capacity: FunctionReference<"query", "public", any, { available: boolean }> }
+    }
+    const capacity = await ctx.runQuery(component.inference.capacity, {
+      connection: address.componentConnection, caller: { organization: this.input.organization, holder }, id: bound.instance,
+    })
+    return capacity?.available === true
+  }
+
   /** One connection, reading only its own connector; null when it is no connection of this organization's. */
   async connection(ctx: InventoryReader, connection: string): Promise<Connection | null> {
     const address = this.addressOf(connection)

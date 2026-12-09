@@ -1,6 +1,6 @@
 import { type DataModelFromSchemaDefinition, defineSchema, defineTable, type GenericMutationCtx, type GenericQueryCtx } from "convex/server"
 import { ConvexError, v, type Infer } from "convex/values"
-import { boundResourceValidator, computeWorker, resourceDeclarationValidator, type BoundResource, type ResourceDeclaration } from "@jive-sh/workflow-platform"
+import { AgentRunner, type GraphStep, type WorkflowGraph, boundResourceValidator, computeWorker, resourceDeclarationValidator, type BoundResource, type ResourceDeclaration } from "@jive-sh/workflow-platform"
 import type { ConnectorGrant, ConnectorInventory, InventoryReader, InventoryWriter } from "../connectors/inventory"
 import type { InstalledWorkflow } from "./functions"
 
@@ -16,6 +16,11 @@ type ResourceBinding = Infer<typeof resourceBindingValidator>
  * the organization's own connectors (`ConnectorInventory`), never copied here.
  */
 export const resourceTables = {
+  /** A run's selected account. An ended run's slot is reused on the next take for this binding. */
+  modelRunClaims: defineTable({
+    workflow: v.string(), run: v.string(), resource: v.string(), binding: boundResourceValidator,
+    connection: v.string(), instance: v.string(),
+  }).index("by_workflow_run", ["workflow", "run"]).index("by_account", ["connection", "instance"]),
   resourceBindings: defineTable({
     workflow: v.string(),
     resource: v.string(),
@@ -66,10 +71,19 @@ type ResourceRequirementWithUse = Infer<typeof resourceRequirementWithUseValidat
 
 const resourceSchema = defineSchema(resourceTables)
 type DataModel = DataModelFromSchemaDefinition<typeof resourceSchema>
-type Reads = Pick<GenericQueryCtx<DataModel>, "db"> & InventoryReader
-type Writes = Pick<GenericMutationCtx<DataModel>, "db"> & InventoryReader & InventoryWriter
+type Reads = Pick<GenericQueryCtx<DataModel>, "db" | "runQuery"> & InventoryReader
+type Writes = Pick<GenericMutationCtx<DataModel>, "db" | "runQuery"> & InventoryReader & InventoryWriter
 
 const inWords = (resource: ResourceDeclaration) => `${resource.provider} ${resource.type}`
+
+/** Admission checks the serialized grant itself, including for definitions compiled by an older platform. */
+export const generativeResourceNames = (graph: WorkflowGraph, step: GraphStep): ReadonlyArray<string> => {
+  if (step.kind !== "agent" || !step.access?.services.includes(AgentRunner.AgentRunner.key)) return []
+  return (step.access.resources ?? []).filter((name) => {
+    const resource = graph.resources?.[name]
+    return resource?.provider === "agentic" && resource.type === "generative-inference"
+  })
+}
 
 /** The holder a workflow's grants name at its connectors: what its runs and its launcher's machines act as. */
 export const workflowHolder = (workflow: string): string => `workflow:${workflow}`
@@ -195,6 +209,31 @@ export class OrganizationResources {
       if ("bound" in state) bound[resource] = state.bound
     }
     return bound
+  }
+
+  modelOfRun(ctx: Reads, workflow: string, run: string) {
+    return ctx.db.query("modelRunClaims").withIndex("by_workflow_run", (q) => q.eq("workflow", workflow).eq("run", run)).unique()
+  }
+
+  /** Select under the same transaction that takes the task. The account index serializes competing takes. */
+  async firstAvailableModel(ctx: Reads, workflow: string, names: ReadonlyArray<string>, bound: Readonly<Record<string, BoundResource>>) {
+    for (const resource of names) {
+      const binding = bound[resource]
+      if (binding === undefined) continue
+      const claim = await ctx.db.query("modelRunClaims").withIndex("by_account", (q) =>
+        q.eq("connection", binding.connection).eq("instance", binding.instance)).unique()
+      if (claim !== null) {
+        const owner = this.byName.get(claim.workflow)
+        if (owner !== undefined) {
+          const run = await ctx.runQuery(owner.component.worker.runOf, { run: claim.run })
+          if (run?.status === "running") continue
+        }
+      }
+      if (await this.inventory.inferenceAvailable(ctx, binding, workflowHolder(workflow))) {
+        return { resource, binding, previous: claim?._id }
+      }
+    }
+    return null
   }
 
   private declared(input: { readonly workflow: string; readonly resource: string }): ResourceDeclaration {
