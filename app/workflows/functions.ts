@@ -12,7 +12,7 @@ import {
   type GenericQueryCtx,
 } from "convex/server"
 import { ConvexError, v } from "convex/values"
-import { Result } from "effect"
+import { Option, Result } from "effect"
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
 import type { Workflow } from "@jive-sh/workflow-platform"
 import {
@@ -71,6 +71,7 @@ export const readInstalledOverview = async (ctx: GenericQueryCtx<GenericDataMode
           ? null
           : {
               version: registered.version,
+              ...(registered.package === undefined ? {} : { package: registered.package }),
               queued: counts.lines.filter((line) => queuedLines.has(line.line)).reduce((sum, line) => sum + line.tasks, 0),
               inSteps: counts.steps.reduce((sum, step) => sum + step.tasks, 0),
               ends: counts.ends,
@@ -261,7 +262,11 @@ export const workflowFunctions = (input: {
       returns: v.null(),
       handler: async (ctx, { workflow, hooks }) => {
         const { component, definition } = installed(workflow)
-        return ctx.runMutation(component.workflows.register, { graph: definition.graph, hooks, paused: await workflowsPaused(ctx) })
+        const source = definition.package === undefined ? undefined : Option.getOrUndefined(definition.package)
+        return ctx.runMutation(component.workflows.register, {
+          graph: definition.graph, hooks, paused: await workflowsPaused(ctx),
+          ...(source === undefined ? {} : { package: source }),
+        })
       },
     }),
     /** Deletes the installed workflows with all their tasks and records, each in a transaction of its own. */

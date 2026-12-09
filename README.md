@@ -43,7 +43,8 @@ server, built from this abstract and deployed from the organization's repository
   - `workflowFunctions({ workflows, components, connectors, otherUses? })`: the internal functions over the workflows
     (registering, budgets, tasks, binding resources, giving out work, and handing a task to the workflow a sub-workflow
     step names; Sub-workflows, below), and `requirements`, what a member reads of each workflow's resources. The app
-    exports them from its `workflows` module, whose `register` the deploy runs. `otherUses` adds records of uses of
+    exports them from its `workflows` module, whose `register` the deploy runs. Registration stores the source package
+    from the workflow definition, when present, and `workflowView:list` returns the recorded package. `otherUses` adds records of uses of
     the resources beside the workflows' own step runs: `[machineLaunchUses]` with the compute launcher.
   - `workflowViewFunctions({ organization, workflows, components })`: what a member sees of the workflows (Workflow
     views, below). The app exports them from its `workflowView` module.

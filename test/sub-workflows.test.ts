@@ -61,6 +61,17 @@ beforeEach(async () => {
   await settle()
 })
 
+test("registration records the workflow package and the member list reads the registered version", async () => {
+  const member = t.withIdentity({ issuer: WORKER_ISSUER, subject: "account", organization: "acme", role: "member" })
+  const list = () => member.query(makeFunctionReference<"query">("workflowView:list"), {})
+  const source = { name: "questions", version: "1.0.0", repository: "https://github.com/example/questions" }
+  expect(await list()).toContainEqual(expect.objectContaining({ name: "answerQuestion", registered: expect.objectContaining({ package: source }) }))
+  const component = componentsGeneric().answerQuestion!
+  const registered = await t.query(component.workflows.get as any, { workflow: "answerQuestion" })
+  await t.mutation(component.workflows.register as any, { graph: registered.graph, package: { ...source, version: "1.0.1" } })
+  expect(await list()).toContainEqual(expect.objectContaining({ name: "answerQuestion", registered: expect.objectContaining({ package: { ...source, version: "1.0.1" } }) }))
+})
+
 test("the organization admits a timer turn only when its resource bindings and first step allow it", async () => {
   const timer = async (workflow: "timed" | "timedWithResource") => {
     const component = componentsGeneric()[workflow]!

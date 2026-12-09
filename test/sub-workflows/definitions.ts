@@ -28,6 +28,7 @@ export const timedWithResource = timerWorkflow("timedWithResource", { source: { 
 
 export const answerQuestion = Workflow.make({
   name: "answerQuestion",
+  package: { name: "questions", version: "1.0.0", repository: "https://github.com/example/questions" },
   task: TaskSchema.make({ fields: question }),
   endStates: ["done", "declined", "waiting"],
   budgets: { agents: 0, cpu: 1 },
