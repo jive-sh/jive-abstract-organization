@@ -18,6 +18,7 @@ import type { Workflow } from "@jive-sh/workflow-platform"
 import {
   budgetsValidator,
   entryStepOfEvent,
+  generativeResourceNames,
   parentRefValidator,
   SpendingLimit,
   placeRefValidator,
@@ -32,7 +33,7 @@ import { installedByName } from "./install"
 import { checkWorkflowNeeds, workflowNeedsInput, workflowNeedsResult } from "./needs"
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory"
 import { resourceFunctionOf } from "../connectors/resource-function"
-import { generativeResourceNames, OrganizationResources, resourceBindingArgs, resourceRequirementWithUseValidator, type ResourceUseRecords, unboundResourceValidator, workflowHolder } from "./resources"
+import { OrganizationResources, resourceBindingArgs, resourceRequirementWithUseValidator, type ResourceUseRecords, unboundResourceValidator, workflowHolder } from "./resources"
 import { encodedTaskFields } from "./task-fields"
 import { readSpendingLimit, recordSpendingReading, spendingReadArgs } from "./spending-limit"
 import { workflowsPaused } from "./admission"

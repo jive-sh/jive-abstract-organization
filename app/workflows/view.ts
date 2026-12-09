@@ -4,7 +4,7 @@ import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generat
 import type { Workflow } from "@jive-sh/workflow-platform"
 import { budgetsValidator, placeRefValidator, SpendingLimit } from "@jive-sh/workflow-platform"
 import { type InstalledWorkflow, readInstalledOverview } from "./functions"
-import { generativeResourceNames } from "./resources"
+import { generativeResourceNames } from "@jive-sh/workflow-platform"
 import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflows"
 import { installedByName } from "./install"
 import { requireWorkflowPerson } from "./person"

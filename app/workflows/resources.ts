@@ -1,6 +1,6 @@
 import { type DataModelFromSchemaDefinition, defineSchema, defineTable, type GenericMutationCtx, type GenericQueryCtx } from "convex/server"
 import { ConvexError, v, type Infer } from "convex/values"
-import { AgentRunner, type GraphStep, type WorkflowGraph, boundResourceValidator, computeWorker, resourceDeclarationValidator, type BoundResource, type ResourceDeclaration } from "@jive-sh/workflow-platform"
+import { boundResourceValidator, computeWorker, resourceDeclarationValidator, type BoundResource, type ResourceDeclaration } from "@jive-sh/workflow-platform"
 import type { ConnectorGrant, ConnectorInventory, InventoryReader, InventoryWriter } from "../connectors/inventory"
 import type { InstalledWorkflow } from "./functions"
 
@@ -75,15 +75,6 @@ type Reads = Pick<GenericQueryCtx<DataModel>, "db" | "runQuery"> & InventoryRead
 type Writes = Pick<GenericMutationCtx<DataModel>, "db" | "runQuery"> & InventoryReader & InventoryWriter
 
 const inWords = (resource: ResourceDeclaration) => `${resource.provider} ${resource.type}`
-
-/** Admission checks the serialized grant itself, including for definitions compiled by an older platform. */
-export const generativeResourceNames = (graph: WorkflowGraph, step: GraphStep): ReadonlyArray<string> => {
-  if (step.kind !== "agent" || !step.access?.services.includes(AgentRunner.AgentRunner.key)) return []
-  return (step.access.resources ?? []).filter((name) => {
-    const resource = graph.resources?.[name]
-    return resource?.provider === "agentic" && resource.type === "generative-inference"
-  })
-}
 
 /** The holder a workflow's grants name at its connectors: what its runs and its launcher's machines act as. */
 export const workflowHolder = (workflow: string): string => `workflow:${workflow}`
