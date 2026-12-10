@@ -102,6 +102,11 @@ describe("the organization's connection inventory", () => {
     expect(workerReportPath("digitalocean")).toBe("/connectors/compute/digitalocean/worker-report")
   })
 
+  test("is an internal action, so on a server that has just started each connector's query runs under its own time limit", () => {
+    expect((connectors.serverEnvironment as any).isAction).toBe(true)
+    expect((connectors.serverEnvironment as any).isInternal).toBe(true)
+  })
+
   test("a compute migration preserves the worker report route of the installed source", async () => {
     const replacement = {
       mount: "nextCompute", identity: { system: "next-compute", name: "Next compute", connect: null },

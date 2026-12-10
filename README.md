@@ -32,7 +32,9 @@ server, built from this abstract and deployed from the organization's repository
   only for this organization's audience, `jive-organization:<organization>`. `jive.audiences` adds an audience Jive signs
   for this organization (the app's token, once Jive defines it) under the same keys. Where the server knows its own
   address (`CONVEX_SITE_URL`, which Convex sets), it also trusts itself for its compute workers (Worker access, below).
-  Tests pass their own key sets, and `own` for the server's own issuer.
+  Tests pass their own key sets, and `own` for the server's own issuer. Convex evaluates the auth config within one
+  second when the app is pushed, so the template's `auth.config.ts` imports this from `app/auth-config.js` and the
+  organization's name from `organization.ts`, never from `installed.ts`, which loads every connector and workflow package.
 - For the app's function modules:
   - `connectorFunctions({ organization, installed, components, signInOf? })`, the functions over the connectors (below).
   - `computeFunctions({ organization, mount, system, components })`: `allow`, `run`, `get`, `remove`, `createVolume` and
@@ -80,7 +82,7 @@ no function here.
 | Function | Kind | What it does |
 | --- | --- | --- |
 | `connections` | internal query, `{}` | The inventory: `[{ connection: "<mount>:<id>", system, types: [{ provider, type }] }]`, every connection of every installed connector, with no credential |
-| `serverEnvironment` | internal query, `{}` | `[{ name, value }]`: the variables the connectors need from this server's own address (a compute connector's `WORKER_REPORT_URL`), which the deploy sets |
+| `serverEnvironment` | internal action, `{}` | `[{ name, value }]`: the variables the connectors need from this server's own address (a compute connector's `WORKER_REPORT_URL`), which the deploy sets. An action, so on a server that has just started, each connector's first query runs under its own one-second limit |
 | `call` | public action, `{ connection, module, function, args? }` | One resource function of one of the organization's connections (`repositories.get`, `workers.create`), for a CI-gate job or a person, as the caller's holder; never the connection's or the sign-in's own functions, and the caller never names the connection or the caller in `args` |
 | `issue` | public action, `{ connection, grant, idToken? }` | A connector's credential for one grant, made for a CI-gate job (never a person), with the job's repository, environment and token |
 | `allow` | public action, `{ connection, holder, grants }` | An owner replaces a holder's grants on a connection: `{ repository: "<GitHub repository id>" }` or `{ account: "self" }` |
@@ -518,7 +520,7 @@ and can read its environment. Only run an abstract whose publisher you trust.
 ## Deploying an organization
 
 An organization package names its Jive organization in `jive.organization.name`, which its app reads too
-(`installed.ts` imports `package.json`). Where its Convex server is, managed or self-hosted, is recorded on
+(`organization.ts` imports `package.json`). Where its Convex server is, managed or self-hosted, is recorded on
 `@jive-sh/server` when the organization was created, never in the manifest, and the package needs no secret for it.
 
 - `jive-organization cicd deploy-plan` prints `{"deploy":true,"url":"<server address>"}` and nothing else on stdout,

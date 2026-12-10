@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { fileURLToPath } from "node:url"
 import { convexTest } from "convex-test"
 import { componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server"
 import { v } from "convex/values"
@@ -23,7 +24,7 @@ const thinking = Workflow.make({
 })
 
 test("competing takes of three queued tasks use two installed models and resume the waiting task on release", async () => {
-  const path = new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url).pathname
+  const path = fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url))
   const modules = Object.fromEntries([...new Bun.Glob("**/*.ts").scanSync(path)]
     .filter((file) => !file.endsWith(".test.ts")).map((file) => [`./component/${file}`, () => import(path + file)]))
   const t = convexTest(defineSchema({ ...resourceTables, ...workflowAdmissionTables, ...spendingLimitTables }), {

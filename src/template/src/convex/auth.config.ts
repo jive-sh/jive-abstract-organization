@@ -1,5 +1,5 @@
-import { organizationAuthConfig } from "jive-abstract-organization/app/index.js"
-import { organization } from "./installed"
+import { organizationAuthConfig } from "jive-abstract-organization/app/auth-config.js"
+import { organization } from "./organization"
 
 /**
  * Who may call this server: a GitHub Actions job of one of the organization's repositories, through the CI gate, and

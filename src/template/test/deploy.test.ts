@@ -1,4 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test"
+import { fileURLToPath } from "node:url"
 import { BunServices } from "@effect/platform-bun"
 import { Effect, pipe, Redacted } from "effect"
 import { ChildProcessSpawner } from "effect/process"
@@ -22,8 +23,8 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
         Effect.gen(function* () {
           const deployer = new ConvexCliDeployer({
             spawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-            convex: new URL("../node_modules/.bin/convex", import.meta.url).pathname,
-            cwd: new URL("..", import.meta.url).pathname,
+            convex: fileURLToPath(new URL("../node_modules/.bin/convex", import.meta.url)),
+            cwd: fileURLToPath(new URL("..", import.meta.url)),
             base: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" },
           })
           yield* Effect.gen(() => deployer.deploy({ hosting: "selfHosted", url, adminKey: Redacted.make(config.adminKey) }, { organization: "example-jive-organization", githubOwner: { id: "1", login: "example-gh" }, bindings: [] }))

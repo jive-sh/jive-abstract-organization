@@ -111,9 +111,11 @@ export const connectorFunctions = (input: {
     /**
      * The variables the organization's connectors need from this server's own address, which its deploy sets after each
      * push: a compute connector's `WORKER_REPORT_URL`, this server's worker report route. A migration leaves that
-     * route on the source mount until its existing workers have finished and the mount is retired.
+     * route on the source mount until its existing workers have finished and the mount is retired. It is an action so
+     * each connector's `types` query runs under its own one-second limit: on a server that has just started, every
+     * connector's component is loaded from source on its first call, and inside one query those loads share one second.
      */
-    serverEnvironment: internalQueryGeneric({
+    serverEnvironment: internalActionGeneric({
       args: {},
       returns: v.array(v.object({ name: v.string(), value: v.string() })),
       handler: async (ctx) => {

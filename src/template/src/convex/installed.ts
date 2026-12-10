@@ -1,13 +1,8 @@
 import type { Workflow } from "@jive-sh/workflow-platform"
 import { githubIdentity } from "jive-connector-github"
 import type { InstalledConnector } from "jive-abstract-organization/app/index.js"
-import manifest from "../../package.json"
 
-/**
- * The Jive organization this server is, as `package.json` names it for the deploy (`jive.organization.name`): the name
- * its connectors keep its connections under, and the audience of every token for it.
- */
-export const organization: string = manifest.jive.organization.name
+export { organization } from "./organization"
 
 /**
  * The workflows the organization runs, each a definition a workflow package exports from `<package>/workflows`. Both
