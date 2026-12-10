@@ -33,7 +33,7 @@ describe("the CI gate lets in", () => {
       status: "allowed",
       job: {
         repository: { id: "42", owner: "jive-sh", name: "jive-sh-organization" }, environment: "Production", ref: "refs/heads/main",
-        eventName: "push", jobWorkflowRef: "jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/main",
+        repositoryOwnerId: OWNER, workflowRef: job.workflow_ref, eventName: "push", jobWorkflowRef: "jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/main",
       },
     })
     expect(callerOf({ ...job }, { organization: "jive-sh", githubOwnerId: OWNER, now: NOW })).toMatchObject({ status: "allowed", caller: { kind: "job", holder: "repository:42" } })

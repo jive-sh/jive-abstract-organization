@@ -1,5 +1,5 @@
 import { defineTable, httpActionGeneric, internalMutationGeneric, makeFunctionReference, type GenericActionCtx, type GenericDataModel } from "convex/server"
-import { v, type GenericId } from "convex/values"
+import { v, type GenericId, type Infer } from "convex/values"
 import { ciRefused } from "../ci-gate/http"
 
 export const LARGEST_ARCHIVE_BYTES = 20 * 1024 * 1024
@@ -11,10 +11,15 @@ const PUBLISH_LEASE_MS = 15 * 60_000
 const ORPHAN_GRACE_MS = 45 * 60_000
 const RECOVERY_PAGE_SIZE = 64
 
+const repositoryBinding = v.optional(v.object({ ownerId: v.string(), connection: v.string() }))
+const archiveOwner = { repositoryId: v.string(), binding: repositoryBinding }
+const archiveOwnerValidator = v.object(archiveOwner)
+type ArchiveOwner = Infer<typeof archiveOwnerValidator>
+
 export const pipelineArchiveTables = {
   pipelineArchives: defineTable({
     digest: v.string(),
-    repositoryId: v.string(),
+    ...archiveOwner,
     expiresAt: v.number(),
     status: v.union(v.literal("pending"), v.literal("uploading"), v.literal("stored"), v.literal("publishing")),
     storageId: v.optional(v.id("_storage")),
@@ -29,29 +34,29 @@ export const pipelineArchives = (module: string) => {
   const reference = <A extends Record<string, any>, R>(name: string) => makeFunctionReference<"mutation", A, R>(module + ":" + name)
   type Ticket = GenericId<"pipelineArchives">
   type Storage = GenericId<"_storage">
-  const reserve = reference<{ digest: string; repositoryId: string }, null>("reserveArchive")
+  const reserve = reference<{ digest: string } & ArchiveOwner, null>("reserveArchive")
   const begin = reference<{ digest: string; uploadType: string }, Ticket | null>("beginArchive")
   const complete = reference<{ ticket: Ticket; storageId: Storage }, boolean>("completeArchive")
-  const claim = reference<{ storageId: string; repositoryId: string }, Ticket | null>("claimArchive")
+  const claim = reference<{ storageId: string } & ArchiveOwner, Ticket | null>("claimArchive")
   const dispose = reference<{ ticket: Ticket }, null>("disposeArchive")
   const expire = reference<{ ticket: Ticket; cursor?: string; candidate?: Storage }, null>("expireArchive")
   const byDigest = (db: any, digest: string) => db.query("pipelineArchives").withIndex("by_digest", (q: any) => q.eq("digest", digest)).unique()
 
   return {
-    issue: async (ctx: GenericActionCtx<GenericDataModel>, repositoryId: string) => {
+    issue: async (ctx: GenericActionCtx<GenericDataModel>, owner: ArchiveOwner) => {
       const site = process.env.CONVEX_SITE_URL
       if (!site) throw new Error("CONVEX_SITE_URL is required for Pages uploads")
       const url = new URL(PAGES_UPLOAD_PATH, site)
       const secret = crypto.randomUUID() + crypto.randomUUID()
       url.searchParams.set("ticket", secret)
-      await ctx.runMutation(reserve, { digest: await digestOf(secret), repositoryId })
+      await ctx.runMutation(reserve, { digest: await digestOf(secret), ...owner })
       return { status: "ready" as const, uploadUrl: url.href }
     },
     claim,
     dispose,
     mutations: {
       reserveArchive: internalMutationGeneric({
-        args: { digest: v.string(), repositoryId: v.string() },
+        args: { digest: v.string(), ...archiveOwner },
         handler: async (ctx, args) => {
           const ticket = await ctx.db.insert("pipelineArchives", { ...args, status: "pending", expiresAt: Date.now() + UPLOAD_AGE_MS })
           await ctx.scheduler.runAfter(UPLOAD_AGE_MS, expire, { ticket })
@@ -77,12 +82,13 @@ export const pipelineArchives = (module: string) => {
         },
       }),
       claimArchive: internalMutationGeneric({
-        args: { storageId: v.string(), repositoryId: v.string() },
-        handler: async (ctx, { storageId, repositoryId }): Promise<Ticket | null> => {
+        args: { storageId: v.string(), ...archiveOwner },
+        handler: async (ctx, { storageId, repositoryId, binding }): Promise<Ticket | null> => {
           const id = ctx.db.system.normalizeId("_storage", storageId)
           if (id === null) return null
           const row = await ctx.db.query("pipelineArchives").withIndex("by_storage", (q) => q.eq("storageId", id)).unique()
           if (row === null || row.repositoryId !== repositoryId || row.status !== "stored" || row.expiresAt <= Date.now()) return null
+          if (row.binding?.ownerId !== binding?.ownerId || row.binding?.connection !== binding?.connection) return null
           await ctx.db.patch(row._id, { status: "publishing", expiresAt: Date.now() + PUBLISH_LEASE_MS })
           return row._id
         },

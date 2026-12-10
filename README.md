@@ -350,8 +350,13 @@ granted. A person's token from Jive's server acts as `account:<account>` with th
 
 ## Publishing a repository's site
 
-A repository's deploy job publishes its own site through the organization's GitHub Pages connection. The site is always
-the job's own `repository` claim, never an argument, and its repository needs an owner's grant of `publish` on that site.
+A repository's verified deploy job from `main` publishes its own site through the organization's selected GitHub
+connection. On the unified `jive-connector-github` mount, configure `pipelineSiteFunctions` with
+`repositoryDeploy: true` and `repositoryAccounts`. The route records an exact Pages publish grant for the
+signed owner and repository IDs and uses a dedicated holder. A repository can use the route without a consent tap
+once the organization has enabled Pages on the selected connection and GitHub Pages serves the repository's
+`gh-pages` branch. Its deploy cannot choose a site, account, or domain. Deploys configured with the legacy
+Pages mount still require the repository's existing publish grant.
 
 The HTTP Actions origin for a recorded `https://<deployment>.convex.cloud` is
 `https://<deployment>.convex.site`. A recorded `.convex.site` origin works directly. A self-hosted deploy probe
@@ -365,9 +370,13 @@ failures return 401, signed jobs that fail the gate return 403, and malformed re
 2. POST a raw gzipped tar as `application/gzip` to that one-time URL without a bearer. Success returns
    `{ storageId }`. Expired or used URLs return 403, unsupported media returns 415, and the archive limit is 20 MiB.
 3. `/ci/pages/publish` takes `{ archive, message }` and returns `{ status: "published", revision }` on success.
-   The server verifies the archive belongs to the job's immutable repository ID before reading or cleaning it up.
+   The server verifies the job's immutable repository ID before accessing the archive. On the unified mount the owner ID
+   and the repository's selected connection must also match the upload ticket.
 4. `/ci/pages/publication` takes `{ revision }` and returns `{ status: "building" }`, `{ status: "served" }`, or
-   `{ status: "failed", reason }` for a tracked publication.
+   `{ status: "failed", reason }` for a tracked publication. The unified mount checks that the revision was published
+   by the same repository and owner through the same selected GitHub connection in the last 24 hours.
+   Include `pipelinePublicationTables` in the organization's schema and export `recordPublication`,
+   `hasPublication`, and `expirePublication` from the module that installs `pipelineSiteFunctions`.
 
 Uploads expire after ten minutes. The server cleans up unpublished archives after one hour. For interrupted uploads,
 it removes a stored blob only when its server-issued marker identifies exactly one file.

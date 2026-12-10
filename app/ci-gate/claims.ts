@@ -34,6 +34,8 @@ export { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../../src
 /** A job the gate let in: the repository it runs for, as GitHub's immutable ids name it, and its own claims. */
 export interface PipelineJob {
   readonly repository: { readonly id: string; readonly owner: string; readonly name: string }
+  readonly repositoryOwnerId: string
+  readonly workflowRef: string
   /** The GitHub Actions environment the job runs in: only a deploy job has one. */
   readonly environment: string
   readonly ref: string
@@ -84,7 +86,7 @@ const pipelineClaimsOf = (identity: Record<string, unknown> | null, expected: Ex
   if (typeof issuedAt !== "number" || !Number.isFinite(issuedAt) || expected.now - issuedAt * 1000 > JOB_TOKEN_MAX_AGE_MS) {
     return refused("the job's token was issued over an hour ago; ask GitHub for a fresh one")
   }
-  return { status: "allowed", job: { repository: { id: repositoryId, owner, name }, ref, eventName, jobWorkflowRef } }
+  return { status: "allowed", job: { repository: { id: repositoryId, owner, name }, repositoryOwnerId: ownerId, workflowRef, ref, eventName, jobWorkflowRef } }
 }
 
 /** Normal CI routes admit only a job running in a GitHub Actions environment. */
