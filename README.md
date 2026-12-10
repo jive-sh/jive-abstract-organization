@@ -91,6 +91,14 @@ no function here.
 | `sealForImport` | internal action, `{ mount, credential }` | Seals a credential moved from another server under this server's key, bound as the connector binds it: `{ status: "sealed", sealed, keyVersion, organization, system }` |
 | `groups` | public query, `{}` | A member's view of the connectors, grouped by the provider each implements, with each connection's account. Each connection's `resources` is null: no connector's listing runs here yet, so the app shows them as unknown, never as none |
 
+An owner connects a connector from the Jive app's Connectors page through `startSignIn` and `pollSignIn`, which run the
+connector's own device sign-in inside its component. The sign-in serves this organization, with a reach in the
+connector's own names: a connection's reach names parts of its connector's resource ids (`jive-abstract-connector`).
+On GitHub (the system `github`), the reach is the login of the GitHub account that owns the organization's repositories
+(`ORGANIZATION_GITHUB_OWNER_LOGIN`, which the deploy sets). On any other system a GitHub login names nothing, so the
+reach is everything the signed-in account holds (`*`). A server with no login set gives every sign-in `*`, which
+GitHub's shared sign-in refuses.
+
 A credential moved here from another server is sealed by `sealForImport`, then stored by the deployment's admin with
 the connector's own internal `connection:store` (`convex run --component <mount> connection:store '{ organization,
 system, account, reach, sealed, keyVersion, expiresAt, refreshable }'`). A component's internal functions are no app's

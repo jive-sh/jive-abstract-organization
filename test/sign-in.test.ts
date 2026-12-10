@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { githubIdentity } from "jive-connector-github"
 import { GITHUB_ACTIONS_ISSUER, GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims"
 import { connectorFunctions } from "../app/connectors/functions"
 import type { InstalledConnector } from "../app/connectors/inventory"
@@ -148,6 +149,42 @@ describe("an owner's sign-in", () => {
   test("polls it as the same account, serving this organization with its GitHub owner's login as the reach", async () => {
     expect(await invoke(connectors.pollSignIn, owner, { mount: "gitHostGithub", requestId: "req-1" })).toMatchObject({ status: "waiting", requestId: "req-1", step: { pollAfterMs: 7000 } })
     expect(toSignIn()[0]).toEqual({ function: "gitHostGithub.deviceSignIn.poll", args: { owner: "account-7", requestId: "req-1", organization: ORGANIZATION, uses: [{ organization: ORGANIZATION, reach: ["jive-sh"] }] } })
+  })
+
+  /** One connector installed alone, so the poll it gets is the only one recorded. */
+  const usesPolledWith = async (connector: InstalledConnector) => {
+    const alone = connectorFunctions({ organization: ORGANIZATION, installed: [connector], components: { [connector.mount]: componentOf(connector.mount) } })
+    await invoke(alone.pollSignIn, owner, { mount: connector.mount, requestId: "req-1" })
+    return toSignIn().find(({ function: name }) => name === `${connector.mount}.deviceSignIn.poll`)?.args.uses
+  }
+  const signsInOn = (identity: { readonly system: string; readonly name: string }) => ({ mount: `${identity.system}Connector`, identity: { ...identity, connect: device } })
+
+  test("polls jive-connector-github's own connector with the GitHub owner's login as the reach", async () => {
+    expect(await usesPolledWith({ mount: "github", identity: githubIdentity })).toEqual([{ organization: ORGANIZATION, reach: ["jive-sh"] }])
+  })
+
+  test.each([
+    { name: "Cloudflare", connector: installed.find(({ mount }) => mount === "domainHostCloudflare")! },
+    { name: "npm", connector: signsInOn({ system: "npm", name: "npm" }) },
+    { name: "Convex", connector: signsInOn({ system: "convex", name: "Convex" }) },
+  ])("polls $name, where a GitHub login names nothing, with everything as the reach", async ({ connector }) => {
+    expect(await usesPolledWith(connector)).toEqual([{ organization: ORGANIZATION, reach: ["*"] }])
+  })
+
+  test("polls each connector of one server with its own reach, whichever is installed first", async () => {
+    await invoke(connectors.pollSignIn, owner, { mount: "domainHostCloudflare", requestId: "req-1" })
+    await invoke(connectors.pollSignIn, owner, { mount: "gitHostGithub", requestId: "req-1" })
+    const polls = toSignIn().filter(({ function: name }) => name.endsWith(".deviceSignIn.poll"))
+    expect(polls.map(({ function: name, args }) => ({ name, uses: args.uses }))).toEqual([
+      { name: "domainHostCloudflare.deviceSignIn.poll", uses: [{ organization: ORGANIZATION, reach: ["*"] }] },
+      { name: "gitHostGithub.deviceSignIn.poll", uses: [{ organization: ORGANIZATION, reach: ["jive-sh"] }] },
+    ])
+  })
+
+  test("with no GitHub owner's login set, polls every connector with everything as the reach", async () => {
+    delete process.env[GITHUB_OWNER_LOGIN_VARIABLE]
+    expect(await usesPolledWith({ mount: "github", identity: githubIdentity })).toEqual([{ organization: ORGANIZATION, reach: ["*"] }])
+    expect(await usesPolledWith(installed.find(({ mount }) => mount === "domainHostCloudflare")!)).toEqual([{ organization: ORGANIZATION, reach: ["*"] }])
   })
 
   test.each([

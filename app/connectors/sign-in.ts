@@ -140,13 +140,15 @@ export const signInFunctions = (input: {
     return { connector, declaration }
   }
   /**
-   * Which organizations a sign-in serves, and the reach each gets: this organization, reaching the GitHub account that
-   * owns its repositories (`ORGANIZATION_GITHUB_OWNER_LOGIN`, which the deploy sets). A connector that keeps a sign-in
-   * per organization takes the organization and reaches everything; one that shares a GitHub sign-in serves these.
+   * The organization a sign-in serves, and its reach there. A connection's reach is in its own connector's names
+   * (jive-abstract-connector), and a GitHub login is a name only on GitHub (the system `github`). There the reach is the
+   * login of the GitHub account that owns this organization's repositories (`ORGANIZATION_GITHUB_OWNER_LOGIN`, which the
+   * deploy sets). On any other system, or where no login is set, the sign-in reaches everything the account holds (`*`).
    */
-  const uses = () => {
+  const usesOf = (connector: InstalledConnector) => {
     const login = process.env[GITHUB_OWNER_LOGIN_VARIABLE]
-    return [{ organization, reach: login === undefined || login === "" ? ["*"] : [login.toLowerCase()] }]
+    const reach = connector.identity.system === "github" && login !== undefined && login !== "" ? [login.toLowerCase()] : ["*"]
+    return [{ organization, reach }]
   }
 
   return {
@@ -232,7 +234,7 @@ export const signInFunctions = (input: {
         const found = deviceConnector(args.mount)
         if ("status" in found) return found
         const signIn = component(args.mount).deviceSignIn!
-        const result = await ctx.runAction(signIn.poll, { owner: owner.account, requestId: args.requestId, organization, uses: uses() }) as DevicePoll
+        const result = await ctx.runAction(signIn.poll, { owner: owner.account, requestId: args.requestId, organization, uses: usesOf(found.connector) }) as DevicePoll
         switch (result.status) {
           case "pending": {
             const instructions = await ctx.runQuery(signIn.present, { owner: owner.account, organization, requestId: args.requestId }) as DeviceStart | null
