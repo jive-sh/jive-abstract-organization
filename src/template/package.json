@@ -12,7 +12,7 @@
     "convex": "1.51.0",
     "effect": "4.1.7",
     "jive-abstract-organization": "link:../..",
-    "jive-connector-github": "0.2.0"
+    "jive-connector-github": "0.3.1"
   },
   "devDependencies": {
     "@types/bun": "1.4.4",

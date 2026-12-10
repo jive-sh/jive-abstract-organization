@@ -253,6 +253,10 @@ const storeConnection = async (input: { readonly mount: string; readonly system:
   return stored.connection as string
 }
 
+/** The organization's connections, as its own inventory reads them from its connectors (`connectors:connections`). */
+const organizationConnections = async () =>
+  (await runAdmin("connectors:connections", {})) as ReadonlyArray<{ readonly connection: string; readonly system: string; readonly types: ReadonlyArray<{ readonly provider: string; readonly type: string }> }>
+
 // ---- a repository's site, published by its own deploy job --------------------------------------------------------
 // GitHub's connector also hosts the organization's Pages sites, so these run before the connectors' tests below: the
 // first of them needs an organization that hasn't connected GitHub yet.
@@ -476,7 +480,9 @@ describe("compute", () => {
     test("only an owner grants it, and the grant names the repository by its GitHub id", async () => {
       const grants = [{ resourceType: "worker", instance: "decomp", permission: "run" }]
       expect(await action(await personToken({ role: "member" }), "compute:allow", { holder: { repository: "42" }, grants })).toEqual({ status: "refused", reason: "Only an owner of this organization may grant compute." })
-      expect(await action(await jobToken(), "compute:allow", { holder: { repository: "42" }, grants })).toEqual({ status: "refused", reason: "Only an owner of this organization may grant compute." })
+      // A job reaches compute only through the CI gate's routes, and `allow` has none. Called directly, its token's issue
+      // time is one Convex doesn't hand the function, so the gate refuses the job before any role is read.
+      expect(await action(await jobToken(), "compute:allow", { holder: { repository: "42" }, grants })).toMatchObject({ status: "refused" })
       expect(await action(await personToken(), "compute:allow", { holder: { repository: "42" }, grants })).toEqual({ status: "allowed", holder: "repository:42" })
       expect(connection).not.toBe("")
     })
@@ -546,13 +552,17 @@ describe("workflow app endpoints", () => {
     const needs = makeFunctionReference<"query">("workflows:checkNeeds")
     const bind = makeFunctionReference<"mutation">("workflows:bind")
     const args = { workflow: "candidate", resource: "repo", connection: `github:${componentConnection}`, instance: "fixture-gh/site" }
+    // The tests above left the organization GitHub connections of its own: a repository can be bound to any of them,
+    // and to the one just stored at once, with no deploy between.
+    const repositories = (await organizationConnections()).filter(({ types }) => types.some(({ provider, type }) => provider === "git-host" && type === "repository"))
+      .map(({ connection, system }) => ({ connection, system }))
+    expect(repositories).toContainEqual({ connection: args.connection, system: "github" })
     expect(await member.query(list, {})).toEqual([])
     expect(await member.query(needs, { workflows: [{ name: args.workflow, resources: [
       { name: args.resource, provider: "git-host", type: "repository" },
       { name: "board", provider: "task-board", type: "board" },
     ] }] })).toEqual([{ name: args.workflow, resources: [
-      { name: args.resource, provider: "git-host", type: "repository", connectorInstalled: true,
-        connections: [expect.objectContaining({ connection: args.connection, system: "github" })] },
+      { name: args.resource, provider: "git-host", type: "repository", connectorInstalled: true, connections: repositories },
       { name: "board", provider: "task-board", type: "board", connectorInstalled: false, connections: [] },
     ] }])
     await expect(member.mutation(bind, args)).rejects.toThrow("Only an owner")
@@ -572,7 +582,9 @@ describe("the app's access token", () => {
     const mounts = asOwner.categories.flatMap((category: { connectors: Array<{ mount: string }> }) => category.connectors.map(({ mount }) => mount))
     expect([...new Set(mounts)].sort()).toEqual(["computeDigitalOcean", "github"])
     const github = asOwner.categories.find((category: { kind: string }) => category.kind === "git-host").connectors[0]
-    expect(github.connections.map(({ connectionId }: { connectionId: string }) => connectionId)).toContain(expect.stringMatching(/^github:/))
+    const githubConnections = (await organizationConnections()).filter(({ system }) => system === "github").map(({ connection }) => connection)
+    expect(githubConnections.length).toBeGreaterThan(0)
+    expect(github.connections.map(({ connectionId }: { connectionId: string }) => connectionId).sort()).toEqual(githubConnections.sort())
     expect(github.connect?.steps?.[0]?.kind).toBe("device-code")
     const digitalOcean = asOwner.categories.find((category: { kind: string }) => category.kind === "compute").connectors[0]
     expect(digitalOcean).toMatchObject({ mount: "computeDigitalOcean", connect: null, connectHosts: [] })

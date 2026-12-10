@@ -1,0 +1,57 @@
+{
+  "name": "jive-connector-digitalocean",
+  "version": "0.1.1",
+  "description": "The Jive connector for DigitalOcean, one sign-in for each DigitalOcean team. It provides compute: each worker runs its task on a droplet of its own, behind a Cloud Firewall and Docker isolation of the kind its step allows, mounts network file shares as vo",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/client/index.js",
+  "types": "./dist/client/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./package.json": "./package.json",
+    "./convex.config": {
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./convex.config.js": {
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./_generated/component": {
+      "types": "./dist/component/_generated/component.d.ts"
+    },
+    "./_generated/component.js": {
+      "types": "./dist/component/_generated/component.d.ts"
+    }
+  },
+  "dependencies": {
+    "effect": "4.2.0",
+    "jive-abstract-connector": "0.10.1",
+    "jive-abstract-resource-provider-compute": "0.1.0"
+  },
+  "peerDependencies": {
+    "convex": "^1.48.0"
+  },
+  "dist": {
+    "tarball": "https://registry.npmjs.org/jive-connector-digitalocean/-/jive-connector-digitalocean-0.1.1.tgz",
+    "integrity": "sha512-iyOJQ9iGFsXBTD/LXDV7Znsw0dOll7JbQo6svTNEy6jHlwikxHsfA366fnv5lkoqveS+uGRnU78CDeP6Hc8/xw==",
+    "fileCount": 132,
+    "unpackedSize": 405940
+  },
+  "jive": {
+    "connector": {
+      "identity": "digitalOceanIdentity",
+      "component": "computeDigitalocean",
+      "environment": [
+        "CONNECTION_KEY",
+        "WORKER_REPORT_URL",
+        "DIGITALOCEAN_API_URL",
+        "DIGITALOCEAN_OAUTH_URL"
+      ]
+    }
+  }
+}

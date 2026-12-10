@@ -1,0 +1,60 @@
+{
+  "name": "jive-connector-cloudflare",
+  "version": "0.1.1",
+  "description": "A Jive connector to one Cloudflare account, with one sign-in: a Convex component that provisions and reads zones and DNS records (domain-host), reads Worker deployments and issues a deploy job its token (backend-host), and reads R2 buckets (object-store).",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/client/index.js",
+  "types": "./dist/client/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./package.json": "./package.json",
+    "./convex.config": {
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./convex.config.js": {
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./_generated/component": {
+      "types": "./dist/component/_generated/component.d.ts"
+    },
+    "./_generated/component.js": {
+      "types": "./dist/component/_generated/component.d.ts"
+    }
+  },
+  "dependencies": {
+    "effect": "4.1.7",
+    "aws4fetch": "1.0.20",
+    "jive-abstract-connector": "0.10.1",
+    "jive-abstract-resource-provider-domain-host": "0.1.0",
+    "jive-abstract-resource-provider-backend-host": "0.1.0",
+    "jive-abstract-resource-provider-object-store": "0.1.0"
+  },
+  "peerDependencies": {
+    "convex": "^1.48.0"
+  },
+  "dist": {
+    "tarball": "https://registry.npmjs.org/jive-connector-cloudflare/-/jive-connector-cloudflare-0.1.1.tgz",
+    "integrity": "sha512-y9y9c8Cht9+ZjK9iB7h2zoxAKL5ghbxMUHxr5o2H5IOQML7zJEJZIfvzaGsWNLFycF80Fra6Voes7CChaVLMVQ==",
+    "fileCount": 162,
+    "unpackedSize": 481994
+  },
+  "jive": {
+    "connector": {
+      "identity": "cloudflareIdentity",
+      "component": "cloudflare",
+      "environment": [
+        "CONNECTION_KEY",
+        "REQUIRE_ACCOUNT_ACTIVATION",
+        "CLOUDFLARE_API_URL",
+        "CLOUDFLARE_AUTH_URL"
+      ]
+    }
+  }
+}

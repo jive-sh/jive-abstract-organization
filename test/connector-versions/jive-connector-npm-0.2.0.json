@@ -1,0 +1,60 @@
+{
+  "name": "jive-connector-npm",
+  "version": "0.2.0",
+  "description": "The npm connector: sealed accounts, granted package provisioning, trusted publishers and per-package OIDC publish tokens.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/client/index.js",
+  "types": "./dist/client/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./package.json": "./package.json",
+    "./convex.config": {
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./convex.config.js": {
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./_generated/component": {
+      "types": "./dist/component/_generated/component.d.ts"
+    },
+    "./_generated/component.js": {
+      "types": "./dist/component/_generated/component.d.ts"
+    }
+  },
+  "dependencies": {
+    "jose": "6.2.18",
+    "effect": "^4.0.0",
+    "fflate": "^0.8.3",
+    "jive-abstract-connector": "0.10.1",
+    "validate-npm-package-name": "8.0.0",
+    "jive-abstract-resource-provider-package-registry": "0.1.0"
+  },
+  "peerDependencies": {
+    "convex": "^1.48.0"
+  },
+  "dist": {
+    "tarball": "https://registry.npmjs.org/jive-connector-npm/-/jive-connector-npm-0.2.0.tgz",
+    "integrity": "sha512-eqNsiBVI8QsKcR+w46ohUF+3iQbvcR0aCyRL0w347V5pUgabKwVnAhz0FL9AqNeKnbBg9821msUwkQm0iel91Q==",
+    "fileCount": 172,
+    "unpackedSize": 629609
+  },
+  "jive": {
+    "connector": {
+      "identity": "npmIdentity",
+      "component": "packageRegistryNpm",
+      "environment": [
+        "NPM_REGISTRY_URL",
+        "CONNECTION_KEY",
+        "REQUIRE_ACCOUNT_ACTIVATION",
+        "GITHUB_ACTIONS_JWKS_URL"
+      ]
+    }
+  }
+}

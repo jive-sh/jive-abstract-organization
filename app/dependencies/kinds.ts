@@ -1,11 +1,15 @@
 import { Result } from "effect"
-import { appendToArray, appendToObject, identifierOf, withImport } from "./source-edits"
+import type { connectorAppEnv } from "../connectors/install"
+import { connectorManifestOf } from "./connector-manifest"
+import { appendToArray, appendToObject, boundNamesOf, identifierOf, withImport } from "./source-edits"
 
-/** A package as the registry publishes one version of it: what deciding how to install it reads. */
+/** A package as the registry publishes one version of it, in npm's version document: what deciding how to install it reads. */
 export interface PublishedPackage {
   readonly name: string
   readonly version: string
   readonly dependencies: Readonly<Record<string, string>>
+  /** The `jive` block of the version's published manifest, undecoded; undefined where it has none. */
+  readonly jive: unknown
 }
 
 /** The organization's source files an install reads and writes, by path from the repository's root. */
@@ -23,7 +27,7 @@ export const CONVEX_CONFIG_FILE = "src/convex/convex.config.ts"
 export interface DependencyKind {
   /** The kind Jive's public package index lists the package under. */
   readonly indexKind: "connector" | "workflow"
-  /** The name prefix every package of the kind has (Jive's naming convention), which the identifier drops. */
+  /** The name prefix every package of the kind has (Jive's naming convention). */
   readonly prefix: string
   /** The source files `install` edits, besides `package.json`. */
   readonly files: ReadonlyArray<string>
@@ -34,48 +38,74 @@ export interface DependencyKind {
 const read = (files: SourceFiles, path: string): Result.Result<string, string> =>
   path in files ? Result.succeed(files[path]!) : Result.fail(`the repository has no ${path}`)
 
+/** Refused when `source` already binds `name` at its top level, which a second import of it would bind twice. */
+const unbound = (input: { readonly source: string; readonly file: string; readonly name: string }): Result.Result<void, string> => Result.gen(function* () {
+  const bound = yield* boundNamesOf({ source: input.source, file: input.file })
+  if (bound.includes(input.name)) return yield* Result.fail(`${input.file} already imports or declares ${input.name}`)
+})
+
 const CONNECTOR_PREFIX = "jive-connector-"
-const PROVIDER_PREFIX = "jive-abstract-connector-"
 
 /**
- * The system a connector connects to, from the provider abstract it depends on: a connector is
- * `jive-connector-<provider>-<system>`, and which provider it implements is its dependency, never read from its name.
+ * The variables of the organization's app (`connectorAppEnv`) a connector gets, when its component declares one, as
+ * `app.env.<name>`: a compute connector's `WORKER_REPORT_URL`, which the deploy sets, and the npm connector's
+ * `NPM_REGISTRY_URL`, which tests set. The app's Jira and Convex OAuth client variables go to no connector: where those
+ * secrets live is still open, so jive-sh-organization mounts both connectors without them.
  */
-export const connectorSystemOf = (published: PublishedPackage): Result.Result<string, string> => {
-  const providers = Object.keys(published.dependencies).filter((name) => name.startsWith(PROVIDER_PREFIX) && name.length > PROVIDER_PREFIX.length)
-  if (providers.length !== 1) return Result.fail(`${published.name}@${published.version} depends on ${providers.length === 0 ? "no" : "more than one"} provider abstract`)
-  const provider = providers[0]!.slice(PROVIDER_PREFIX.length)
-  const named = `${CONNECTOR_PREFIX}${provider}-`
-  if (!published.name.startsWith(named) || published.name.length === named.length) return Result.fail(`${published.name} implements ${provider} but isn't named ${named}<system>`)
-  return Result.succeed(published.name.slice(named.length))
-}
+const APP_VARIABLES_FOR_CONNECTORS = ["WORKER_REPORT_URL", "NPM_REGISTRY_URL"] as const satisfies ReadonlyArray<keyof typeof connectorAppEnv>
 
 /**
- * A connector: its component mounted in `convex.config.ts` under its mount name (the name without the prefix, in camel
- * case: `jive-connector-task-board-jira` is `taskBoardJira`, the name Jive's server mounted it under), and listed in
- * `installed.ts`'s `connectors`, which `installConnectors` and `connectorFunctions` both read.
+ * Set to "true" for every connector whose component declares it, as the template sets it for GitHub: the organization
+ * stays on the first account it connects there until the app activates more (`repositoryAccounts`).
+ */
+const ACCOUNT_ACTIVATION = "REQUIRE_ACCOUNT_ACTIVATION"
+
+/**
+ * The environment `convex.config.ts` gives a connector's component, from the variables the component declares: account
+ * activation on, and each app variable it declares. `CONNECTION_KEY` comes from `installConnectors`, and the rest (an API
+ * address a test points elsewhere, an OAuth client) stay unset.
+ */
+const componentEnvOf = (declared: ReadonlyArray<string>): ReadonlyArray<string> => declared.flatMap((variable) => {
+  if (variable === ACCOUNT_ACTIVATION) return [`${variable}: "true"`]
+  return APP_VARIABLES_FOR_CONNECTORS.some((name) => name === variable) ? [`${variable}: app.env.${variable}`] : []
+})
+
+/**
+ * A connector of the connector redesign, `jive-connector-<system>`: one package per account type. Its published
+ * manifest's `jive.connector` says how it is installed (`connectorManifestOf`), and the edits are the ones
+ * jive-sh-organization makes for each of its connectors: `installed.ts` imports the identity the package's main entry
+ * exports and lists it, with `requestedResources`, under the name the connector's component gives itself, which
+ * `installConnectors` and `connectorFunctions` both read; `convex.config.ts` imports the component under that name and
+ * mounts it there, with the environment above. A name either file already has, or a mount `installed.ts` already lists,
+ * is refused: it would install a second connector over the first.
  */
 export const connectorKind: DependencyKind = {
   indexKind: "connector",
   prefix: CONNECTOR_PREFIX,
   files: [INSTALLED_FILE, CONVEX_CONFIG_FILE],
   install: ({ files, published }) => Result.gen(function* () {
-    const system = yield* connectorSystemOf(published)
-    const mount = identifierOf({ name: published.name, prefix: CONNECTOR_PREFIX })
-    // DigitalOcean publishes camel-cased branding although its system ID has no separator.
-    const identityExport = system === "digitalocean" ? "digitalOceanIdentity" : `${identifierOf({ name: system, prefix: "" })}Identity`
-    const identity = `${mount}Identity`
-    const inventory = yield* withImport({
-      source: yield* read(files, INSTALLED_FILE), file: INSTALLED_FILE,
-      line: `import { ${identityExport} as ${identity} } from ${JSON.stringify(published.name)}`,
-    })
+    const connector = yield* connectorManifestOf(published)
+    const inventory = yield* read(files, INSTALLED_FILE)
+    const config = yield* read(files, CONVEX_CONFIG_FILE)
+    const mount = JSON.stringify(connector.component)
+    if (inventory.includes(`mount: ${mount}`)) return yield* Result.fail(`${INSTALLED_FILE} already lists a connector mounted as ${connector.component}`)
+    yield* unbound({ source: inventory, file: INSTALLED_FILE, name: connector.identity })
+    yield* unbound({ source: config, file: CONVEX_CONFIG_FILE, name: connector.component })
+    const imported = yield* withImport({ source: inventory, file: INSTALLED_FILE, line: `import { ${connector.identity} } from ${JSON.stringify(published.name)}` })
     const installed = yield* appendToArray({
-      source: inventory, file: INSTALLED_FILE, anchor: "export const connectors",
-      entry: `{ mount: ${JSON.stringify(mount)}, identity: ${identity} }`,
+      source: imported, file: INSTALLED_FILE, anchor: "export const connectors",
+      entry: `{ mount: ${mount}, identity: ${connector.identity}, requestedResources: true }`,
     })
-    const imported = yield* withImport({ source: yield* read(files, CONVEX_CONFIG_FILE), file: CONVEX_CONFIG_FILE, line: `import ${mount} from ${JSON.stringify(`${published.name}/convex.config.js`)}` })
-    const config = yield* appendToObject({ source: imported, file: CONVEX_CONFIG_FILE, anchor: "components:", entry: `${mount}: { component: ${mount} }` })
-    return { [INSTALLED_FILE]: installed, [CONVEX_CONFIG_FILE]: config }
+    const component = yield* withImport({
+      source: config, file: CONVEX_CONFIG_FILE,
+      line: `import ${connector.component} from ${JSON.stringify(`${published.name}/convex.config.js`)}`,
+    })
+    const env = componentEnvOf(connector.environment)
+    const mounted = yield* appendToObject({
+      source: component, file: CONVEX_CONFIG_FILE, anchor: "components:",
+      entry: `${connector.component}: { component: ${connector.component}${env.length === 0 ? "" : `, env: { ${env.join(", ")} }`} }`,
+    })
+    return { [INSTALLED_FILE]: installed, [CONVEX_CONFIG_FILE]: mounted }
   }),
 }
 

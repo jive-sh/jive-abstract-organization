@@ -1,0 +1,56 @@
+{
+  "name": "jive-connector-convex",
+  "version": "0.2.0",
+  "description": "A Jive connector for Convex: the backend-host provider over a Convex team, signed in by the Convex CLI's device sign-in, with a sealed team token and short-lived deploy keys.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/client/index.js",
+  "types": "./dist/client/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./package.json": "./package.json",
+    "./convex.config": {
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./convex.config.js": {
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./_generated/component": {
+      "types": "./dist/component/_generated/component.d.ts"
+    },
+    "./_generated/component.js": {
+      "types": "./dist/component/_generated/component.d.ts"
+    }
+  },
+  "dependencies": {
+    "effect": "4.1.7",
+    "jive-abstract-connector": "0.10.1",
+    "jive-abstract-resource-provider-backend-host": "0.1.0"
+  },
+  "peerDependencies": {
+    "convex": "^1.48.0"
+  },
+  "dist": {
+    "tarball": "https://registry.npmjs.org/jive-connector-convex/-/jive-connector-convex-0.2.0.tgz",
+    "integrity": "sha512-5JqAEqwE9xHjsyYXZ+SDd8IXETzfDuB1Inc0zJcPpCkXHEPyGR9zoNL98T6TLpPnt464JRsS4DeebwII7nxdBQ==",
+    "fileCount": 107,
+    "unpackedSize": 290936
+  },
+  "jive": {
+    "connector": {
+      "identity": "convexIdentity",
+      "component": "backendHostConvex",
+      "environment": [
+        "CONNECTION_KEY",
+        "CONVEX_MANAGEMENT_API_URL",
+        "CONVEX_AUTH_URL"
+      ]
+    }
+  }
+}

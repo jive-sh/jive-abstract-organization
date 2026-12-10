@@ -110,6 +110,54 @@ export const withImport = (input: { readonly source: string; readonly file: stri
   return Result.succeed([...lines.slice(0, last + 1), input.line, ...lines.slice(last + 1)].join("\n"))
 }
 
-/** A package's name as an identifier: what follows `prefix`, in camel case (`task-board-jira` is `taskBoardJira`). */
+const NAME = /^[A-Za-z_$][\w$]*$/
+const IMPORT_FROM = /^import\s+(?:type\s+)?(.+?)\s+from\s+(["'])[^"']*\2;?\s*$/
+const IMPORT_ONLY = /^import\s+(["'])[^"']*\1;?\s*$/
+const DECLARATION = /^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:const|let|var|function\*?|class)\s+([A-Za-z_$][\w$]*)/
+
+/** The names an import's clause binds (`a`, `{ b as c, type d }`, `* as e`, or a default beside one of the others), or null. */
+const importedNamesOf = (clause: string): ReadonlyArray<string> | null => {
+  const braced = /\{([^{}]*)\}/.exec(clause)
+  const named = braced === null ? [] : braced[1]!.split(",").map((specifier) => specifier.trim()).filter((specifier) => specifier !== "")
+  const rest = (braced === null ? clause : clause.replace(braced[0], "")).split(",").map((part) => part.trim()).filter((part) => part !== "")
+  const names: Array<string> = []
+  for (const part of rest) {
+    const namespace = /^\*\s+as\s+([A-Za-z_$][\w$]*)$/.exec(part)
+    if (namespace !== null) names.push(namespace[1]!)
+    else if (NAME.test(part)) names.push(part)
+    else return null
+  }
+  for (const specifier of named) {
+    const bound = /^(?:type\s+)?([A-Za-z_$][\w$]*|"[^"]*")(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(specifier)
+    if (bound === null || (bound[2] === undefined && bound[1]!.startsWith("\""))) return null
+    names.push(bound[2] !== undefined ? bound[2] : bound[1]!)
+  }
+  return names
+}
+
+/**
+ * The names `source` binds at its top level, read line by line in the shape the organization template writes: each
+ * import on one line (`import a from`, `import { b as c }`, `import * as d`, `import type`) and each `const`, `let`,
+ * `var`, `function` or `class` declared at the start of a line. A line `export { … } from` binds nothing. An import over
+ * several lines is refused rather than guessed.
+ */
+export const boundNamesOf = (input: { readonly source: string; readonly file: string }): Result.Result<ReadonlyArray<string>, string> => {
+  const names: Array<string> = []
+  for (const line of input.source.split("\n")) {
+    if (/^import\b/.test(line)) {
+      if (IMPORT_ONLY.test(line)) continue
+      const clause = IMPORT_FROM.exec(line)
+      const imported = clause === null ? null : importedNamesOf(clause[1]!)
+      if (imported === null) return Result.fail(`${input.file} has an import this can't read, one per line as the template writes them: ${line.trim()}`)
+      names.push(...imported)
+      continue
+    }
+    const declared = DECLARATION.exec(line)
+    if (declared !== null) names.push(declared[1]!)
+  }
+  return Result.succeed(names)
+}
+
+/** A package's name as an identifier: what follows `prefix`, in camel case (`skill-refinement` is `skillRefinement`). */
 export const identifierOf = (input: { readonly name: string; readonly prefix: string }): string =>
   input.name.slice(input.prefix.length).split(/[-.]/).filter((part) => part !== "").map((part, index) => index === 0 ? part : part[0]!.toUpperCase() + part.slice(1)).join("")

@@ -1,0 +1,64 @@
+{
+  "name": "jive-connector-github",
+  "version": "0.3.0",
+  "description": "The Jive connector for a GitHub account: one Convex component, one GitHub sign-in, implementing the git-host provider (organizations and repositories) and the static-site-host provider (GitHub Pages sites).",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/client/index.js",
+  "types": "./dist/client/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./connect": {
+      "types": "./dist/connect/index.d.ts",
+      "default": "./dist/connect/index.js"
+    },
+    "./package.json": "./package.json",
+    "./convex.config": {
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./convex.config.js": {
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./_generated/component": {
+      "types": "./dist/component/_generated/component.d.ts"
+    },
+    "./_generated/component.js": {
+      "types": "./dist/component/_generated/component.d.ts"
+    }
+  },
+  "dependencies": {
+    "effect": "4.1.7",
+    "fflate": "0.8.4",
+    "modern-tar": "0.8.7",
+    "jive-abstract-connector": "0.10.1",
+    "jive-abstract-resource-provider-git-host": "0.2.0",
+    "jive-abstract-resource-provider-static-site-host": "0.1.0"
+  },
+  "peerDependencies": {
+    "convex": "^1.48.0"
+  },
+  "dist": {
+    "tarball": "https://registry.npmjs.org/jive-connector-github/-/jive-connector-github-0.3.0.tgz",
+    "integrity": "sha512-PGE4p/T59eLBNmHA1DkDJQ8YIntOtp96B76uHqhX4XWBKwQe2vFNqoBiaQpoHA0GKHG1WU9krzCOV+6o69LlCA==",
+    "fileCount": 172,
+    "unpackedSize": 589162
+  },
+  "jive": {
+    "connector": {
+      "identity": "githubIdentity",
+      "component": "github",
+      "environment": [
+        "CONNECTION_KEY",
+        "REQUIRE_ACCOUNT_ACTIVATION",
+        "GITHUB_API_URL",
+        "GITHUB_WEB_URL"
+      ]
+    }
+  }
+}

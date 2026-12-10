@@ -1,5 +1,5 @@
 import { convexSiteUrl } from "@jive-sh/server-client"
-import { Result } from "effect"
+import { Result, Schema } from "effect"
 import type { DependencyKind, PublishedPackage } from "./kinds"
 
 /**
@@ -10,9 +10,21 @@ import type { DependencyKind, PublishedPackage } from "./kinds"
 export interface PackageCatalog {
   /** Whether Jive's public index lists `name` under the kind's index kind. */
   listed(input: { readonly name: string; readonly kind: DependencyKind }): Promise<Result.Result<boolean, string>>
-  /** The version npm's `latest` tag names now, with that version's dependencies. */
+  /** The version npm's `latest` tag names now, with that version's dependencies and its manifest's `jive` block. */
   latest(name: string): Promise<Result.Result<PublishedPackage, string>>
 }
+
+/**
+ * npm's document of one version: every field its published manifest has, unlike the abbreviated metadata of every
+ * version, which leaves out `jive`.
+ */
+const VersionDocument = Schema.Struct({
+  name: Schema.String,
+  version: Schema.String,
+  dependencies: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
+  jive: Schema.optionalKey(Schema.Unknown),
+})
+const decodeVersionDocument = Schema.decodeUnknownResult(VersionDocument)
 
 /** Jive's public index on Jive's own server. */
 export const JIVE_PACKAGE_INDEX_URL = `${convexSiteUrl}/package-index`
@@ -42,22 +54,16 @@ export class HttpPackageCatalog implements PackageCatalog {
   async latest(name: string): Promise<Result.Result<PublishedPackage, string>> {
     let response: Response
     try {
-      response = await fetch(`${this.urls.registry}/${encodeURIComponent(name)}`, {
-        headers: { accept: "application/vnd.npm.install-v1+json" },
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-        redirect: "error",
-      })
+      // The document of the version the `latest` tag names, in one request, so the tag can't move between two.
+      response = await fetch(`${this.urls.registry}/${encodeURIComponent(name)}/latest`, { signal: AbortSignal.timeout(TIMEOUT_MS), redirect: "error" })
     } catch {
       return Result.fail("npm didn't answer")
     }
-    if (response.status === 404) return Result.fail(`npm has no package ${name}`)
+    if (response.status === 404) return Result.fail(`npm has no package ${name}, or no latest version of it`)
     if (!response.ok) return Result.fail(`npm answered HTTP ${response.status} for ${name}`)
-    const body: any = await response.json().catch(() => null)
-    const version = body?.["dist-tags"]?.latest
-    const published = typeof version === "string" ? body?.versions?.[version] : undefined
-    if (typeof version !== "string" || typeof published !== "object" || published === null) return Result.fail(`npm names no latest version of ${name}`)
-    const dependencies = published.dependencies ?? {}
-    if (typeof dependencies !== "object" || dependencies === null) return Result.fail(`npm's ${name}@${version} has unreadable dependencies`)
-    return Result.succeed({ name, version, dependencies })
+    const document = decodeVersionDocument(await response.json().catch(() => null))
+    if (Result.isFailure(document) || document.success.name !== name) return Result.fail(`npm's latest version of ${name} isn't a version document this server can read`)
+    const { version, dependencies, jive } = document.success
+    return Result.succeed({ name, version, dependencies: dependencies === undefined ? {} : dependencies, jive })
   }
 }

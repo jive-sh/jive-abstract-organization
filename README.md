@@ -56,6 +56,8 @@ server, built from this abstract and deployed from the organization's repository
     the compute launcher (Compute, below), with `organizationWorkerJwks`, the HTTP action `http.ts` routes at
     `ORGANIZATION_WORKER_JWKS_PATH`.
   - `workerFunctions` and `workerHttp`, the restricted interface the organization's workers use (below).
+  - `dependencyFunctions({ organization, connectors, components, dependencies, module })`: Add connector and Add
+    workflow, which commit a package an owner adds to the organization's own repository (below).
   - `workflowCommentFunctions({ organization, workflows, answeredBy?, linkOf })`: comments on the elements of a
     workflow's diagram, which members add and a workflow answers (Workflow comments, below).
 - For `schema.ts`: `resourceTables` (what each declared resource is bound to), `workerTables`,
@@ -137,6 +139,77 @@ binding works without guessing:
 - `{ status: "unused" }`: no such use has ended yet.
 
 Whichever of those ended last wins. Only this read pays for it: starting work reads bindings without uses.
+
+## Add connector and Add workflow
+
+An owner adds a connector or a workflow to the organization from the Jive app. The app calls the organization's
+`dependencies:add` with the package's name. `dependencyFunctions` makes that function, and the template exports it from
+`src/convex/dependencies.ts`. The organization's server checks that Jive's public package index lists the package, and
+reads npm's document of the version the `latest` tag names. It then commits one change to its own repository's `main`,
+through the organization's git host connection. The change pins that version in `package.json` and lists the package
+where the template installs it. The organization's pipeline deploys the commit. `additions` lists what owners added,
+each marked deploying until the running server was built with its version.
+
+### What Add connector accepts and writes
+
+Add connector accepts a connector of the connector redesign: a `jive-connector-<system>` package that depends on
+`jive-abstract-connector` and on at least one `jive-abstract-resource-provider-<kind>` package. The connector's
+published manifest says how to install it, under `jive.connector`, which jive-abstract-connector's build writes from
+0.10.2:
+
+- `identity`: the export of the package's main entry that is the connector's identity, such as `githubIdentity`;
+- `component`: the name the connector's component gives itself, which the organization mounts it under, such as
+  `github` or `taskBoardJira`;
+- `environment`: every environment variable the component declares.
+
+npm's version document carries the whole published manifest, so the server reads the block from there and never runs
+or parses the connector's code. The commit adds four lines, in the form jive-sh-organization uses for its connectors.
+For `jive-connector-jira`:
+
+- `installed.ts` imports the identity: `import { jiraIdentity } from "jive-connector-jira"`.
+- `installed.ts` lists the connector last in `connectors`:
+  `{ mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true }`.
+- `convex.config.ts` imports the component: `import taskBoardJira from "jive-connector-jira/convex.config.js"`.
+- `convex.config.ts` mounts it last in `components`:
+  `taskBoardJira: { component: taskBoardJira, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`.
+
+The `env` holds only variables in `environment`. `REQUIRE_ACCOUNT_ACTIVATION` is set to `"true"`, as the template sets it
+for GitHub. `WORKER_REPORT_URL` and `NPM_REGISTRY_URL` come from the app, as `app.env.WORKER_REPORT_URL` and
+`app.env.NPM_REGISTRY_URL`. No other variable is set. `installConnectors` gives every component `CONNECTION_KEY`, and the
+Jira and Convex OAuth client variables stay unset while where their secrets live is still open. A component that
+declares none of these variables is mounted with no `env`, as in `backendHostConvex: { component: backendHostConvex }`.
+
+Add connector writes only these lines. A compute connector also needs `computeFunctions` and its worker report route in
+`http.ts` (Compute, below). The npm connector's sign-in from a pipeline variable also needs `jive.organization.connect`
+(Deploying an organization, below). An organization adds those by hand.
+
+### What Add workflow writes
+
+Add workflow accepts a `jive-agentic-workflow-<name>` package. The commit imports the definitions the package exports
+from `<package>/workflows` into `installed.ts`, and spreads them into `workflows`.
+
+### What is refused
+
+Nothing is committed for any of these:
+
+- a caller who isn't an owner of the organization;
+- a package that Jive's index doesn't list, or that is already a dependency;
+- a retired `jive-connector-<kind>-<system>` package, which depends on a `jive-abstract-connector-<kind>` package
+  instead of a resource provider;
+- a connector whose manifest declares no `jive.connector`, because a build before jive-abstract-connector 0.10.2
+  published it. The answer says to rebuild it on 0.10.2 or later and publish it again;
+- a connector whose identity `installed.ts` already imports or declares, whose mount `installed.ts` already lists, or
+  whose component name `convex.config.ts` already imports or declares.
+
+An organization made from a template before 0.22.4 hits the last of these when it adds `jive-connector-github`. It
+installs the retired `jive-connector-git-host-github`, whose identity is also named `githubIdentity`. Such an
+organization moves to `jive-connector-github` with `movesFrom` (Making an organization, below).
+
+A repository that commits `bun.lock` is refused unless the organization prepares lockfiles (`trackedLockAdd`). Then
+Jive's shared CI runner resolves the lockfile, and the commit carries it with the other edits. The server accepts the
+runner's result only if the runner wrote the same edits. So the runner must write them with this package's
+`preparationArtifacts`, bundled from `app/dependencies/preparation-artifacts.ts`, and give it npm's document of the same
+version, `jive` block included.
 
 ## Workflow views (0.9.0)
 

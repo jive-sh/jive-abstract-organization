@@ -1,0 +1,64 @@
+{
+  "name": "jive-connector-jira",
+  "version": "0.1.1",
+  "description": "A Jive connector to Jira Cloud: a Convex component that reads boards and tasks through connected Atlassian accounts, implementing jive-abstract-resource-provider-task-board's contract.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/client/index.js",
+  "types": "./dist/client/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./connect": {
+      "types": "./dist/connect/index.d.ts",
+      "default": "./dist/connect/index.js"
+    },
+    "./package.json": "./package.json",
+    "./convex.config": {
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./convex.config.js": {
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./_generated/component": {
+      "types": "./dist/component/_generated/component.d.ts"
+    },
+    "./_generated/component.js": {
+      "types": "./dist/component/_generated/component.d.ts"
+    }
+  },
+  "dependencies": {
+    "effect": "4.1.7",
+    "jive-abstract-connector": "0.10.1",
+    "jive-abstract-resource-provider-task-board": "0.1.0"
+  },
+  "peerDependencies": {
+    "convex": "^1.48.0"
+  },
+  "dist": {
+    "tarball": "https://registry.npmjs.org/jive-connector-jira/-/jive-connector-jira-0.1.1.tgz",
+    "integrity": "sha512-o6B5+jB4B+lkDiSGrWJwt40YepZdA02heOU2XVQOOYBBCpCNzB81YX1VrxWf0tmWiz3z8fVoxHWZrxJU8O8HkQ==",
+    "fileCount": 137,
+    "unpackedSize": 282632
+  },
+  "jive": {
+    "connector": {
+      "identity": "jiraIdentity",
+      "component": "taskBoardJira",
+      "environment": [
+        "CONNECTION_KEY",
+        "JIRA_OAUTH_CLIENT_ID",
+        "JIRA_OAUTH_CLIENT_SECRET",
+        "JIRA_OAUTH_REDIRECT_URI",
+        "REQUIRE_ACCOUNT_ACTIVATION",
+        "JIRA_API_URL",
+        "JIRA_AUTH_URL"
+      ]
+    }
+  }
+}
