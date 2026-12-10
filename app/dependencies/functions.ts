@@ -9,6 +9,7 @@ import { personOf } from "./person"
 import { readSourceArchive } from "./source-archive"
 import { withDependency } from "./source-edits"
 import { sourceRepositoryOf, type SourceRepository } from "./source-repository"
+import { withoutReplacedWriters, type ReplacingConnector } from "./writers"
 
 /**
  * The holder whose grants the organization's server uses to commit to its own repository. It gets them at the moment an
@@ -110,14 +111,15 @@ const refused = (reason: string): Answer => ({ status: "refused", reason })
  * holds only a grant on its own repository.
  *
  * `organization` is this organization's name on Jive. `connectors` is the organization's list of installed connectors,
- * the one `installConnectors` mounts; the git host connectors among them are found by the provider they declare.
+ * the one `installConnectors` mounts; the git host connectors among them are found by the provider they declare, and a
+ * connector that replaces another (`movesFrom`) is used instead of it when both can write to the repository.
  * `components` is the app's `components`. `dependencies` is what the running server was built with (its own
  * `package.json`'s `dependencies`), which tells a deployed addition from one still deploying. `module` is the app
  * module these are exported from (`dependencies`), for the internal record.
  */
 export const dependencyFunctions = (input: {
   readonly organization: string
-  readonly connectors: ReadonlyArray<{ readonly mount: string }>
+  readonly connectors: ReadonlyArray<ReplacingConnector>
   readonly components: Readonly<Record<string, object>>
   readonly dependencies: Readonly<Record<string, string>>
   readonly module: string
@@ -168,8 +170,8 @@ export const dependencyFunctions = (input: {
   }, repository: SourceRepository) {
     const connections = await gitHostConnections(ctx)
     const accounts = input.repositoryAccounts
-    if (accounts === undefined) return connections
-    return (await Promise.all([...new Set(connections.map(({ mount }) => mount))].map(async (mount) => {
+    if (accounts === undefined) return withoutReplacedWriters({ writers: connections, connectors: input.connectors })
+    const writers = (await Promise.all([...new Set(connections.map(({ mount }) => mount))].map(async (mount) => {
       const connection = await accounts.resolve(ctx, mount, { id: repository.immutableId, name: repository.id })
       if (connection === null) return []
       if (!input.checkWriteAccess) return [{ mount, connection }]
@@ -194,6 +196,7 @@ export const dependencyFunctions = (input: {
         await ctx.runMutation(component.connection.allow, { ...grant, grants: [] }).catch(() => {})
       }
     }))).flat()
+    return withoutReplacedWriters({ writers, connectors: input.connectors })
   }
 
   const needsWriter = (repository: string) => ({ status: "needsGitHost" as const, reason: `Needs a git-host account that can write to ${repository}` })

@@ -12,6 +12,7 @@ import { readSourceArchive } from "../app/dependencies/source-archive"
 import { appendToArray, identifierOf, withDependency, withImport } from "../app/dependencies/source-edits"
 import { SOURCE_OWNER_ID_VARIABLE, SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE, sourceRepositoryOf } from "../app/dependencies/source-repository"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
+import { withoutReplacedWriters } from "../app/dependencies/writers"
 
 /**
  * Adding a dependency as the organization's server runs it, against a fake git host: a real git repository in a scratch
@@ -511,5 +512,24 @@ describe("the pieces", () => {
       const read = sourceRepositoryOf({ ...env, [variable]: undefined })
       expect(Result.isFailure(read) && read.failure).toContain(variable)
     }
+  })
+})
+
+describe("the git host account that writes the commit", () => {
+  const legacy = { mount: "gitHostGithub", connection: "legacy-1" }
+  const replacing = { mount: "github", connection: "new-1" }
+  const connectors = [{ mount: "gitHostGithub" }, { mount: "github", movesFrom: [{ mount: "gitHostGithub" }] }]
+
+  test("a replaced connector's writer gives way to the connector replacing it", () => {
+    expect(withoutReplacedWriters({ writers: [legacy, replacing], connectors })).toEqual([replacing])
+  })
+
+  test("the replaced connector still writes while its replacement can't", () => {
+    expect(withoutReplacedWriters({ writers: [legacy], connectors })).toEqual([legacy])
+  })
+
+  test("two writers no replacement relates both stay, so the commit still needs one chosen", () => {
+    const other = { mount: "gitlab", connection: "other-1" }
+    expect(withoutReplacedWriters({ writers: [legacy, other], connectors: [{ mount: "gitHostGithub" }, { mount: "gitlab" }] })).toEqual([legacy, other])
   })
 })
