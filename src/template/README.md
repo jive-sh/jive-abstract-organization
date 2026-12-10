@@ -7,8 +7,10 @@ or the organization runs it (self-hosted), as the organization chose when it was
 - `src/convex/` is the Convex app. `installed.ts` lists the workflows the organization runs: none yet.
   `convex.config.ts` installs the workflow platform's component once for each of them, under the workflow's name, and
   `workflows.ts` makes the functions over them. A workflow joins by adding the definition its package exports from `<package>/workflows` to `installed.ts`.
-- The organization starts with GitHub's git host connector. After an owner connects GitHub in the Jive app, Add
-  connector and Add workflow can commit the pinned dependency and its install entry to the source repository.
+- The organization starts with one connector, `jive-connector-github`, mounted as `github`. An owner connects GitHub
+  from the Jive app's connectors page, where this server runs the connector's device sign-in and the owner picks which
+  resource types to enable. Once a connection enables repositories, Add connector and Add workflow can commit the
+  pinned dependency and its install entry to the source repository.
 - `jive.organization.name` in `package.json` names the Jive organization whose server this app is deployed to. Its
   deploy job gets the server's address and key from Jive, so the repository holds no secret for it.
 

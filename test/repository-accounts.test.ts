@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { repositoryAccountFunctions } from "../app/connectors/repository-accounts"
 import { organizationAccessAudience, WORKER_ISSUER } from "../app/worker-access/claims"
-import { githubIdentity } from "jive-connector-git-host-github"
+import { githubIdentity } from "jive-connector-github"
 
-const mount = "gitHostGithub"
+const mount = "github"
 const organization = "acme"
 const alpha = { id: "1000", name: "acme/alpha" }
 const beta = { id: "2000", name: "acme/beta" }

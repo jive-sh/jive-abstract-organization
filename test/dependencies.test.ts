@@ -36,17 +36,17 @@ const MANIFEST = JSON.stringify({
   name: "example-organization",
   private: true,
   type: "module",
-  dependencies: { "@jive-sh/workflow-platform": "1.5.0", convex: "1.51.0", effect: "4.1.7", "jive-abstract-organization": "0.6.0", "jive-connector-git-host-github": "0.3.2" },
+  dependencies: { "@jive-sh/workflow-platform": "1.5.0", convex: "1.51.0", effect: "4.1.7", "jive-abstract-organization": "0.6.0", "jive-connector-github": "0.2.0" },
   jive: { organization: { name: "acme" } },
 }, null, 2) + "\n"
 
 const INSTALLED = `import type { Workflow } from "@jive-sh/workflow-platform"
-import { githubIdentity } from "jive-connector-git-host-github"
+import { githubIdentity } from "jive-connector-github"
 import type { InstalledConnector } from "jive-abstract-organization/app/index.js"
 
 /** The connectors the organization installs. */
 export const connectors: ReadonlyArray<InstalledConnector> = [
-  { mount: "gitHostGithub", identity: githubIdentity },
+  { mount: "github", identity: githubIdentity, requestedResources: true },
 ]
 
 /** The workflows the organization runs. None yet. */
@@ -55,13 +55,13 @@ export const workflows: ReadonlyArray<Workflow.WorkflowDefinition<any, any>> = [
 
 const CONFIG = `import { defineApp } from "convex/server"
 import workflowPlatform from "@jive-sh/workflow-platform/component/convex.config.js"
-import gitHostGithub from "jive-connector-git-host-github/convex.config.js"
+import github from "jive-connector-github/convex.config.js"
 import { connectorAppEnv, installConnectors, installWorkflows } from "jive-abstract-organization/app/index.js"
 import { connectors, workflows } from "./installed"
 
 const app = defineApp({ env: connectorAppEnv })
 installConnectors({ app, installed: connectors, components: {
-  gitHostGithub: { component: gitHostGithub },
+  github: { component: github, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },
 } })
 installWorkflows({ app, component: workflowPlatform, workflows })
 
@@ -128,8 +128,8 @@ class FakeGitHost {
 
   private answer(reference: string, args: any): unknown {
     const [mount, module, name] = reference.split(".")
-    if (mount !== "gitHostGithub") return null
-    if (module === "connection" && name === "types") return [{ provider: "git-host", type: "organization" }, { provider: "git-host", type: "repository" }]
+    if (mount !== "github") return null
+    if (module === "connection" && name === "types") return [{ provider: "git-host", type: "organization" }, { provider: "git-host", type: "repository" }, { provider: "static-site-host", type: "site" }]
     if (module === "connection" && name === "forOrganization") return args.organization === ORGANIZATION ? this.connections : []
     if (module === "connection" && name === "allow") {
       this.grants = [...this.grants.filter((grant) => grant.holder !== args.holder), ...args.grants.map((grant: any) => ({ ...grant, holder: args.holder }))]
@@ -163,7 +163,7 @@ class FakeGitHost {
 class FakeCatalog implements PackageCatalog {
   index: Array<{ readonly name: string; readonly kind: string }> = [
     { name: "jive-connector-task-board-jira", kind: "connector" },
-    { name: "jive-connector-git-host-github", kind: "connector" },
+    { name: "jive-connector-github", kind: "connector" },
     { name: "jive-agentic-workflow-skill-refinement", kind: "workflow" },
   ]
   registry: Record<string, PublishedPackage> = {
@@ -202,7 +202,7 @@ let fetched: Array<string>
 const components = new Proxy({}, { get: (_target, mount) => new Proxy({}, { get: (_inner, module) => new Proxy({}, { get: (_last, name) => `${String(mount)}.${String(module)}.${String(name)}` }) }) }) as Record<string, object>
 
 const functionsFor = (dependencies: Record<string, string> = {}, resolveBunLock?: Parameters<typeof dependencyFunctions>[0]["resolveBunLock"]) =>
-  dependencyFunctions({ organization: ORGANIZATION, connectors: [{ mount: "gitHostGithub" }], components, dependencies, module: "dependencies", catalog, resolveBunLock })
+  dependencyFunctions({ organization: ORGANIZATION, connectors: [{ mount: "github" }], components, dependencies, module: "dependencies", catalog, resolveBunLock })
 
 const env = { [SOURCE_REPOSITORY_VARIABLE]: "Acme/acme-organization", [SOURCE_REPOSITORY_ID_VARIABLE]: REPOSITORY.immutableId, [SOURCE_OWNER_ID_VARIABLE]: REPOSITORY.ownerImmutableId }
 
@@ -251,9 +251,9 @@ describe("an owner adds a connector", () => {
     expect(JSON.parse(host.file("package.json")).dependencies["jive-connector-task-board-jira"]).toBe("0.2.1")
     expect(Object.keys(JSON.parse(host.file("package.json")).dependencies)).toEqual([...Object.keys(JSON.parse(MANIFEST).dependencies), "jive-connector-task-board-jira"].sort())
     expect(host.file(INSTALLED_FILE)).toContain(`import { jiraIdentity as taskBoardJiraIdentity } from "jive-connector-task-board-jira"`)
-    expect(host.file(INSTALLED_FILE)).toContain(`  { mount: "gitHostGithub", identity: githubIdentity },\n  { mount: "taskBoardJira", identity: taskBoardJiraIdentity },\n]`)
+    expect(host.file(INSTALLED_FILE)).toContain(`  { mount: "github", identity: githubIdentity, requestedResources: true },\n  { mount: "taskBoardJira", identity: taskBoardJiraIdentity },\n]`)
     expect(host.file(CONVEX_CONFIG_FILE)).toContain(`import taskBoardJira from "jive-connector-task-board-jira/convex.config.js"`)
-    expect(host.file(CONVEX_CONFIG_FILE)).toContain(`  gitHostGithub: { component: gitHostGithub },\n  taskBoardJira: { component: taskBoardJira },\n} })`)
+    expect(host.file(CONVEX_CONFIG_FILE)).toContain(`  github: { component: github, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n  taskBoardJira: { component: taskBoardJira },\n} })`)
     expect(db.rows).toMatchObject([{ package: "jive-connector-task-board-jira", kind: "connector", version: "0.2.1", commit: host.head(), addedBy: "account-alex" }])
   })
 
@@ -330,9 +330,12 @@ describe("what is refused, with nothing committed", () => {
   })
 
   test("a package that is already a dependency", async () => {
-    catalog.registry["jive-connector-git-host-github"] = { name: "jive-connector-git-host-github", version: "0.3.2", dependencies: { "jive-abstract-connector-git-host": "0.1.6" } }
+    catalog.registry["jive-connector-github"] = {
+      name: "jive-connector-github", version: "0.2.0",
+      dependencies: { "jive-abstract-connector": "0.10.0", "jive-abstract-resource-provider-git-host": "0.1.0", "jive-abstract-resource-provider-static-site-host": "0.1.0" },
+    }
     const before = host.head()
-    expect(await add("jive-connector-git-host-github")).toEqual({ status: "refused", reason: "jive-connector-git-host-github is already a dependency, at 0.3.2" })
+    expect(await add("jive-connector-github")).toEqual({ status: "refused", reason: "jive-connector-github is already a dependency, at 0.2.0" })
     nothingCommitted(before)
   })
 

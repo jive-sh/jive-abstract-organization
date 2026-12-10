@@ -63,8 +63,9 @@ server, built from this abstract and deployed from the organization's repository
 
 `bun test ./test` checks these over fakes in memory, and sub-workflows and workflow comments over the workflow
 platform's real component under `convex-test`; `bun run test:integration` runs three fixtures on local Convex
-backends: two workflows' tasks (`integration`), workers' tokens (`integration-worker`), and three real connectors with
-the CI gate and the real deployer (`integration-connectors`, ports 3274 and 3275).
+backends: two workflows' tasks (`integration`), workers' tokens (`integration-worker`), and two real connectors,
+`jive-connector-github` and `jive-connector-digitalocean`, with the CI gate and the real deployer
+(`integration-connectors`, ports 3274 and 3275).
 
 ## Connectors
 
@@ -490,8 +491,18 @@ Membership changes and key replacements after Jive issued the access token take 
 `jive create organization --name <package name> --organization <Jive organization> --hosting managed` makes `packages/<package name>`
 from the template, a working sample organization at `src/template/` (`example-organization`). Its replacements are
 `"example-organization": "name"`, the package's name, and `"example-jive-organization": "organization"`, the Jive
-organization it deploys. The sample installs no workflow and no connector yet. Its test runs against a local Convex
-deployment in the package made from it, never in this repository.
+organization it deploys. The sample installs no workflow and one connector, `jive-connector-github`, mounted as
+`github`. An owner connects GitHub from the Jive app's connectors page: the organization's server runs the connector's
+device sign-in, and the owner picks which resource types to enable. A connection that enables repositories lets Add
+connector and Add workflow commit to the organization's own repository. `REQUIRE_ACCOUNT_ACTIVATION` keeps the
+organization on its first GitHub account until the app activates more, so one account writes those commits. Its test
+runs against a local Convex deployment in the package made from it, never in this repository.
+
+Organizations made from a template before this one mount the retired `jive-connector-git-host-github` as
+`gitHostGithub`. To move their connections to `jive-connector-github`, an organization lists it with `movesFrom` naming
+that mount (`InstalledConnector` in `app/connectors/inventory.ts`) and exports the functions the deploy looks for:
+`connectionMovePlan`, `recordConnectionMove`, `importMovedConnection` and `allowMovedConnection` from `connectors.ts`,
+and `moveBindings` from `workflows.ts`. Its next deploy then moves them, as jive-sh-organization's does.
 
 The create code offers `managed` and `self-hosted` for `hosting`. After rendering, it asks jive to call
 `organizations:create` as the signed-in person through `jive-daemon`. Managed creation asks Jive for the organization's

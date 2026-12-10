@@ -11,7 +11,7 @@ import { ConvexCliDeployer } from "../src/deploy/convex-deployer"
 
 /**
  * An organization's connectors and its CI gate on a real Convex backend, local and anonymous, on ports of its own
- * (3274 and 3275): three real connector components (GitHub's, GitHub Pages' and DigitalOcean's) installed with `installConnectors`,
+ * (3274 and 3275): two real connector components (GitHub's, which also hosts Pages sites, and DigitalOcean's) installed with `installConnectors`,
  * pushed by the real deployer, with GitHub and Jive replaced by key pairs this run makes, so nothing but this test can
  * sign a token the backend trusts, and GitHub's API replaced by a server on this machine that records every call.
  * Run by hand with `bun run test:integration`: this package's pipeline runs no backend.
@@ -232,147 +232,30 @@ describe("the CI gate", () => {
   })
 })
 
-// ---- the organization's connectors ---------------------------------------------------------------------------------
+// ---- connections, stored as a sign-in stores them ------------------------------------------------------------------
+
+type Resource = { readonly provider: string; readonly resourceType: string }
+/** Every resource type a GitHub sign-in can enable: organizations and repositories, and Pages sites. */
+const GITHUB_RESOURCES: ReadonlyArray<Resource> = [
+  { provider: "git-host", resourceType: "organization" }, { provider: "git-host", resourceType: "repository" }, { provider: "static-site-host", resourceType: "site" },
+]
+const DIGITALOCEAN_RESOURCES: ReadonlyArray<Resource> = [{ provider: "compute", resourceType: "worker" }, { provider: "compute", resourceType: "volume" }]
 
 /** Stores a connection the way a sign-in does, sealed under this server's key for `organization`, as its admin can. */
-const storeConnection = async (input: { readonly mount: string; readonly system: string; readonly organization: string; readonly reach: ReadonlyArray<string>; readonly blob: string; readonly account: string }) => {
+const storeConnection = async (input: { readonly mount: string; readonly system: string; readonly organization: string; readonly reach: ReadonlyArray<string>; readonly blob: string; readonly account: string; readonly resources: ReadonlyArray<Resource> }) => {
   const key = (await cli(["env", "get", "CONNECTION_KEY"])).trim()
   const sealed = await seal(key, input.blob, JSON.stringify([input.organization, input.system]))
   if (typeof sealed === "string") throw new Error(`sealing failed: ${sealed}`)
   const stored = await runAdmin("connection:store", {
     organization: input.organization, system: input.system, account: { id: input.account, name: input.account }, reach: input.reach,
-    sealed: sealed.sealed, keyVersion: sealed.keyVersion, expiresAt: null, refreshable: false,
+    sealed: sealed.sealed, keyVersion: sealed.keyVersion, expiresAt: null, refreshable: false, resources: input.resources,
   }, input.mount)
   return stored.connection as string
 }
 
-describe("the organization's connectors", () => {
-  let own = ""
-  let others = ""
-  let readPermission = ""
-  beforeAll(async () => {
-    own = await storeConnection({ mount: "gitHostGithub", system: "github", organization: ORGANIZATION, reach: ["fixture-gh"], account: "fixture-gh", blob: JSON.stringify({ accessToken: GITHUB_ACCESS_TOKEN, refreshToken: null }) })
-    others = await storeConnection({ mount: "gitHostGithub", system: "github", organization: "other", reach: ["other-gh"], account: "other-gh", blob: JSON.stringify({ accessToken: "gho_otherOrganizationsToken", refreshToken: null }) })
-    const types = (await runAdmin("connection:types", {}, "gitHostGithub")) as ReadonlyArray<{ type: string; permissions: ReadonlyArray<string> }>
-    readPermission = types.find(({ type }) => type === "repository")!.permissions.find((permission) => permission === "read")!
-  })
-
-  test("the inventory lists this organization's connections with their system and provider/type pairs, and no other organization's", async () => {
-    const connections = (await runAdmin("connectors:connections", {})) as ReadonlyArray<{ connection: string; system: string; types: ReadonlyArray<{ provider: string; type: string }> }>
-    expect(connections.map(({ connection, system }) => ({ connection, system }))).toEqual([{ connection: `gitHostGithub:${own}`, system: "github" }])
-    expect(connections[0]!.types).toContainEqual({ provider: "git-host", type: "repository" })
-    expect(JSON.stringify(connections)).not.toContain(GITHUB_ACCESS_TOKEN)
-  })
-
-  test("the inventory and the connection-reading functions are no caller's", async () => {
-    await expect(client(await jobToken()).query(makeFunctionReference<"query">("connectors:connections"), {})).rejects.toThrow("Could not find public function")
-    await expect(client(await personToken()).query(makeFunctionReference<"query">("connectors:serverEnvironment"), {})).rejects.toThrow("Could not find public function")
-  })
-
-  const get = (token: string | null, connection = `gitHostGithub:${own}`) =>
-    action(token, "connectors:call", { connection, module: "repositories", function: "get", args: { id: "fixture-gh/site" } })
-
-  test("a job of the organization with no grant gets nothing, and GitHub is never asked", async () => {
-    const before = githubCalls.length
-    const refused = await get(await jobToken())
-    expect(refused.status).toBe("refused")
-    expect(refused.reason).toContain("repository:42 has no grant")
-    expect(githubCalls.length).toBe(before)
-  })
-
-  test("once its repository holds a grant, the job's call reaches GitHub with the connection's token, which no answer holds", async () => {
-    await runAdmin("connection:allow", { connection: own, organization: ORGANIZATION, holder: "repository:42", grants: [{ resourceType: "repository", instance: "fixture-gh/site", permission: readPermission }] }, "gitHostGithub")
-    const before = githubCalls.length
-    const answered = await get(await jobToken())
-    expect(answered).toEqual({ status: "missing" })
-    expect(githubCalls.slice(before).map(({ path }) => path)).toContain("/repos/fixture-gh/site")
-    expect(githubCalls.slice(before).every(({ authorization }) => authorization?.includes(GITHUB_ACCESS_TOKEN) === true)).toBe(true)
-    expect(JSON.stringify(answered)).not.toContain(GITHUB_ACCESS_TOKEN)
-  })
-
-  test("the grant is the repository's: another organization's job, another branch or a person without a grant of their own gets nothing", async () => {
-    const before = githubCalls.length
-    for (const token of [await jobToken({ repository_owner_id: "2002", repository: "other-org/site" }), await jobToken({ ref: "refs/heads/feature" }), await personToken()]) {
-      expect((await get(token)).status).toBe("refused")
-    }
-    expect(githubCalls.length).toBe(before)
-  })
-
-  test("the grant covers only what it names", async () => {
-    const before = githubCalls.length
-    const refused = await action(await jobToken(), "connectors:call", { connection: `gitHostGithub:${own}`, module: "repositories", function: "get", args: { id: "fixture-gh/other" } })
-    expect(refused.reason).toContain("has no grant")
-    expect(githubCalls.length).toBe(before)
-  })
-
-  test("another organization's connection in the same connector is reached by no one here", async () => {
-    await runAdmin("connection:allow", { connection: others, organization: "other", holder: "repository:42", grants: [{ resourceType: "repository", instance: "*", permission: readPermission }] }, "gitHostGithub")
-    const before = githubCalls.length
-    expect(await get(await jobToken(), `gitHostGithub:${others}`)).toEqual({ status: "refused", reason: "that is no connection of this organization's" })
-    expect(githubCalls.length).toBe(before)
-  })
-
-  test("no caller grants itself, connects, disconnects or opens a connection through the gate", async () => {
-    for (const target of [
-      { module: "connection", function: "allow", args: { organization: ORGANIZATION, holder: "repository:42", grants: [] } },
-      { module: "connection", function: "disconnect", args: { organization: ORGANIZATION } },
-      { module: "connection", function: "sealedOf", args: { organization: ORGANIZATION } },
-      { module: "deviceSignIn", function: "start", args: {} },
-      { module: "repositories", function: "get", args: { id: "fixture-gh/site", caller: { holder: "account:root", organization: ORGANIZATION } } },
-    ]) {
-      expect((await action(await personToken(), "connectors:call", { connection: `gitHostGithub:${own}`, ...target })).status).toBe("refused")
-    }
-    expect(await runAdmin("connection:status", { connection: own, organization: ORGANIZATION }, "gitHostGithub")).toMatchObject({ status: "connected" })
-  })
-
-  test("a worker's token, which names no role, is no caller", async () => {
-    expect((await get(await workerToken())).status).toBe("refused")
-    // Even claiming a role, a worker's token is no person's.
-    expect((await answer(async () => client(await workerToken({ role: "owner" })).query(makeFunctionReference<"query">("connectors:caller"), {}))).status).toBe("refused")
-    expect((await get(await workerToken({ role: "owner" }))).status).toBe("refused")
-  })
-})
-
-// ---- compute -------------------------------------------------------------------------------------------------------
-
-describe("compute", () => {
-  test("refuses while the organization has no compute connection", async () => {
-    expect(await action(await jobToken(), "compute:get", { id: "decomp/build" })).toEqual({ status: "refused", reason: "The organization has no digitalocean connection." })
-  })
-
-  describe("with a connection", () => {
-    let connection = ""
-    beforeAll(async () => {
-      connection = await storeConnection({ mount: "computeDigitalOcean", system: "digitalocean", organization: ORGANIZATION, reach: ["*"], account: "team-1", blob: JSON.stringify({ accessToken: "do_fixture", refreshToken: null }) })
-    })
-
-    test("only an owner grants it, and the grant names the repository by its GitHub id", async () => {
-      const grants = [{ resourceType: "worker", instance: "decomp", permission: "run" }]
-      expect(await action(await personToken({ role: "member" }), "compute:allow", { holder: { repository: "42" }, grants })).toEqual({ status: "refused", reason: "Only an owner of this organization may grant compute." })
-      expect(await action(await jobToken(), "compute:allow", { holder: { repository: "42" }, grants })).toEqual({ status: "refused", reason: "Only an owner of this organization may grant compute." })
-      expect(await action(await personToken(), "compute:allow", { holder: { repository: "42" }, grants })).toEqual({ status: "allowed", holder: "repository:42" })
-      expect(connection).not.toBe("")
-    })
-
-    test("a job reads only a worker it holds a grant on, and DigitalOcean is asked nothing else", async () => {
-      const refused = await action(await jobToken(), "compute:get", { id: "decomp/build" })
-      expect(refused.status).toBe("refused")
-      expect(refused.reason).toContain("has no grant")
-    })
-
-    test("a job of another organization runs nothing", async () => {
-      expect((await action(await jobToken({ repository_owner_id: "2002", repository: "other-org/site" }), "compute:run", { spec: {} })).status).toBe("refused")
-    })
-  })
-
-  test("the worker report route answers only whether the connector took the report", async () => {
-    const post = (body: string) => fetch(`${site}/connectors/compute/digitalocean/worker-report`, { method: "POST", body })
-    expect((await post("not json")).status).toBe(400)
-    expect((await post(JSON.stringify({ worker: "w1", secret: "nope", exitCode: 0, timedOut: false, outputBase64: "" }))).status).toBe(403)
-  })
-})
-
 // ---- a repository's site, published by its own deploy job --------------------------------------------------------
+// GitHub's connector also hosts the organization's Pages sites, so these run before the connectors' tests below: the
+// first of them needs an organization that hasn't connected GitHub yet.
 
 describe("pipeline sites", () => {
   const upload = async (token: string) => {
@@ -413,7 +296,7 @@ describe("pipeline sites", () => {
   describe("with the organization's GitHub Pages connection", () => {
     let pages = ""
     beforeAll(async () => {
-      pages = await storeConnection({ mount: "staticSiteHostGithubPages", system: "github-pages", organization: ORGANIZATION, reach: ["fixture-gh"], account: "fixture-gh", blob: JSON.stringify({ accessToken: GITHUB_ACCESS_TOKEN, refreshToken: null }) })
+      pages = await storeConnection({ mount: "github", system: "github", organization: ORGANIZATION, reach: ["fixture-gh"], account: "fixture-gh", resources: GITHUB_RESOURCES, blob: JSON.stringify({ accessToken: GITHUB_ACCESS_TOKEN, refreshToken: null }) })
     })
 
     test("a job whose repository holds no publish grant publishes nothing, GitHub is never asked, and the archive is deleted", async () => {
@@ -426,10 +309,9 @@ describe("pipeline sites", () => {
       expect(await archiveStored(archive)).toBe(false)
     })
 
-    // Pages 0.2.0 does not pass GITHUB_API_URL to its site operations. Keep this fixture local.
-    test.skip("with its grant, the job publishes its own repository's site, named from its token, and the archive is deleted", async () => {
+    test("with its grant, the job publishes its own repository's site, named from its token, and the archive is deleted", async () => {
       expect(await action(await personToken(), "connectors:allow", {
-        connection: `staticSiteHostGithubPages:${pages}`, holder: { repository: "42" }, grants: [{ resourceType: "site", instance: "fixture-gh/site", permission: "publish" }],
+        connection: `github:${pages}`, holder: { repository: "42" }, grants: [{ resourceType: "site", instance: "fixture-gh/site", permission: "publish" }],
       })).toEqual({ status: "allowed", holder: "repository:42" })
       const archive = await upload(await jobToken())
       const before = githubCalls.length
@@ -482,9 +364,138 @@ describe("pipeline sites", () => {
     test("only an owner grants on a connection", async () => {
       const grants = [{ resourceType: "site", instance: "fixture-gh/site", permission: "publish" }]
       for (const token of [await personToken({ role: "member" }), await jobToken()]) {
-        expect(await action(token, "connectors:allow", { connection: `staticSiteHostGithubPages:${pages}`, holder: { repository: "42" }, grants })).toMatchObject({ status: "refused" })
+        expect(await action(token, "connectors:allow", { connection: `github:${pages}`, holder: { repository: "42" }, grants })).toMatchObject({ status: "refused" })
       }
     })
+  })
+})
+
+// ---- the organization's connectors ---------------------------------------------------------------------------------
+
+describe("the organization's connectors", () => {
+  let own = ""
+  let others = ""
+  let readPermission = ""
+  beforeAll(async () => {
+    // The same account as the Pages connection above, so the connector keeps its connection.
+    own = await storeConnection({ mount: "github", system: "github", organization: ORGANIZATION, reach: ["fixture-gh"], account: "fixture-gh", resources: GITHUB_RESOURCES, blob: JSON.stringify({ accessToken: GITHUB_ACCESS_TOKEN, refreshToken: null }) })
+    others = await storeConnection({ mount: "github", system: "github", organization: "other", reach: ["other-gh"], account: "other-gh", resources: GITHUB_RESOURCES, blob: JSON.stringify({ accessToken: "gho_otherOrganizationsToken", refreshToken: null }) })
+    const types = (await runAdmin("connection:types", {}, "github")) as ReadonlyArray<{ type: string; permissions: ReadonlyArray<string> }>
+    readPermission = types.find(({ type }) => type === "repository")!.permissions.find((permission) => permission === "read")!
+  })
+
+  test("the inventory lists this organization's connections with their system and provider/type pairs, and no other organization's", async () => {
+    const connections = (await runAdmin("connectors:connections", {})) as ReadonlyArray<{ connection: string; system: string; types: ReadonlyArray<{ provider: string; type: string }> }>
+    expect(connections.map(({ connection, system }) => ({ connection, system }))).toEqual([{ connection: `github:${own}`, system: "github" }])
+    expect(connections[0]!.types).toContainEqual({ provider: "git-host", type: "repository" })
+    expect(JSON.stringify(connections)).not.toContain(GITHUB_ACCESS_TOKEN)
+  })
+
+  test("the inventory and the connection-reading functions are no caller's", async () => {
+    await expect(client(await jobToken()).query(makeFunctionReference<"query">("connectors:connections"), {})).rejects.toThrow("Could not find public function")
+    await expect(client(await personToken()).query(makeFunctionReference<"query">("connectors:serverEnvironment"), {})).rejects.toThrow("Could not find public function")
+  })
+
+  const get = (token: string | null, connection = `github:${own}`) =>
+    action(token, "connectors:call", { connection, module: "repositories", function: "get", args: { id: "fixture-gh/site" } })
+
+  test("a job of the organization with no grant gets nothing, and GitHub is never asked", async () => {
+    const before = githubCalls.length
+    const refused = await get(await jobToken())
+    expect(refused.status).toBe("refused")
+    expect(refused.reason).toContain("repository:42 has no grant")
+    expect(githubCalls.length).toBe(before)
+  })
+
+  test("once its repository holds a grant, the job's call reaches GitHub with the connection's token, which no answer holds", async () => {
+    await runAdmin("connection:allow", { connection: own, organization: ORGANIZATION, holder: "repository:42", grants: [{ resourceType: "repository", instance: "fixture-gh/site", permission: readPermission }] }, "github")
+    const before = githubCalls.length
+    const answered = await get(await jobToken())
+    expect(answered).toEqual({ status: "missing" })
+    expect(githubCalls.slice(before).map(({ path }) => path)).toContain("/repos/fixture-gh/site")
+    expect(githubCalls.slice(before).every(({ authorization }) => authorization?.includes(GITHUB_ACCESS_TOKEN) === true)).toBe(true)
+    expect(JSON.stringify(answered)).not.toContain(GITHUB_ACCESS_TOKEN)
+  })
+
+  test("the grant is the repository's: another organization's job, another branch or a person without a grant of their own gets nothing", async () => {
+    const before = githubCalls.length
+    for (const token of [await jobToken({ repository_owner_id: "2002", repository: "other-org/site" }), await jobToken({ ref: "refs/heads/feature" }), await personToken()]) {
+      expect((await get(token)).status).toBe("refused")
+    }
+    expect(githubCalls.length).toBe(before)
+  })
+
+  test("the grant covers only what it names", async () => {
+    const before = githubCalls.length
+    const refused = await action(await jobToken(), "connectors:call", { connection: `github:${own}`, module: "repositories", function: "get", args: { id: "fixture-gh/other" } })
+    expect(refused.reason).toContain("has no grant")
+    expect(githubCalls.length).toBe(before)
+  })
+
+  test("another organization's connection in the same connector is reached by no one here", async () => {
+    await runAdmin("connection:allow", { connection: others, organization: "other", holder: "repository:42", grants: [{ resourceType: "repository", instance: "*", permission: readPermission }] }, "github")
+    const before = githubCalls.length
+    expect(await get(await jobToken(), `github:${others}`)).toEqual({ status: "refused", reason: "that is no connection of this organization's" })
+    expect(githubCalls.length).toBe(before)
+  })
+
+  test("no caller grants itself, connects, disconnects or opens a connection through the gate", async () => {
+    for (const target of [
+      { module: "connection", function: "allow", args: { organization: ORGANIZATION, holder: "repository:42", grants: [] } },
+      { module: "connection", function: "disconnect", args: { organization: ORGANIZATION } },
+      { module: "connection", function: "sealedOf", args: { organization: ORGANIZATION } },
+      { module: "deviceSignIn", function: "start", args: {} },
+      { module: "repositories", function: "get", args: { id: "fixture-gh/site", caller: { holder: "account:root", organization: ORGANIZATION } } },
+    ]) {
+      expect((await action(await personToken(), "connectors:call", { connection: `github:${own}`, ...target })).status).toBe("refused")
+    }
+    expect(await runAdmin("connection:status", { connection: own, organization: ORGANIZATION }, "github")).toMatchObject({ status: "connected" })
+  })
+
+  test("a worker's token, which names no role, is no caller", async () => {
+    expect((await get(await workerToken())).status).toBe("refused")
+    // Even claiming a role, a worker's token is no person's.
+    expect((await answer(async () => client(await workerToken({ role: "owner" })).query(makeFunctionReference<"query">("connectors:caller"), {}))).status).toBe("refused")
+    expect((await get(await workerToken({ role: "owner" }))).status).toBe("refused")
+  })
+})
+
+// ---- compute -------------------------------------------------------------------------------------------------------
+
+describe("compute", () => {
+  test("refuses while the organization has no compute connection", async () => {
+    expect(await action(await jobToken(), "compute:get", { id: "decomp/build" })).toEqual({ status: "refused", reason: "The organization has no digitalocean connection." })
+  })
+
+  describe("with a connection", () => {
+    let connection = ""
+    beforeAll(async () => {
+      connection = await storeConnection({ mount: "computeDigitalOcean", system: "digitalocean", organization: ORGANIZATION, reach: ["*"], account: "team-1", resources: DIGITALOCEAN_RESOURCES, blob: JSON.stringify({ accessToken: "do_fixture", refreshToken: null }) })
+    })
+
+    test("only an owner grants it, and the grant names the repository by its GitHub id", async () => {
+      const grants = [{ resourceType: "worker", instance: "decomp", permission: "run" }]
+      expect(await action(await personToken({ role: "member" }), "compute:allow", { holder: { repository: "42" }, grants })).toEqual({ status: "refused", reason: "Only an owner of this organization may grant compute." })
+      expect(await action(await jobToken(), "compute:allow", { holder: { repository: "42" }, grants })).toEqual({ status: "refused", reason: "Only an owner of this organization may grant compute." })
+      expect(await action(await personToken(), "compute:allow", { holder: { repository: "42" }, grants })).toEqual({ status: "allowed", holder: "repository:42" })
+      expect(connection).not.toBe("")
+    })
+
+    test("a job reads only a worker it holds a grant on, and DigitalOcean is asked nothing else", async () => {
+      const refused = await action(await jobToken(), "compute:get", { id: "decomp/build" })
+      expect(refused.status).toBe("refused")
+      expect(refused.reason).toContain("has no grant")
+    })
+
+    test("a job of another organization runs nothing", async () => {
+      expect((await action(await jobToken({ repository_owner_id: "2002", repository: "other-org/site" }), "compute:run", { spec: {} })).status).toBe("refused")
+    })
+  })
+
+  test("the worker report route answers only whether the connector took the report", async () => {
+    const post = (body: string) => fetch(`${site}/connectors/compute/digitalocean/worker-report`, { method: "POST", body })
+    expect((await post("not json")).status).toBe(400)
+    expect((await post(JSON.stringify({ worker: "w1", secret: "nope", exitCode: 0, timedOut: false, outputBase64: "" }))).status).toBe(403)
   })
 })
 
@@ -493,31 +504,31 @@ describe("pipeline sites", () => {
 describe("importing a connection", () => {
   test("a credential sealed here for import is one the connector opens, once the admin stores it", async () => {
     const credential = JSON.stringify({ accessToken: "gho_importedConnectionToken42", refreshToken: null })
-    const sealed = await runAdmin("connectors:sealForImport", { mount: "gitHostGithub", credential })
+    const sealed = await runAdmin("connectors:sealForImport", { mount: "github", credential })
     expect(sealed).toMatchObject({ status: "sealed", keyVersion: 1, organization: ORGANIZATION, system: "github" })
     expect(JSON.stringify(sealed)).not.toContain("gho_importedConnectionToken42")
     // The organization already has a GitHub account here, so a second one waits for its admission to open.
-    await runAdmin("connection:activateAdditionalAccounts", { organization: ORGANIZATION }, "gitHostGithub")
+    await runAdmin("connection:activateAdditionalAccounts", { organization: ORGANIZATION }, "github")
     const stored = await runAdmin("connection:store", {
       organization: ORGANIZATION, system: "github", account: { id: "imported", name: "imported" }, reach: ["imported-gh"],
-      sealed: sealed.sealed, keyVersion: sealed.keyVersion, expiresAt: null, refreshable: false,
-    }, "gitHostGithub")
+      sealed: sealed.sealed, keyVersion: sealed.keyVersion, expiresAt: null, refreshable: false, resources: GITHUB_RESOURCES,
+    }, "github")
     const connection = stored.connection as string | undefined
     expect(typeof connection).toBe("string")
-    await runAdmin("connection:allow", { connection, organization: ORGANIZATION, holder: "repository:42", grants: [{ resourceType: "repository", instance: "imported-gh/site", permission: "read" }] }, "gitHostGithub")
+    await runAdmin("connection:allow", { connection, organization: ORGANIZATION, holder: "repository:42", grants: [{ resourceType: "repository", instance: "imported-gh/site", permission: "read" }] }, "github")
     const before = githubCalls.length
-    expect(await action(await jobToken(), "connectors:call", { connection: `gitHostGithub:${connection}`, module: "repositories", function: "get", args: { id: "imported-gh/site" } })).toEqual({ status: "missing" })
+    expect(await action(await jobToken(), "connectors:call", { connection: `github:${connection}`, module: "repositories", function: "get", args: { id: "imported-gh/site" } })).toEqual({ status: "missing" })
     expect(githubCalls.slice(before).every(({ authorization }) => authorization?.includes("gho_importedConnectionToken42") === true)).toBe(true)
   })
 
   test("refuses a mount the organization doesn't install, and is no caller's", async () => {
     expect(await runAdmin("connectors:sealForImport", { mount: "nope", credential: "x" })).toEqual({ status: "refused", reason: "nope is no connector this organization installs" })
-    await expect(client(await personToken()).action(makeFunctionReference<"action">("connectors:sealForImport"), { mount: "gitHostGithub", credential: "x" })).rejects.toThrow("Could not find public function")
+    await expect(client(await personToken()).action(makeFunctionReference<"action">("connectors:sealForImport"), { mount: "github", credential: "x" })).rejects.toThrow("Could not find public function")
   })
 
   test("a connection is connected from a pipeline variable only for a connector the app maps one to, and only by the admin", async () => {
-    expect(await runAdmin("connectors:connectFromVariable", { mount: "gitHostGithub", reach: ["*"], value: "x" })).toEqual({ status: "refused", reason: "gitHostGithub is connected from no pipeline variable" })
-    await expect(client(await personToken()).action(makeFunctionReference<"action">("connectors:connectFromVariable"), { mount: "gitHostGithub", reach: ["*"], value: "x" })).rejects.toThrow("Could not find public function")
+    expect(await runAdmin("connectors:connectFromVariable", { mount: "github", reach: ["*"], value: "x" })).toEqual({ status: "refused", reason: "github is connected from no pipeline variable" })
+    await expect(client(await personToken()).action(makeFunctionReference<"action">("connectors:connectFromVariable"), { mount: "github", reach: ["*"], value: "x" })).rejects.toThrow("Could not find public function")
   })
 })
 
@@ -526,7 +537,7 @@ describe("importing a connection", () => {
 describe("workflow app endpoints", () => {
   test("members read the workflow list and live needs, and only owners reach binding validation", async () => {
     const componentConnection = await storeConnection({
-      mount: "gitHostGithub", system: "github", organization: ORGANIZATION, reach: ["fixture-gh"], account: "workflow-fixture",
+      mount: "github", system: "github", organization: ORGANIZATION, reach: ["fixture-gh"], account: "workflow-fixture", resources: GITHUB_RESOURCES,
       blob: JSON.stringify({ accessToken: GITHUB_ACCESS_TOKEN, refreshToken: null }),
     })
     const member = client(await personToken({ role: "member" }))
@@ -534,7 +545,7 @@ describe("workflow app endpoints", () => {
     const list = makeFunctionReference<"query">("workflows:list")
     const needs = makeFunctionReference<"query">("workflows:checkNeeds")
     const bind = makeFunctionReference<"mutation">("workflows:bind")
-    const args = { workflow: "candidate", resource: "repo", connection: `gitHostGithub:${componentConnection}`, instance: "fixture-gh/site" }
+    const args = { workflow: "candidate", resource: "repo", connection: `github:${componentConnection}`, instance: "fixture-gh/site" }
     expect(await member.query(list, {})).toEqual([])
     expect(await member.query(needs, { workflows: [{ name: args.workflow, resources: [
       { name: args.resource, provider: "git-host", type: "repository" },
@@ -559,9 +570,9 @@ describe("the app's access token", () => {
     const asOwner = await groupsAs(await personToken())
     expect(asOwner.canConnect).toBe(true)
     const mounts = asOwner.categories.flatMap((category: { connectors: Array<{ mount: string }> }) => category.connectors.map(({ mount }) => mount))
-    expect([...new Set(mounts)].sort()).toEqual(["computeDigitalOcean", "gitHostGithub", "staticSiteHostGithubPages"])
+    expect([...new Set(mounts)].sort()).toEqual(["computeDigitalOcean", "github"])
     const github = asOwner.categories.find((category: { kind: string }) => category.kind === "git-host").connectors[0]
-    expect(github.connections.map(({ connectionId }: { connectionId: string }) => connectionId)).toContain(expect.stringMatching(/^gitHostGithub:/))
+    expect(github.connections.map(({ connectionId }: { connectionId: string }) => connectionId)).toContain(expect.stringMatching(/^github:/))
     expect(github.connect?.steps?.[0]?.kind).toBe("device-code")
     const digitalOcean = asOwner.categories.find((category: { kind: string }) => category.kind === "compute").connectors[0]
     expect(digitalOcean).toMatchObject({ mount: "computeDigitalOcean", connect: null, connectHosts: [] })
@@ -581,7 +592,7 @@ describe("the app's access token", () => {
   })
 
   test("starts no sign-in for a member, and none that needs a redirect back", async () => {
-    expect((await action(await personToken({ role: "member" }), "connectors:startSignIn", { mount: "gitHostGithub", inputs: {} })).reason).toBe("Only an owner of this organization may connect it.")
+    expect((await action(await personToken({ role: "member" }), "connectors:startSignIn", { mount: "github", inputs: {} })).reason).toBe("Only an owner of this organization may connect it.")
     expect((await action(await personToken(), "connectors:startSignIn", { mount: "computeDigitalOcean", inputs: { region: "nyc2" } })).reason).toContain("redirect back to Jive")
     expect((await action(await personToken(), "connectors:pollSignIn", { mount: "nope", requestId: "r" })).reason).toBe("This connector sign-in is unavailable.")
   })
