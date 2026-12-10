@@ -6,6 +6,7 @@ import { answerQuestion, askEach, delegate, timed, timedWithResource } from "../
 export const {
   register, registerOne, createTask, setTaskFields, requeueTask, task, tasksAt, take, complete, startSubWorkflowTasks, subWorkflowTaskEnded, sweepSubWorkflowTasks, timerTurnDue,
 } = workflowFunctions({
+  workflowNames: ["answerQuestion", "delegate", "askEach", "timed", "timedWithResource"],
   workflows: [answerQuestion, delegate, askEach, timed, timedWithResource],
   components: componentsGeneric(),
   connectors: { organization: "acme", installed: [] },

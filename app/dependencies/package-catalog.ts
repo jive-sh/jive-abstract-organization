@@ -10,7 +10,7 @@ import type { DependencyKind, PublishedPackage } from "./kinds"
 export interface PackageCatalog {
   /** Whether Jive's public index lists `name` under the kind's index kind. */
   listed(input: { readonly name: string; readonly kind: DependencyKind }): Promise<Result.Result<boolean, string>>
-  /** The version npm's `latest` tag names now, with that version's dependencies and its manifest's `jive` block. */
+  /** The version npm's `latest` tag names now, with that version's dependencies and its manifest's `jive` block and `exports`. */
   latest(name: string): Promise<Result.Result<PublishedPackage, string>>
 }
 
@@ -23,6 +23,7 @@ const VersionDocument = Schema.Struct({
   version: Schema.String,
   dependencies: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
   jive: Schema.optionalKey(Schema.Unknown),
+  exports: Schema.optionalKey(Schema.Unknown),
 })
 const decodeVersionDocument = Schema.decodeUnknownResult(VersionDocument)
 
@@ -63,7 +64,7 @@ export class HttpPackageCatalog implements PackageCatalog {
     if (!response.ok) return Result.fail(`npm answered HTTP ${response.status} for ${name}`)
     const document = decodeVersionDocument(await response.json().catch(() => null))
     if (Result.isFailure(document) || document.success.name !== name) return Result.fail(`npm's latest version of ${name} isn't a version document this server can read`)
-    const { version, dependencies, jive } = document.success
-    return Result.succeed({ name, version, dependencies: dependencies === undefined ? {} : dependencies, jive })
+    const { version, dependencies, jive, exports } = document.success
+    return Result.succeed({ name, version, dependencies: dependencies === undefined ? {} : dependencies, jive, exports })
   }
 }

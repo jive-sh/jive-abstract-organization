@@ -35,9 +35,19 @@ describe("the latest version of a package", () => {
     expect(requests).toEqual(["/jive-connector-jira/latest"])
   })
 
-  test("of a version whose manifest has no jive block or no dependencies", async () => {
+  test("of a version whose manifest has no jive block, no exports or no dependencies", async () => {
     documents["jive-agentic-workflow-plain"] = { name: "jive-agentic-workflow-plain", version: "1.2.3", license: "MIT" }
-    expect(await catalog().latest("jive-agentic-workflow-plain")).toEqual(Result.succeed({ name: "jive-agentic-workflow-plain", version: "1.2.3", dependencies: {}, jive: undefined }))
+    expect(await catalog().latest("jive-agentic-workflow-plain")).toEqual(
+      Result.succeed({ name: "jive-agentic-workflow-plain", version: "1.2.3", dependencies: {}, jive: undefined, exports: undefined }),
+    )
+  })
+
+  test("with its manifest's exports, which say whether a workflow package publishes its workflows' names", async () => {
+    const exports = { ".": "./dist/index.js", "./workflows": "./src/generated/workflows.ts", "./workflow-names": "./src/generated/workflow-names.ts" }
+    documents["jive-agentic-workflow-named"] = { name: "jive-agentic-workflow-named", version: "0.2.0", exports }
+    expect(await catalog().latest("jive-agentic-workflow-named")).toEqual(
+      Result.succeed({ name: "jive-agentic-workflow-named", version: "0.2.0", dependencies: {}, jive: undefined, exports }),
+    )
   })
 
   test.each([

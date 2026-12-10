@@ -4,6 +4,7 @@ import { delegateToMissing } from "../definitions"
 
 /** An organization whose one workflow has a sub-workflow step naming a workflow it does not install. */
 export const { register } = workflowFunctions({
+  workflowNames: ["delegateToMissing"],
   workflows: [delegateToMissing],
   components: componentsGeneric(),
   connectors: { organization: "acme", installed: [] },

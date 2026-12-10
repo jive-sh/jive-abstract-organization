@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test"
 import { getFunctionName } from "convex/server"
+import { ConvexError } from "convex/values"
 import { Schema } from "effect"
 import { AgentRunner, TaskSchema, Workflow } from "@jive-sh/workflow-platform"
 import { machineLaunchUses } from "../app/compute/launcher-tables"
@@ -118,7 +119,7 @@ const run = async (reference: string, args: any) => {
 /** The app's generated `components`: one recording component per workflow and per connector mount. */
 const components: Record<string, any> = { review: componentOf("review"), plain: componentOf("plain"), github: componentOf("github"), jira: componentOf("jira") }
 const functionsOf = (workflows: Parameters<typeof workflowFunctions>[0]["workflows"], over: Record<string, any> = components) =>
-  workflowFunctions({ workflows, components: over, connectors: { organization: ORGANIZATION, installed: installedConnectors } })
+  workflowFunctions({ workflowNames: workflows.map((workflow) => workflow.name), workflows, components: over, connectors: { organization: ORGANIZATION, installed: installedConnectors } })
 const functions = functionsOf([review, plain])
 const call = (name: keyof typeof functions, args: unknown = {}): Promise<any> => (functions[name] as any)._handler({ db, runQuery: run, runMutation: run }, args)
 const appCall = (identity: Record<string, unknown> | null, name: keyof typeof functions, args: unknown = {}): Promise<any> =>
@@ -282,7 +283,7 @@ describe("app workflows", () => {
 })
 
 describe("a bound resource's latest use", () => {
-  const launching = workflowFunctions({ workflows: [review, plain], components, connectors: { organization: ORGANIZATION, installed: installedConnectors }, otherUses: [machineLaunchUses] })
+  const launching = workflowFunctions({ workflowNames: ["review", "plain"], workflows: [review, plain], components, connectors: { organization: ORGANIZATION, installed: installedConnectors }, otherUses: [machineLaunchUses] })
   const useOf = async (name = "source"): Promise<unknown> => {
     const read = await (launching.resourceRequirements as any)._handler({ db, runQuery: run, runMutation: run }, { workflow: "review" })
     return read.find((one: { name: string }) => one.name === name).use
@@ -451,13 +452,13 @@ describe("a workflow whose resources are all bound", () => {
 describe("installing the organization's workflows", () => {
   test("installs each named workflow's component once, under its own name", () => {
     const used: Array<{ readonly name: string }> = []
-    installWorkflows({ app: { use: (_component, options) => used.push(options) }, component: "platform", workflows: [review, plain] })
+    installWorkflows({ app: { use: (_component, options) => used.push(options) }, component: "platform", workflowNames: ["review", "plain"] })
     expect(used).toEqual([{ name: "review" }, { name: "plain" }])
   })
 
   test("refuses a list naming one workflow twice, both for the components and for the functions over them", () => {
     const used: Array<unknown> = []
-    expect(() => installWorkflows({ app: { use: (_component, options) => used.push(options) }, component: "platform", workflows: [review, plain, review] })).toThrow(
+    expect(() => installWorkflows({ app: { use: (_component, options) => used.push(options) }, component: "platform", workflowNames: ["review", "plain", "review"] })).toThrow(
       "the organization lists review more than once; each workflow is installed once",
     )
     expect(used).toEqual([])
@@ -468,6 +469,30 @@ describe("installing the organization's workflows", () => {
     expect(() => functionsOf([review, plain], { review: components.review })).toThrow(
       "plain has no component; convex.config.ts installs it with installWorkflows",
     )
+  })
+
+  test("refuses definitions that name other workflows than the names installWorkflows installed components under", () => {
+    const connectors = { organization: ORGANIZATION, installed: installedConnectors }
+    const differing = (workflowNames: ReadonlyArray<string>) => {
+      try {
+        workflowFunctions({ workflowNames, workflows: [review, plain], components, connectors })
+      } catch (error) {
+        return error instanceof ConvexError ? error.data : error
+      }
+      return "not refused"
+    }
+    expect(differing(["review"])).toEqual({
+      tag: "WorkflowListsDiffer", message: "installed.ts and installedWorkflows.ts list different workflows: plain is not in installed.ts's workflowNames",
+    })
+    expect(differing(["review", "plain", "triage"])).toEqual({
+      tag: "WorkflowListsDiffer", message: "installed.ts and installedWorkflows.ts list different workflows: triage has no definition",
+    })
+    expect(differing(["review", "triage"])).toEqual({
+      tag: "WorkflowListsDiffer",
+      message: "installed.ts and installedWorkflows.ts list different workflows: triage has no definition; plain is not in installed.ts's workflowNames",
+    })
+    // The same names in another order are the same workflows: each component is found by its workflow's name.
+    expect(differing(["plain", "review"])).toBe("not refused")
   })
 
   test("refuses a workflow it doesn't install, naming the organization", async () => {
@@ -680,6 +705,7 @@ describe("model account priority for an agent step", () => {
   const other = agentWorkflow("other")
   const installed = ["generator", "jev"].map((mount) => ({ mount, identity: { system: mount, name: mount, connect: null } }))
   const functions = workflowFunctions({
+    workflowNames: ["thinking", "other", "plain"],
     workflows: [workflow, other, plain],
     components: { ...components, thinking: componentOf("thinking"), other: componentOf("other"), generator: componentOf("generator"), jev: componentOf("jev") },
     connectors: { organization: ORGANIZATION, installed },
@@ -797,7 +823,7 @@ describe("model account priority for an agent step", () => {
 
   test("generation needs an admitted agent run even for a code step with a connector binding", async () => {
     const code = oneStep({ name: "thinking", resources: { primary: generate }, uses: ["primary"] })
-    const cpu = workflowFunctions({ workflows: [code], components: { thinking: componentOf("thinking"), generator: componentOf("generator") },
+    const cpu = workflowFunctions({ workflowNames: ["thinking"], workflows: [code], components: { thinking: componentOf("thinking"), generator: componentOf("generator") },
       connectors: { organization: ORGANIZATION, installed } })
     const args = { workflow: "thinking", step: "work", resource: "primary", generation: true }
     const ctx = { db, runQuery: componentCall }

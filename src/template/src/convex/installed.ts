@@ -1,15 +1,15 @@
-import type { Workflow } from "@jive-sh/workflow-platform"
 import { githubIdentity } from "jive-connector-github"
 import type { InstalledConnector } from "jive-abstract-organization/app/index.js"
 
 export { organization } from "./organization"
 
 /**
- * The workflows the organization runs, each a definition a workflow package exports from `<package>/workflows`. Both
- * `convex.config.ts` (their components) and `workflows.ts` (the functions over them) read this list, and each workflow
- * in it is installed once. None yet.
+ * The names of the workflows the organization runs, each package's names from its `<package>/workflow-names`, a module
+ * that imports nothing. `convex.config.ts` installs one component per name, and Convex evaluates that config within one
+ * second on every push, so it loads none of the workflows' code. Their definitions are in `installedWorkflows.ts`, and
+ * `workflows.ts` refuses definitions that name other workflows than these. None yet.
  */
-export const workflows: ReadonlyArray<Workflow.WorkflowDefinition<any, any>> = []
+export const workflowNames: ReadonlyArray<string> = []
 
 /**
  * The connectors the organization installs, each a dependency in `package.json`: the name its component is mounted

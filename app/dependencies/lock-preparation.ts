@@ -1,3 +1,4 @@
+import { kindNamed } from "./kinds"
 import type { SourceRepository } from "./source-repository"
 
 export const PREPARATION_WORKFLOW = "jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/main"
@@ -45,9 +46,9 @@ export function isLockResult(value: Record<string, unknown>): value is Record<st
       typeof value.manifest !== "string" || value.manifest.length === 0 || value.manifest.length > ARTIFACT_LIMIT ||
       typeof value.lockfile !== "string" || value.lockfile.length === 0 || value.lockfile.length > LOCK_LIMIT ||
       typeof value.config !== "object" || value.config === null || Array.isArray(value.config)) return false
-  const paths = value.package.startsWith("jive-connector-")
-    ? ["src/convex/installed.ts", "src/convex/convex.config.ts"]
-    : ["src/convex/installed.ts"]
+  const kind = kindNamed(value.package)
+  if (kind === undefined) return false
+  const paths = kind.files
   const files = Object.entries(value.config)
   if (files.length !== paths.length) return false
   let size = utf8.encode(value.manifest).length

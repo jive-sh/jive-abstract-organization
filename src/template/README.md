@@ -4,12 +4,16 @@ The organization `example-jive-organization` on Jive: its Convex server, made wi
 [jive-abstract-organization](https://github.com/jive-sh/jive-abstract-organization). Jive hosts the server (managed),
 or the organization runs it (self-hosted), as the organization chose when it was created on Jive.
 
-- `src/convex/` is the Convex app. `installed.ts` lists the workflows the organization runs: none yet.
-  `convex.config.ts` installs the workflow platform's component once for each of them, under the workflow's name, and
-  `workflows.ts` makes the functions over them. A workflow joins by adding the definition its package exports from `<package>/workflows` to `installed.ts`.
+- `src/convex/` is the Convex app. `installed.ts` lists the names of the workflows the organization runs: none yet.
+  `convex.config.ts` installs the workflow platform's component once for each name. It reads the names alone, never
+  the workflows' code, because Convex evaluates it within one second on every push. `installedWorkflows.ts` lists the
+  workflows' definitions, and `workflows.ts` makes the functions over them, refusing definitions that name other
+  workflows than `installed.ts` does. A workflow joins by adding the names its package exports from
+  `<package>/workflow-names` to `installed.ts`'s `workflowNames`, and the definitions it exports from
+  `<package>/workflows` to `installedWorkflows.ts`'s `workflows`, as Add workflow does.
 - `organization.ts` holds the organization's name. `auth.config.ts` imports it from there rather than from
-  `installed.ts`, which loads every connector and workflow package, because Convex evaluates the auth config within one
-  second when the app is pushed.
+  `installed.ts`, which loads every connector package, because Convex evaluates the auth config within one second when
+  the app is pushed.
 - The organization starts with one connector, `jive-connector-github`, mounted as `github`. An owner connects GitHub
   from the Jive app's connectors page, where this server runs the connector's device sign-in and the owner picks which
   resource types to enable. Once a connection enables repositories, Add connector and Add workflow can commit the

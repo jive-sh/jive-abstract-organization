@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
-import { CONVEX_CONFIG_FILE, INSTALLED_FILE, type PublishedPackage } from "../app/dependencies/kinds"
+import { CONVEX_CONFIG_FILE, INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE, type PublishedPackage } from "../app/dependencies/kinds"
 
 /**
  * The connectors of the connector redesign as npm serves each one's version document, in `connector-versions/`: the
@@ -27,14 +27,18 @@ export const versionDocumentOf = (name: PublishedConnectorName): Record<string, 
 /** One connector as the catalog gives it: what the decision to install it reads from its version document. */
 export const publishedConnector = (name: PublishedConnectorName): PublishedPackage => {
   const document = versionDocumentOf(name)
-  return { name, version: document["version"] as string, dependencies: document["dependencies"] as Record<string, string>, jive: document["jive"] }
+  return {
+    name, version: document["version"] as string, dependencies: document["dependencies"] as Record<string, string>,
+    jive: document["jive"], exports: document["exports"],
+  }
 }
 
 const template = (path: string) => readFileSync(join(import.meta.dir, "../src/template", path), "utf8")
 
-/** The files of an organization made from this abstract's template, which Add connector reads and writes. */
+/** The files of an organization made from this abstract's template, which Add connector and Add workflow read and write. */
 export const TEMPLATE_FILES = {
   "package.json": template("package.json"),
   [INSTALLED_FILE]: template(INSTALLED_FILE),
   [CONVEX_CONFIG_FILE]: template(CONVEX_CONFIG_FILE),
+  [INSTALLED_WORKFLOWS_FILE]: template(INSTALLED_WORKFLOWS_FILE),
 } as const

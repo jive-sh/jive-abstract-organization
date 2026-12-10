@@ -23,9 +23,12 @@ server, built from this abstract and deployed from the organization's repository
     `CONNECTION_KEY`, and a connector that names its own is refused (`ConnectionKeyOverridden`). The app declares
     `connectorAppEnv`: `CONNECTION_KEY`, `WORKER_REPORT_URL`, `NPM_REGISTRY_URL` and the Jira and Convex OAuth client
     variables, all optional. A mount listed in one place and not the other, or twice, is refused.
-  - `installWorkflows({ app, component, workflows })` installs `@jive-sh/workflow-platform`'s component once for each
-    workflow in the organization's list, under the workflow's name, so each workflow has one queue, one set of budgets
-    and one lock. A list naming a workflow twice is refused (`WorkflowListedTwice`).
+  - `installWorkflows({ app, component, workflowNames })` installs `@jive-sh/workflow-platform`'s component once for
+    each name in the organization's list of its workflows' names, under that name, so each workflow has one queue, one
+    set of budgets and one lock. A list naming a workflow twice is refused (`WorkflowListedTwice`). The list is
+    `installed.ts`'s `workflowNames`, read from each workflow package's `<package>/workflow-names`, a module that imports
+    nothing (0.23.0). Convex evaluates `convex.config.ts` within one second on every push, so the config loads none of
+    the workflows' code: the definitions, which load every step's code, stay in `installedWorkflows.ts`.
 - For `auth.config.ts`: `organizationAuthConfig({ organization, githubActionsJwks?, jive? })`, the only callers the
   server knows: GitHub Actions (issuer `https://token.actions.githubusercontent.com`, GitHub's keys, RS256) and Jive's
   server (issuer `https://api.jive.sh`, ES256, keys at `JIVE_JWKS_URL`, the main server's `/.well-known/jwks.json`), each
@@ -34,7 +37,7 @@ server, built from this abstract and deployed from the organization's repository
   address (`CONVEX_SITE_URL`, which Convex sets), it also trusts itself for its compute workers (Worker access, below).
   Tests pass their own key sets, and `own` for the server's own issuer. Convex evaluates the auth config within one
   second when the app is pushed, so the template's `auth.config.ts` imports this from `app/auth-config.js` and the
-  organization's name from `organization.ts`, never from `installed.ts`, which loads every connector and workflow package.
+  organization's name from `organization.ts`, never from `installed.ts`, which loads every connector package.
 - For the app's function modules:
   - `connectorFunctions({ organization, installed, components, signInOf? })`, the functions over the connectors (below).
   - `computeFunctions({ organization, mount, system, components })`: `allow`, `run`, `get`, `remove`, `createVolume` and
@@ -42,10 +45,13 @@ server, built from this abstract and deployed from the organization's repository
     `workerReportPath` (`/connectors/compute/digitalocean/worker-report` for DigitalOcean).
   - `pipelineSiteFunctions({ organization, mount, components, module })`: `archiveUploadUrl`, `publish`, `publication`
     and the internal `archiveSize`, over the organization's GitHub Pages connector.
-  - `workflowFunctions({ workflows, components, connectors, otherUses? })`: the internal functions over the workflows
-    (registering, budgets, tasks, binding resources, giving out work, and handing a task to the workflow a sub-workflow
-    step names; Sub-workflows, below), and `requirements`, what a member reads of each workflow's resources. The app
-    exports them from its `workflows` module, whose `register` the deploy runs. Registration stores the source package
+  - `workflowFunctions({ workflowNames, workflows, components, connectors, otherUses? })`: the internal functions over
+    the workflows (registering, budgets, tasks, binding resources, giving out work, and handing a task to the workflow a
+    sub-workflow step names; Sub-workflows, below), and `requirements`, what a member reads of each workflow's resources.
+    `workflowNames` is the list `installWorkflows` is given (`installed.ts`), and `workflows` holds the definitions
+    (`installedWorkflows.ts`, which only the modules that run workflows import). Definitions naming other workflows than
+    `workflowNames` are refused (`WorkflowListsDiffer`), so the components and the functions over them never disagree.
+    The app exports them from its `workflows` module, whose `register` the deploy runs. Registration stores the source package
     from the workflow definition, when present, and `workflowView:list` returns the recorded package. `otherUses` adds records of uses of
     the resources beside the workflows' own step runs: `[machineLaunchUses]` with the compute launcher.
   - `workflowViewFunctions({ organization, workflows, components })`: what a member sees of the workflows (Workflow
@@ -185,8 +191,16 @@ Add connector writes only these lines. A compute connector also needs `computeFu
 
 ### What Add workflow writes
 
-Add workflow accepts a `jive-agentic-workflow-<name>` package. The commit imports the definitions the package exports
-from `<package>/workflows` into `installed.ts`, and spreads them into `workflows`.
+Add workflow accepts a `jive-agentic-workflow-<name>` package built with jive-abstract-agentic-workflow 0.5.0 or later,
+whose published manifest exports `<package>/workflow-names` (0.23.0). The commit edits two files, in the form
+jive-sh-organization uses. For `jive-agentic-workflow-skill-refinement`:
+
+- `installed.ts` imports the workflows' names, from a module that imports nothing:
+  `import { workflowNames as skillRefinementWorkflowNames } from "jive-agentic-workflow-skill-refinement/workflow-names"`,
+  and spreads them last into `workflowNames`, which `convex.config.ts` installs a component per name from.
+- `installedWorkflows.ts` imports the definitions:
+  `import { workflows as skillRefinement } from "jive-agentic-workflow-skill-refinement/workflows"`, and spreads them
+  last into `workflows`, which `workflows.ts` gives `workflowFunctions`.
 
 ### What is refused
 
@@ -199,7 +213,12 @@ Nothing is committed for any of these:
 - a connector whose manifest declares no `jive.connector`, because a build before jive-abstract-connector 0.10.2
   published it. The answer says to rebuild it on 0.10.2 or later and publish it again;
 - a connector whose identity `installed.ts` already imports or declares, whose mount `installed.ts` already lists, or
-  whose component name `convex.config.ts` already imports or declares.
+  whose component name `convex.config.ts` already imports or declares;
+- a workflow package whose manifest exports no `<package>/workflow-names`, because a build before
+  jive-abstract-agentic-workflow 0.5.0 published it. The answer says to rebuild it on 0.5.0 or later and publish it
+  again;
+- a workflow, to an organization with no `src/convex/installedWorkflows.ts`, made from a template before 0.23.0
+  (Upgrading to 0.23.0, below).
 
 An organization made from a template before 0.22.4 hits the last of these when it adds `jive-connector-github`. It
 installs the retired `jive-connector-git-host-github`, whose identity is also named `githubIdentity`. Such an
@@ -209,7 +228,9 @@ A repository that commits `bun.lock` is refused unless the organization prepares
 Jive's shared CI runner resolves the lockfile, and the commit carries it with the other edits. The server accepts the
 runner's result only if the runner wrote the same edits. So the runner must write them with this package's
 `preparationArtifacts`, bundled from `app/dependencies/preparation-artifacts.ts`, and give it npm's document of the same
-version, `jive` block included.
+version, `jive` block and `exports` included. It reads the files `preparationSourceFiles` names for the package, from
+the same bundle: `package.json` and each file the package's kind edits, which for a workflow package includes
+`src/convex/installedWorkflows.ts` since 0.23.0.
 
 ## Workflow views (0.9.0)
 
@@ -630,6 +651,20 @@ Upgrading from 0.5: the app declares `defineApp({ env: connectorAppEnv })`, list
 gives `workflowFunctions` its `connectors`, exports `connectors.ts` and `auth.config.ts` as the template does, and drops
 `connectionCatalogRevision`, `disconnectConnection` and `setConnections`, whose copied catalog is gone. The template
 shows every file.
+
+Upgrading to 0.23.0, so that `convex.config.ts` loads the workflows' names instead of their code:
+
+1. Every workflow package the organization installs moves to a version built with jive-abstract-agentic-workflow 0.5.0
+   or later, which exports `<package>/workflow-names`.
+2. `installed.ts` lists names only: `export const workflowNames: ReadonlyArray<string>`, each package's spread from
+   `import { workflowNames as <name>WorkflowNames } from "<package>/workflow-names"`. It imports no `<package>/workflows`.
+3. A new `src/convex/installedWorkflows.ts` holds the definitions `installed.ts` held, as
+   `export const workflows: ReadonlyArray<Workflow.WorkflowDefinition<any, any>>`.
+4. `convex.config.ts` calls `installWorkflows({ app, component, workflowNames })`, importing `workflowNames` from
+   `installed.ts`.
+5. Every module that runs workflows imports `workflows` from `installedWorkflows.ts`: `workflows.ts`, which also gives
+   `workflowFunctions` the `workflowNames` from `installed.ts`, and any module calling `workflowViewFunctions` or
+   `computeLauncherFunctions`.
 
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

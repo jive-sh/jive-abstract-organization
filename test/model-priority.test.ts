@@ -30,7 +30,7 @@ test("competing takes of three queued tasks use two installed models and resume 
   const t = convexTest(defineSchema({ ...resourceTables, ...workflowAdmissionTables, ...spendingLimitTables }), {
     "./convex/_generated/api.ts": async () => ({}),
     "./convex/workflows.ts": async () => workflowFunctions({
-      workflows: [thinking], components: componentsGeneric(),
+      workflowNames: ["thinking"], workflows: [thinking], components: componentsGeneric(),
       connectors: { organization: "acme", installed: [{ mount: "generator", identity: { system: "generator", name: "Generator", connect: null } }] },
     }),
   })

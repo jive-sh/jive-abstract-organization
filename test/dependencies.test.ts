@@ -4,9 +4,9 @@ import { join } from "node:path"
 import { getFunctionName } from "convex/server"
 import { Result } from "effect"
 import { sha256, type LockDispatch } from "../app/dependencies/lock-preparation"
-import { preparationArtifacts } from "../app/dependencies/preparation-artifacts"
+import { preparationArtifacts, preparationSourceFiles } from "../app/dependencies/preparation-artifacts"
 import { DEPENDENCIES_HOLDER, dependencyFunctions } from "../app/dependencies/functions"
-import { CONVEX_CONFIG_FILE, INSTALLED_FILE, workflowKind, type PublishedPackage, type SourceFiles } from "../app/dependencies/kinds"
+import { CONVEX_CONFIG_FILE, INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE, workflowKind, type PublishedPackage, type SourceFiles } from "../app/dependencies/kinds"
 import type { PackageCatalog } from "../app/dependencies/package-catalog"
 import { readSourceArchive } from "../app/dependencies/source-archive"
 import { appendToArray, boundNamesOf, identifierOf, withDependency, withImport } from "../app/dependencies/source-edits"
@@ -37,6 +37,7 @@ const git = (cwd: string, ...args: ReadonlyArray<string>): string => {
 const MANIFEST = TEMPLATE_FILES["package.json"]
 const INSTALLED = TEMPLATE_FILES[INSTALLED_FILE]
 const CONFIG = TEMPLATE_FILES[CONVEX_CONFIG_FILE]
+const INSTALLED_WORKFLOWS = TEMPLATE_FILES[INSTALLED_WORKFLOWS_FILE]
 
 /** `text` with `from`, which it must hold exactly once, replaced by `to`. */
 const replacedOnce = (text: string, from: string, to: string): string => {
@@ -151,24 +152,39 @@ class FakeGitHost {
   }
 }
 
+/** The `exports` a workflow package's build publishes: its workflows, and since jive-abstract-agentic-workflow 0.5.0 their names. */
+const workflowPackageExports = (input: { readonly names: boolean }) => ({
+  ".": { types: "./src/index.ts", import: "./dist/index.js" },
+  "./README.md": "./README.md",
+  "./workflows": "./src/generated/workflows.ts",
+  ...(input.names ? { "./workflow-names": "./src/generated/workflow-names.ts" } : {}),
+})
+
 /**
  * Jive's public index and npm, as fixed answers: each connector of the redesign as its version document gives it, the
- * retired `jive-connector-task-board-jira` (still in the index, which lists every `jive-connector-` name), and a workflow.
+ * retired `jive-connector-task-board-jira` (still in the index, which lists every `jive-connector-` name), a workflow
+ * package built with jive-abstract-agentic-workflow 0.5.0, and one built before it, which publishes no names module.
  */
 class FakeCatalog implements PackageCatalog {
   index: Array<{ readonly name: string; readonly kind: string }> = [
     ...PUBLISHED_CONNECTORS.map(({ name }) => ({ name, kind: "connector" })),
     { name: "jive-connector-task-board-jira", kind: "connector" },
     { name: "jive-agentic-workflow-skill-refinement", kind: "workflow" },
+    { name: "jive-agentic-workflow-comment-answering", kind: "workflow" },
   ]
   registry: Record<string, PublishedPackage> = {
     ...Object.fromEntries(PUBLISHED_CONNECTORS.map(({ name }) => [name, publishedConnector(name)])),
     "jive-connector-task-board-jira": {
-      name: "jive-connector-task-board-jira", version: "0.2.1", jive: undefined,
+      name: "jive-connector-task-board-jira", version: "0.2.1", jive: undefined, exports: undefined,
       dependencies: { "jive-abstract-connector": "0.8.1", "jive-abstract-connector-task-board": "0.1.3" },
     },
-    "jive-connector-unindexed-thing": { name: "jive-connector-unindexed-thing", version: "1.0.0", dependencies: { "jive-abstract-connector": "0.10.0" }, jive: undefined },
-    "jive-agentic-workflow-skill-refinement": { name: "jive-agentic-workflow-skill-refinement", version: "0.1.2", dependencies: {}, jive: undefined },
+    "jive-connector-unindexed-thing": { name: "jive-connector-unindexed-thing", version: "1.0.0", dependencies: { "jive-abstract-connector": "0.10.0" }, jive: undefined, exports: undefined },
+    "jive-agentic-workflow-skill-refinement": {
+      name: "jive-agentic-workflow-skill-refinement", version: "0.3.0", dependencies: {}, jive: undefined, exports: workflowPackageExports({ names: true }),
+    },
+    "jive-agentic-workflow-comment-answering": {
+      name: "jive-agentic-workflow-comment-answering", version: "0.3.0", dependencies: {}, jive: undefined, exports: workflowPackageExports({ names: false }),
+    },
   }
   async listed({ name, kind }: Parameters<PackageCatalog["listed"]>[0]) {
     return Result.succeed(this.index.some((entry) => entry.name === name && entry.kind === kind.indexKind))
@@ -224,7 +240,7 @@ const add = (name: string, identity: Record<string, unknown> | null = person("ow
 
 const originalFetch = globalThis.fetch
 beforeEach(() => {
-  host = new FakeGitHost({ "package.json": MANIFEST, [INSTALLED_FILE]: INSTALLED, [CONVEX_CONFIG_FILE]: CONFIG, "README.md": "acme\n" })
+  host = new FakeGitHost({ "package.json": MANIFEST, [INSTALLED_FILE]: INSTALLED, [CONVEX_CONFIG_FILE]: CONFIG, [INSTALLED_WORKFLOWS_FILE]: INSTALLED_WORKFLOWS, "README.md": "acme\n" })
   catalog = new FakeCatalog()
   db = new Database()
   fetched = []
@@ -354,7 +370,7 @@ describe("each connector of the redesign, added to an organization made from the
   })
 
   const LAST_INSTALLED_IMPORT = `import type { InstalledConnector } from "jive-abstract-organization/app/index.js"\n`
-  const LAST_CONFIG_IMPORT = `import { connectors, workflows } from "./installed"\n`
+  const LAST_CONFIG_IMPORT = `import { connectors, workflowNames } from "./installed"\n`
 
   /** The two files with the connector added and nothing else changed: each import after the last, each entry last in its list. */
   const expectedFiles = (input: { readonly files: SourceFiles; readonly wiring: (typeof WIRING)[number] }) => {
@@ -523,15 +539,49 @@ describe("what is refused, with nothing committed", () => {
     expect((await add("jive-connector-jira")).reason).toContain(SOURCE_REPOSITORY_ID_VARIABLE)
     nothingCommitted(before)
   })
+
+  test("a workflow package built before jive-abstract-agentic-workflow 0.5.0, which publishes no names module", async () => {
+    const before = host.head()
+    expect(await add("jive-agentic-workflow-comment-answering")).toEqual({
+      status: "refused",
+      reason: "jive-agentic-workflow-comment-answering@0.3.0 publishes no jive-agentic-workflow-comment-answering/workflow-names, which lists its workflows' names: rebuild it with jive-abstract-agentic-workflow 0.5.0 or later and publish it again",
+    })
+    nothingCommitted(before)
+  })
+
+  test("a workflow, to an organization made from a template before 0.23.0, which has no installedWorkflows.ts", async () => {
+    host = new FakeGitHost({ "package.json": MANIFEST, [INSTALLED_FILE]: INSTALLED, [CONVEX_CONFIG_FILE]: CONFIG, "README.md": "acme\n" })
+    const before = host.head()
+    expect(await add("jive-agentic-workflow-skill-refinement")).toEqual({ status: "refused", reason: `the repository has no ${INSTALLED_WORKFLOWS_FILE}` })
+    nothingCommitted(before)
+  })
 })
 
 describe("an owner adds a workflow", () => {
-  test("it is imported from the package's workflows and spread into the organization's list", async () => {
+  test("its names are spread into installed.ts from the package's workflow-names, and its definitions into installedWorkflows.ts from its workflows", async () => {
     const answer = await add("jive-agentic-workflow-skill-refinement")
-    expect(answer).toMatchObject({ status: "committed", version: "0.1.2" })
-    expect(host.file(INSTALLED_FILE)).toContain(`import { workflows as skillRefinement } from "jive-agentic-workflow-skill-refinement/workflows"`)
-    expect(host.file(INSTALLED_FILE)).toContain("= [...skillRefinement]")
-    expect([...host.changedInHead()].sort()).toEqual([INSTALLED_FILE, "package.json"].sort())
+    expect(answer).toMatchObject({ status: "committed", version: "0.3.0" })
+    expect(JSON.parse(host.file("package.json")).dependencies["jive-agentic-workflow-skill-refinement"]).toBe("0.3.0")
+    const lastInstalledImport = `import type { InstalledConnector } from "jive-abstract-organization/app/index.js"\n`
+    const lastDefinitionsImport = `import type { Workflow } from "@jive-sh/workflow-platform"\n`
+    // `git show` drops the files' last newline.
+    expect(host.file(INSTALLED_FILE)).toBe(replacedOnce(
+      replacedOnce(INSTALLED, lastInstalledImport, `${lastInstalledImport}import { workflowNames as skillRefinementWorkflowNames } from "jive-agentic-workflow-skill-refinement/workflow-names"\n`),
+      "export const workflowNames: ReadonlyArray<string> = []", "export const workflowNames: ReadonlyArray<string> = [...skillRefinementWorkflowNames]",
+    ).trimEnd())
+    expect(host.file(INSTALLED_WORKFLOWS_FILE)).toBe(replacedOnce(
+      replacedOnce(INSTALLED_WORKFLOWS, lastDefinitionsImport, `${lastDefinitionsImport}import { workflows as skillRefinement } from "jive-agentic-workflow-skill-refinement/workflows"\n`),
+      "= []", "= [...skillRefinement]",
+    ).trimEnd())
+    expect([...host.changedInHead()].sort()).toEqual([INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE, "package.json"].sort())
+  })
+
+  test("the shared CI runner reads the files this server edits, and refuses the package this server refuses", () => {
+    expect(preparationSourceFiles("jive-agentic-workflow-skill-refinement")).toEqual(["package.json", INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE])
+    expect(preparationSourceFiles("jive-connector-jira")).toEqual(["package.json", INSTALLED_FILE, CONVEX_CONFIG_FILE])
+    expect(() => preparationArtifacts(TEMPLATE_FILES, catalog.registry["jive-agentic-workflow-comment-answering"]!)).toThrow(
+      "publishes no jive-agentic-workflow-comment-answering/workflow-names",
+    )
   })
 })
 
@@ -542,15 +592,16 @@ describe("tracked Bun lockfile", () => {
     git(host.folder, "commit", "-qm", "Track lock")
   }
 
+  /** What the shared CI runner returns: the edits it makes to the files it reads for the package, which the template holds. */
   const result = async (dispatch: LockDispatch, base: string, lockfile: string) => {
-    const artifacts = preparationArtifacts({ "package.json": MANIFEST, [INSTALLED_FILE]: INSTALLED, [CONVEX_CONFIG_FILE]: CONFIG },
-      catalog.registry[dispatch.package]!)
+    const files = Object.fromEntries(preparationSourceFiles(dispatch.package).map((path) => [path, TEMPLATE_FILES[path as keyof typeof TEMPLATE_FILES]]))
+    const artifacts = preparationArtifacts(files, catalog.registry[dispatch.package]!)
     return { ...dispatch, ...artifacts, manifestSha256: await sha256(artifacts.manifest), baseLockSha256: await sha256(base), lockfile }
   }
 
   test.each([
     ["jive-connector-jira", "0.1.1", [CONVEX_CONFIG_FILE]],
-    ["jive-agentic-workflow-skill-refinement", "0.1.2", []],
+    ["jive-agentic-workflow-skill-refinement", "0.3.0", [INSTALLED_WORKFLOWS_FILE]],
   ] as const)("commits the lock and source edits together for %s", async (name, version, extra) => {
     trackLock()
     const before = host.head()
@@ -667,8 +718,8 @@ describe("the pieces", () => {
   })
 
   test("the names an organization's installed.ts and convex.config.ts bind, as the template writes them", () => {
-    expect(boundNamesOf({ source: INSTALLED, file: INSTALLED_FILE })).toEqual(Result.succeed(["Workflow", "githubIdentity", "InstalledConnector", "workflows", "connectors"]))
-    expect(boundNamesOf({ source: CONFIG, file: CONVEX_CONFIG_FILE })).toEqual(Result.succeed(["defineApp", "workflowPlatform", "github", "connectorAppEnv", "installConnectors", "installWorkflows", "connectors", "workflows", "app"]))
+    expect(boundNamesOf({ source: INSTALLED, file: INSTALLED_FILE })).toEqual(Result.succeed(["githubIdentity", "InstalledConnector", "workflowNames", "connectors"]))
+    expect(boundNamesOf({ source: CONFIG, file: CONVEX_CONFIG_FILE })).toEqual(Result.succeed(["defineApp", "workflowPlatform", "github", "connectorAppEnv", "installConnectors", "installWorkflows", "connectors", "workflowNames", "app"]))
   })
 
   test.each([

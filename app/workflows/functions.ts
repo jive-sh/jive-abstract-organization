@@ -29,7 +29,7 @@ import {
   workforceHooksValidator,
 } from "@jive-sh/workflow-platform"
 import { requireWorkflowPerson } from "./person"
-import { installedByName } from "./install"
+import { installedByName, refuseWorkflowListsThatDiffer } from "./install"
 import { checkWorkflowNeeds, workflowNeedsInput, workflowNeedsResult } from "./needs"
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory"
 import { resourceFunctionOf } from "../connectors/resource-function"
@@ -116,19 +116,23 @@ const subWorkflowsNotInstalled = (workflows: ReadonlyArray<Workflow.WorkflowDefi
  * in the sub-workflow's component. When a child ends, its component schedules `subWorkflowTaskEnded`, which tells the
  * parent's component.
  *
- * `workflows` is the organization's list, the one `installWorkflows` installs in `convex.config.ts`, and `components` is
- * the app's `components` (generated, or `componentsGeneric()`, which needs no generated code), where each one is found
- * under its workflow's name. `connectors` is the organization's name and its connector list (`installed.ts`, the one
- * `installConnectors` mounts): a resource is bound to one of those connectors' connections, read from them when the
- * binding is checked.
+ * `workflowNames` is the organization's list of its workflows' names (`installed.ts`), the one `installWorkflows`
+ * installs a component per name from in `convex.config.ts`. `workflows` holds their definitions (`installedWorkflows.ts`),
+ * and definitions naming other workflows than `workflowNames` are refused (`WorkflowListsDiffer`), so the components and
+ * the functions over them never disagree. `components` is the app's `components` (generated, or `componentsGeneric()`,
+ * which needs no generated code), where each one is found under its workflow's name. `connectors` is the organization's
+ * name and its connector list (`installed.ts`, the one `installConnectors` mounts): a resource is bound to one of those
+ * connectors' connections, read from them when the binding is checked.
  */
 export const workflowFunctions = (input: {
+  readonly workflowNames: ReadonlyArray<string>
   readonly workflows: ReadonlyArray<Workflow.WorkflowDefinition<any, any>>
   readonly components: Readonly<Record<string, object>>
   readonly connectors: { readonly organization: string; readonly installed: ReadonlyArray<InstalledConnector> }
   /** Where uses of the workflows' resources are recorded beside their step runs (`machineLaunchUses` with the compute launcher), read for `requirements`. */
   readonly otherUses?: ReadonlyArray<ResourceUseRecords>
 }) => {
+  refuseWorkflowListsThatDiffer({ workflowNames: input.workflowNames, workflows: input.workflows })
   const list: ReadonlyArray<InstalledWorkflow> = input.workflows.map((definition) => {
     // Convex types `componentsGeneric()` loosely; each entry is the platform's component, installed by installWorkflows.
     const component = input.components[definition.name] as ComponentApi<any> | undefined

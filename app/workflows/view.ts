@@ -19,8 +19,8 @@ import { workflowsPaused, writeWorkflowPause } from "./admission"
  * organization, by the token Jive's server signed for them; a worker's or a CI job's token reads nothing. They change
  * nothing, except the owner controls that change run limits, budgets, spending limits, or pause workflow admission.
  *
- * `workflows` and `components` are the ones `workflowFunctions` is given: the organization's list, and the app's
- * components, each found under its workflow's name.
+ * `workflows` and `components` are the ones `workflowFunctions` is given: the organization's workflow definitions
+ * (`installedWorkflows.ts`), and the app's components, each found under its workflow's name.
  */
 export const workflowViewFunctions = (input: {
   readonly organization: string

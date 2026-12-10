@@ -10,14 +10,21 @@ export interface PublishedPackage {
   readonly dependencies: Readonly<Record<string, string>>
   /** The `jive` block of the version's published manifest, undecoded; undefined where it has none. */
   readonly jive: unknown
+  /** The `exports` of the version's published manifest, undecoded; undefined where it has none. */
+  readonly exports: unknown
 }
 
 /** The organization's source files an install reads and writes, by path from the repository's root. */
 export type SourceFiles = Readonly<Record<string, string>>
 
-/** Where the organization template keeps its lists: one file for what it installs, one for its Convex app's config. */
+/**
+ * Where the organization template keeps its lists: one file for what it installs (its connectors and its workflows'
+ * names), one for its Convex app's config, and one for its workflows' definitions, which only the modules that run
+ * workflows import.
+ */
 export const INSTALLED_FILE = "src/convex/installed.ts"
 export const CONVEX_CONFIG_FILE = "src/convex/convex.config.ts"
+export const INSTALLED_WORKFLOWS_FILE = "src/convex/installedWorkflows.ts"
 
 /**
  * One kind of package an organization adds as a dependency: which packages of Jive's public index it is, and how the
@@ -111,19 +118,43 @@ export const connectorKind: DependencyKind = {
 
 const WORKFLOW_PREFIX = "jive-agentic-workflow-"
 
+/** The subpath a workflow package publishes its workflows' names at, a module that imports nothing. */
+const WORKFLOW_NAMES_EXPORT = "./workflow-names"
+/** The build that first publishes a workflow package's `<package>/workflow-names`; a package published earlier has none. */
+export const WORKFLOW_NAMES_SINCE = "jive-abstract-agentic-workflow 0.5.0"
+
+/** Whether the version's published manifest exports `<package>/workflow-names`. */
+const publishesWorkflowNames = (published: PublishedPackage): boolean =>
+  typeof published.exports === "object" && published.exports !== null && Object.hasOwn(published.exports, WORKFLOW_NAMES_EXPORT)
+
 /**
- * A workflow package: the definitions it exports from `<package>/workflows`, spread into `installed.ts`'s `workflows`,
- * which `installWorkflows` and `workflowFunctions` both read.
+ * A workflow package: its workflows' names, which it exports from `<package>/workflow-names`, spread into `installed.ts`'s
+ * `workflowNames`, which `installWorkflows` installs a component per name from; and their definitions, which it exports
+ * from `<package>/workflows`, spread into `installedWorkflows.ts`'s `workflows`, which `workflowFunctions` checks against
+ * those names. A package published before its build wrote the names module is refused: `convex.config.ts` would have to
+ * load its definitions to learn its names.
  */
 export const workflowKind: DependencyKind = {
   indexKind: "workflow",
   prefix: WORKFLOW_PREFIX,
-  files: [INSTALLED_FILE],
+  files: [INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE],
   install: ({ files, published }) => Result.gen(function* () {
+    if (!publishesWorkflowNames(published)) {
+      return yield* Result.fail(`${published.name}@${published.version} publishes no ${published.name}/workflow-names, which lists its workflows' names: rebuild it with ${WORKFLOW_NAMES_SINCE} or later and publish it again`)
+    }
     const name = identifierOf({ name: published.name, prefix: WORKFLOW_PREFIX })
-    const imported = yield* withImport({ source: yield* read(files, INSTALLED_FILE), file: INSTALLED_FILE, line: `import { workflows as ${name} } from ${JSON.stringify(`${published.name}/workflows`)}` })
-    const installed = yield* appendToArray({ source: imported, file: INSTALLED_FILE, anchor: "export const workflows", entry: `...${name}` })
-    return { [INSTALLED_FILE]: installed }
+    const names = `${name}WorkflowNames`
+    const namesImported = yield* withImport({
+      source: yield* read(files, INSTALLED_FILE), file: INSTALLED_FILE,
+      line: `import { workflowNames as ${names} } from ${JSON.stringify(`${published.name}/workflow-names`)}`,
+    })
+    const installed = yield* appendToArray({ source: namesImported, file: INSTALLED_FILE, anchor: "export const workflowNames", entry: `...${names}` })
+    const definitionsImported = yield* withImport({
+      source: yield* read(files, INSTALLED_WORKFLOWS_FILE), file: INSTALLED_WORKFLOWS_FILE,
+      line: `import { workflows as ${name} } from ${JSON.stringify(`${published.name}/workflows`)}`,
+    })
+    const definitions = yield* appendToArray({ source: definitionsImported, file: INSTALLED_WORKFLOWS_FILE, anchor: "export const workflows", entry: `...${name}` })
+    return { [INSTALLED_FILE]: installed, [INSTALLED_WORKFLOWS_FILE]: definitions }
   }),
 }
 
