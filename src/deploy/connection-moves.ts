@@ -164,8 +164,10 @@ const failed = (step: string) => (cause: unknown) => new ConnectionMoveFailed({ 
 /**
  * Moves every connection of a connector the organization replaces into the connector replacing it, as the server's own
  * `connectionMovePlan` says, without the credential leaving sealed form: each is read sealed from the old component,
- * imported by the new one (`connection:importSealed`, which re-seals it for its own system), given the grants the old
- * connections held, recorded, and its bindings moved. A connection the new connector refuses is recorded as refused
+ * imported by the new one through the app (`connectors:importMovedConnection`, which calls its `connection:importSealed`
+ * to re-seal it for its own system), given the grants the old connections held (`connectors:allowMovedConnection`),
+ * recorded, and its bindings moved. The deploy's key runs only the app's internal functions and reads tables: the
+ * replacing connector's own functions are the app's to call. A connection the new connector refuses is recorded as refused
  * and stays where it was; the next deploy tries it again. Answers every result.
  */
 export const moveConnections = function* (input: { readonly organization: string; readonly access: DeploymentAccess }): Effect.fn.Return<ReadonlyArray<ConnectionMoveResult>, ConnectionMoveFailed> {
@@ -203,10 +205,12 @@ export const moveConnections = function* (input: { readonly organization: string
       Schema.decodeUnknownEffect(SealedConnection)(old),
       () => failed(`reading a sealed connection from ${one.fromMount}`)("the connection is missing or cannot be read"),
     )
+    // Through the app's own internal function: a deploy key may run only internal functions, and `importSealed` is a
+    // connector's public function, which only the installing app calls.
     const answer = yield* Effect.mapError(Effect.gen(() => access.call({
-      component: one.to.mount,
-      name: "connection:importSealed",
-      args: {
+      component: "",
+      name: "connectors:importMovedConnection",
+      args: { mount: one.to.mount, connection: {
         organization: one.keeper.organization,
         fromSystem: one.fromSystem,
         ...sealed,
@@ -216,7 +220,7 @@ export const moveConnections = function* (input: { readonly organization: string
         reach: [...one.keeper.reach],
         ...(one.keeper.shared === true ? { uses: one.uses.map(({ organization, reach }) => ({ organization, reach: [...reach] })) } : {}),
         resources: one.resources.map(({ provider, resourceType }) => ({ provider, resourceType })),
-      },
+      } },
     })), failed(`importing a connection into ${one.to.mount}`))
     const imported = yield* Effect.mapError(Schema.decodeUnknownEffect(Imported)(answer), failed(`importing a connection into ${one.to.mount}`))
     const moved: ReadonlyArray<ConnectionMoveResult> = imported.status === "refused"
@@ -224,7 +228,7 @@ export const moveConnections = function* (input: { readonly organization: string
       : one.members.map((member) => ({ from: member.from, to: `${one.to.mount}:${imported.connection}`, status: member.lacks.length === 0 ? "moved" : "needsSignIn", lacks: member.lacks }))
     if (imported.status === "connected") {
       for (const { organization, holder, grants } of one.grants) {
-        yield* Effect.mapError(Effect.gen(() => access.call({ component: one.to.mount, name: "connection:allow", args: { connection: imported.connection, organization, holder, grants: grants.map((grant) => ({ ...grant })) } })), failed(`copying ${holder}'s grants into ${one.to.mount}`))
+        yield* Effect.mapError(Effect.gen(() => access.call({ component: "", name: "connectors:allowMovedConnection", args: { mount: one.to.mount, connection: imported.connection, organization, holder, grants: grants.map((grant) => ({ ...grant })) } })), failed(`copying ${holder}'s grants into ${one.to.mount}`))
       }
     }
     yield* Effect.mapError(Effect.gen(() => access.call({

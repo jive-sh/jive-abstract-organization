@@ -1,9 +1,26 @@
-import { defineTable, internalMutationGeneric, internalQueryGeneric } from "convex/server"
+import { defineTable, internalActionGeneric, internalMutationGeneric, internalQueryGeneric } from "convex/server"
 import { v, type Infer } from "convex/values"
 import type { InstalledConnector } from "./inventory"
 import type { RepositoryAccounts } from "./repository-accounts"
 
 const providedResource = v.object({ provider: v.string(), resourceType: v.string() })
+
+/** A connection read sealed from a replaced connector, as a replacing connector's `connection:importSealed` takes it. */
+const movedConnectionValidator = v.object({
+  organization: v.string(),
+  fromSystem: v.string(),
+  sealed: v.string(),
+  keyVersion: v.number(),
+  expiresAt: v.union(v.number(), v.null()),
+  refreshable: v.boolean(),
+  account: v.object({ id: v.string(), name: v.string() }),
+  reach: v.array(v.string()),
+  uses: v.optional(v.array(v.object({ organization: v.string(), reach: v.array(v.string()) }))),
+  resources: v.array(providedResource),
+})
+
+/** One grant a holder had on a replaced connector's connection, as a connector's `connection:allow` takes it. */
+const movedGrantValidator = v.object({ resourceType: v.string(), instance: v.string(), permission: v.string(), immutableId: v.optional(v.string()) })
 
 /**
  * How a connection of a connector the organization is replacing ended up: `moved` to the replacing connector with every
@@ -43,6 +60,11 @@ interface TypesModule {
   readonly connection: { readonly types: any }
 }
 
+/** What the functions here call on a replacing connector component: its public `connection.importSealed` and `connection.allow`. */
+interface ReplacingModule {
+  readonly connection: { readonly importSealed: any; readonly allow: any }
+}
+
 /**
  * Checks that every connector a connector replaces is installed, and is neither itself nor replaced twice, so a plan
  * never names a mount `installConnectors` didn't mount.
@@ -65,8 +87,9 @@ export const checkConnectionMoveSources = (installed: ReadonlyArray<InstalledCon
  * The functions that move the connections of connectors the organization is replacing (`movesFrom` in `installed.ts`).
  * The organization's deploy runs the move with the deployment's key, because the sealed credential and the grants are a
  * component's internal data, which no app function can read: `connectionMovePlan` says what to move, the deploy imports
- * each connection with the replacing connector's `connection:importSealed`, copies its grants, and records each result
- * with `recordConnectionMove`. Bindings follow with `workflows:moveBindings`.
+ * each connection with `importMovedConnection`, copies its grants with `allowMovedConnection` (each calling the replacing
+ * connector as this app, since a deploy key runs only internal functions), and records each result with
+ * `recordConnectionMove`. Bindings follow with `workflows:moveBindings`.
  */
 export const connectionMoveFunctions = (input: {
   readonly installed: ReadonlyArray<InstalledConnector>
@@ -74,6 +97,13 @@ export const connectionMoveFunctions = (input: {
   readonly repositoryAccounts?: RepositoryAccounts
 }) => {
   const typesOf = (mount: string) => (input.components[mount] as TypesModule).connection.types
+  /** A connector a move imports into: only one installed as replacing another, never any other mount. */
+  const replacingConnectionOf = (mount: string) => {
+    if (!input.installed.some((connector) => connector.mount === mount && (connector.movesFrom ?? []).length > 0)) {
+      throw new Error(`${mount} replaces no installed connector, so no connection moves into it`)
+    }
+    return (input.components[mount] as ReplacingModule).connection
+  }
 
   return {
     /** What the deploy moves now: each replaced connector with what it offered, the replacing one, and what's already moved. */
@@ -126,6 +156,16 @@ export const connectionMoveFunctions = (input: {
       handler: async (ctx) => (await ctx.db.query("connectionMoves").collect()).map(({ from, to, status, lacks, reason }) => ({
         from, to, status, lacks, ...(reason === undefined ? {} : { reason }),
       })),
+    }),
+    /** Imports one moved connection into the connector replacing its old one, as this app, and answers what it answered. */
+    importMovedConnection: internalActionGeneric({
+      args: { mount: v.string(), connection: movedConnectionValidator },
+      handler: async (ctx, { mount, connection }): Promise<unknown> => await ctx.runAction(replacingConnectionOf(mount).importSealed, connection),
+    }),
+    /** Gives a holder, on a moved connection, the grants it held on the replaced connector's connection, as this app. */
+    allowMovedConnection: internalMutationGeneric({
+      args: { mount: v.string(), connection: v.string(), organization: v.string(), holder: v.string(), grants: v.array(movedGrantValidator) },
+      handler: async (ctx, { mount, ...grant }): Promise<unknown> => await ctx.runMutation(replacingConnectionOf(mount).allow, grant),
     }),
   }
 }

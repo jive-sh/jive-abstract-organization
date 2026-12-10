@@ -74,6 +74,8 @@ const FunctionSpec = Schema.fromJsonString(Schema.Struct({
 const requiredMoveExports = [
   { identifier: "connectors.js:connectionMovePlan", functionType: "Query" },
   { identifier: "connectors.js:recordConnectionMove", functionType: "Mutation" },
+  { identifier: "connectors.js:importMovedConnection", functionType: "Action" },
+  { identifier: "connectors.js:allowMovedConnection", functionType: "Mutation" },
   { identifier: `${WORKFLOW_FUNCTIONS_MODULE}.js:moveBindings`, functionType: "Mutation" },
 ]
 

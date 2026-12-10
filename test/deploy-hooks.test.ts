@@ -273,6 +273,8 @@ describe("the Convex CLI deploy", () => {
     const functions = [
       { identifier: "connectors.js:connectionMovePlan", functionType: "Query", visibility: { kind: "internal" } },
       { identifier: "connectors.js:recordConnectionMove", functionType: "Mutation", visibility: { kind: "internal" } },
+      { identifier: "connectors.js:importMovedConnection", functionType: "Action", visibility: { kind: "internal" } },
+      { identifier: "connectors.js:allowMovedConnection", functionType: "Mutation", visibility: { kind: "internal" } },
       { identifier: "workflows.js:moveBindings", functionType: "Mutation", visibility: { kind: "internal" } },
     ]
     const realFetch = globalThis.fetch
