@@ -1,7 +1,7 @@
 import { describe, expect, mock, test } from "bun:test"
 import { gitHost } from "jive-abstract-resource-provider-git-host"
 import { githubIdentity } from "jive-connector-github"
-import { requiredRepositoryChoices } from "../app/connectors/required-repositories"
+import { requiredRepositoryFunctions } from "../app/connectors/required-repositories"
 import { ORGANIZATION_REQUIRED_RESOURCES } from "../app/required-resources"
 
 const providers = [gitHost]
@@ -27,23 +27,29 @@ describe("repository choices on the organization's server", () => {
   const organization = "acme"
   const owner = { issuer: "https://api.jive.sh", subject: "owner", organization, role: "owner" }
   const components = {
-    github: { connection: { types: "types", forOrganization: "attached", allow: "allow" }, repositories: { list: "list" } },
+    github: { connection: { types: "types", forOrganization: "attached", allow: "allow" }, repositories: { list: "list", get: "get" } },
   }
-  const action = requiredRepositoryChoices({
+  const actions = requiredRepositoryFunctions({
     organization,
     installed: [{ mount: "github", identity: githubIdentity }],
     components,
   })
   const listArgs = { resource: "infrastructureRepository", connection: "github:own" }
 
-  function fixture(identity: typeof owner, failListing = false) {
+  function fixture(identity: typeof owner, failListing = false, input: {
+    readonly account?: string
+    readonly administers?: boolean
+    readonly branch?: string
+    readonly ownerId?: string | null
+    readonly listed?: boolean
+  } = {}) {
     const grants: Array<{ connection: string; organization: string; holder: string; grants: Array<unknown> }> = []
     const list = mock(async (_name: string, _args: unknown) => {
       if (failListing) throw new Error("Git host unavailable")
       return {
         status: "listed",
         resources: [
-          { id: "octo/main", organization: "octo", name: "main", ownerImmutableId: "1", defaultBranch: "main" },
+          ...(input.listed === false ? [] : [{ id: "octo/main", immutableId: "10", organization: "octo", name: "main", ownerImmutableId: "1", defaultBranch: "main" }]),
           { id: "octo/dev", organization: "octo", name: "dev", ownerImmutableId: "1", defaultBranch: "dev" },
           { id: "octo/fork", organization: "octo", name: "fork", ownerImmutableId: "2", defaultBranch: "main" },
         ],
@@ -53,15 +59,24 @@ describe("repository choices on the organization's server", () => {
       auth: { getUserIdentity: async () => identity },
       runQuery: async (name: string, args: { organization: string }) => name === "types"
         ? [{ provider: "git-host", type: "repository" }]
-        : args.organization === organization ? [{ connection: "own", account: { id: "1", name: "octo" } }] : [],
+        : args.organization === organization ? [{ connection: "own", account: { id: input.account ?? "1", name: "octo" } }] : [],
       runMutation: async (name: string, args: (typeof grants)[number]) => {
         expect(name).toBe("allow")
         grants.push(args)
       },
-      runAction: list,
+      runAction: async (name: string, args: unknown) => name === "get" ? {
+        status: "found", resource: {
+          id: "octo/main", immutableId: "10", organization: "octo", name: "main",
+          defaultBranch: input.branch ?? "main",
+          ...(input.ownerId === null ? {} : { ownerImmutableId: input.ownerId ?? "1" }),
+          ...(input.administers === undefined ? {} : { viewerCanAdminister: input.administers }),
+        },
+      } : await list(name, args),
     }
-    const invoke = (args = listArgs) => (action as unknown as { _handler: (context: typeof ctx, args: typeof listArgs) => Promise<unknown> })._handler(ctx, args)
-    return { grants, invoke, list }
+    const invoke = (args = listArgs) => (actions.repositoryChoices as unknown as { _handler: (context: typeof ctx, args: typeof listArgs) => Promise<unknown> })._handler(ctx, args)
+    const verifyArgs = { ...listArgs, instance: "octo/main" }
+    const verify = () => (actions.verifyRepositoryChoice as unknown as { _handler: (context: typeof ctx, args: typeof verifyArgs) => Promise<unknown> })._handler(ctx, verifyArgs)
+    return { grants, invoke, list, verify }
   }
 
   test("the owner sees the repositories their account owns that deploy from main", async () => {
@@ -91,5 +106,20 @@ describe("repository choices on the organization's server", () => {
     await expect(invoke()).rejects.toThrow("Git host unavailable")
     expect(grants).toHaveLength(2)
     expect(grants[1]).toEqual({ ...grants[0], grants: [] })
+  })
+
+  test.each([
+    { name: "its owner", input: {}, status: "verified" },
+    { name: "an administrator the host reports", input: { account: "2", administers: true }, status: "verified" },
+    { name: "another account", input: { account: "2" }, status: "refused" },
+    { name: "an unknown owner", input: { ownerId: null, administers: true }, status: "refused" },
+    { name: "a different default branch", input: { branch: "trunk" }, status: "refused" },
+    { name: "a repository absent from the owner's list", input: { listed: false }, status: "refused" },
+  ])("verify the choice against its Git host: $name", async ({ input, status }) => {
+    const { grants, verify } = fixture(owner, false, input)
+    const answer = await verify()
+    expect(answer).toMatchObject({ status })
+    if (status === "verified") expect(answer).toMatchObject({ repository: { id: "octo/main", immutableId: "10", ownerImmutableId: "1" } })
+    expect(grants.at(-1)?.grants).toEqual([])
   })
 })

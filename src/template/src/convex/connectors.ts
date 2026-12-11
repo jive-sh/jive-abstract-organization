@@ -1,6 +1,6 @@
 import { componentsGeneric } from "convex/server"
 import { connectorFunctions } from "jive-abstract-organization/app/index.js"
-import { requiredRepositoryChoices } from "jive-abstract-organization/app/connectors/required-repositories.js"
+import { requiredRepositoryFunctions } from "jive-abstract-organization/app/connectors/required-repositories.js"
 import { connectors, organization } from "./installed"
 
 /**
@@ -13,4 +13,4 @@ import { connectors, organization } from "./installed"
 export const { connections, serverEnvironment, call, issue, allow, caller, connectFromVariable, sealForImport, groups, startSignIn, pollSignIn } = connectorFunctions({ organization, installed: connectors, components: componentsGeneric() })
 
 /** Repository choices for an owner setting up the organization's infrastructure repository. */
-export const repositoryChoices = requiredRepositoryChoices({ organization, installed: connectors, components: componentsGeneric() })
+export const { repositoryChoices, verifyRepositoryChoice } = requiredRepositoryFunctions({ organization, installed: connectors, components: componentsGeneric() })

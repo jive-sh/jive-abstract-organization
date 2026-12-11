@@ -19,7 +19,7 @@ import { ConvexOrganizationServer, OrganizationServer } from "../deploy/organiza
  * logs and failure included, goes to stderr, where the pipeline shows it (it reads only stdout, and drops it on failure).
  * An organization's Convex app is pushed as source by `deploy`, so `build` and `upload-artifacts` have nothing to do.
  */
-const [, , group, hook] = process.argv
+const [, , group, hook, hosting, url, abstractDirectory, ...extra] = process.argv
 
 const JiveBlock = Schema.fromJsonString(Schema.Struct({ jive: Schema.Unknown }))
 
@@ -28,8 +28,23 @@ const program = Effect.gen(function* () {
   const path = yield* Path.Path
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
   const root = process.cwd()
-  const manifestText = yield* fileSystem.readFileString(path.join(root, "package.json"))
   const base = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" }
+  if (group === "bootstrap") {
+    if (abstractDirectory === undefined || extra.length !== 0) {
+      return yield* Effect.fail(new Error("usage: jive-organization bootstrap <organization> <managed|self-hosted> <url> <installed-abstract-directory>"))
+    }
+    const { bootstrapOrganization, bootstrapTarget } = yield* Effect.promise(() => import("../deploy/bootstrap"))
+    const request = yield* bootstrapTarget({
+      organization: hook,
+      hosting,
+      url,
+      deployKey: process.env.CONVEX_DEPLOY_KEY,
+      adminKey: process.env.CONVEX_SELF_HOSTED_ADMIN_KEY,
+    })
+    const status = yield* bootstrapOrganization({ ...request, abstractDirectory: path.resolve(root, abstractDirectory), base })
+    return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify({ status })}\n`))
+  }
+  const manifestText = yield* fileSystem.readFileString(path.join(root, "package.json"))
   // The jive CLI also gets the variables GitHub Actions sets for requesting the job's ID token, which `jive login --cicd` exchanges.
   const idTokenRequest = Object.fromEntries(
     ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"].flatMap((name) => {

@@ -83,7 +83,7 @@ const requiredMoveExports = [
 const migrationTableReadLimit = 1_000
 
 /** A Convex HTTP client acting as the deployment's admin, which may run any function, a component's internal ones included. */
-const adminClient = (input: { readonly url: string; readonly key: Redacted.Redacted<string> }) => {
+export const adminClient = (input: { readonly url: string; readonly key: Redacted.Redacted<string> }) => {
   const client = new ConvexHttpClient(input.url, {
     logger: false,
     fetch: Object.assign(
@@ -133,6 +133,27 @@ const connectFromVariable = (input: { readonly url: string; readonly key: Redact
     Effect.flatMap((answer) => answer.status === "connected" ? Effect.void : Effect.fail(new Error(`${input.mount} refused the sign-in`))),
   )
 
+interface ConvexCli {
+  readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"]
+  readonly convex: string
+  readonly cwd: string
+  readonly base: { readonly PATH: string; readonly HOME: string }
+}
+
+export const convexCommand = (input: ConvexCli, target: DeploymentTarget) => {
+  // An empty CONVEX_DEPLOYMENT keeps a checkout's `.env.local` (which `convex dev` writes) from choosing the
+  // deployment: the CLI loads that file without overriding variables already set.
+  const env: Record<string, string> =
+    target.hosting === "managed"
+      ? { ...input.base, CONVEX_DEPLOYMENT: "", CONVEX_DEPLOY_KEY: Redacted.value(target.deployKey) }
+      : { ...input.base, CONVEX_DEPLOYMENT: "", CONVEX_SELF_HOSTED_URL: target.url, CONVEX_SELF_HOSTED_ADMIN_KEY: Redacted.value(target.adminKey) }
+  return (args: ReadonlyArray<string>, maybeStdin: Option.Option<Redacted.Redacted<string>> = Option.none()) =>
+    runCommand({ spawner: input.spawner, command: input.convex, args, cwd: input.cwd, env, stdoutMayBeShown: false, maybeStdin })
+}
+
+export const pushConvex = (convex: ReturnType<typeof convexCommand>) =>
+  convex(["deploy", "--yes", "--typecheck", "disable"])
+
 /**
  * Deploys with the package's own `convex` CLI. The CLI gets only the variables naming the target, plus `PATH` and
  * `HOME`, so a `CONVEX_*` variable of the job never redirects it. Before the push it gives the server its own
@@ -141,24 +162,10 @@ const connectFromVariable = (input: { readonly url: string; readonly key: Redact
  * workflows' registration.
  */
 export class ConvexCliDeployer implements IConvexDeployer {
-  constructor(
-    private readonly input: {
-      readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"]
-      readonly convex: string
-      readonly cwd: string
-      readonly base: { readonly PATH: string; readonly HOME: string }
-    },
-  ) {}
+  constructor(private readonly input: ConvexCli) {}
 
   *deploy(target: DeploymentTarget, setup: DeploySetup) {
-    // An empty CONVEX_DEPLOYMENT keeps a checkout's `.env.local` (which `convex dev` writes) from choosing the
-    // deployment: the CLI loads that file without overriding variables already set.
-    const env: Record<string, string> =
-      target.hosting === "managed"
-        ? { ...this.input.base, CONVEX_DEPLOYMENT: "", CONVEX_DEPLOY_KEY: Redacted.value(target.deployKey) }
-        : { ...this.input.base, CONVEX_DEPLOYMENT: "", CONVEX_SELF_HOSTED_URL: target.url, CONVEX_SELF_HOSTED_ADMIN_KEY: Redacted.value(target.adminKey) }
-    const convex = (args: ReadonlyArray<string>, maybeStdin: Option.Option<Redacted.Redacted<string>> = Option.none()) =>
-      runCommand({ spawner: this.input.spawner, command: this.input.convex, args, cwd: this.input.cwd, env, stdoutMayBeShown: false, maybeStdin })
+    const convex = convexCommand(this.input, target)
     const key = target.hosting === "managed" ? target.deployKey : target.adminKey
     // A component's tables and internal functions, as the deployment's admin. Neither a table's rows nor a function's error
     // reaches a log: the rows hold sealed credentials, and Convex repeats the arguments a validator refused.
@@ -207,7 +214,7 @@ export class ConvexCliDeployer implements IConvexDeployer {
         yield* setVariable(SOURCE_REPOSITORY_VARIABLE, Redacted.make(source.success.id))
         yield* setVariable(SOURCE_REPOSITORY_ID_VARIABLE, Redacted.make(source.success.immutableId))
       }
-      yield* convex(["deploy", "--yes", "--typecheck", "disable"])
+      yield* pushConvex(convex)
       const { stdout } = yield* convex(["run", "connectors:serverEnvironment", "{}"])
       const variables = yield* Schema.decodeUnknownEffect(ServerEnvironment)(stdout.trim())
       for (const variable of variables) yield* setVariable(variable.name, Redacted.make(variable.value))
