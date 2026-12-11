@@ -592,11 +592,11 @@ Membership changes and key replacements after Jive issued the access token take 
 
 ## Making an organization
 
-`jive create organization --name <package name> --organization <Jive organization> --hosting managed` makes `packages/<package name>`
+`jive create organization --name <package name> --organization <Jive organization> --hosting managed --repository <owner>/<name>` makes `packages/<package name>`
 from the template, a working sample organization at `src/template/` (`example-organization`). Its replacements are
 `"example-organization": "name"`, the package's name, and `"example-jive-organization": "organization"`, the Jive
 organization it deploys. jive 0.28.0 and later also asks for `--repository <owner>/<name>`, the GitHub repository the
-package goes in, which can have any name its owner picks; its last line names the `jive load <owner> <name>` that adds
+package goes in, which can have any name its owner picks. The CLI prints the `jive load <owner> <name>` that adds
 the package once that repository exists. Nothing in the package records that name: its deploy reads the repository
 from its own GitHub Actions job (`GITHUB_REPOSITORY` and `GITHUB_REPOSITORY_ID`). The sample installs no workflow and one connector, `jive-connector-github`, mounted as
 `github`. An owner connects GitHub from the Jive app's connectors page: the organization's server runs the connector's
@@ -614,8 +614,16 @@ and `moveBindings` from `workflows.ts`. Its next deploy then moves them, as jive
 The create code offers `managed` and `self-hosted` for `hosting`. After rendering, it asks jive to call
 `organizations:create` as the signed-in person through `jive-daemon`. Managed creation asks Jive for the organization's
 Convex server. Self-hosted creation reads `CONVEX_SELF_HOSTED_URL` and `CONVEX_SELF_HOSTED_ADMIN_KEY` from the CLI's
-environment; neither is a command-line input. The server decides who may create an organization and refuses an
-existing name without creating a replacement server. It requires jive 0.21.0 or later to run the hook.
+environment. The server decides who may create an organization. The creating owner can resume a reserved managed
+allocation under its original name. The hook requires jive 0.21.0 or later.
+
+With a managed organization, jive 0.29.0 also uses `--repository` to select the infrastructure repository after
+creation. The requirement is a repository from the git host provider. The CLI looks for one matching repository
+through a connector that offers that resource type and a connection that has it enabled. Jive verifies and records
+the choice. If Convex confirms the connector query is missing, the CLI prints the organization’s app page.
+If the connector is unavailable, retry or choose Set up later and return when it is available. Use that page to connect an account
+or choose among matches under **Infrastructure repository**. A refusal or an inconclusive selection reply exits
+with status 1. The organization and the rendered package already exist, so the owner can continue on that page.
 
 `JiveAccount` passes no session or admin key to the hook. Abstract hooks run as code in the CLI process, however,
 and can read its environment. Only run an abstract whose publisher you trust.
