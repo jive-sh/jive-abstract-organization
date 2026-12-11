@@ -2,7 +2,8 @@ import type { RepositoryAccounts } from "../connectors/repository-accounts"
 import type { GenericActionCtx, GenericDataModel } from "convex/server"
 import { actionGeneric, internalQueryGeneric, makeFunctionReference, mutationGeneric } from "convex/server"
 import { v, type GenericId } from "convex/values"
-import { DEFAULT_BRANCH_REF, PIPELINE_WORKFLOW_FILE, type PipelineJob } from "../ci-gate/claims"
+import { DEFAULT_BRANCH_REF, PIPELINE_WORKFLOW_FILE, pipelineIdentitiesOf, type PipelineJob } from "../ci-gate/claims"
+import type { InstalledConnector } from "../connectors/inventory"
 import { callerArgument, callerOfCall } from "../connectors/caller"
 import { ciArguments, ciOperation } from "../ci-gate/http"
 import { LARGEST_ARCHIVE_BYTES, pipelineArchives } from "./archives"
@@ -28,6 +29,8 @@ interface PagesComponent {
 
 export const pipelineSiteFunctions = (input: {
   readonly organization: string
+  /** The connectors the organization installs: only a job from one of its git host connectors' pipelines publishes. */
+  readonly installed: ReadonlyArray<InstalledConnector>
   /** The mount that supplies the organization’s GitHub Pages account. */
   readonly mount: string
   readonly components: Readonly<Record<string, object>>
@@ -38,13 +41,14 @@ export const pipelineSiteFunctions = (input: {
   | { readonly repositoryDeploy?: false; readonly repositoryAccounts?: RepositoryAccounts }
 )) => {
   const { organization } = input
+  const pipelineIdentities = pipelineIdentitiesOf(input.installed)
   const component = input.components[input.mount] as PagesComponent | undefined
   if (component === undefined) throw new Error(`the GitHub Pages connector ${input.mount} has no component; convex.config.ts installs it with installConnectors`)
   const archiveSize = makeFunctionReference<"query", { archive: string }, number | null>(`${input.module}:archiveSize`)
 
   /** The job the CI gate lets in, and the organization's one GitHub Pages connection; a person's token is refused. */
   const gated = async (ctx: GenericActionCtx<GenericDataModel>) => {
-    const who = await callerOfCall(ctx, organization)
+    const who = await callerOfCall(ctx, { organization, pipelineIdentities })
     if (who.status !== "allowed") return refused(who.reason)
     if (who.caller.kind !== "job") return refused("a site is published by its repository's own deploy job, never a person")
     const job = who.caller.job

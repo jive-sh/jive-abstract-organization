@@ -76,7 +76,7 @@ export const workflowCommentFunctions = (input: WorkflowCommentsInput) => {
   const { worker, ownRun } = workerChecks({ organization })
 
   const person = async (ctx: WorkerCtx): Promise<string> => {
-    const answer = callerOf(await ctx.auth.getUserIdentity(), { organization, githubOwnerId: undefined, now: Date.now() })
+    const answer = callerOf(await ctx.auth.getUserIdentity(), { organization, githubOwnerId: undefined, now: Date.now(), pipelineIdentities: [] })
     if (answer.status !== "allowed" || answer.caller.kind !== "person") return refuse("CommentAccessRefused", "Only a member of this organization may read or write its workflow comments.")
     return answer.caller.account
   }

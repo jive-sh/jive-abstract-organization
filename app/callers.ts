@@ -1,4 +1,4 @@
-import { jobHolder, pipelineJobOf, type PipelineJob } from "./ci-gate/claims"
+import { jobHolder, pipelineJobOf, type PipelineIdentity, type PipelineJob } from "./ci-gate/claims"
 import { WORKER_ISSUER } from "./worker-access/claims"
 
 /**
@@ -30,8 +30,17 @@ const personOf = (identity: Record<string, unknown>, organization: string): Call
   return { status: "allowed", caller: { kind: "person", holder: `account:${account}`, account, role } }
 }
 
-/** The caller an identity is, for this organization, or why it is none. `githubOwnerId` is this organization's GitHub owner. */
-export const callerOf = (identity: Record<string, unknown> | null, expected: { readonly organization: string; readonly githubOwnerId: string | undefined; readonly now: number }): CallerAnswer => {
+/**
+ * The caller an identity is, for this organization, or why it is none. `githubOwnerId` is this organization's GitHub
+ * owner; `pipelineIdentities` are its installed git host connectors' (`pipelineIdentitiesOf`), the only pipelines a job
+ * may come from.
+ */
+export const callerOf = (identity: Record<string, unknown> | null, expected: {
+  readonly organization: string
+  readonly githubOwnerId: string | undefined
+  readonly now: number
+  readonly pipelineIdentities: ReadonlyArray<PipelineIdentity>
+}): CallerAnswer => {
   if (identity === null) return { status: "refused", reason: "the call carries no token for this organization" }
   if (identity["issuer"] === WORKER_ISSUER) return personOf(identity, expected.organization)
   const gate = pipelineJobOf(identity, expected)

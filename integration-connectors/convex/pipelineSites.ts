@@ -1,10 +1,10 @@
 import { v } from "convex/values"
 import { componentsGeneric, internalActionGeneric, internalMutationGeneric, makeFunctionReference } from "convex/server"
 import { pipelineSiteFunctions } from "../../app/index"
-import { organization } from "./installed"
+import { connectors, organization } from "./installed"
 
 export const { archiveUploadUrl, publish, publication, archiveSize, reserveArchive, beginArchive, completeArchive, claimArchive, expireArchive, disposeArchive } = pipelineSiteFunctions({
-  organization, mount: "github", components: componentsGeneric(), module: "pipelineSites",
+  organization, installed: connectors, mount: "github", components: componentsGeneric(), module: "pipelineSites",
 })
 
 /** Simulates the action stopping after storage and before binding the returned ID. */

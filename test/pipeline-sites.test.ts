@@ -1,6 +1,7 @@
 import { getFunctionName } from "convex/server"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { GITHUB_ACTIONS_ISSUER, GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims"
+import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims"
+import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, WITH_GITHUB } from "./github-pipeline"
 import { connectorFunctions } from "../app/connectors/functions"
 import { LARGEST_ARCHIVE_BYTES, pipelineSiteFunctions } from "../app/pipeline-sites/functions"
 
@@ -53,7 +54,7 @@ const ctxOf = (identity: Record<string, unknown> | null) => ({
     delete: async (id: string) => { deleted.push(id) },
   },
 })
-const sites = pipelineSiteFunctions({ organization: ORGANIZATION, mount: "staticSiteHostGithubPages", components, module: "pipelineSites" })
+const sites = pipelineSiteFunctions({ organization: ORGANIZATION, installed: WITH_GITHUB, mount: "staticSiteHostGithubPages", components, module: "pipelineSites" })
 const invoke = (fn: unknown, identity: Record<string, unknown> | null, args: unknown = {}): Promise<any> => (fn as any)._handler(ctxOf(identity), args)
 const pages = (operation: "publish" | "publication", identity: Record<string, unknown> | null, args: Record<string, unknown>) =>
   sites.ci[`/ci/pages/${operation}`](ctxOf(identity) as unknown as Parameters<typeof sites.ci["/ci/pages/publish"]>[0], args, {} as never)
@@ -164,7 +165,7 @@ describe("publishing a repository's site", () => {
 describe("an owner's grants, a deploy's connect and an import", () => {
   const connectors = connectorFunctions({
     organization: ORGANIZATION,
-    installed: [{ mount: "staticSiteHostGithubPages", identity: { system: "github-pages", name: "github-pages", connect: null } }, { mount: "packageRegistryNpm", identity: { system: "npm", name: "npm", connect: null } }],
+    installed: [{ mount: "staticSiteHostGithubPages", identity: { system: "github-pages", name: "github-pages", connect: null, pipelineIdentity: GITHUB_PIPELINE } }, { mount: "packageRegistryNpm", identity: { system: "npm", name: "npm", connect: null } }],
     components,
     signInOf: { packageRegistryNpm: (token) => JSON.stringify({ token, endable: false }) },
   })

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { githubIdentity } from "jive-connector-github"
-import { GITHUB_ACTIONS_ISSUER, GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims"
+import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims"
+import { GITHUB_ACTIONS_ISSUER, WITH_GITHUB } from "./github-pipeline"
 import { connectorFunctions } from "../app/connectors/functions"
 import type { InstalledConnector } from "../app/connectors/inventory"
 

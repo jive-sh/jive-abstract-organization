@@ -1,5 +1,6 @@
 import { convexSiteUrl } from "@jive-sh/server-client"
-import { GITHUB_ACTIONS_ISSUER, GITHUB_ACTIONS_JWKS_URL } from "./ci-gate/claims"
+import { pipelineIdentitiesOf } from "./ci-gate/claims"
+import type { InstalledConnector } from "./connectors/inventory"
 import { WORKER_ISSUER, organizationAccessAudience, organizationAudience } from "./worker-access/claims"
 import { ORGANIZATION_WORKER_JWKS_PATH, organizationIssuer, organizationWorkerAudience } from "./worker-access/organization-tokens"
 
@@ -13,9 +14,9 @@ export const JIVE_JWKS_URL = `${convexSiteUrl}/.well-known/jwks.json`
 /**
  * What an organization's `auth.config.ts` exports: the only callers its server knows. Convex tells the providers apart
  * by issuer and audience, and each answers only for a token made for this organization:
- * - GitHub Actions, by GitHub's own keys (`githubActionsJwks`, unset in production: tests serve their own), for
- *   `jive-organization:<organization>`, so a job of one of the organization's repositories can pass the CI gate
- *   (`pipelineJobOf` decides which jobs pass);
+ * - each installed git host connector's pipelines, by the issuer and keys its `pipelineIdentity` declares (`pipelineJwks`,
+ *   unset in production, replaces the keys' address: tests serve their own), for `jive-organization:<organization>`, so a
+ *   job of one of the organization's repositories can pass the CI gate (`pipelineJobOf` decides which jobs pass);
  * - Jive's server, by its published keys, for the organization's workers (`jive-organization:<organization>`, keys
  *   `jive.jwks`) and for the access tokens the app reaches the server with (`jive-organization-access:<organization>`,
  *   keys `jive.accessJwks`): each its own audience, so a worker's token never passes as a person's or the reverse;
@@ -27,7 +28,9 @@ export const JIVE_JWKS_URL = `${convexSiteUrl}/.well-known/jwks.json`
  */
 export const organizationAuthConfig = (input: {
   readonly organization: string
-  readonly githubActionsJwks?: string | undefined
+  /** The connectors the organization installs (`installed.ts`): its git host connectors' pipelines are trusted. */
+  readonly installed: ReadonlyArray<InstalledConnector>
+  readonly pipelineJwks?: string | undefined
   readonly jive?: { readonly jwks?: string | undefined; readonly accessJwks?: string | undefined }
   /** This server's own address as an issuer, and where its worker keys are; `CONVEX_SITE_URL` and its own route unless set. */
   readonly own?: { readonly issuer: string; readonly jwks: string }
@@ -36,13 +39,13 @@ export const organizationAuthConfig = (input: {
   const own = input.own ?? (ownIssuer === undefined ? undefined : { issuer: ownIssuer, jwks: `${ownIssuer}${ORGANIZATION_WORKER_JWKS_PATH}` })
   return {
   providers: [
-    {
+    ...pipelineIdentitiesOf(input.installed).map((identity) => ({
       type: "customJwt" as const,
-      issuer: GITHUB_ACTIONS_ISSUER,
-      jwks: input.githubActionsJwks !== undefined ? input.githubActionsJwks : GITHUB_ACTIONS_JWKS_URL,
+      issuer: identity.issuer,
+      jwks: input.pipelineJwks !== undefined ? input.pipelineJwks : identity.jwksUrl,
       algorithm: "RS256" as const,
       applicationID: organizationAudience(input.organization),
-    },
+    })),
     {
       type: "customJwt" as const,
       issuer: WORKER_ISSUER,

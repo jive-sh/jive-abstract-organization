@@ -1,3 +1,4 @@
+import { WITH_GITHUB } from "./github-pipeline"
 import { describe, expect, test } from "bun:test"
 import { getFunctionName } from "convex/server"
 import { organizationAuthConfig } from "../app/auth-config"
@@ -35,7 +36,7 @@ test("an identity of no one is refused", () => {
 })
 
 test("a worker's token is trusted only from Jive's issuer, for this organization's audience, over ES256", () => {
-  const providers = organizationAuthConfig({ organization: "org", jive: { jwks: "https://keys.test/jwks.json" } }).providers
+  const providers = organizationAuthConfig({ organization: "org", installed: WITH_GITHUB, jive: { jwks: "https://keys.test/jwks.json" } }).providers
   expect(providers.filter(({ issuer, applicationID }) => issuer === WORKER_ISSUER && applicationID === "jive-organization:org")).toEqual([
     { type: "customJwt", issuer: "https://api.jive.sh", algorithm: "ES256", applicationID: "jive-organization:org", jwks: "https://keys.test/jwks.json" },
   ])
@@ -78,7 +79,7 @@ describe("a compute worker's token, which the organization's own server signs", 
   })
 
   test("is trusted only from the server's own issuer and keys, for the organization's worker audience, over ES256", () => {
-    const providers = organizationAuthConfig({ organization: "org", own: { issuer: own, jwks: `${own}/keys.json` } }).providers
+    const providers = organizationAuthConfig({ organization: "org", installed: WITH_GITHUB, own: { issuer: own, jwks: `${own}/keys.json` } }).providers
     expect(providers.filter(({ issuer }) => issuer === own)).toEqual([
       { type: "customJwt", issuer: own, jwks: `${own}/keys.json`, algorithm: "ES256", applicationID: "jive-organization-worker:org" },
     ])

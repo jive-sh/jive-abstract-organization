@@ -1,6 +1,7 @@
 import type { FunctionReference } from "convex/server"
 import { v, type Infer } from "convex/values"
 import type { ConnectorIdentity } from "jive-abstract-connector"
+import type { GitHostPipelineIdentity } from "jive-abstract-resource-provider-git-host"
 
 /**
  * One connector the organization installs: the name its component is mounted under, and the connector package's own
@@ -8,7 +9,8 @@ import type { ConnectorIdentity } from "jive-abstract-connector"
  */
 export interface InstalledConnector {
   readonly mount: string
-  readonly identity: ConnectorIdentity
+  /** A git host connector's identity also says how its pipelines' tokens look (`pipelineIdentity`), which the CI gate trusts. */
+  readonly identity: ConnectorIdentity & { readonly pipelineIdentity?: GitHostPipelineIdentity }
   /** The mounted component implements the requested-resource sign-in and offers APIs. */
   readonly requestedResources?: true
   /**

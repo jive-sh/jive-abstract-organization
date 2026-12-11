@@ -1,18 +1,22 @@
+import type { GitHostPipelineIdentity } from "jive-abstract-resource-provider-git-host"
 import { GITHUB_OWNER_ID_VARIABLE } from "../../src/shared/organization-ci"
+import type { InstalledConnector } from "../connectors/inventory"
 
 /**
- * THE CI GATE: which GitHub Actions jobs may call this organization's server, decided from the job's own ID token, which
- * the HTTP entry point checks against GitHub's keys, GitHub's issuer, this organization's audience and the token's
- * expiry. These are the checks Jive's server makes before it hands a deploy job a connector's
+ * THE CI GATE: which pipeline jobs may call this organization's server, decided from the job's own OIDC token, which the
+ * HTTP entry point checks against the keys and issuer of one of the organization's installed git host connectors (its
+ * `pipelineIdentity`), this organization's audience and the token's expiry. Which claim holds each fact the gate checks is
+ * that connector's to say, never this file's. These are the checks Jive's server makes before it hands a deploy job a connector's
  * credential (`pipelineCaller.ts`, `connectorPermissions.ts` and `pipelineSessions.ts` in jive-sh/server), here against
  * this organization's own GitHub owner instead of Jive's repository registry.
  */
 
-/** GitHub Actions' OIDC issuer, https://token.actions.githubusercontent.com/.well-known/openid-configuration. */
-export const GITHUB_ACTIONS_ISSUER = "https://token.actions.githubusercontent.com"
+/** How one git host connector identifies its pipeline jobs: its tokens' issuer, its keys and its claim names. */
+export type PipelineIdentity = GitHostPipelineIdentity
 
-/** Where GitHub serves the keys its ID tokens are signed with (not the `/.well-known/jwks.json` plain OIDC expects). */
-export const GITHUB_ACTIONS_JWKS_URL = "https://token.actions.githubusercontent.com/.well-known/jwks"
+/** The pipeline identities of the organization's installed git host connectors, the only issuers its gate trusts. */
+export const pipelineIdentitiesOf = (installed: ReadonlyArray<InstalledConnector>): ReadonlyArray<PipelineIdentity> =>
+  installed.flatMap(({ identity }) => identity.pipelineIdentity === undefined ? [] : [identity.pipelineIdentity])
 
 /** The only workflow file of a repository that may call: every Jive package's pipeline is this one. */
 export const PIPELINE_WORKFLOW_FILE = "pipeline.yml"
@@ -47,7 +51,7 @@ type Refused = { readonly status: "refused"; readonly reason: string }
 type Gate<Job> = { readonly status: "allowed"; readonly job: Job } | Refused
 export type GateAnswer = Gate<PipelineJob>
 type JobClaims = Omit<PipelineJob, "environment">
-type Expected = { readonly githubOwnerId: string | undefined; readonly now: number }
+type Expected = { readonly githubOwnerId: string | undefined; readonly now: number; readonly pipelineIdentities: ReadonlyArray<PipelineIdentity> }
 
 const refused = (reason: string): Refused => ({ status: "refused", reason })
 
@@ -58,19 +62,21 @@ const workflowFileOf = (workflowRef: string): string | null => workflowRef.match
 
 /** Runner, owner, workflow, branch and token-age checks shared by the deploy and preparation routes. */
 const pipelineClaimsOf = (identity: Record<string, unknown> | null, expected: Expected): Gate<JobClaims> => {
-  if (identity === null) return refused("the call carries no GitHub Actions ID token for this organization")
-  if (identity["issuer"] !== GITHUB_ACTIONS_ISSUER) return refused("the call's token is not a GitHub Actions ID token")
+  if (identity === null) return refused("the call carries no pipeline token for this organization")
+  const pipelineIdentity = expected.pipelineIdentities.find(({ issuer }) => issuer === identity["issuer"])
+  if (pipelineIdentity === undefined) return refused("the call's token comes from no git host connector this organization installs")
+  const claim = (meaning: keyof PipelineIdentity["claims"]) => identity[pipelineIdentity.claims[meaning]]
   if (expected.githubOwnerId === undefined || !/^[0-9]+$/.test(expected.githubOwnerId)) {
     return refused(`this server knows no GitHub owner of its repositories yet (${GITHUB_OWNER_ID_VARIABLE}); the organization's deploy sets it`)
   }
-  const repositoryId = text(identity["repository_id"])
-  const ownerId = text(identity["repository_owner_id"])
-  const repository = text(identity["repository"])
-  const workflowRef = text(identity["workflow_ref"])
-  const jobWorkflowRef = text(identity["job_workflow_ref"])
-  const ref = text(identity["ref"])
-  const eventName = text(identity["event_name"])
-  const runner = text(identity["runner_environment"])
+  const repositoryId = text(claim("repositoryId"))
+  const ownerId = text(claim("repositoryOwnerId"))
+  const repository = text(claim("repository"))
+  const workflowRef = text(claim("workflowRef"))
+  const jobWorkflowRef = text(claim("jobWorkflowRef"))
+  const ref = text(claim("ref"))
+  const eventName = text(claim("eventName"))
+  const runner = text(claim("runnerEnvironment"))
   if (repositoryId === null || ownerId === null || repository === null || workflowRef === null || jobWorkflowRef === null || ref === null || eventName === null || runner === null) {
     return refused("the caller is not a GitHub Actions job the gate can identify")
   }
@@ -93,7 +99,8 @@ const pipelineClaimsOf = (identity: Record<string, unknown> | null, expected: Ex
 export const pipelineJobOf = (identity: Record<string, unknown> | null, expected: Expected): GateAnswer => {
   const gate = pipelineClaimsOf(identity, expected)
   if (gate.status === "refused") return gate
-  const environment = text(identity?.["environment"])
+  const pipelineIdentity = expected.pipelineIdentities.find(({ issuer }) => issuer === identity?.["issuer"])
+  const environment = text(pipelineIdentity === undefined ? undefined : identity?.[pipelineIdentity.claims.environment])
   if (environment === null) return refused("the job runs in no GitHub Actions environment; only a deploy job may call")
   return { status: "allowed", job: { ...gate.job, environment } }
 }

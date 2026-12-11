@@ -1,7 +1,7 @@
 import { defineSchema, defineTable, internalMutationGeneric, makeFunctionReference, mutationGeneric, type DataModelFromSchemaDefinition, type GenericDatabaseReader, type GenericDatabaseWriter, type GenericActionCtx, type GenericDataModel, type GenericMutationCtx, type GenericQueryCtx } from "convex/server"
 import { v } from "convex/values"
 import { Result } from "effect"
-import type { PipelineJob } from "../ci-gate/claims"
+import { pipelineIdentitiesOf, type PipelineJob } from "../ci-gate/claims"
 import { sourceRepositoryOf } from "../dependencies/source-repository"
 import { callerOfCall } from "./caller"
 import type { InstalledConnector } from "./inventory"
@@ -44,6 +44,7 @@ export function repositoryAccountFunctions(input: {
   readonly additionalAccountMounts: readonly string[]
 }) {
   const { organization } = input
+  const pipelineIdentities = pipelineIdentitiesOf(input.installed)
   const findRepository = (ctx: Reader, id: string) =>
     readDb(ctx).query("automationRepositories").withIndex("by_repository_id", (q) => q.eq("id", id)).unique()
   const pin = (ctx: Reader, mount: string, repositoryId: string) =>
@@ -136,7 +137,7 @@ export function repositoryAccountFunctions(input: {
       args: { mount: v.string(), repositoryId: v.string(), connectionId: v.string() },
       returns: v.boolean(),
       handler: async (ctx, { mount, repositoryId, connectionId }) => {
-        const who = await callerOfCall(ctx, organization)
+        const who = await callerOfCall(ctx, { organization, pipelineIdentities })
         if (who.status !== "allowed" || who.caller.kind !== "person" || who.caller.role !== "owner") return false
         if (repositoryId !== source()?.id && await findRepository(ctx, repositoryId) === null) return false
         const connection = (await attached(ctx, mount)).find((candidate) => `${mount}:${candidate.connection}` === connectionId)?.connection

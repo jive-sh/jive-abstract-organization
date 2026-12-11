@@ -1,5 +1,6 @@
 import { httpActionGeneric, type GenericActionCtx, type GenericDataModel, type HttpRouter, type UserIdentity } from "convex/server"
-import { GITHUB_ACTIONS_ISSUER, GITHUB_ACTIONS_JWKS_URL, GITHUB_OWNER_ID_VARIABLE, jobHolder, lockPreparationJobOf, pipelineJobOf, type PipelineJob } from "./claims"
+import { GITHUB_OWNER_ID_VARIABLE, jobHolder, lockPreparationJobOf, pipelineIdentitiesOf, pipelineJobOf, type PipelineIdentity, type PipelineJob } from "./claims"
+import type { InstalledConnector } from "../connectors/inventory"
 import { PREPARATION_CALLBACK } from "../dependencies/lock-preparation"
 import { organizationAudience } from "../worker-access/claims"
 
@@ -13,7 +14,7 @@ export const objectOf = (value: unknown): Record<string, unknown> | null =>
 const jsonObject = (part: string) => objectOf(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(decode(part))))
 
 /** Check the original compact JWT. Convex's function identity does not expose its registered iat claim. */
-const verify = async (header: string | null, organization: string, jwks: string, now: number) => {
+const verify = async (header: string | null, organization: string, identities: ReadonlyArray<PipelineIdentity>, jwksOverride: string | undefined, now: number) => {
   const token = /^Bearer ([\w-]+\.[\w-]+\.[\w-]+)$/i.exec(header ?? "")?.[1]
   if (token === undefined || token.length > 16_384) return null
   const [encodedHeader, encodedBody, signature] = token.split(".") as [string, string, string]
@@ -23,12 +24,13 @@ const verify = async (header: string | null, organization: string, jwks: string,
       typeof protectedHeader.kid !== "string" || !identifier.test(protectedHeader.kid)) return null
     const claims = jsonObject(encodedBody)
     const seconds = now / 1000
-    if (claims === null || claims.iss !== GITHUB_ACTIONS_ISSUER || claims.aud !== organizationAudience(organization) ||
+    const pipelineIdentity = identities.find(({ issuer }) => issuer === claims?.iss)
+    if (claims === null || pipelineIdentity === undefined || claims.aud !== organizationAudience(organization) ||
       typeof claims.sub !== "string" || claims.sub.length === 0 ||
       typeof claims.exp !== "number" || !Number.isFinite(claims.exp) || claims.exp <= seconds ||
       typeof claims.iat !== "number" || !Number.isFinite(claims.iat) || claims.iat > seconds ||
       (claims.nbf !== undefined && (typeof claims.nbf !== "number" || !Number.isFinite(claims.nbf) || claims.nbf > seconds))) return null
-    const response = await fetch(jwks, { redirect: "error", signal: AbortSignal.timeout(5_000) })
+    const response = await fetch(jwksOverride ?? pipelineIdentity.jwksUrl, { redirect: "error", signal: AbortSignal.timeout(5_000) })
     if (!response.ok) return null
     const { keys } = await response.json() as { keys?: unknown }
     if (!Array.isArray(keys)) return null
@@ -38,7 +40,7 @@ const verify = async (header: string | null, organization: string, jwks: string,
     const key = await crypto.subtle.importKey("jwk", matching[0], { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"])
     const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, decode(signature), new TextEncoder().encode(encodedHeader + "." + encodedBody))
     if (!valid || claims.exp <= Date.now() / 1000) return null
-    return { ...claims, issuer: GITHUB_ACTIONS_ISSUER, subject: claims.sub, tokenIdentifier: GITHUB_ACTIONS_ISSUER + "|" + claims.sub }
+    return { ...claims, issuer: pipelineIdentity.issuer, subject: claims.sub, tokenIdentifier: pipelineIdentity.issuer + "|" + claims.sub }
   } catch {
     return null
   }
@@ -72,9 +74,12 @@ export const installCiHttp = (http: HttpRouter, input: {
   observeJob?: (ctx: CiContext, job: PipelineJob) => Promise<unknown>
   /** This callback alone admits a signed workflow dispatch without a deploy environment. */
   lockPreparation?: (ctx: CiContext, args: Record<string, unknown>) => Promise<unknown>
-  /** Test fixture JWKS. The default always loads GitHub's published keys. */
-  githubActionsJwks?: string | undefined
+  /** The connectors the organization installs: only its git host connectors' pipeline tokens are verified. */
+  installed: ReadonlyArray<InstalledConnector>
+  /** Test fixture JWKS. The default always loads each connector's published keys. */
+  pipelineJwks?: string | undefined
 }) => {
+  const pipelineIdentities = pipelineIdentitiesOf(input.installed)
   const operations: Readonly<Record<string, Operation>> = {
     ...input.operations,
     [CI_CALLER_PATH]: async (ctx, args, job) => {
@@ -86,8 +91,8 @@ export const installCiHttp = (http: HttpRouter, input: {
   const register = (path: string, check: (identity: UserIdentity) => { reason: string } |
     { run: (ctx: CiContext, args: Record<string, unknown>) => Promise<unknown> }) => {
     http.route({ path, method: "POST", handler: httpActionGeneric(async (ctx, request) => {
-      const identity = await verify(request.headers.get("Authorization"), input.organization, input.githubActionsJwks ?? GITHUB_ACTIONS_JWKS_URL, Date.now())
-      if (identity === null) return ciRefused(401, "A valid GitHub Actions token for this organization is required.")
+      const identity = await verify(request.headers.get("Authorization"), input.organization, pipelineIdentities, input.pipelineJwks, Date.now())
+      if (identity === null) return ciRefused(401, "A valid pipeline token for this organization is required.")
       const admitted = check(identity)
       if ("reason" in admitted) return ciRefused(403, admitted.reason)
       let args: Record<string, unknown> | null
@@ -102,7 +107,7 @@ export const installCiHttp = (http: HttpRouter, input: {
       return result === undefined ? ciRefused(400, "Invalid arguments.") : Response.json(result, { headers: { "Cache-Control": "no-store" } })
     }) })
   }
-  const expected = () => ({ githubOwnerId: process.env[GITHUB_OWNER_ID_VARIABLE], now: Date.now() })
+  const expected = () => ({ githubOwnerId: process.env[GITHUB_OWNER_ID_VARIABLE], now: Date.now(), pipelineIdentities })
   for (const [path, operation] of Object.entries(operations)) {
     register(path, (identity) => {
       const gate = pipelineJobOf(identity, expected())

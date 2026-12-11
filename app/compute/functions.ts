@@ -3,6 +3,8 @@ import { ciArguments, ciOperation } from "../ci-gate/http"
 import { v } from "convex/values"
 import { callerArgument, callerOfCall } from "../connectors/caller"
 import type { Caller } from "../callers"
+import { pipelineIdentitiesOf } from "../ci-gate/claims"
+import type { InstalledConnector } from "../connectors/inventory"
 import { workerReportPath } from "./worker-report"
 
 /**
@@ -33,18 +35,21 @@ interface ComputeComponent {
 
 export const computeFunctions = (input: {
   readonly organization: string
+  /** The connectors the organization installs: a job may call only from one of its git host connectors' pipelines. */
+  readonly installed: ReadonlyArray<InstalledConnector>
   /** The name the compute connector is mounted under (`computeDigitalOcean`) and the system it connects to (`digitalocean`). */
   readonly mount: string
   readonly system: string
   readonly components: Readonly<Record<string, object>>
 }) => {
   const { organization } = input
+  const pipelineIdentities = pipelineIdentitiesOf(input.installed)
   const component = input.components[input.mount] as ComputeComponent | undefined
   if (component === undefined) throw new Error(`the compute connector ${input.mount} has no component; convex.config.ts installs it with installConnectors`)
 
   /** The caller and the connection to act through: the one named, if it is the organization's, or its only one. */
   const resolved = async (ctx: any, args: { readonly connection?: string | undefined }): Promise<{ readonly status: "allowed"; readonly caller: Caller; readonly connection: string } | ReturnType<typeof refused>> => {
-    const who = await callerOfCall(ctx, organization)
+    const who = await callerOfCall(ctx, { organization, pipelineIdentities })
     if (who.status !== "allowed") return refused(who.reason)
     const connections: ReadonlyArray<{ readonly connection: string }> = await ctx.runQuery(component.connection.forOrganization, { organization })
     const named = args.connection

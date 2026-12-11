@@ -8,6 +8,7 @@ import { COMPUTE_PROVIDER, workerReportPath } from "../compute/worker-report"
 import { callerArgument, callerOfCall } from "./caller"
 import { connectionMoveFunctions } from "./connection-moves"
 import { connectionValidator, ConnectorInventory, type ConnectionAddress, type InstalledConnector } from "./inventory"
+import { pipelineIdentitiesOf } from "../ci-gate/claims"
 import { CI_NPM_PROVISION_PATH, npmProvision } from "./npm-provision"
 import { resourceFunctionOf } from "./resource-function"
 import { signInFunctions } from "./sign-in"
@@ -37,6 +38,7 @@ export const connectorFunctions = (input: {
   readonly signInOf?: Readonly<Record<string, (value: string) => string>>
 }) => {
   const { organization } = input
+  const pipelineIdentities = pipelineIdentitiesOf(input.installed)
   const inventory = new ConnectorInventory(input)
   const connectorNamed = (mount: string): InstalledConnector => {
     const connector = input.installed.find((one) => one.mount === mount)
@@ -50,7 +52,7 @@ export const connectorFunctions = (input: {
     (await inventory.connection(ctx, connection)) === null ? null : inventory.addressOf(connection)
 
   const call = async (ctx: GenericActionCtx<GenericDataModel>, args: { connection: string; module: string; function: string; args?: unknown }): Promise<unknown> => {
-    const who = await callerOfCall(ctx, organization)
+    const who = await callerOfCall(ctx, { organization, pipelineIdentities })
     if (who.status !== "allowed") return refused(who.reason)
     const target = await resourceFunctionOf({ addressOf: () => ownConnection(ctx, args.connection), components: input.components, module: args.module, function: args.function, args: args.args })
     if (target.status === "refused") return target
@@ -58,7 +60,7 @@ export const connectorFunctions = (input: {
   }
 
   const issue = async (ctx: GenericActionCtx<GenericDataModel>, args: { connection: string; grant: { resourceType: string; instance: string; permission: string }; idToken?: string }): Promise<unknown> => {
-    const who = await callerOfCall(ctx, organization)
+    const who = await callerOfCall(ctx, { organization, pipelineIdentities })
     if (who.status !== "allowed") return refused(who.reason)
     if (who.caller.kind !== "job") return refused("a credential is made for a job of the CI gate, never a person")
     const address = await ownConnection(ctx, args.connection)
@@ -97,7 +99,7 @@ export const connectorFunctions = (input: {
     disconnect: actionGeneric({
       args: { connectionId: v.string() },
       handler: async (ctx, { connectionId }) => {
-        const who = await callerOfCall(ctx, organization)
+        const who = await callerOfCall(ctx, { organization, pipelineIdentities })
         if (who.status !== "allowed") return refused(who.reason)
         if (who.caller.kind !== "person" || who.caller.role !== "owner") return refused("Only an owner can disconnect an account.")
         const address = await ownConnection(ctx, connectionId)
@@ -141,7 +143,7 @@ export const connectorFunctions = (input: {
         grants: v.array(v.object({ resourceType: v.string(), instance: v.string(), permission: v.string(), immutableId: v.optional(v.string()) })),
       },
       handler: async (ctx, args): Promise<unknown> => {
-        const who = await callerOfCall(ctx, organization)
+        const who = await callerOfCall(ctx, { organization, pipelineIdentities })
         if (who.status !== "allowed") return refused(who.reason)
         if (who.caller.kind !== "person" || who.caller.role !== "owner") return refused("Only an owner of this organization may grant.")
         if ("repository" in args.holder && !/^[0-9]{1,20}$/.test(args.holder.repository)) return refused("A repository is named by its GitHub repository id.")
@@ -198,7 +200,7 @@ export const connectorFunctions = (input: {
     caller: queryGeneric({
       args: {},
       handler: async (ctx) => {
-        const who = await callerOfCall(ctx, organization)
+        const who = await callerOfCall(ctx, { organization, pipelineIdentities })
         if (who.status !== "allowed") return refused(who.reason)
         return { status: "allowed" as const, kind: who.caller.kind, holder: who.caller.holder }
       },

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { getFunctionName, httpRouter, makeFunctionReference } from "convex/server"
-import { GITHUB_ACTIONS_ISSUER, GITHUB_OWNER_ID_VARIABLE, SHARED_PIPELINE_WORKFLOW_REF } from "../app/ci-gate/claims"
+import { GITHUB_OWNER_ID_VARIABLE, SHARED_PIPELINE_WORKFLOW_REF } from "../app/ci-gate/claims"
+import { GITHUB_ACTIONS_ISSUER, WITH_GITHUB } from "./github-pipeline"
 import { installCiHttp } from "../app/ci-gate/http"
 import { connectorFunctions } from "../app/connectors/functions"
 import { CI_NPM_PROVISION_PATH } from "../app/connectors/npm-provision"
@@ -46,9 +47,9 @@ test("the npm CI route uses only the signed repository, its pinned account and t
   } satisfies Parameters<typeof connectorFunctions>[0]
   const connectors = connectorFunctions(config)
   const http = httpRouter()
-  installCiHttp(http, { organization: "acme", githubActionsJwks: jwks, operations: connectors.ci })
+  installCiHttp(http, { organization: "acme", installed: WITH_GITHUB, pipelineJwks: jwks, operations: connectors.ci })
   const optedIn = httpRouter()
-  installCiHttp(optedIn, { organization: "acme", githubActionsJwks: jwks,
+  installCiHttp(optedIn, { organization: "acme", installed: WITH_GITHUB, pipelineJwks: jwks,
     operations: connectorFunctions({ ...config, npmProvisionOnUnprotectedRef: true }).ci })
   const request = async (bearer: string, body: unknown = { packageName: "@acme/demo" }, router = http): Promise<Response> => {
     const handler = router.lookup(CI_NPM_PROVISION_PATH, "POST")?.[0] as any
@@ -119,7 +120,7 @@ test("generic connector calls cannot bypass signed npm publisher selection", asy
   const attached = makeFunctionReference<"query">("fixture:npmAttached")
   const connector = connectorFunctions({
     organization: "acme",
-    installed: [{ mount: "npm", identity: { system: "npm", name: "npm", connect: null } as never }],
+    installed: [{ mount: "npm", identity: { system: "npm", name: "npm", connect: null } as never }, ...WITH_GITHUB],
     components: { npm: { connection: { types: type, forOrganization: attached } } },
   })
   const now = Math.floor(Date.now() / 1000)

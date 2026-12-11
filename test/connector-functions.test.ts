@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { GITHUB_ACTIONS_ISSUER, GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims"
+import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims"
+import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, WITH_GITHUB } from "./github-pipeline"
 import { computeFunctions } from "../app/compute/functions"
 import { workerReportPath } from "../app/compute/worker-report"
 import { connectorFunctions } from "../app/connectors/functions"
@@ -34,9 +35,9 @@ const run = async (reference: string, args: any) => {
   return { status: "answered" }
 }
 const ctxOf = (identity: Record<string, unknown> | null) => ({ auth: { getUserIdentity: async () => identity }, runQuery: run, runAction: run, runMutation: run })
-const installed = [{ mount: "gitHostGithub", identity: { system: "github", name: "github", connect: null } }, { mount: "computeDigitalOcean", identity: { system: "digitalocean", name: "digitalocean", connect: null } }]
+const installed = [{ mount: "gitHostGithub", identity: { system: "github", name: "github", connect: null, pipelineIdentity: GITHUB_PIPELINE } }, { mount: "computeDigitalOcean", identity: { system: "digitalocean", name: "digitalocean", connect: null } }]
 const connectors = connectorFunctions({ organization: ORGANIZATION, installed, components })
-const compute = computeFunctions({ organization: ORGANIZATION, mount: "computeDigitalOcean", system: "digitalocean", components })
+const compute = computeFunctions({ organization: ORGANIZATION, installed: WITH_GITHUB, mount: "computeDigitalOcean", system: "digitalocean", components })
 const invoke = (fn: unknown, identity: Record<string, unknown> | null, args: unknown = {}): Promise<any> => (fn as any)._handler(ctxOf(identity), args)
 const toComponents = () => calls.filter(({ function: name }) => !name.endsWith(".types") && !name.endsWith(".forOrganization"))
 

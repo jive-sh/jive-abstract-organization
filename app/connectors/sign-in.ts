@@ -1,6 +1,6 @@
 import { actionGeneric, queryGeneric } from "convex/server"
 import { v, type Infer } from "convex/values"
-import { GITHUB_OWNER_LOGIN_VARIABLE } from "../ci-gate/claims"
+import { GITHUB_OWNER_LOGIN_VARIABLE, pipelineIdentitiesOf } from "../ci-gate/claims"
 import { callerOfCall } from "./caller"
 import type { InstalledConnector } from "./inventory"
 import type { RepositoryAccounts } from "./repository-accounts"
@@ -118,6 +118,7 @@ export const signInFunctions = (input: {
   readonly installBlocked?: string
 }) => {
   const { organization } = input
+  const pipelineIdentities = pipelineIdentitiesOf(input.installed)
   const component = (mount: string) => input.components[mount] as {
     connection: { types: any; forOrganization: any; offers: any; request: any }
     deviceSignIn?: { start: any; poll: any; present: any }
@@ -125,7 +126,7 @@ export const signInFunctions = (input: {
 
   /** The owner signing in, as the account their access token names; anyone else is refused. */
   const ownerOf = async (ctx: any): Promise<{ readonly account: string } | SignInResult> => {
-    const who = await callerOfCall(ctx, organization)
+    const who = await callerOfCall(ctx, { organization, pipelineIdentities })
     if (who.status !== "allowed") return refused(who.reason)
     if (who.caller.kind !== "person" || who.caller.role !== "owner") return NOT_AN_OWNER
     return { account: who.caller.account }
@@ -157,7 +158,7 @@ export const signInFunctions = (input: {
       args: {},
       returns: connectorGroupsValidator,
       handler: async (ctx) => {
-        const who = await callerOfCall(ctx, organization)
+        const who = await callerOfCall(ctx, { organization, pipelineIdentities })
         if (who.status !== "allowed" || who.caller.kind !== "person") throw new Error("Only a member of this organization may read its connectors.")
         const categories = new Map<string, { kind: string; name: string; connectors: Array<GroupedConnector> }>()
         for (const connector of input.installed) {
@@ -193,7 +194,7 @@ export const signInFunctions = (input: {
       args: { mount: v.string(), requested: v.array(requestedResource) },
       returns: v.object({ warning: v.string() }),
       handler: async (ctx, { mount, requested }) => {
-        const who = await callerOfCall(ctx, organization)
+        const who = await callerOfCall(ctx, { organization, pipelineIdentities })
         if (who.status !== "allowed" || who.caller.kind !== "person") throw new Error("Only a member of this organization may read its connectors.")
         const connector = input.installed.find((one) => one.mount === mount)
         if (connector?.requestedResources !== true) throw new Error("This connector does not offer resource selection.")

@@ -10,8 +10,8 @@ export {
   type CommentAuthor, type CommentTaskFields, type Reactor, type WorkflowCommentsInput, type WorkflowVersion,
 } from "./comments/index"
 export {
-  GITHUB_ACTIONS_ISSUER, GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE, JOB_TOKEN_MAX_AGE_MS, SHARED_PIPELINE_WORKFLOW_REF, jobHolder, pipelineJobOf,
-  type GateAnswer, type PipelineJob,
+  GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE, JOB_TOKEN_MAX_AGE_MS, SHARED_PIPELINE_WORKFLOW_REF, jobHolder, pipelineIdentitiesOf, pipelineJobOf,
+  type GateAnswer, type PipelineIdentity, type PipelineJob,
 } from "./ci-gate/claims"
 export { CI_CALLER_PATH, organizationHttpBase } from "./ci-gate/http"
 export { installCiHttp } from "./ci-gate/http"
@@ -47,5 +47,6 @@ export {
 export { managedWorkerIssuer, type ManagedWorkerAuthority, type ManagedWorkerAuthorization } from "./worker-access/managed-issuer"
 export { managedWorkerTokenHttp } from "./worker-access/device-authority"
 export { repositoryAccountFunctions, repositoryAccountTables } from "./connectors/repository-accounts"
+export { ORGANIZATION_REQUIRED_RESOURCES, type OrganizationRequiredResource } from "./required-resources"
 export { proposalFunctions, proposalTables } from "./workflows/proposals"
 export { workflowViewFunctions } from "./workflows/view"

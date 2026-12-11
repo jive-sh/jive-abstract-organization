@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { getFunctionName, httpRouter, makeFunctionReference } from "convex/server"
-import { GITHUB_ACTIONS_ISSUER, GITHUB_OWNER_ID_VARIABLE, SHARED_PIPELINE_WORKFLOW_REF } from "../app/ci-gate/claims"
+import { GITHUB_OWNER_ID_VARIABLE, SHARED_PIPELINE_WORKFLOW_REF } from "../app/ci-gate/claims"
+import { GITHUB_ACTIONS_ISSUER, WITH_GITHUB } from "./github-pipeline"
 import { installCiHttp } from "../app/ci-gate/http"
 import { connectorFunctions } from "../app/connectors/functions"
 import { pipelineSiteFunctions } from "../app/pipeline-sites/functions"
@@ -40,6 +41,7 @@ test("signed Pages deploy authorizes only its own site, archive and selected Git
     },
   } }
   const pages = pipelineSiteFunctions({
+    installed: WITH_GITHUB,
     organization: "jive-sh", mount: "github", module: "pipelineSites", components, repositoryDeploy: true,
     repositoryAccounts: {
       resolve: async (_ctx, mount) => { expect(mount).toBe("github"); return selected },
@@ -50,7 +52,7 @@ test("signed Pages deploy authorizes only its own site, archive and selected Git
   })
   const connectors = connectorFunctions({ organization: "jive-sh", installed: [], components })
   const router = httpRouter()
-  installCiHttp(router, { organization: "jive-sh", githubActionsJwks: jwks, operations: { ...pages.ci, ...connectors.ci } })
+  installCiHttp(router, { organization: "jive-sh", installed: WITH_GITHUB, pipelineJwks: jwks, operations: { ...pages.ci, ...connectors.ci } })
   const request = async (input: { route: string; bearer: string; args?: object }) => {
     const handler = router.lookup(input.route, "POST")?.[0] as any
     const response: Response = await handler._handler({

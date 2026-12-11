@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
 import { TaskSchema, Workflow } from "@jive-sh/workflow-platform"
-import { GITHUB_ACTIONS_ISSUER } from "../app/ci-gate/claims"
+import { GITHUB_ACTIONS_ISSUER, WITH_GITHUB } from "./github-pipeline"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
 import { proposalFunctions } from "../app/workflows/proposals"
 import { workflowViewFunctions } from "../app/workflows/view"
