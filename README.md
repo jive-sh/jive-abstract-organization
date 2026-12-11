@@ -650,6 +650,11 @@ An organization package names its Jive organization in `jive.organization.name`,
 - `get-config` prints the package's `jive` block, `audit` type-checks it, and `build` and `upload-artifacts` have
   nothing to do, since the deploy pushes source.
 
+Every hook prints its logs and, when it fails, its error and that error's cause on stderr, which the job log shows. Stdout
+holds only `get-config`'s and `deploy-plan`'s answers, the only output the pipeline reads, and the pipeline drops stdout
+when a hook fails. So a failing `deploy-plan` says why in the log, for example
+`the organization acme has no Convex server on Jive: GitHub Actions gave the job no ID token for https://api.jive.sh: …`.
+
 Upgrading from 0.5: the app declares `defineApp({ env: connectorAppEnv })`, lists its connectors in `installed.ts`,
 gives `workflowFunctions` its `connectors`, exports `connectors.ts` and `auth.config.ts` as the template does, and drops
 `connectionCatalogRevision`, `disconnectConnection` and `setConnections`, whose copied catalog is gone. The template

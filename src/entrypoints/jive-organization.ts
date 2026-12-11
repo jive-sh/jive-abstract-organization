@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { BunRuntime, BunServices } from "@effect/platform-bun"
-import { Effect, FileSystem, Layer, Option, Path, pipe, Redacted, Schema } from "effect"
+import { Cause, Effect, FileSystem, Layer, Logger, Option, Path, pipe, Redacted, Schema } from "effect"
 import { FetchHttpClient, HttpClient } from "effect/http"
 import { convexUrl } from "@jive-sh/server-client"
 import { ChildProcessSpawner } from "effect/process"
@@ -15,7 +15,8 @@ import { ConvexOrganizationServer, OrganizationServer } from "../deploy/organiza
 
 /**
  * `jive-organization cicd <hook>`: the six CI/CD hooks of an organization package, run from its root. `get-config` and
- * `deploy-plan` print only their JSON answer on stdout, as the CI/CD contract requires; everything else goes to stderr.
+ * `deploy-plan` print only their JSON answer on stdout, as the CI/CD contract requires; everything else, every hook's
+ * logs and failure included, goes to stderr, where the pipeline shows it (it reads only stdout, and drops it on failure).
  * An organization's Convex app is pushed as source by `deploy`, so `build` and `upload-artifacts` have nothing to do.
  */
 const [, , group, hook] = process.argv
@@ -102,4 +103,13 @@ const program = Effect.gen(function* () {
   }
 })
 
-BunRuntime.runMain(pipe(program, Effect.provide(BunServices.layer)))
+BunRuntime.runMain(
+  pipe(
+    program,
+    // runMain's own report of a failure is logged outside this program, where Effect's default logger prints on stdout.
+    Effect.tapCause((cause) => Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.logError(cause)),
+    Effect.provideService(Logger.LogToStderr, true),
+    Effect.provide(BunServices.layer),
+  ),
+  { disableErrorReporting: true },
+)

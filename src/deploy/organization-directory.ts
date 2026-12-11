@@ -27,7 +27,10 @@ export class JiveServerOrganizationDirectory implements IOrganizationDirectory {
 
   *convexServerUrl(organization: string) {
     const failed = () => new NoConvexServer({ organization, cause: "the authenticated build-plan read was refused or unavailable" })
-    const idToken = yield* pipe(Effect.gen(() => this.input.idTokens.idToken(JIVE_API_AUDIENCE)), Effect.mapError(failed))
+    const idToken = yield* pipe(
+      Effect.gen(() => this.input.idTokens.idToken(JIVE_API_AUDIENCE)),
+      Effect.mapError((noIdToken) => new NoConvexServer({ organization, cause: noIdToken.message })),
+    )
     const client = new ConvexHttpClient(this.input.serverUrl)
     client.setAuth(Redacted.value(idToken))
     const value = yield* Effect.tryPromise({
