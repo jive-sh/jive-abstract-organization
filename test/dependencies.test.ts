@@ -51,7 +51,7 @@ const TEMPLATE_GITHUB = {
   entry: `  { mount: "github", identity: githubIdentity, requestedResources: true },\n`,
   componentImport: `import github from "jive-connector-github/convex.config.js"\n`,
   mount: `  github: { component: github, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n`,
-  dependency: `,\n    "jive-connector-github": "0.4.0"`,
+  dependency: `,\n    "jive-connector-github": "0.4.1"`,
 }
 
 /** An organization made from the template that has removed its GitHub connector. */
@@ -445,7 +445,7 @@ describe("what is refused, with nothing committed", () => {
 
   test("a package that is already a dependency", async () => {
     const before = host.head()
-    expect(await add("jive-connector-github")).toEqual({ status: "refused", reason: "jive-connector-github is already a dependency, at 0.4.0" })
+    expect(await add("jive-connector-github")).toEqual({ status: "refused", reason: "jive-connector-github is already a dependency, at 0.4.1" })
     nothingCommitted(before)
   })
 
@@ -480,7 +480,7 @@ describe("what is refused, with nothing committed", () => {
 
   test("jive-connector-github, to an organization made from the older template, which imports the retired connector's githubIdentity", async () => {
     host = new FakeGitHost({
-      "package.json": replacedOnce(MANIFEST, `"jive-connector-github": "0.4.0"`, `"jive-connector-git-host-github": "0.3.3"`),
+      "package.json": replacedOnce(MANIFEST, `"jive-connector-github": "0.4.1"`, `"jive-connector-git-host-github": "0.3.3"`),
       [INSTALLED_FILE]: replacedOnce(replacedOnce(INSTALLED, TEMPLATE_GITHUB.identityImport, `import { githubIdentity } from "jive-connector-git-host-github"\n`),
         TEMPLATE_GITHUB.entry, `  { mount: "gitHostGithub", identity: githubIdentity },\n`),
       [CONVEX_CONFIG_FILE]: replacedOnce(replacedOnce(CONFIG, TEMPLATE_GITHUB.componentImport, `import gitHostGithub from "jive-connector-git-host-github/convex.config.js"\n`),
@@ -493,7 +493,7 @@ describe("what is refused, with nothing committed", () => {
 
   test("jive-connector-jira, to an organization that mounts the retired Jira connector under taskBoardJira, the name it gives itself", async () => {
     host = new FakeGitHost({
-      "package.json": replacedOnce(MANIFEST, `"jive-connector-github": "0.4.0"`, `"jive-connector-github": "0.4.0",\n    "jive-connector-task-board-jira": "0.2.1"`),
+      "package.json": replacedOnce(MANIFEST, `"jive-connector-github": "0.4.1"`, `"jive-connector-github": "0.4.1",\n    "jive-connector-task-board-jira": "0.2.1"`),
       [INSTALLED_FILE]: replacedOnce(replacedOnce(INSTALLED, TEMPLATE_GITHUB.identityImport,
         `${TEMPLATE_GITHUB.identityImport}import { jiraIdentity as taskBoardJiraIdentity } from "jive-connector-task-board-jira"\n`),
         TEMPLATE_GITHUB.entry, `${TEMPLATE_GITHUB.entry}  { mount: "taskBoardJira", identity: taskBoardJiraIdentity },\n`),

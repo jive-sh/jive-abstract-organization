@@ -20,7 +20,7 @@
         "convex-test": "0.0.76",
         "effect": "4.1.7",
         "jive-connector-digitalocean": "0.1.2",
-        "jive-connector-github": "0.4.0",
+        "jive-connector-github": "0.4.1",
         "typescript": "5.9.3",
       },
       "peerDependencies": {
@@ -160,7 +160,7 @@
 
     "jive-connector-digitalocean": ["jive-connector-digitalocean@0.1.2", "", { "dependencies": { "effect": "4.2.0", "jive-abstract-connector": "0.10.2", "jive-abstract-resource-provider-compute": "0.1.0" }, "peerDependencies": { "convex": "^1.48.0" } }, "sha512-TOe5padJyepORpWJKQT0Yos86dn2JVCm4idJqjTFr/zBsEvStjIOebyN9ZRSiERv93gKymw17XmMC5LmNVdTJw=="],
 
-    "jive-connector-github": ["jive-connector-github@0.4.0", "", { "dependencies": { "effect": "4.1.7", "fflate": "0.8.4", "jive-abstract-connector": "0.10.2", "jive-abstract-resource-provider-git-host": "0.3.0", "jive-abstract-resource-provider-static-site-host": "0.1.0", "modern-tar": "0.8.7" }, "peerDependencies": { "convex": "^1.48.0" } }, "sha512-7rlRD60mBcmGmYpSg6t1x0oGNBxJtVtEM30MYDARGIwdnYmcjF5I0lArHBFVZXFsJyB47h8Ly8brlgJzk4GtmQ=="],
+    "jive-connector-github": ["jive-connector-github@0.4.1", "", { "dependencies": { "effect": "4.1.7", "fflate": "0.8.4", "jive-abstract-connector": "0.10.2", "jive-abstract-resource-provider-git-host": "0.3.0", "jive-abstract-resource-provider-static-site-host": "0.1.0", "modern-tar": "0.8.7" }, "peerDependencies": { "convex": "^1.48.0" } }, "sha512-EKkwAVnwv1kxm/XBETwUaVZUNUv2nCxAVTxizrd8xNpjNVviHDPGFIMGJDfJL/k0B5Gi22UIJWK1/fifmR0x7w=="],
 
     "jsonc-parser": ["jsonc-parser@3.3.1", "", {}, "sha512-HUgH65KyejrUFPvHFPbqOY0rsFip3Bo5wb4ngvdi1EpCYWUQDC5V+Y7mZws+DLkr4M//zQJoanu1SP+87Dv1oQ=="],
 
