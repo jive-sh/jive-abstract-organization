@@ -595,7 +595,10 @@ Membership changes and key replacements after Jive issued the access token take 
 `jive create organization --name <package name> --organization <Jive organization> --hosting managed` makes `packages/<package name>`
 from the template, a working sample organization at `src/template/` (`example-organization`). Its replacements are
 `"example-organization": "name"`, the package's name, and `"example-jive-organization": "organization"`, the Jive
-organization it deploys. The sample installs no workflow and one connector, `jive-connector-github`, mounted as
+organization it deploys. jive 0.28.0 and later also asks for `--repository <owner>/<name>`, the GitHub repository the
+package goes in, which can have any name its owner picks; its last line names the `jive load <owner> <name>` that adds
+the package once that repository exists. Nothing in the package records that name: its deploy reads the repository
+from its own GitHub Actions job (`GITHUB_REPOSITORY` and `GITHUB_REPOSITORY_ID`). The sample installs no workflow and one connector, `jive-connector-github`, mounted as
 `github`. An owner connects GitHub from the Jive app's connectors page: the organization's server runs the connector's
 device sign-in, and the owner picks which resource types to enable. A connection that enables repositories lets Add
 connector and Add workflow commit to the organization's own repository. `REQUIRE_ACCOUNT_ACTIVATION` keeps the
