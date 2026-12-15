@@ -43,7 +43,7 @@ isolated() {
 }
 
 if [[ $1 == parity ]]; then
-  source_at platform workflow-platform @jive-sh/workflow-platform 2.5.0 \
+  source_at platform workflow-platform @jive-sh/workflow-platform 2.5.1 \
     3ea7e1049b9c3eb4d3696b860d65f14c6bf51eb6 7e9d92987e438cf1514d5a608b87078d8f0f4d33 \
     component/move-to.test.ts component/errors.ts .github
   cd "$PAIR/platform"
@@ -97,7 +97,7 @@ if [[ $mode == full ]] && grep -Fxq "platform=68a389e5dce4b4bb7cd22544aac829b609
   echo "::error::Full verification requires the reviewed successor to 68a389e."
   exit 1
 fi
-source_at organization jive-abstract-organization jive-abstract-organization 0.27.1 \
+source_at organization jive-abstract-organization jive-abstract-organization 0.27.2 \
   60ab39878b26836cebde1a0f984a6ad27a6ada68 f120e3cc32e2322532e2b20e6cdff92fa33e8cc6 \
   .github app/ssh app/git-setup app/git-authorization app/connectors/git-host-registration.ts app/workflows/task-operator.ts \
   app/workflows/task-writes.ts src/template/src/convex/ssh.ts

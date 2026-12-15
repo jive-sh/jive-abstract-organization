@@ -1,9 +1,9 @@
-mode=full
+mode=pair
 # Replace each marker once with a reviewed full commit ID. No branch or latest lookup.
-platform=9ed78282b714788996d46643586977ad3d2e300c
-organization=43ba1d1463b58eb7fec86605e1011c1dbd24470e
+platform=d343d08d6114153cdfb0f6892e295e2f91e491f0
+organization=52ef409a5617127ce9fece14bb3be8e3eda92715
 check=db7260da3d0fb70c0111e242ff101ed1c60b3a29
 consumer=6f0275e11d2ae123ec6e063b6360017bf0f730d3
 connector_integrity=sha512-y4bLRBL5Kx8BlmcB7js3i8mMoc6praRjqPSnP1Fr4UaPV1zP7gJGsdxB9Ag92dpUuXgmSLJ5nG5AqHajNF/DuQ==
 compute_integrity=sha512-jtj86n7K9vh0ZZUfJEZniWSEzAXBMs6flUk4d/Uo/LU16dWcwvk0FTmy7LGCOsqQiVKMtmfiQKe3Gq5TM2Cx/Q==
-ocean_integrity=sha512-4EGIXod5UuwDvQC5SurZnPwNiRcotphKSIGNrzTBhUfBn/w/JH4ChuP5esxWwE8k+kRQOS9LDUOzxK2ltmB3Sg==
+ocean_integrity=sha512-VgKrqDTn1aS5Aw/nlitrBp4OvSbzjk64DOloS43fjQDFRcHEaGXrlqGuBj5HUSgB4GPnJVLKBz/kGvC+LAOg5Q==

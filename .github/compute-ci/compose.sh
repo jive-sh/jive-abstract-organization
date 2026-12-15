@@ -149,7 +149,7 @@ registry_package() {
 }
 registry_package "$connector" 0.11.0 connector
 registry_package "$compute" 0.3.0 compute
-registry_package "$ocean" 0.3.0 ocean
+registry_package "$ocean" 0.3.1 ocean
 
 verify_compute() {
   verify "$compute" "$ocean"
@@ -166,7 +166,7 @@ verify_compute() {
 }
 
 cd "$PAIR/organization"
-jq -e --arg c "$compute" --arg d "$ocean" '.dependencies[$c]=="0.3.0" and .devDependencies[$d]=="0.3.0" and
+jq -e --arg c "$compute" --arg d "$ocean" '.dependencies[$c]=="0.3.0" and .devDependencies[$d]=="0.3.1" and
   .dependencies["jive-abstract-connector"]=="0.11.0" and
   .dependencies["jive-abstract-resource-provider-git-host"]=="0.3.0" and
   .devDependencies["jive-connector-github"]=="0.4.1"' package.json
@@ -187,6 +187,7 @@ passed organization "is an ES256 JWT"
 passed organization "a mounted share cannot act as the workflow"
 passed organization "an outside failure reaches the component"
 passed organization "an expired access token does not revoke an attached compute binding"
+passed organization "pinned manifest bindings identify existing shares"
 diff -qr "$PAIR/generate/component/_generated" "node_modules/$platform/component/_generated"
 pack organization dist/base
 pack organization dist/linux-x64
