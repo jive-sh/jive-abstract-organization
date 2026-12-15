@@ -16,6 +16,22 @@ cat > "$launcher" <<'BACKEND'
 set -euo pipefail
 unset SENTRY_DSN
 if [[ $1 == keygen ]]; then exec "$HOME/backend" "$@"; fi
+# The CLI starts with --port, including its --help probe. Only the connector test
+# restarts the binary itself with --interface. Leave parity's anonymous init alone.
+if [[ ${PWD##*/} == integration* ]]; then
+  [[ ${CONVEX_AGENT_MODE:-} == anonymous && -z ${CONVEX_DEPLOY_KEY:-} ]]
+  [[ -z ${CONVEX_SELF_HOSTED_URL:-} && -z ${CONVEX_SELF_HOSTED_ADMIN_KEY:-} ]]
+  if [[ $1 == --port ]]; then
+    [[ $3 == --site-proxy-port && $7 == --instance-name && $8 == anonymous-agent ]]
+    case "${PWD##*/}:$2:$4" in
+      integration:3260:3261|integration-worker:3262:3263|integration-connectors:3274:3275) ;;
+      *) exit 1 ;;
+    esac
+  else
+    [[ ${PWD##*/} == integration-connectors && $1 == --interface ]]
+    [[ $7 == --instance-name && $8 == anonymous-agent && ${11} == --disable-beacon ]]
+  fi
+fi
 if [[ $1 == --interface ]]; then
   [[ $2 == 127.0.0.1 && $3 == --port && $4 == 3274 && $5 == --site-proxy-port && $6 == 3275 ]]
   grep -Fxq "CONVEX_DEPLOYMENT=anonymous:anonymous-agent" .env.local

@@ -34,6 +34,15 @@ if [[ $1 == dev ]]; then
   "$cli" dev --once --skip-push --local-cloud-port "$port" --local-site-port "$((port+1))"
   touch "$HOME/ci-config"
   check_local
+  # Convex sends SIGTERM on --skip-push exit without waiting for the child.
+  # Both the CLI restart and the connector's direct restart reuse the same ports.
+  touch "$HOME/ci-stopping"
+  for attempt in {1..100}; do
+    listeners=$(ss -H -ltn "sport = :$port or sport = :$((port+1))")
+    [[ -n $listeners ]] || break
+    sleep 0.1
+  done
+  [[ -z $listeners ]]
   touch "$HOME/ci-local"
   if [[ $port == 3274 ]]; then exit 0; fi
   # Convex 1.51.0 fetches a dashboard before the first push in watch mode.
@@ -44,6 +53,9 @@ if [[ $1 == dev ]]; then
 else
   check_local
   [[ $port == 3274 && ${CONVEX_SELF_HOSTED_URL:-} == "http://127.0.0.1:$port" ]]
+  # The only accepted admin credential is the one generated inside this fixture.
+  [[ -z ${CONVEX_DEPLOYMENT:-} && -n ${CONVEX_SELF_HOSTED_ADMIN_KEY:-} ]]
+  jq -e '.adminKey == env.CONVEX_SELF_HOSTED_ADMIN_KEY' .convex/local/default/config.json >/dev/null 2>&1
   touch "$HOME/ci-connector"
 fi
 exec "$cli" "$@"
@@ -57,6 +69,7 @@ CLI
     if [[ -f $home/ci-dev ]]; then phase='checking clean anonymous environment'; fi
     if [[ -f $home/ci-init ]]; then phase='starting anonymous backend without a push'; fi
     if [[ -f $home/ci-config ]]; then phase='checking anonymous name, URL and port pair'; fi
+    if [[ -f $home/ci-stopping ]]; then phase='waiting for both setup listeners to close'; fi
     if [[ -f $home/ci-local ]]; then phase='starting verified backend and loading functions'; fi
     if [[ -f $home/ci-connector ]]; then phase='connector fixture reached local admin CLI'; fi
     if grep -Fq 'Convex functions ready' "$home"/*.log 2>/dev/null; then phase='functions ready, checking fixture'; fi
