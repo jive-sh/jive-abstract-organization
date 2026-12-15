@@ -8,13 +8,13 @@ import type { InstalledConnector } from "../connectors/inventory"
 import { workerReportPath } from "./worker-report"
 
 /**
- * Running a compute connector's workers and volumes (DigitalOcean's, `jive-connector-compute-digitalocean`) through
+ * Running a compute connector's workers and filesystems (DigitalOcean's, `jive-connector-digitalocean`) through
  * one of the organization's compute connections, for a job the CI gate lets in or a person Jive signed a token for.
  * These calls write no grant: each acts as its caller's holder (`repository:<GitHub repository id>` for a job,
  * `account:<account>` for a person), and the connector refuses whatever that holder hasn't been granted. A job therefore
  * runs nothing until an owner grants its repository, through `allow`. The grants the connector checks: creating a
- * worker needs `run` on its pool; reading or removing one needs `run` on it or on every worker (`*`); mounting a volume
- * needs `mount` on it; creating or removing a volume needs `administer` on it.
+ * worker needs `run` on its pool; reading or removing one needs `run` on it or on every worker (`*`); mounting a filesystem
+ * needs `mount` on it; creating or removing a filesystem needs `administer` on it.
  *
  * Moved from Jive's server (`computeWorkers.ts` and the worker report route in `http.ts`): the same functions, the
  * same names and the same grants, over this organization's own connector.
@@ -29,7 +29,7 @@ const refused = (reason: string) => ({ status: "refused" as const, reason })
 interface ComputeComponent {
   readonly connection: { readonly forOrganization: any; readonly allow: any }
   readonly workers: { readonly create: any; readonly get: any; readonly remove: any }
-  readonly volumes: { readonly create: any; readonly remove: any }
+  readonly filesystems: { readonly create: any; readonly remove: any }
   readonly reports: { readonly report: any }
 }
 
@@ -75,8 +75,8 @@ export const computeFunctions = (input: {
   const run = asCaller((compute) => compute.workers.create, ({ spec }) => ({ spec }))
   const get = asCaller((compute) => compute.workers.get, ({ id }) => ({ id }))
   const remove = asCaller((compute) => compute.workers.remove, ({ id }) => ({ id }))
-  const createVolume = asCaller((compute) => compute.volumes.create, ({ spec }) => ({ spec }))
-  const removeVolume = asCaller((compute) => compute.volumes.remove, ({ id }) => ({ id }))
+  const createFilesystem = asCaller((compute) => compute.filesystems.create, ({ spec }) => ({ spec }))
+  const removeFilesystem = asCaller((compute) => compute.filesystems.remove, ({ id }) => ({ id }))
   const functions = {
     /**
      * The trusted setup: an owner replaces every compute grant of one holder, a repository of the organization's (by
@@ -106,10 +106,10 @@ export const computeFunctions = (input: {
     get: actionGeneric({ args: { ...identity, id: v.string() }, handler: get }),
     /** Removes a worker at once. */
     remove: actionGeneric({ args: { ...identity, id: v.string() }, handler: remove }),
-    /** Makes a volume, which workers granted `mount` on it may mount. */
-    createVolume: actionGeneric({ args: { ...identity, spec: v.any() }, handler: createVolume }),
-    /** Removes a volume. */
-    removeVolume: actionGeneric({ args: { ...identity, id: v.string() }, handler: removeVolume }),
+    /** Makes a filesystem, which workers granted `mount` on it may mount. */
+    createFilesystem: actionGeneric({ args: { ...identity, spec: v.any() }, handler: createFilesystem }),
+    /** Removes a filesystem. */
+    removeFilesystem: actionGeneric({ args: { ...identity, id: v.string() }, handler: removeFilesystem }),
     /** The path `workerReport` is routed at in the app's `http.ts`. */
     workerReportPath: workerReportPath(input.system),
     /**
@@ -128,14 +128,21 @@ export const computeFunctions = (input: {
   }
   const byId = { connection: ciArguments.optionalString, id: ciArguments.string }
   const bySpec = { connection: ciArguments.optionalString, spec: ciArguments.any }
+  const createShare = ciOperation(createFilesystem, bySpec)
+  const removeShare = ciOperation(removeFilesystem, byId)
   return {
     ...functions,
+    // Preserve the public member and CI routes. Both use the filesystem connector and its current grants.
+    createVolume: functions.createFilesystem,
+    removeVolume: functions.removeFilesystem,
     ci: {
       "/ci/compute/run": ciOperation(run, bySpec),
       "/ci/compute/get": ciOperation(get, byId),
       "/ci/compute/remove": ciOperation(remove, byId),
-      "/ci/compute/create-volume": ciOperation(createVolume, bySpec),
-      "/ci/compute/remove-volume": ciOperation(removeVolume, byId),
+      "/ci/compute/create-filesystem": createShare,
+      "/ci/compute/create-volume": createShare,
+      "/ci/compute/remove-filesystem": removeShare,
+      "/ci/compute/remove-volume": removeShare,
     },
   }
 }

@@ -30,7 +30,7 @@ const installed: ReadonlyArray<InstalledConnector> = [
 ]
 const types: Record<string, ReadonlyArray<{ provider: string; type: string }>> = {
   gitHostGithub: [{ provider: "git-host", type: "repository" }, { provider: "git-host", type: "organization" }],
-  computeDigitalOcean: [{ provider: "compute", type: "worker" }, { provider: "compute", type: "volume" }],
+  computeDigitalOcean: [{ provider: "compute", type: "worker" }, { provider: "compute", type: "filesystem" }],
   domainHostCloudflare: [{ provider: "domain-host", type: "zone" }],
   taskBoardJira: [{ provider: "task-board", type: "board" }],
 }

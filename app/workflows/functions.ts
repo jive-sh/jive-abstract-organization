@@ -17,6 +17,7 @@ import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generat
 import type { Workflow } from "@jive-sh/workflow-platform"
 import {
   budgetsValidator,
+  computeTakeAllowed,
   entryStepOfEvent,
   generativeResourceNames,
   outsideFailureValidator,
@@ -29,6 +30,8 @@ import {
   taskFileValidator,
   workforceHooksValidator,
 } from "@jive-sh/workflow-platform"
+import { boundArguments } from "./resource-call"
+import { provisionResource } from "../compute/provision"
 import { requireWorkflowPerson } from "./person"
 import { installedByName, refuseWorkflowListsThatDiffer } from "./install"
 import { checkWorkflowNeeds, workflowNeedsInput, workflowNeedsResult } from "./needs"
@@ -105,6 +108,36 @@ const subWorkflowsNotInstalled = (workflows: ReadonlyArray<Workflow.WorkflowDefi
   )
 }
 
+export interface WorkflowInstallation {
+  readonly workflowNames: ReadonlyArray<string>
+  readonly workflows: ReadonlyArray<Workflow.WorkflowDefinition<any, any>>
+  readonly components: Readonly<Record<string, object>>
+  readonly connectors: { readonly organization: string; readonly installed: ReadonlyArray<InstalledConnector> }
+  /** Where uses of the workflows' resources are recorded beside their step runs (`machineLaunchUses` with the compute launcher), read for `requirements`. */
+  readonly otherUses?: ReadonlyArray<ResourceUseRecords>
+}
+
+export const workflowInstallation = (input: WorkflowInstallation) => {
+  refuseWorkflowListsThatDiffer({ workflowNames: input.workflowNames, workflows: input.workflows })
+  const list: ReadonlyArray<InstalledWorkflow> = input.workflows.map((definition) => {
+    // Convex types `componentsGeneric()` loosely; each entry is the platform's component, installed by installWorkflows.
+    const component = input.components[definition.name] as ComponentApi<any> | undefined
+    if (component === undefined) {
+      throw new ConvexError({ tag: "WorkflowNotInstalled", message: `${definition.name} has no component; convex.config.ts installs it with installWorkflows` })
+    }
+    return { definition, component }
+  })
+  const byName = installedByName(list)
+  const installed = (name: string): InstalledWorkflow => {
+    const workflow = byName.get(name)
+    if (workflow === undefined) throw new ConvexError({ tag: "WorkflowNotRegistered", message: `workflow ${name} is not installed in this organization` })
+    return workflow
+  }
+  const inventory = new ConnectorInventory({ ...input.connectors, components: input.components })
+  const resources = new OrganizationResources(byName, inventory, input.otherUses)
+  return { list, installed, inventory, resources }
+}
+
 /**
  * The Convex functions of an organization's workflows, each routed to the component of the workflow it names. The app
  * functions verify a person's organization token. Runtime operations stay internal, and workers reach the few they may
@@ -125,31 +158,8 @@ const subWorkflowsNotInstalled = (workflows: ReadonlyArray<Workflow.WorkflowDefi
  * name and its connector list (`installed.ts`, the one `installConnectors` mounts): a resource is bound to one of those
  * connectors' connections, read from them when the binding is checked.
  */
-export const workflowFunctions = (input: {
-  readonly workflowNames: ReadonlyArray<string>
-  readonly workflows: ReadonlyArray<Workflow.WorkflowDefinition<any, any>>
-  readonly components: Readonly<Record<string, object>>
-  readonly connectors: { readonly organization: string; readonly installed: ReadonlyArray<InstalledConnector> }
-  /** Where uses of the workflows' resources are recorded beside their step runs (`machineLaunchUses` with the compute launcher), read for `requirements`. */
-  readonly otherUses?: ReadonlyArray<ResourceUseRecords>
-}) => {
-  refuseWorkflowListsThatDiffer({ workflowNames: input.workflowNames, workflows: input.workflows })
-  const list: ReadonlyArray<InstalledWorkflow> = input.workflows.map((definition) => {
-    // Convex types `componentsGeneric()` loosely; each entry is the platform's component, installed by installWorkflows.
-    const component = input.components[definition.name] as ComponentApi<any> | undefined
-    if (component === undefined) {
-      throw new ConvexError({ tag: "WorkflowNotInstalled", message: `${definition.name} has no component; convex.config.ts installs it with installWorkflows` })
-    }
-    return { definition, component }
-  })
-  const byName = installedByName(list)
-  const installed = (name: string): InstalledWorkflow => {
-    const workflow = byName.get(name)
-    if (workflow === undefined) throw new ConvexError({ tag: "WorkflowNotRegistered", message: `workflow ${name} is not installed in this organization` })
-    return workflow
-  }
-  const inventory = new ConnectorInventory({ ...input.connectors, components: input.components })
-  const resources = new OrganizationResources(byName, inventory, input.otherUses)
+export const workflowFunctions = (input: WorkflowInstallation) => {
+  const { list, installed, inventory, resources } = workflowInstallation(input)
   const requirePerson = (ctx: { auth: Auth }, ownerOnly = false) => requireWorkflowPerson(ctx, { organization: input.connectors.organization, ownerOnly })
   const checkedFields = (workflow: string, fields: unknown) => {
     const result = encodedTaskFields({ workflow: installed(workflow).definition, fields })
@@ -268,6 +278,7 @@ export const workflowFunctions = (input: {
       returns: v.null(),
       handler: async (ctx, { workflow, hooks }) => {
         const { component, definition } = installed(workflow)
+        await resources.reconcileComputeBindings(ctx, workflow)
         const source = definition.package === undefined ? undefined : Option.getOrUndefined(definition.package)
         return ctx.runMutation(component.workflows.register, {
           graph: definition.graph, hooks, paused: await workflowsPaused(ctx),
@@ -289,11 +300,16 @@ export const workflowFunctions = (input: {
       returns: v.null(),
       handler: (ctx, args) => ctx.runMutation(installed(args.workflow).component.workflows.setBudgets, args),
     }),
+    provisionResource: provisionResource(input.connectors.organization, inventory, input.components),
     /** Binds a resource a workflow declares to one resource (`instance`) of one of the organization's connections. */
     bindResource: internalMutationGeneric({
-      args: resourceBindingArgs,
+      args: { ...resourceBindingArgs, provider: v.optional(v.string()), type: v.optional(v.string()) },
       returns: v.null(),
-      handler: async (ctx, args) => {
+      handler: async (ctx, { provider, type, ...args }) => {
+        if (provider !== undefined || type !== undefined) {
+          const declared = installed(args.workflow).definition.graph.resources?.[args.resource]
+          if (!declared || declared.provider !== provider || declared.type !== type) throw new Error("Named resource does not match the workflow declaration")
+        }
         await resources.bind(ctx, args)
         return null
       },
@@ -328,6 +344,11 @@ export const workflowFunctions = (input: {
           if (args.generation || (resolved.bound.provider === "agentic" && resolved.bound.type === "generative-inference")) {
             return refused("inference requires the run's selected model resource")
           }
+          if (runId === undefined) return refused("resource calls require a running step")
+          const active = await ctx.runQuery(installed(args.workflow).component.worker.runOf, { run: runId })
+          if (active?.status !== "running" || active.workflow !== args.workflow || active.step !== args.step) {
+            return refused("the resource call does not belong to the current run")
+          }
           return resolved
         }
         if (runId === undefined) return refused("this inference resource requires a running step's model selection")
@@ -354,11 +375,25 @@ export const workflowFunctions = (input: {
       handler: async (ctx, args): Promise<unknown> => {
         const run = await ctx.runQuery(resourceOfRunReference as any, { workflow: args.workflow, step: args.step, resource: args.resource, ...(args.module === "inference" && args.function === "generate" ? { generation: true } : {}), ...(args.run === undefined ? {} : { run: args.run }) }) as Awaited<ReturnType<OrganizationResources["ofRun"]>> & { readonly modelInstance?: string }
         if (run.status === "refused") return run
+        if (run.bound.provider === "compute") {
+          if (run.bound.type !== "filesystem" || args.module !== "filesystems" ||
+              args.function !== "get" || (args.args?.id !== undefined && args.args.id !== run.bound.instance)) {
+            return { status: "refused", reason: "A step can read only its bound filesystem." }
+          }
+        }
         const target = await resourceFunctionOf({ addressOf: async () => inventory.addressOf(run.bound.connection), components: input.components, module: args.module, function: args.function, args: args.args })
         if (target.status === "refused") return target
+        const declared = installed(args.workflow).definition.graph.resources?.[args.resource]
+        if (!declared || declared.provider !== run.bound.provider || declared.type !== run.bound.type) {
+          return { status: "refused", reason: "The resource declaration changed." }
+        }
+        const own = boundArguments({
+          binding: run.bound, permissions: declared.permissions ?? [],
+          module: args.module, operation: args.function, args: target.args, modelInstance: run.modelInstance,
+        })
+        if (!own) return { status: "refused", reason: "The requested operation is outside this resource binding." }
         return await ctx.runAction(target.reference, {
-          ...target.args,
-          ...(run.modelInstance === undefined ? {} : { id: run.modelInstance }),
+          ...own,
           connection: target.address.componentConnection,
           caller: { holder: workflowHolder(args.workflow), organization: input.connectors.organization },
         })
@@ -531,6 +566,19 @@ export const workflowFunctions = (input: {
     take: internalMutationGeneric({
       args: { worker: v.string(), steps: stepsValidator, leaseMs: v.number(), modelPriority: v.optional(v.boolean()) },
       handler: async (ctx, args) => {
+        if (args.worker.startsWith("compute:")) {
+          const name = args.steps[0]?.workflow
+          if (!name) return null
+          const preparation = await ctx.db.query("computePreparation").unique()
+          if (!preparation?.active || preparation.organization !== input.connectors.organization) return null
+          const workflow = installed(name)
+          // A task may have waited across a deploy or rebind. Re-resolve before any queue or model claim.
+          if (!(await computeTakeAllowed({
+            db: ctx.db, device: args.worker, steps: args.steps, workerScopedPool: preparation.workerScopedPool,
+            definition: workflow.definition, registered: await ctx.runQuery(workflow.component.workflows.get, { workflow: name }),
+            requirements: await resources.requirementsFor(ctx, name),
+          }))) return null
+        }
         // Only a take that asks for agent steps reads the limit, so recording a reading never makes a code step's take retry.
         const held = args.steps.some(isAgentStep) && (await readSpendingLimit(ctx)).holds
         const steps = held ? args.steps.filter((step) => !isAgentStep(step)) : args.steps

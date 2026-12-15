@@ -47,6 +47,8 @@ export interface WorkflowReferences {
 }
 
 export interface WorkerAccessInput {
+  /** Trusted connector setting, never supplied by the worker. */
+  readonly workerScopedPool?: string
   /** The Jive organization whose server this is. */
   readonly organization: string
   /** The app module that exports these functions, so its own references can be made. */
@@ -92,6 +94,10 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         const who = await worker(ctx, "work")
         refuseMoreThan("the list of steps", args.steps.length, 200)
         for (const step of args.steps) refuseWorkflow(who, step.workflow)
+        // Only an organization-signed worker can enter the compute namespace. The internal take
+        // checks the launch against the installed workflow and its live bindings in this transaction.
+        if (who.device.startsWith("compute:") && (who.issuedBy !== "organization" ||
+            (input.workerScopedPool !== undefined && !who.device.startsWith(`compute:${input.workerScopedPool}/`)))) return null
         if (!Number.isFinite(args.leaseMs) || args.leaseMs < 1000 || args.leaseMs > 30 * 60_000) throw tag("WorkerRefused", "a lease is from one second to 30 minutes")
         const taken = await ctx.runMutation(workflows.take, { worker: who.device, steps: args.steps, leaseMs: args.leaseMs, ...(args.modelPriority === true ? { modelPriority: true } : {}) })
         if (taken === null) return null

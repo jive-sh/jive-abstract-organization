@@ -23,7 +23,12 @@ class Database {
       this.reads += 1
       return this.rows.get(table) ?? []
     }
-    const answers = (rows: () => ReadonlyArray<Row>) => ({ collect: async () => [...rows()], unique: async () => rows()[0] ?? null })
+    const answers = (rows: () => ReadonlyArray<Row>) => ({
+      collect: async () => [...rows()],
+      unique: async () => rows()[0] ?? null,
+      take: async (count: number) => rows().slice(0, count),
+      async *[Symbol.asyncIterator]() { yield* rows() },
+    })
     return {
       ...answers(all),
       withIndex: (_name: string, range: (q: unknown) => unknown) => {
@@ -110,6 +115,7 @@ const run = async (reference: string, args: any) => {
   }
   calls.push({ function: reference, args })
   if (name === "oldestTakeable") return waitingSince[component]
+  if (component === "reading" && module === "worker" && name === "runOf") return { workflow: component, step: "work", status: args.run === "live" ? "running" : "ended" }
   if (module === "worker" && name === "take") return { run: `run-${component}`, workflow: component, step: "work", task: { id: "task-1", fields: { name: "x" }, files: [], notes: [] } }
   if (module === "tasks" && name === "get") return { fields: { name: "x" } }
   if (module === "workflows" && name === "get") return null
@@ -569,7 +575,7 @@ describe("a binding's grant", () => {
 })
 
 describe("a run's call on its resource", () => {
-  const reading = oneStep({ name: "reading", resources: { source: { ...repository, permissions: ["read"] }, board: { ...board, permissions: ["read"] } }, uses: ["source"] })
+  const reading = oneStep({ name: "reading", resources: { source: { ...repository, permissions: ["read"] }, sibling: { ...repository, permissions: ["administer"] }, board: { ...board, permissions: ["read"] } }, uses: ["source"] })
   const readingFunctions = functionsOf([reading], { ...components, reading: componentOf("reading") })
   const ctx = {
     db: undefined as unknown as Database,
@@ -581,13 +587,44 @@ describe("a run's call on its resource", () => {
   }
   const callResource = (args: Record<string, unknown>): Promise<any> => {
     ctx.db = db
-    return (readingFunctions.callResource as any)._handler(ctx, { workflow: "reading", step: "work", resource: "source", module: "repositories", function: "get", ...args })
+    return (readingFunctions.callResource as any)._handler(ctx, { workflow: "reading", step: "work", run: "live", resource: "source", module: "repositories", function: "get", ...args })
   }
 
   test("runs the connector's function on the bound connection, as the workflow, with the step's own arguments", async () => {
     await (readingFunctions.bindResource as any)._handler({ db, runQuery: run, runMutation: run }, { workflow: "reading", resource: "source", connection: github, instance: "jive-sh/docs" })
     expect(await callResource({ args: { id: "jive-sh/docs" } })).toEqual({ status: "found", resource: { id: "jive-sh/docs" } })
     expect(resourceCalls).toEqual([{ function: "github.repositories.get", args: { id: "jive-sh/docs", connection: "1", caller: { holder: "workflow:reading", organization: ORGANIZATION } } }])
+  })
+
+  test("a mixed-case Git binding reads the same repository before and after its next bind", async () => {
+    const key = { workflow: "reading", resource: "source", connection: github }
+    await db.insert("resourceBindings", { ...key, ...repository, instance: "Jive-SH/Docs" })
+    const stored = () => db.rows.get("resourceBindings")?.[0]?.instance
+    for (const args of [{}, { id: "Jive-SH/Docs" }, { id: "jive-sh/DOCS" }]) {
+      expect(await callResource({ args })).toEqual({ status: "found", resource: { id: "jive-sh/docs" } })
+    }
+    expect(stored()).toBe("Jive-SH/Docs")
+    expect(await callResource({ args: { id: "Jive-SH/Other" } })).toMatchObject({ status: "refused" })
+    expect(resourceCalls).toHaveLength(3)
+    await (readingFunctions.bindResource as any)._handler({ db, runQuery: run, runMutation: run },
+      { ...key, instance: "JIVE-SH/Docs" })
+    expect(stored()).toBe("jive-sh/docs")
+    expect(grantsWritten.at(-1)?.args.grants).toEqual([{ resourceType: "repository", instance: "jive-sh/docs", permission: "read" }])
+    expect(await callResource({ args: { id: "Jive-SH/Docs" } })).toMatchObject({ status: "found", resource: { id: "jive-sh/docs" } })
+  })
+
+  test("the holder cannot spend a sibling grant through a permitted local name or an ended run", async () => {
+    for (const [resource, instance] of [["source", "jive-sh/docs"], ["sibling", "jive-sh/server"]]) {
+      await (readingFunctions.bindResource as any)._handler({ db, runQuery: run, runMutation: run },
+        { workflow: "reading", resource, connection: github, instance })
+    }
+    for (const request of [
+      { args: { id: "jive-sh/server" } }, { resource: "sibling" }, { module: "organizations" },
+      { function: "remove", args: { id: "jive-sh/docs" } }, { function: "list", args: { parent: {} } },
+      { function: "createBound" }, { run: "ended" }, { run: undefined },
+    ]) expect(await callResource(request)).toMatchObject({ status: "refused" })
+    expect(resourceCalls).toEqual([])
+    expect(await callResource({})).toMatchObject({ status: "found", resource: { id: "jive-sh/docs" } })
   })
 
   test("is refused for a resource its step doesn't list, a resource left unbound, and the machines it runs on, and reaches no connector", async () => {
@@ -608,6 +645,65 @@ describe("a run's call on its resource", () => {
     expect(await callResource(call)).toEqual({ status: "refused", reason })
     expect(resourceCalls).toEqual([])
   })
+})
+
+test("connector operations use only the current step's named binding and preserve child keys", async () => {
+  const resources = {
+    classifier: { provider: "classifier", type: "classifier", permissions: ["classify"] },
+    skills: { provider: "skill-files", type: "library", permissions: ["read"] },
+    inputs: { provider: "object-store", type: "bucket", permissions: ["read"] },
+  }
+  const reading = oneStep({ name: "reading", resources: {
+    ...resources, sibling: resources.inputs, editor: { ...resources.skills, permissions: ["write"] },
+  }, uses: Object.keys(resources) })
+  connectors.services = { types: Object.values(resources), held: { [ORGANIZATION]: ["installed"] } }
+  const functions = workflowFunctions({
+    workflowNames: ["reading"], workflows: [reading], components: { reading: componentOf("reading"), services: componentOf("services") },
+    connectors: { organization: ORGANIZATION, installed: [{ mount: "services",
+      identity: { system: "services", name: "Services", connect: null } }] },
+  })
+  const instances = {
+    classifier: "Model-A", skills: "Shared", inputs: "account/default/inputs",
+    sibling: "account/default/private", editor: "Shared",
+  }
+  for (const [resource, instance] of Object.entries(instances)) {
+    await (functions.bindResource as any)._handler({ db, runQuery: run, runMutation: run }, {
+      workflow: "reading", resource, connection: "services:installed", instance,
+    })
+  }
+  const ctx = {
+    runQuery: (_: unknown, args: unknown) => (functions.resourceOfRun as any)._handler({ db, runQuery: run }, args),
+    runAction: run,
+  }
+  const request = (resource: string, module: string, operation: string, args: Record<string, unknown>) =>
+    (functions.callResource as any)._handler(ctx, { workflow: "reading", step: "work", run: "live", resource, module, function: operation, args })
+  const classify = { state: { text: "turn" }, questions: { useful: { type: "yesNo", instructions: "Is this useful?" } } }
+  await request("classifier", "classifiers", "classify", classify)
+  await request("skills", "libraries", "readFile", { path: "guide/SKILL.md" })
+  await request("inputs", "buckets", "getObject", { key: "msvc6/cl.exe" })
+  await request("inputs", "buckets", "listObjects", { prefix: "msvc6/", cursor: "page" })
+  await request("skills", "libraries", "listSkills", {})
+  await request("skills", "libraries", "listFiles", { cursor: "next" })
+  const common = { connection: "installed", caller: { organization: ORGANIZATION, holder: "workflow:reading" } }
+  expect(resourceCalls).toEqual([
+    { function: "services.classifiers.classify", args: { ...common, id: instances.classifier, ...classify } },
+    { function: "services.libraries.readFile", args: { ...common, id: instances.skills, path: "guide/SKILL.md" } },
+    { function: "services.buckets.getObject", args: { ...common, id: instances.inputs, key: "msvc6/cl.exe" } },
+    { function: "services.buckets.listObjects", args: { ...common, id: instances.inputs, prefix: "msvc6/", cursor: "page" } },
+    { function: "services.libraries.listSkills", args: { ...common, id: instances.skills } },
+    { function: "services.libraries.listFiles", args: { ...common, id: instances.skills, cursor: "next" } },
+  ])
+  for (const attempt of [
+    request("inputs", "buckets", "getObject", { id: instances.sibling, key: "key" }),
+    request("inputs", "buckets", "getObject", { id: instances.inputs, key: "key" }),
+    request("inputs", "buckets", "getObject", { connection: "sibling", key: "key" }),
+    request("classifier", "libraries", "readFile", { path: "guide/SKILL.md" }),
+    request("classifier", "classifiers", "classify", { ...classify, id: "another-model" }),
+    request("skills", "libraries", "readFile", { id: "private", path: "guide/SKILL.md" }),
+    request("skills", "libraries", "writeFile", { path: "guide/SKILL.md", text: "no", ifHash: null }),
+    request("sibling", "buckets", "getObject", { key: "key" }),
+  ]) expect(await attempt).toMatchObject({ status: "refused" })
+  expect(resourceCalls).toHaveLength(6)
 })
 
 describe("the organization's spending limit", () => {

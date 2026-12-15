@@ -111,7 +111,7 @@ describe("the organization's connection inventory", () => {
   test("a compute migration preserves the worker report route of the installed source", async () => {
     const replacement = {
       mount: "nextCompute", identity: { system: "next-compute", name: "Next compute", connect: null },
-      movesFrom: [{ mount: "computeDigitalOcean", covers: [{ provider: "compute", resourceType: "volume" }] }],
+      movesFrom: [{ mount: "computeDigitalOcean", covers: [{ provider: "compute", resourceType: "filesystem" }] }],
     }
     const configured = connectorFunctions({
       organization: ORGANIZATION,
@@ -218,11 +218,41 @@ describe("compute", () => {
     ])
   })
 
-  test("makes and removes volumes the same way", async () => {
-    await invoke(compute.createVolume, owner, { spec: { name: "cache" } })
-    await invoke(compute.removeVolume, owner, { id: "cache" })
-    expect(toComponents().map(({ function: name }) => name)).toEqual(["computeDigitalOcean.volumes.create", "computeDigitalOcean.volumes.remove"])
-  })
+  const spec = { pool: "jive-compute-test", name: "cache", sizeGib: 100, region: "nyc3" }
+  const id = "jive-compute-test/cache"
+  for (const name of ["Filesystem", "Volume"] as const) {
+    test(`the ${name} member actions use the installed filesystem API as the authenticated caller`, async () => {
+      await invoke(compute[`create${name}`], owner, { spec })
+      await invoke(compute[`remove${name}`], owner, { id })
+      const caller = { holder: "account:account-7", organization: ORGANIZATION }
+      expect(toComponents()).toEqual([
+        { function: "computeDigitalOcean.filesystems.create", args: { connection: "d1", caller, spec } },
+        { function: "computeDigitalOcean.filesystems.remove", args: { connection: "d1", caller, id } },
+      ])
+      expect(await invoke(compute[`create${name}`], null, { spec })).toMatchObject({ status: "refused" })
+      expect(await invoke(compute[`remove${name}`], owner, { id, connection: "computeDigitalOcean:other" }))
+        .toMatchObject({ status: "refused" })
+      expect(toComponents()).toHaveLength(2)
+    })
+  }
+
+  for (const name of ["filesystem", "volume"] as const) {
+    test(`the ${name} CI routes preserve the repository holder and reject injected principals`, async () => {
+      const create = compute.ci[`/ci/compute/create-${name}`]
+      const remove = compute.ci[`/ci/compute/remove-${name}`]
+      const ctx = ctxOf(job) as unknown as Parameters<typeof create>[0]
+      await create(ctx, { spec }, {} as never)
+      await remove(ctx, { id }, {} as never)
+      const caller = { holder: "repository:42", organization: ORGANIZATION }
+      expect(toComponents()).toEqual([
+        { function: "computeDigitalOcean.filesystems.create", args: { connection: "d1", caller, spec } },
+        { function: "computeDigitalOcean.filesystems.remove", args: { connection: "d1", caller, id } },
+      ])
+      expect(await create(ctx, { spec, caller }, {} as never)).toBeUndefined()
+      expect(await remove(ctx, { id, organization: "other" }, {} as never)).toBeUndefined()
+      expect(toComponents()).toHaveLength(2)
+    })
+  }
 
   test("refuses a job the gate refuses, and a connection that isn't the organization's, before the connector is asked", async () => {
     expect((await invoke(compute.run, { ...job, ref: "refs/heads/other" }, { spec: {} })).status).toBe("refused")
