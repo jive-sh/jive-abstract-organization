@@ -2,6 +2,7 @@ import { v, type GenericValidator, type PropertyValidators } from "convex/values
 import { Option, Schema } from "effect"
 import { ensuredOf, missing, type OperationDefinition, type ResourceTypeDefinition } from "jive-abstract-connector"
 import { gitHost } from "jive-abstract-resource-provider-git-host"
+import { objectStore } from "jive-abstract-resource-provider-object-store"
 import type { Entry } from "./directory"
 
 const reserved = new Set([
@@ -15,6 +16,29 @@ const Request = Schema.Struct({
   input: Schema.JsonObject.check(Schema.makeFilter((value) => Object.keys(value).every((key) => !reserved.has(key)))),
 })
 export const decodeRequest = Schema.decodeUnknownOption(Request, { onExcessProperty: "error" })
+
+// The provider uses read for every bucket operation, including create and remove.
+// Keep support probes and dispatch on the same allowlist.
+export function allowsOperation({ binding, operation }: {
+  binding: Pick<Entry["binding"], "provider" | "type">
+  operation: string
+}) {
+  if (binding.provider === objectStore.kind) return binding.type === "bucket" && operation === "listObjects"
+  if (binding.provider === gitHost.kind && binding.type === "repository") return operation === "get"
+  return true
+}
+
+const objectText = Schema.String.check(Schema.makeFilter((text) =>
+  !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]|https?:\/\//iu.test(text)))
+const cursor = objectText.check(Schema.makeFilter((text) => text.trim().length > 0))
+const listInput = Schema.decodeUnknownOption(Schema.Struct({
+  prefix: objectText, cursor: Schema.optionalKey(cursor),
+}), { onExcessProperty: "error" })
+const listedPage = Schema.decodeUnknownOption(Schema.Struct({
+  status: Schema.Literal("listed"),
+  objects: Schema.Array(Schema.Struct({ key: objectText.check(Schema.isNonEmpty()), size: Schema.Natural })),
+  cursor: Schema.NullOr(cursor),
+}), { onExcessProperty: "error" })
 
 const object = Schema.is(Schema.JsonObject)
 const fieldsMatch = (input: { fields: PropertyValidators; value: Schema.JsonObject }): boolean =>
@@ -64,7 +88,13 @@ export function operationArguments({ entry, type, request }: {
   const { binding, permissions } = entry
   const id = binding.instance
   const parsed = type.id.parse(id)
-  if (!parsed || parsed.id !== id || (binding.repository && operation !== "get")) return Option.none()
+  if (!parsed || parsed.id !== id || !allowsOperation({ binding, operation })) return Option.none()
+  if (binding.provider === objectStore.kind) {
+    const bucket = objectStore.resourceTypes.bucket
+    if (type.module !== bucket.module || bucket.id.parse(id)?.id !== id ||
+        type.operations.listObjects?.requires !== bucket.operations.listObjects.requires ||
+        Option.isNone(listInput(input))) return Option.none()
+  }
   const offered = (permission: string) => type.permissions.includes(permission) && permissions.includes(permission)
   // list requires a grant on every instance. It cannot be narrowed to this one by naming its parent.
   if (operation === "list" || Object.hasOwn(Object.prototype, operation)) return Option.none()
@@ -112,12 +142,20 @@ export function operationResult(input: {
   binding: Entry["binding"]
   host?: string
   type: ResourceTypeDefinition
-  operation: string
+  request: typeof Request.Type
   result: unknown
 }) {
-  const { result, binding, operation, type } = input
+  const { result, binding, request, type } = input
+  const { operation } = request
   if (!object(result) || result.status === "refused" ||
       !matches({ validator: resultValidator(type, operation), value: result })) return refused()
+  if (binding.provider === objectStore.kind) {
+    const { prefix, cursor } = request.input
+    const page = listedPage(result)
+    if (operation !== "listObjects" || typeof prefix !== "string" || Option.isNone(page) ||
+        page.value.cursor === cursor || page.value.objects.some(({ key }) => !key.startsWith(prefix))) return refused()
+    return page.value
+  }
   if (result.status === "missing" && operation !== "provision") return { status: "missing" as const }
   if (operation === "remove" && result.status === "removed") return { status: "removed" as const }
   if (result.status === "inProgress" && typeof result.retryAfterSeconds === "number" &&

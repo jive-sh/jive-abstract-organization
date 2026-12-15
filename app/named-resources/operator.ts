@@ -4,7 +4,7 @@ import { Equal, Option, Schema } from "effect"
 import { gitHost } from "jive-abstract-resource-provider-git-host"
 import { definition } from "./directory"
 import { resourceHandlers, type ResourceInstallation } from "./functions"
-import { idempotent, requiresCreationParent } from "./operation"
+import { allowsOperation, idempotent, requiresCreationParent } from "./operation"
 
 const Probe = Schema.TaggedStruct("Support", { operation: Schema.NonEmptyString })
 const Index = Schema.Union([Probe, Schema.TaggedStruct("Index", {})])
@@ -39,7 +39,7 @@ export function resourceOperatorFunctions(input: ResourceInstallation & {
     if (operation === "Operation") return input.providers.length > 0
     if (operation !== "Provision") return false
     return input.registrations.some((binding) => {
-      if (binding.provider === gitHost.kind && binding.type === "repository") return false
+      if (!allowsOperation({ binding, operation: "provision" })) return false
       const maybeType = definition({ providers: input.providers, binding })
       if (Option.isNone(maybeType)) return false
       const { operations, permissions } = maybeType.value

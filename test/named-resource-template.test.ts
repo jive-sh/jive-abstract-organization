@@ -11,7 +11,7 @@ import { appendToArray } from "../app/dependencies/source-edits"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
 import manifest from "../package.json"
 
-test("the rendered named resource actions check the issuer and use only the declared GitHub account", async () => {
+test("the rendered named resource actions use only the declared repository and bucket and check the issuer", async () => {
   const root = resolve(import.meta.dir, "..")
   const built = resolve(root, "dist/base")
   const useBuild = existsSync(resolve(built, "package.json"))
@@ -32,6 +32,11 @@ test("the rendered named resource actions check the issuer and use only the decl
   }))
   const target = { provider: "git-host", name: "source" }
   const binding = { ...target, type: "repository", instance: "team/web", connection: "github:second" }
+  const bucket = {
+    provider: "object-store", name: "build-artifacts", type: "bucket",
+    instance: "acme/default/build-artifacts", connection: "store:second",
+  }
+  const enabled = { provider: bucket.provider, resourceType: bucket.type }
   const repository = { immutableId: "42", ownerImmutableId: "17" }
   const host = "github.com"
   const home = resolve(root, ".home")
@@ -46,12 +51,23 @@ test("the rendered named resource actions check the issuer and use only the decl
       if (file.path === "package.json") {
         const pkg = JSON.parse(contents)
         expect(pkg.jive.organization.name).toBe(organization)
+        expect(pkg.dependencies["jive-abstract-resource-provider-object-store"]).toBe("0.2.0")
         pkg.jive.organization.repositories = [{ host, id: binding.instance, ...repository }]
         contents = JSON.stringify(pkg)
       }
+      if (file.path === "src/convex/installed.ts") {
+        const installed = appendToArray({
+          source: contents, file: file.path, anchor: "export const connectors:",
+          entry: JSON.stringify({ mount: "store", identity: { system: "storage", name: "Storage", connect: null } }),
+        })
+        if (Result.isFailure(installed)) throw new Error(installed.failure)
+        contents = installed.success
+      }
       if (file.path === "src/convex/resources.ts") {
+        expect(contents).toMatch(/const registrations:[^=]+=[ \t]*\[\s*\]/)
         const declared = appendToArray({
-          source: contents, file: file.path, anchor: "const registrations:", entry: JSON.stringify({ ...binding, host }),
+          source: contents, file: file.path, anchor: "const registrations:",
+          entry: JSON.stringify({ ...binding, host }) + ", " + JSON.stringify(bucket),
         })
         if (Result.isFailure(declared)) throw new Error(declared.failure)
         contents = declared.success
@@ -89,6 +105,29 @@ test("the rendered named resource actions check the issuer and use only the decl
     })
     const resource = { ...repository, id: binding.instance, organization: "Team", name: "Web" }
     const requests: object[] = []
+    const listings: object[] = []
+    const page = { status: "listed", objects: [{ key: "releases/app.zip", size: 42 }], cursor: null }
+    app.registerComponent("store", defineSchema({}), {
+      "./store/_generated/api.ts": async () => ({}),
+      "./store/connection.ts": async () => ({
+        types: queryGeneric({ args: {}, handler: () => [
+          { provider: bucket.provider, type: bucket.type, permissions: ["read"] },
+        ] }),
+        forOrganization: queryGeneric({ args: { organization: v.string() }, handler: (_ctx, args) =>
+          args.organization !== organization ? [] : [{
+            connection: "second", account: { id: "acme", name: "private-label" }, expiresAt: null, resources: [enabled],
+          }] }),
+      }),
+      "./store/buckets.ts": async () => ({
+        listObjects: actionGeneric({
+          args: { id: v.string(), caller, connection: v.string(), prefix: v.string() },
+          handler: (_ctx, args) => {
+            listings.push(args)
+            return page
+          },
+        }),
+      }),
+    })
     app.registerComponent("github", defineSchema({}), {
       "./github/_generated/api.ts": async () => ({}),
       "./github/connection.ts": async () => ({
@@ -124,17 +163,28 @@ test("the rendered named resource actions check the issuer and use only the decl
     expect(await reader.action(index, probe)).toEqual({ status: "supported", version: 1, operation: "Index" })
     expect(nonces.size).toBe(2)
     expect(await reader.action(index, { request: { _tag: "Index" } })).toEqual({ status: "ok", value: {
-      organization, bindings: [{ ...binding, repository }],
+      organization, bindings: [{ ...binding, repository }, bucket],
       groups: { categories: [{ kind: target.provider, connectors: [{
         mount: "github", resourceTypes: ["repository"],
         connections: [{ connectionId: binding.connection, enabled: [{ provider: target.provider, resourceType: "repository" }] }],
+      }] }, { kind: bucket.provider, connectors: [{
+        mount: "store", resourceTypes: ["bucket"],
+        connections: [{ connectionId: bucket.connection, enabled: [enabled] }],
       }] }] },
     } })
     expect(requests).toEqual([])
+    expect(listings).toEqual([])
+    const list = { request: { _tag: "Operation", binding: bucket, operation: "listObjects", input: { prefix: "releases/" } } }
+    expect(await reader.action(call, list)).toEqual({ status: "ok", value: page })
+    expect(listings).toEqual([{
+      id: bucket.instance, connection: "second", caller: { organization, holder: "account:person" }, prefix: "releases/",
+    }])
     const read = { request: { _tag: "GetRepository", ...target } }
     expect(await reader.action(call, read)).toEqual({ status: "ok", value: resource })
     expect(requests).toEqual([{ id: binding.instance, connection: "second", caller: { organization, holder: "account:person" } }])
     expect(await reader.action(call, read)).toEqual({ status: "refused" })
+    expect(await reader.action(call, list)).toEqual({ status: "refused" })
+    expect(listings).toHaveLength(1)
     expect(await reader.action(index, probe)).toEqual({ status: "refused" })
     expect(requests).toHaveLength(2)
   } finally {

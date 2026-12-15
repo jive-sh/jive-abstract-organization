@@ -2,7 +2,7 @@ name: Jive CLI v2 organization candidates
 
 on:
   push:
-    branches: [check/jive-cli-v2-org-compat-20261215]
+    branches: [check/jive-cli-v2-org-bound-20261215]
 
 permissions:
   contents: read
@@ -22,8 +22,8 @@ jobs:
       GH_CONNECTOR_SHA: '2f8445f6b1f56d125ff5b0635cb479f47e136ba7'
       PLATFORM_SHA: '37c26cedd7d89b4b72baf951e31da266ba8992d0'
       PLATFORM_VERSION: '2.5.0-local'
-      CLI_SHA: '829096ae35c338539b2130efe05b0b9f4b308e1c'
-      DOCS_SHA: 'ec7f38e40b1491fa1d3c71b0e8fb09a34881464b'
+      CLI_SHA: '3b42e67f03fd6677b027209eaef79324a7426e3b'
+      DOCS_SHA: '02f7c8d0fe790e3682fd94bb4f5a450c952f4283'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -93,6 +93,8 @@ jobs:
           prepare platform "$PLATFORM_SHA"
           prepare cli "$CLI_SHA"
           prepare organization "$GITHUB_SHA"
+          bucket=jive-abstract-resource-provider-object-store
+          jq -e --arg name "$bucket" '.name == $name and .version == "0.2.0"' "$pair/cli/node_modules/$bucket/package.json"
 
           # Only loopback is available to the fixtures. Drop privileges before running package code.
           loopback() {
@@ -242,6 +244,15 @@ jobs:
           install_connector() {
             local modules=$1
             install_candidate connector "$modules/jive-abstract-connector" jive-abstract-connector "$CONNECTOR_VERSION"
+            # The 0.27 lockfile nests old connectors under packages that still require 0.10.
+            # Use the same single connector as the rendered app's candidate override.
+            local nested
+            for nested in "$modules"/jive-*/node_modules/jive-abstract-connector; do
+              [[ -d "$nested" ]] || continue
+              [[ ! -L "$nested" ]]
+              jq -e '.name == "jive-abstract-connector" and (.version | startswith("0.10."))' "$nested/package.json"
+              mv "$nested" "$(mktemp -d "$PAIR/previous.XXXXXXXX")/package"
+            done
             # The local file dependency uses its platform alias as the package name.
             install_candidate connector-linux "$modules/jive-abstract-connector-linux-x64" jive-abstract-connector-linux-x64 "$CONNECTOR_VERSION-linux-x64"
             cmp "$PAIR/connector/dist/base/dist/internal/public/connector.js" "$modules/jive-abstract-connector/dist/internal/public/connector.js"
@@ -417,7 +428,7 @@ jobs:
           cmp "$PAIR/platform/component/_generated/component.ts" node_modules/@jive-sh/workflow-platform/component/_generated/component.ts
           cmp "$PAIR/github/src/component/_generated/component.ts" node_modules/jive-connector-github/src/component/_generated/component.ts
           diff -qr "$PAIR/github/dist/package/dist" node_modules/jive-connector-github/dist
-          for fixture in organization-ssh named-resources named-resource-operations connector-management workflow-task-writes task-operator; do
+          for fixture in organization-ssh named-resources named-resource-operations named-resource-object-store named-resource-template connector-management workflow-task-writes task-operator; do
             test -s "test/$fixture.test.ts"
           done
           suite organization bun run jive:cicd:audit
@@ -451,6 +462,8 @@ jobs:
             --slurpfile connector "$PAIR/connector/dist/base/package.json" '
             .dependencies as $d | $org[0].dependencies as $a | $github[0].dependencies as $g |
             .overrides == null and .resolutions == null and
+            $d["jive-abstract-resource-provider-object-store"] == "0.2.0" and
+            $d["jive-abstract-resource-provider-object-store"] == $a["jive-abstract-resource-provider-object-store"] and
             ($d["jive-connector-github"] + "-local") == $github[0].version and
             ($d["jive-abstract-resource-provider-git-host"] + "-local") == $provider[0].version and
             $connector[0].version == $connectorVersion and
@@ -461,7 +474,8 @@ jobs:
             $d["jive-abstract-resource-provider-git-host"] == $a["jive-abstract-resource-provider-git-host"] and
             $d["jive-abstract-resource-provider-git-host"] == $g["jive-abstract-resource-provider-git-host"] and
             $d["jive-abstract-resource-provider-static-site-host"] == $g["jive-abstract-resource-provider-static-site-host"] and
-            $a["jive-abstract-connector"] == $g["jive-abstract-connector"]' package.json >/dev/null
+            ($a["jive-abstract-connector"] + "-local") == $connectorVersion and
+            $g["jive-abstract-connector"] == "0.10.2"' package.json >/dev/null
           mv package.json "$PAIR/rendered-package.json"
           jq --arg pair "$PAIR" '
             .overrides = {
@@ -505,6 +519,9 @@ jobs:
           source "$PAIR/loopback.sh"
           cd "$PAIR/bootstrap"
           modules="$PWD/node_modules"
+          bucket=jive-abstract-resource-provider-object-store
+          cmp "$PAIR/cli/node_modules/$bucket/dist/index.js" "$modules/$bucket/dist/index.js"
+          cmp "$PAIR/cli/node_modules/$bucket/dist/object-store.js" "$modules/$bucket/dist/object-store.js"
           cmp .abstract/package.json "$modules/jive-abstract-organization/package.json"
           cmp "$PAIR/connector/src/internal/public/connector.ts" "$modules/jive-abstract-connector/src/internal/public/connector.ts"
           cmp "$PAIR/git-host/src/internal/public/git-host.ts" "$modules/jive-abstract-resource-provider-git-host/src/internal/public/git-host.ts"
@@ -550,7 +567,7 @@ jobs:
           tar -xzf "$PAIR/organization.tgz" --strip-components=1 -C node_modules/jive-abstract-organization
           cmp "$PAIR/organization/app/workflows/view.ts" node_modules/jive-abstract-organization/app/workflows/view.ts
           cmp "$PAIR/organization/dist/base/template/src/convex/workflowView.ts.ejs" node_modules/jive-abstract-organization/template/src/convex/workflowView.ts.ejs
-          jq -e '.name == "jive-abstract-organization" and .version == "0.26.0-local"' node_modules/jive-abstract-organization/package.json
+          jq -e '.name == "jive-abstract-organization" and .version == "0.27.0-local"' node_modules/jive-abstract-organization/package.json
           # Run the shipped fixtures outside node_modules so the worker imports the paired organization.
           (
             cp -a node_modules/@jive-sh/workflow-platform platform
