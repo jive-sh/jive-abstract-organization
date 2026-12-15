@@ -93,6 +93,14 @@ jobs:
             loopback HOME="$home" TMPDIR="$home/tmp" PAIR="$PAIR" NO_COLOR=1 "$@" </dev/null > "$log" 2>&1 || {
               local status=$?
               grep -Eo '^[-a-zA-Z0-9_./]+\([0-9]+,[0-9]+\): error TS[0-9]+' "$log" || true
+              # Limit diagnostics to source locations and static test names in this checkout.
+              grep -Eo '([[:alnum:]_./-]+\.([cm]?[jt]sx?)):[0-9]+:[0-9]+' "$log" | sort -u | head -60 || true
+              while IFS= read -r title; do
+                if grep -Fqr --include='*.test.ts' -- "$title" ./{test,component,integration-connectors,src} 2>/dev/null; then
+                  printf 'Failed case: %s\n' "$title"
+                fi
+              done < <(sed -nE 's/^\(fail\) ([a-zA-Z0-9 _.,()\/:-]{6,160})( \[[0-9.]+ms\])?$/\1/p' "$log" | head -30)
+              grep -E '^[[:space:]]*[0-9]+ (pass|fail|skip|errors?)$' "$log" || true
               echo "::error::$name failed (exit $status). Private test output withheld."
               exit "$status"
             }
