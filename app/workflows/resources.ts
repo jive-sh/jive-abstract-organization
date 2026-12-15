@@ -74,9 +74,9 @@ export const resourceRequirementWithUseValidator = v.union(
 type ResourceRequirementWithUse = Infer<typeof resourceRequirementWithUseValidator>
 
 const resourceSchema = defineSchema({ ...resourceTables, ...computeLauncherTables })
-type DataModel = DataModelFromSchemaDefinition<typeof resourceSchema>
-type Reads = Pick<GenericQueryCtx<DataModel>, "db" | "runQuery"> & InventoryReader
-type Writes = Pick<GenericMutationCtx<DataModel>, "db" | "runQuery"> & InventoryReader & InventoryWriter
+export type ResourceDataModel = DataModelFromSchemaDefinition<typeof resourceSchema>
+type Reads = Pick<GenericQueryCtx<ResourceDataModel>, "db" | "runQuery"> & InventoryReader
+type Writes = Pick<GenericMutationCtx<ResourceDataModel>, "db" | "runQuery"> & InventoryReader & InventoryWriter
 
 const inWords = (resource: ResourceDeclaration) => `${resource.provider} ${resource.type}`
 

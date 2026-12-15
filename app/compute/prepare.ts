@@ -2,6 +2,7 @@ import { internalMutationGeneric, type FunctionReference, type GenericDatabaseRe
 import { MAX_COMPUTE_GRANTS } from "@jive-sh/workflow-platform"
 import { v } from "convex/values"
 import { validComputeInstance } from "../../src/shared/compute-instance"
+import type { ResourceDataModel } from "../workflows/resources"
 import type { ConnectionApi } from "jive-abstract-connector"
 
 interface Migration extends Pick<ConnectionApi<string>, "forOrganization" | "exportSealed"> {
@@ -52,7 +53,8 @@ export function prepareCompute(organization: string, mount: string, component: o
       }
       // Preserve the binding ID as well as the connector's existing share ID.
       const owned = new Set(attached.map((one) => `${mount}:${one.connection}`))
-      const legacy = await ctx.db.query("resourceBindings").withIndex("by_provider_type", (q) =>
+      const db: GenericDatabaseReader<ResourceDataModel> = ctx.db
+      const legacy = await db.query("resourceBindings").withIndex("by_provider_type", (q) =>
         q.eq("provider", "compute").eq("type", "volume")).take(MAX_COMPUTE_GRANTS + 1)
       if (legacy.length > MAX_COMPUTE_GRANTS) throw new Error("Too many legacy bindings for one migration")
       for (const row of legacy) {

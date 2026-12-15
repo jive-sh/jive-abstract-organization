@@ -120,7 +120,7 @@ function fixture(connectorMount = mount, withModel = false) {
   })
   const migration = { owner: organization, conflict: false, count: 0, owners: [] as string[] }
   const calls: string[] = []
-  const grants: Array<{ connection: string; holder: string; grants: Array<{ resourceType: string; instance: string; permission: string }> }> = []
+  const grants: Array<{ connection: string; organization: string; holder: string; grants: Array<{ resourceType: string; instance: string; permission: string }> }> = []
   const accounts = [account]
   const permissions = { worker: ["run"], filesystem: ["mount", "administer"] }
   const cleanup = { enforce: false, refuseRemoval: false }
