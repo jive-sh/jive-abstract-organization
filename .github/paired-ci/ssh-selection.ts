@@ -157,7 +157,7 @@ for (const vector of cases) {
     if (repository) expect(use).toMatchObject({ ...git, organization: repository.organization, url: GITHUB_SSH + repository.name });
     if (route._tag === "Ssh" || route._tag === "GitTransport") {
       expect(child.command).toBe("/usr/bin/ssh");
-      expect(child.args?.slice(-route.args.length)).toEqual(route.args);
+      expect(child.args?.slice(-route.args.length)).toEqual([...route.args]);
       const end = route.args.indexOf("--");
       expect(end).toBeGreaterThanOrEqual(0);
       expect({ ...use, use: use._tag, options: route.args.slice(0, end), command: route.args.slice(end + 2) }).toMatchObject(expected);
