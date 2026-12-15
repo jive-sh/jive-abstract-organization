@@ -154,6 +154,7 @@ jobs:
               elif .version != $version then error("Expected " + $name + " version " + $version)
               else {name, version} end' "$target/package.json"
           }
+          declare -f install_candidate > "$PAIR/install-candidate.sh"
           for project in github organization; do
             modules="$PAIR/$project/node_modules"
             install_candidate connector "$modules/jive-abstract-connector" jive-abstract-connector 0.10.2-local
@@ -204,6 +205,15 @@ jobs:
           cd "$PAIR/organization"
           bun run jive:cicd:build
           umask 077
+          # Local installation runs bun add --no-save and can restore lockfile
+          # dependencies. Audit the same archives used for the source build.
+          source "$PAIR/install-candidate.sh"
+          install_candidate connector node_modules/jive-abstract-connector jive-abstract-connector 0.10.2-local
+          install_candidate connector-linux node_modules/jive-abstract-connector-linux-x64 jive-abstract-connector-linux-x64 0.10.2-local-linux-x64
+          install_candidate platform node_modules/@jive-sh/workflow-platform @jive-sh/workflow-platform 2.2.0-local
+          install_candidate github node_modules/jive-connector-github jive-connector-github 0.4.1-local
+          cmp "$PAIR/platform/component/_generated/component.ts" node_modules/@jive-sh/workflow-platform/component/_generated/component.ts
+          cmp "$PAIR/github/src/component/_generated/component.ts" node_modules/jive-connector-github/src/component/_generated/component.ts
           bun run jive:cicd:audit > "$PAIR/audit.log" 2>&1 || {
             status=$?
             grep -Eo '^[-a-zA-Z0-9_./]+\([0-9]+,[0-9]+\): error TS[0-9]+' "$PAIR/audit.log" || true
