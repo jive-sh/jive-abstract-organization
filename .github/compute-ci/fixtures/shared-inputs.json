@@ -1,0 +1,107 @@
+{
+  "resources": {
+    "inputsWriter": {
+      "provider": "compute",
+      "type": "filesystem",
+      "permissions": [
+        "mount"
+      ]
+    },
+    "inputs": {
+      "provider": "compute",
+      "type": "filesystem",
+      "permissions": [
+        "mount"
+      ]
+    },
+    "inputsArchive": {
+      "provider": "object-store",
+      "type": "bucket",
+      "permissions": [
+        "read"
+      ]
+    },
+    "codeMachines": {
+      "provider": "compute",
+      "type": "worker",
+      "permissions": [
+        "run"
+      ]
+    },
+    "compileMachines": {
+      "provider": "compute",
+      "type": "worker",
+      "permissions": [
+        "run"
+      ]
+    },
+    "browserMachines": {
+      "provider": "compute",
+      "type": "worker",
+      "permissions": [
+        "run"
+      ]
+    }
+  },
+  "bindings": {
+    "inputsWriter": "fixture-inputs",
+    "inputs": "fixture-inputs",
+    "inputsArchive": "fixture-account/default/fixture-bucket",
+    "codeMachines": "fixture-codeMachines",
+    "compileMachines": "fixture-compileMachines",
+    "browserMachines": "fixture-browserMachines"
+  },
+  "object": {
+    "key": "fixture/part-00",
+    "text": "abc",
+    "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  },
+  "steps": [
+    {
+      "id": "installInputs.fillInputs",
+      "worker": "codeMachines",
+      "access": [
+        "codeMachines",
+        "inputsWriter",
+        "inputsArchive"
+      ],
+      "mounts": [
+        {
+          "filesystem": "inputsWriter",
+          "path": "/mnt/open-empires-inputs",
+          "readOnly": false
+        }
+      ]
+    },
+    {
+      "id": "decompile.byteCheck",
+      "worker": "compileMachines",
+      "access": [
+        "compileMachines",
+        "inputs"
+      ],
+      "mounts": [
+        {
+          "filesystem": "inputs",
+          "path": "/mnt/open-empires-inputs",
+          "readOnly": true
+        }
+      ]
+    },
+    {
+      "id": "browserRun.runInTheBrowser",
+      "worker": "browserMachines",
+      "access": [
+        "browserMachines",
+        "inputs"
+      ],
+      "mounts": [
+        {
+          "filesystem": "inputs",
+          "path": "/mnt/open-empires-inputs",
+          "readOnly": true
+        }
+      ]
+    }
+  ]
+}

@@ -1,23 +1,57 @@
-name: CI/CD Pipeline
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
+name: Compute launcher verification
 on:
-  pull_request:
   push:
-  workflow_dispatch:
+    branches: [check/compute-launcher-paired-20261215]
 
-# A reusable workflow can only reduce the caller's permissions, never raise them. The deploy job needs
-# id-token:write for trusted publishing, so the caller grants it here; without it GitHub rejects the
-# whole workflow before any job starts, with no logs and no annotation to say why.
 permissions:
   contents: read
-  id-token: write
 
 jobs:
-  pipeline:
-    name: Pipeline
-    uses: jive-sh/jive/.github/workflows/reusable-pipeline.yml@main
-    secrets: inherit
+  paired:
+    if: github.repository == 'jive-sh/jive-abstract-organization' && github.event.deleted == false && github.event.after == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.4.5'
+          no-cache: true
+          token: ''
+      - name: Check immutable inputs and regenerate the workflow component
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          [[ $GITHUB_REF == refs/heads/check/compute-launcher-paired-20261215 ]]
+          if compgen -e | grep -Eq '^(CONVEX_|JIVE_DEPLOY_|NPM_TOKEN$|GH_TOKEN$|GITHUB_TOKEN$|ACTIONS_ID_TOKEN_)'; then exit 1; fi
+          mode=$(sed -n "s/^mode=//p" .github/compute-ci/heads)
+          [[ $mode == parity || $mode == pair || $mode == full ]]
+          echo "MODE=$mode" >> "$GITHUB_ENV"
+          echo "Requested verification: $mode" >> "$GITHUB_STEP_SUMMARY"
+          pair=$(mktemp -d "$RUNNER_TEMP/paired.XXXXXXXX")
+          echo "PAIR=$pair" >> "$GITHUB_ENV"
+          env -i PATH="$PATH" HOME="$pair" PAIR="$pair" bash .github/compute-ci/check.sh parity
+      - name: Keep only the generated source diff on mismatch
+        if: failure() && env.PAIR != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: component-parity-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ env.PAIR }}/component.patch
+          retention-days: 3
+          if-no-files-found: ignore
+      - name: Build, install and audit the candidates
+        if: success() && env.MODE != 'parity'
+        shell: bash
+        run: env -i PATH="$PATH" HOME="$PAIR" PAIR="$PAIR" bash .github/compute-ci/check.sh "$MODE"
+      - name: Discard the private backend and installed packages
+        if: always() && env.PAIR != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $PAIR == "$RUNNER_TEMP"/paired.???????? ]]
+          if [[ -d "$PAIR/binaries" ]]; then chmod 700 "$PAIR/binaries"; fi
+          rm -rf -- "$PAIR"
