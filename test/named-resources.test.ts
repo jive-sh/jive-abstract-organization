@@ -6,6 +6,7 @@ import { connectionTables, defineConnector, defineProvider, type ConnectorSystem
 import { gitHost, type GitHostComponentApi } from "jive-abstract-resource-provider-git-host"
 import { GITHUB_OWNER_ID_VARIABLE, SHARED_PIPELINE_WORKFLOW_REF } from "../app/ci-gate/claims"
 import { repositoryAccountFunctions, repositoryAccountTables } from "../app/connectors/repository-accounts"
+import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE } from "../app/dependencies/source-repository"
 import type { NamedResourceRegistration } from "../app/named-resources/directory"
 import { namedResourceFunctions, type NamedResourceAuthority } from "../app/named-resources/functions"
 import { resourceOperatorFunctions } from "../app/named-resources/operator"
@@ -34,17 +35,22 @@ const call = makeFunctionReference<"action">("named:call")
 const authority: NamedResourceAuthority = {
   currentMember: async () => ({ organization, organizationId, role: member.role, account: member.subject, expiresAt: Date.now() + 60_000 }),
 }
-const before = { key: process.env.CONNECTION_KEY, owner: process.env[GITHUB_OWNER_ID_VARIABLE] }
+const variables = ["CONNECTION_KEY", GITHUB_OWNER_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE, SOURCE_REPOSITORY_ID_VARIABLE]
+let before: Record<string, string | undefined>
 
 beforeEach(() => {
+  before = Object.fromEntries(variables.map((key) => [key, process.env[key]]))
+  // An inherited source repository would be checked against this fixture's owner ID.
+  delete process.env[SOURCE_REPOSITORY_VARIABLE]
+  delete process.env[SOURCE_REPOSITORY_ID_VARIABLE]
   process.env.CONNECTION_KEY = Redacted.value(newConnectionKey())
   process.env[GITHUB_OWNER_ID_VARIABLE] = pin.ownerImmutableId
 })
 afterEach(() => {
-  if (before.key === undefined) delete process.env.CONNECTION_KEY
-  else process.env.CONNECTION_KEY = before.key
-  if (before.owner === undefined) delete process.env[GITHUB_OWNER_ID_VARIABLE]
-  else process.env[GITHUB_OWNER_ID_VARIABLE] = before.owner
+  for (const [key, value] of Object.entries(before)) {
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
 })
 
 // The real binding query and connector gate run in convex-test. Only the external host and session issuer are fakes.
@@ -58,6 +64,7 @@ async function fixture(options: {
   const state = {
     resource: { ...identity, protected: true, visibility: "private" as const, defaultBranch: "main", url: "https://example.test/private" },
     reads: [] as Array<{ holder: string; organization: string; id: string }>,
+    pinnedRefusals: [] as Array<{ holder: string; id: string; immutableIds: readonly string[] }>,
     unexpectedCalls: 0,
   }
   const providers = [defineProvider({
@@ -78,14 +85,16 @@ async function fixture(options: {
     end: unused, refresh: unused, issue: unused,
     resources: {
       repository: {
-        // The current GitHub by-name implementation refuses an immutable-id-only grant.
-        get: ({ id, caller, immutableIds }) => immutableIds !== null
-          ? Effect.fail({ _tag: "SystemFailure" as const, message: "The fixture cannot use pinned grants for by-name reads" })
-          : Effect.sync(() => {
-            state.reads.push({ id, ...caller })
-            options.onRead?.()
-            return { status: "found" as const, resource: state.resource }
-          }),
+        // Model a host that can only read by name and cannot verify a pinned grant.
+        get: ({ id, caller, immutableIds }) => Effect.gen(function* () {
+          if (immutableIds !== null) {
+            state.pinnedRefusals.push({ id, holder: caller.holder, immutableIds })
+            return yield* Effect.fail({ _tag: "SystemFailure" as const, message: "The fixture cannot use pinned grants for by-name reads" })
+          }
+          state.reads.push({ id, ...caller })
+          options.onRead?.()
+          return { status: "found" as const, resource: state.resource }
+        }),
         create: unused, list: unused, update: unused, remove: unused,
       },
     },
@@ -139,10 +148,20 @@ const operatorCall = makeFunctionReference<"action">("namedResources:call")
 const indexRequest = { request: { _tag: "Index" } }
 const getRequest = { request: { _tag: "GetRepository", ...target } }
 const denied = { status: "refused" }
+const empty = { status: "ok", value: { organization, bindings: [], groups: { categories: [] } } }
+
+test("the mounted index refuses conflicting owner names even without published bindings", async () => {
+  const { person, state } = await fixture()
+  process.env[SOURCE_REPOSITORY_ID_VARIABLE] = "1000"
+  process.env[SOURCE_REPOSITORY_VARIABLE] = "acme/infra"
+  expect(await person.action(operatorIndex, indexRequest)).toEqual(denied)
+  process.env[SOURCE_REPOSITORY_VARIABLE] = "team/infra"
+  expect(await person.action(operatorIndex, indexRequest)).toEqual(empty)
+  expect(state.reads).toEqual([])
+})
 
 test("only explicitly published connections appear, and the mounted read checks the caller's grant and both host IDs", async () => {
   const { person, connection, registrations, configuration, state, setFixtureGrants, app, rowId } = await fixture()
-  const empty = { status: "ok", value: { organization, bindings: [], groups: { categories: [] } } }
   await setFixtureGrants([read], "workflow:" + source.workflow)
   expect(await person.action(operatorIndex, indexRequest)).toEqual(empty)
   expect(await person.action(operatorCall, getRequest)).toEqual(denied)
@@ -236,6 +255,7 @@ test("a by-name refusal for an immutable-id-only grant never triggers a differen
   await setFixtureGrants([read], `workflow:${source.workflow}`)
   await setFixtureGrants([{ ...read, immutableId: pin.immutableId }])
   expect(await person.action(call, get)).toEqual(refused)
+  expect(state.pinnedRefusals).toEqual([{ id: instance, holder: "account:person", immutableIds: [pin.immutableId] }])
   expect(state.reads).toEqual([])
 })
 

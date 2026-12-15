@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { getFunctionName, type FunctionReturnType } from "convex/server"
@@ -239,7 +239,9 @@ const add = (name: string, identity: Record<string, unknown> | null = person("ow
   (functionsFor().add as any)._handler(ctxFor(identity), { package: name })
 
 const originalFetch = globalThis.fetch
+let previousDeployment: Record<string, string | undefined>
 beforeEach(() => {
+  previousDeployment = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]))
   host = new FakeGitHost({ "package.json": MANIFEST, [INSTALLED_FILE]: INSTALLED, [CONVEX_CONFIG_FILE]: CONFIG, [INSTALLED_WORKFLOWS_FILE]: INSTALLED_WORKFLOWS, "README.md": "acme\n" })
   catalog = new FakeCatalog()
   db = new Database()
@@ -252,8 +254,12 @@ beforeEach(() => {
     return new Response(Uint8Array.from(host.archive(commit)))
   }) as typeof fetch
 })
-afterAll(() => {
+afterEach(() => {
   globalThis.fetch = originalFetch
+  for (const [key, value] of Object.entries(previousDeployment)) {
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
 })
 
 describe("an owner adds a connector", () => {
