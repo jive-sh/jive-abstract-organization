@@ -149,13 +149,16 @@ jobs:
             if [[ -d "$previous/package/node_modules" ]]; then
               mv "$previous/package/node_modules" "$target/"
             fi
-            jq -e --arg name "$package" --arg version "$version" \
-              'select(.name == $name and .version == $version) | {name, version}' "$target/package.json"
+            jq -e --arg name "$package" --arg version "$version" '
+              if .name != $name then error("Expected local package " + $name)
+              elif .version != $version then error("Expected " + $name + " version " + $version)
+              else {name, version} end' "$target/package.json"
           }
           for project in github organization; do
             modules="$PAIR/$project/node_modules"
             install_candidate connector "$modules/jive-abstract-connector" jive-abstract-connector 0.10.2-local
-            install_candidate connector-linux "$modules/jive-abstract-connector-linux-x64" jive-abstract-connector 0.10.2-local-linux-x64
+            # The local file dependency uses its platform alias as the package name.
+            install_candidate connector-linux "$modules/jive-abstract-connector-linux-x64" jive-abstract-connector-linux-x64 0.10.2-local-linux-x64
             cmp "$PAIR/connector/dist/base/dist/internal/public/connector.js" "$modules/jive-abstract-connector/dist/internal/public/connector.js"
             cmp "$PAIR/connector/dist/linux-x64/multi-call-binary" "$modules/jive-abstract-connector-linux-x64/multi-call-binary"
           done
