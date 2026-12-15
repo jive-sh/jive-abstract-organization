@@ -148,9 +148,13 @@ export function taskOperatorFunctions(input: Installation) {
           const operation = command.value._tag
           if (!supports(operation)) return unsupported
           const recorded = await ctx.runMutation(record, { ...before, operation, requestHash: await requestHash(request) })
-          if (!recorded || !Equal.equals(before, await current(ctx))) return refused
+          if (!recorded) return refused
+          const confirmed = Equal.equals(before, await current(ctx).catch(() => null))
+          // Close the check even after revocation. A sibling call in this request must not be able to spend it.
+          // Only a matching live confirmation sends a command to the transaction.
+          const answer = await ctx.runMutation(apply, { request: confirmed ? request : null }).catch(() => unavailable)
+          if (!confirmed) return refused
           // A lost reply or a revocation after dispatch cannot establish whether the task changed. Never resubmit.
-          const answer = await ctx.runMutation(apply, { request }).catch(() => unavailable)
           return Equal.equals(before, await current(ctx)) ? answer : unavailable
         } catch {
           return unavailable
@@ -178,11 +182,12 @@ export function taskOperatorFunctions(input: Installation) {
         if (!caller) return refused
         const check = await checkFor({ ctx, requestId: caller.requestId })
         if (!check || check.consumed || !Equal.equals(check.session, caller.session)) return refused
+        // A null command cancels this request's evidence. Denied or mismatched commands also spend it.
+        await ctx.db.patch(check._id, { consumed: true })
+        if (request === null) return refused
         const command = decodeWrite(request)
         if (Option.isNone(command) || check.operation !== command.value._tag ||
             check.requestHash !== await requestHash(request)) return refused
-        // Spend only matching evidence, including on policy denial. A refused component mutation rolls back.
-        await ctx.db.patch(check._id, { consumed: true })
         const { account, role, organizationId, expiresAt } = caller.session
         const writer = workflowTaskWriter({
           ...input,

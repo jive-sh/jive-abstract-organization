@@ -44,7 +44,7 @@ const grant = { organizationId: v.string(), account: v.string(), operation: v.st
 const refused = { status: "refused" }
 const unsupported = { status: "unsupported" }
 
-async function fixture(options: { noIssuer?: boolean; disabled?: boolean; createOnly?: boolean } = {}) {
+async function fixture(options: { noIssuer?: boolean; disabled?: boolean; createOnly?: boolean; policyFailure?: boolean } = {}) {
   const path = fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url))
   const modules = Object.fromEntries([...new Bun.Glob("**/*.ts").scanSync(path)]
     .filter((file) => !file.endsWith(".test.ts")).map((file) => [`./component/${file}`, () => import(path + file)]))
@@ -76,6 +76,7 @@ async function fixture(options: { noIssuer?: boolean; disabled?: boolean; create
   // Only this fixture chooses owners. Its grants are read in the actual task transaction.
   const ownerOnly: NonNullable<TaskWritePolicy["Create"]> = async (input) => {
     state.decisions.push(input.write._tag)
+    if (options.policyFailure) throw new Error("private policy diagnostic")
     return input.role === "owner" && input.organization === organization && input.write.workflow === workflow &&
       input.runQuery(allowed, { organizationId: input.organizationId, account: input.account, operation: input.write._tag })
   }
@@ -173,6 +174,7 @@ test("no job, worker, foreign or unbound session, or forged command can supply a
 
 test("only the current policy for this person and operation can authorize even an unchanged move", async () => {
   const f = await fixture()
+  expect(await f.write(support("MoveTo"))).toEqual({ status: "supported", version: 1, operation: "MoveTo" })
   expect(await f.write(create)).toEqual(refused)
   const task = await f.createTask()
   const before = await f.read(task)
@@ -237,7 +239,8 @@ test("a change to the recorded session, expiry, deployment or command fails insi
       await f.app.run(async (ctx) => {
         const row = await ctx.db.query("workflowTaskChecks").order("desc").first()
         if (!row || row.consumed) throw new Error("Missing unspent task check")
-        await ctx.db.patch(row._id, change.session ? { session: { ...row.session, ...change.session } } : change)
+        const { session, ...other } = change
+        await ctx.db.patch(row._id, session ? { session: { ...row.session, ...session } } : other)
       })
       changed = true
     }
@@ -264,6 +267,22 @@ test("revocation before dispatch prevents the write, and a lost final check neve
   }
 })
 
+test("a failed pre-dispatch confirmation closes the check even for another call in the same request", async () => {
+  const f = await fixture()
+  await f.grant("Create")
+  f.state.revokeAt = 2
+  const result = await f.owner.action(async (ctx) => {
+    const denied = await ctx.runAction(writeTask, { request: create })
+    const replay = await ctx.runMutation(applyTaskWrite, { request: create })
+    return { denied, replay }
+  })
+  expect(result).toEqual({ denied: refused, replay: refused })
+  expect((await f.checks()).map((row) => row.consumed)).toEqual([true])
+  expect(f.state.nonces).toHaveLength(2)
+  expect(f.state.decisions).toEqual([])
+  expect(await f.ids()).toEqual([])
+})
+
 test("withdrawal of a grant after the issuer check takes effect before the task mutation", async () => {
   const f = await fixture()
   const id = await f.grant("Create")
@@ -272,6 +291,15 @@ test("withdrawal of a grant after the issuer check takes effect before the task 
   }
   expect(await f.write(create)).toEqual(refused)
   expect(f.state.decisions).toEqual(["Create"])
+  expect(await f.ids()).toEqual([])
+})
+
+test("an unavailable operation policy cannot leak diagnostics or trigger another attempt", async () => {
+  const f = await fixture({ policyFailure: true })
+  await f.grant("Create")
+  expect(await f.write(create)).toEqual({ status: "unavailable" })
+  expect(f.state.decisions).toEqual(["Create"])
+  expect((await f.checks()).map((row) => row.consumed)).toEqual([true])
   expect(await f.ids()).toEqual([])
 })
 
