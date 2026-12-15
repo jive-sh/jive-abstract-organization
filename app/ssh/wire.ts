@@ -37,15 +37,20 @@ export function validSshMessage({ publicKey, data: buffer, use }: SignRequest): 
         text("SSHSIG"), field(namespace), field(""), field(hash), field(data.subarray(-size)),
       ])))
   }
+  if (use.operation !== "ssh" && use.operation !== "fetch" && use.operation !== "push") return false
   const user = use.operation === "ssh" ? use.user : "git"
   // The Git host uses the same key. An owner must not relabel its userauth packet as direct SSH.
   if (!/^[A-Za-z0-9_.-]+$/.test(user) || (use.operation === "ssh" && user.toLowerCase() === "git") ||
       data.length < 4) return false
   const size = new DataView(buffer).getUint32(0)
-  if (size !== 32 && size !== 48 && size !== 64) return false
+  if ((size !== 32 && size !== 48 && size !== 64) || data.length < 4 + size) return false
   const key = Uint8Array.from(atob(publicKey.split(" ")[1]!), (character) => character.charCodeAt(0))
+  const session = [field(data.subarray(4, 4 + size)), Uint8Array.of(50), field(user), field("ssh-connection")]
+  const identity = [Uint8Array.of(1), field(algorithm), field(key)]
+  if (Bytes.Equivalence(data, Bytes.concat([...session, field("publickey"), ...identity]))) return true
+  // Only the daemon sees the verified session binding and the destination pin. Here require exactly
+  // one canonical Ed25519 host key. Its presence confers no authority over a Git operation.
   return Bytes.Equivalence(data, Bytes.concat([
-    field(data.subarray(4, 4 + size)), Uint8Array.of(50), field(user), field("ssh-connection"),
-    field("publickey"), Uint8Array.of(1), field(algorithm), field(key),
+    ...session, field("publickey-hostbound-v00@openssh.com"), ...identity, field(sshBlob(data.subarray(-32))),
   ]))
 }

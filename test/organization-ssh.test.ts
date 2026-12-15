@@ -116,10 +116,15 @@ const blob = (line: string) => Uint8Array.from(Buffer.from(line.split(" ")[1]!, 
 const signedFile = (namespace: string) => Bytes.concat([
   text("SSHSIG"), field(namespace), field(""), field("sha512"), field(new Uint8Array(64).fill(17)),
 ]).buffer
-const authentication = (input: { publicKey: string; user: string }) => Bytes.concat([
+const authentication = (input: { publicKey: string; user: string; method?: string; suffix?: Uint8Array }) => Bytes.concat([
   field(new Uint8Array(32).fill(29)), Uint8Array.of(50), field(input.user), field("ssh-connection"),
-  field("publickey"), Uint8Array.of(1), field("ssh-ed25519"), field(blob(input.publicKey)),
+  field(input.method ?? "publickey"), Uint8Array.of(1), field("ssh-ed25519"), field(blob(input.publicKey)),
+  ...(input.suffix ? [input.suffix] : []),
 ]).buffer
+const hostBound = {
+  method: "publickey-hostbound-v00@openssh.com",
+  suffix: field(Bytes.concat([field("ssh-ed25519"), field(new Uint8Array(32).fill(41))])),
+}
 
 async function verify(input: { request: SignRequest; signature: ArrayBuffer }) {
   const { publicKey, data } = input.request
@@ -261,7 +266,8 @@ test("the same organization key signs Git and authenticates transport with a liv
     const connection = operation === "sign" ? "first" : "second"
     const request = {
       publicKey, use: { ...git, operation, connectionId: `host:${connection}` },
-      data: operation === "sign" ? signedFile("git") : authentication({ publicKey, user: "git" }),
+      data: operation === "sign" ? signedFile("git") :
+        authentication({ publicKey, user: "git", ...(operation === "push" ? hostBound : {}) }),
     }
     const response = await person.action(sign, request)
     expect(Object.keys(response)).toEqual(["signature"])
@@ -360,17 +366,44 @@ test("owners can use SSH and sign files without a repository, but ownership alon
   state.attached = state.enabled = state.canRead = false
   const { publicKey } = await provision()
   const hostRequest = { publicKey, use: ssh, data: authentication({ publicKey, user: ssh.user }) }
+  const boundRequest = { publicKey, use: ssh, data: authentication({ publicKey, user: ssh.user, ...hostBound }) }
   const fileRequest = { publicKey, use: file, data: signedFile(file.namespace) }
   const sha256 = { ...fileRequest, data: Bytes.concat([
     text("SSHSIG"), field(file.namespace), field(""), field("sha256"), field(new Uint8Array(32).fill(23)),
   ]).buffer }
-  for (const request of [hostRequest, fileRequest, sha256]) await verify({ request, ...await person.action(sign, request) })
+  for (const request of [hostRequest, boundRequest, fileRequest, sha256]) await verify({ request, ...await person.action(sign, request) })
   await expect(person.action(sign, { publicKey, use: git, data: signedFile("git") })).rejects.toThrow(unavailable)
   for (const operation of ["fetch", "push"] as const) {
     await expect(person.action(sign, { publicKey, use: { ...git, operation }, data: authentication({ publicKey, user: "git" }) }))
       .rejects.toThrow(unavailable)
   }
   expect(state.reads).toHaveLength(0)
+})
+
+test("host-bound authentication requires the exact method and one complete Ed25519 host key, without changing grants", async () => {
+  const { person, provision } = fixture({ owner: true })
+  const { publicKey } = await provision()
+  const fields = { publicKey, user: ssh.user, ...hostBound }
+  const { suffix } = hostBound
+  for (const invalid of [
+    { method: "publickey" }, { method: "publickey-hostbound-v01@openssh.com" },
+    { suffix: new Uint8Array() }, { suffix: suffix.slice(0, -1) },
+    { suffix: Bytes.concat([suffix, suffix]) }, { suffix: Bytes.concat([suffix, Uint8Array.of(0)]) },
+    { suffix: field(Bytes.concat([field("ssh-ed25519"), field(new Uint8Array(31))])) },
+    { suffix: field(Bytes.concat([field("ssh-unknown"), field(new Uint8Array(32))])) },
+    { user: "other" },
+  ]) {
+    await expect(person.action(sign, { publicKey, use: ssh, data: authentication({ ...fields, ...invalid }) }))
+      .rejects.toThrow(unavailable)
+  }
+  const data = authentication({ ...fields, user: "git" })
+  await expect(person.action(sign, { publicKey, use: { ...ssh, user: "git" }, data })).rejects.toThrow(unavailable)
+  await expect(person.action(sign, { publicKey, use: { ...git, operation: "fetch" }, data })).rejects.toThrow(unavailable)
+  const member = fixture()
+  const key = await member.provision()
+  await expect(member.person.action(sign, {
+    publicKey: key.publicKey, use: ssh, data: authentication({ ...fields, publicKey: key.publicKey }),
+  })).rejects.toThrow(unavailable)
 })
 
 test("Git authority alone cannot sign files or authenticate to a server, including the git user", async () => {

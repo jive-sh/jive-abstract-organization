@@ -76,9 +76,15 @@ else if (command === "run" && subcommand === "ssh:ensure") {
 else if (command === "env" && subcommand === "list") console.log(state.variables.join("\\n"))
 else if (command === "env" && subcommand === "set") {
   const value = fs.readFileSync(0, "utf8")
-  if (!value || process.argv.length !== 5) process.exit(3)
-  if (name === "JIVE_ORGANIZATION_ID") state.organizationId = value
-  state.variables.push(name)
+  if (!name) {
+    const id = /^JIVE_ORGANIZATION_ID=([A-Za-z0-9_-]+)$/.exec(value)?.[1]
+    if (!id || state.organizationId && state.organizationId !== id) process.exit(3)
+    state.organizationId = id
+    state.variables.push("JIVE_ORGANIZATION_ID")
+  } else {
+    if (!value || process.argv.length !== 5 || name === "JIVE_ORGANIZATION_ID") process.exit(3)
+    state.variables.push(name)
+  }
   fs.writeFileSync(filename, JSON.stringify(state))
 }
 else if (command === "deploy") {
