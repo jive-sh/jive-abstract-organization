@@ -19,8 +19,8 @@ jobs:
       CONNECTOR_SHA: '02a289eec7978fb48e24153c039ff817d18d3dff'
       GIT_HOST_SHA: 'c906aedee8a0895571f6e4f45d21fac098ee01d0'
       GH_CONNECTOR_SHA: '28fa22d82d5ea1569319561c4b70f25281ffe4c1'
-      PLATFORM_SHA: 'd0d90e3ab05212928fd331d6ae9f4d04abf9b1e0'
-      PLATFORM_VERSION: '2.4.0-local'
+      PLATFORM_SHA: '37c26cedd7d89b4b72baf951e31da266ba8992d0'
+      PLATFORM_VERSION: '2.5.0-local'
       CLI_SHA: '2c3eacbe9270bcc6603dea621990dd77a275f8d9'
       DOCS_SHA: 'ec7f38e40b1491fa1d3c71b0e8fb09a34881464b'
     steps:
@@ -535,6 +535,8 @@ jobs:
             cp -a node_modules/@jive-sh/workflow-platform platform
             cd platform
             suite migration bun test ./component/import.test.ts
+            suite imported-moves bun test ./component/manual-import.test.ts ./component/import-limits.test.ts
+            suite outside-failures bun test ./component/outside-failure.test.ts
             suite migration-access bun test ./worker/migration-access.test.js
             suite compute-launcher bun test ./component/compute-launcher.test.ts
             suite compute-worker bun test ./worker/compute-worker.test.ts
