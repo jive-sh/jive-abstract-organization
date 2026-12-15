@@ -14,6 +14,7 @@ export interface InstalledConnector {
   readonly identity: ConnectorIdentity & { readonly pipelineIdentity?: GitHostPipelineIdentity }
   /** The mounted component implements the requested-resource sign-in and offers APIs. */
   readonly requestedResources?: true
+  readonly gitHost?: import("./git-host-sign-in").GitHostRegistration
   /**
    * The connectors this one replaces, which the organization still installs until their connections have moved here:
    * each one's mount, and the resource types (this connector's own names) its sign-in already covers. The deploy moves

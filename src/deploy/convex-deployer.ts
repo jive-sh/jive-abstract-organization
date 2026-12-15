@@ -9,6 +9,7 @@ import { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../shared/work
 import { WORKFLOW_FUNCTIONS_MODULE } from "../shared/organization-workflows"
 import { runCommand } from "./command"
 import { type DeploymentAccess, moveConnections } from "./connection-moves"
+import { ManagedOrganization, ORGANIZATION_ID_VARIABLE } from "./managed-organization"
 import type { ResourceBinding } from "./manifest"
 
 export class DeployFailed extends Data.TaggedError("DeployFailed")<{ readonly url: string; readonly cause: unknown }> {
@@ -19,7 +20,13 @@ export class DeployFailed extends Data.TaggedError("DeployFailed")<{ readonly ur
 
 /** The organization's Convex server, and the key the push proves it may with. */
 export type DeploymentTarget =
-  | { readonly hosting: "managed"; readonly url: string; readonly deployKey: Redacted.Redacted<string> }
+  | {
+      readonly hosting: "managed"
+      readonly url: string
+      readonly deployKey: Redacted.Redacted<string>
+      /** Only the issuer's provision response can bind a regular deploy to an organization. */
+      readonly organizationId?: string
+    }
   | { readonly hosting: "selfHosted"; readonly url: string; readonly adminKey: Redacted.Redacted<string> }
 
 /** What a deploy sets up on the server besides pushing it. */
@@ -63,6 +70,7 @@ const Connected = Schema.Union([
 
 /** The root functions listed by the deployment's `convex function-spec`. HTTP actions have no function identifier. */
 const FunctionSpec = Schema.fromJsonString(Schema.Struct({
+  url: Schema.optionalKey(Schema.String),
   functions: Schema.Array(Schema.Union([
     Schema.Struct({ functionType: Schema.Literal("HttpAction") }),
     Schema.Struct({
@@ -165,8 +173,8 @@ export const pushConvex = (convex: ReturnType<typeof convexCommand>) =>
  * Deploys with the package's own `convex` CLI. The CLI gets only the variables naming the target, plus `PATH` and
  * `HOME`, so a `CONVEX_*` variable of the job never redirects it. Before the push it gives the server its own
  * `CONNECTION_KEY` and `WORKER_SIGNING_KEY` when it has none (piped in, so no log or failure repeats it) and the organization's GitHub owner;
- * after it, the variables the connectors need from the server's own address, the manifest's bindings, then the
- * workflows' registration.
+ * for a managed target with an issuer ID it also pins the ID and provisions the mounted SSH key after the push,
+ * before connecting, binding resources and registering workflows.
  */
 export class ConvexCliDeployer implements IConvexDeployer {
   constructor(private readonly input: ConvexCli) {}
@@ -174,6 +182,21 @@ export class ConvexCliDeployer implements IConvexDeployer {
   *deploy(target: DeploymentTarget, setup: DeploySetup) {
     const convex = convexCommand(this.input, target)
     const key = target.hosting === "managed" ? target.deployKey : target.adminKey
+    const managed = target.hosting === "managed" && target.organizationId !== undefined
+      ? new ManagedOrganization({ convex, organizationId: target.organizationId })
+      : undefined
+    const functionSpec = pipe(
+      convex(["function-spec"]),
+      Effect.flatMap(({ stdout }) => Schema.decodeUnknownEffect(FunctionSpec)(stdout)),
+      Effect.mapError(() => new Error("Could not read the Convex deployment's function spec.")),
+    )
+    const managedFunctions = Effect.gen(function* () {
+      const spec = yield* functionSpec
+      if (spec.url?.replace(/\/$/, "") !== target.url) {
+        return yield* Effect.fail(new Error("The managed deploy key selects a different Convex deployment."))
+      }
+      return spec.functions
+    })
     // A component's tables and internal functions, as the deployment's admin. Neither a table's rows nor a function's error
     // reaches a log: the rows hold sealed credentials, and Convex repeats the arguments a validator refused.
     const deploymentAccess: DeploymentAccess = {
@@ -202,10 +225,12 @@ export class ConvexCliDeployer implements IConvexDeployer {
     const deploy = Effect.gen(function* () {
       if (!/^[0-9]+$/.test(setup.githubOwner.id)) return yield* Effect.fail(new Error("the organization's GitHub owner id is not a number"))
       if (!/^[A-Za-z0-9-]{1,39}$/.test(setup.githubOwner.login)) return yield* Effect.fail(new Error("the organization's GitHub owner login is not a GitHub login"))
-      const names = (yield* readVariableNames()).stdout.split(/\s+/)
-      if (!names.includes(CONNECTION_KEY_VARIABLE)) yield* setVariable(CONNECTION_KEY_VARIABLE, newConnectionKey())
+      if (managed) yield* managedFunctions
+      const names = new Set((yield* readVariableNames()).stdout.split(/\s+/))
+      if (managed) yield* managed.bind(names)
+      if (!names.has(CONNECTION_KEY_VARIABLE)) yield* setVariable(CONNECTION_KEY_VARIABLE, newConnectionKey())
       // The key the server signs its compute workers' tokens with: made once, never replaced, so workers running keep theirs.
-      if (!names.includes(WORKER_SIGNING_KEY_VARIABLE)) yield* setVariable(WORKER_SIGNING_KEY_VARIABLE, Redacted.make(yield* Effect.promise(newWorkerSigningKey)))
+      if (!names.has(WORKER_SIGNING_KEY_VARIABLE)) yield* setVariable(WORKER_SIGNING_KEY_VARIABLE, Redacted.make(yield* Effect.promise(newWorkerSigningKey)))
       yield* setVariable(GITHUB_OWNER_ID_VARIABLE, Redacted.make(setup.githubOwner.id))
       yield* setVariable(GITHUB_OWNER_LOGIN_VARIABLE, Redacted.make(setup.githubOwner.login))
       if (setup.source !== undefined) {
@@ -222,16 +247,33 @@ export class ConvexCliDeployer implements IConvexDeployer {
         yield* setVariable(SOURCE_REPOSITORY_ID_VARIABLE, Redacted.make(source.success.immutableId))
       }
       yield* pushConvex(convex)
+      // Inspect the app just pushed. An older app may not have mounted SSH yet.
+      const deployed = managed ? yield* managedFunctions : undefined
+      if (managed && deployed) {
+        const ensure = deployed.find((fn) => "identifier" in fn && fn.identifier === "ssh.js:ensure")
+        if (ensure) {
+          if (ensure.functionType !== "Action" || ensure.visibility.kind !== "internal") {
+            return yield* Effect.fail(new Error("ssh:ensure must be an internal action."))
+          }
+          yield* managed.ensureSsh()
+        } else yield* managed.verifyBinding()
+      }
       const { stdout } = yield* convex(["run", "connectors:serverEnvironment", "{}"])
-      const variables = yield* Schema.decodeUnknownEffect(ServerEnvironment)(stdout.trim())
+      const variables = yield* pipe(
+        Schema.decodeUnknownEffect(ServerEnvironment)(stdout.trim()),
+        Effect.mapError(() => new Error("Could not read the connectors' environment variables.")),
+      )
+      // The CLI also accepts NAME=value and options instead of a bare variable name.
+      if (variables.some(({ name }) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || name === ORGANIZATION_ID_VARIABLE)) {
+        return yield* Effect.fail(new Error("A connector returned an invalid or reserved environment variable."))
+      }
       for (const variable of variables) yield* setVariable(variable.name, Redacted.make(variable.value))
       for (const one of setup.connect ?? []) yield* connectFromVariable({ url: target.url, key: target.hosting === "managed" ? target.deployKey : target.adminKey, ...one })
-      const functions = yield* pipe(
-        convex(["function-spec"]),
-        Effect.flatMap(({ stdout }) => Schema.decodeUnknownEffect(FunctionSpec)(stdout)),
+      const functions = deployed ?? (yield* pipe(
+        functionSpec,
         Effect.map((spec) => spec.functions),
         Effect.catch(() => pipe(confirmMigrationPlanAbsent({ url: target.url, key }), Effect.as([]))),
-      )
+      ))
       const prepare = functions.find((fn) => "identifier" in fn && fn.identifier === "computeLauncher.js:prepare")
       const compute = setup.namedResources?.length || setup.bindings.some((binding) => binding.provider === "compute")
       if (prepare || compute) {

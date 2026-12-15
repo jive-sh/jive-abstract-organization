@@ -34,6 +34,7 @@ export const connectorFunctions = (input: {
   readonly repositoryAccounts?: RepositoryAccounts
   readonly npmProvisionOnUnprotectedRef?: boolean
   readonly installBlocked?: string
+  readonly gitHostSignIn?: import("./git-host-sign-in").GitHostSignInConfig
   readonly signInDiagnosticMounts?: readonly string[]
   readonly signInOf?: Readonly<Record<string, (value: string) => string>>
 }) => {
@@ -76,7 +77,7 @@ export const connectorFunctions = (input: {
   }
 
   const functions = {
-    ...signInFunctions({ organization, installed: input.installed, components: input.components, repositoryAccounts: input.repositoryAccounts, installBlocked: input.installBlocked }),
+    ...signInFunctions(input),
     ...connectionMoveFunctions({ installed: input.installed, components: input.components, repositoryAccounts: input.repositoryAccounts }),
     /**
      * Every connection of the organization's installed connectors, with the provider and type pairs its connector

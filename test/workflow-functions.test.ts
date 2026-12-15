@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test"
 import { getFunctionName } from "convex/server"
 import { ConvexError } from "convex/values"
 import { Schema } from "effect"
-import { AgentRunner, TaskSchema, Workflow } from "@jive-sh/workflow-platform"
+import { AgentRunner, manualEntryQueue, TaskSchema, Workflow } from "@jive-sh/workflow-platform"
 import { machineLaunchUses } from "../app/compute/launcher-tables"
 import { workflowFunctions } from "../app/workflows/functions"
 import { installWorkflows } from "../app/workflows/install"
@@ -808,6 +808,7 @@ describe("model account priority for an agent step", () => {
   })
   let capacity: Map<string, boolean>
   let running: Set<string>
+  let lines: Array<{ line: string; tasks: number }>
   let nextRun: number
   const componentCall = async (reference: string, args: any) => {
     if (reference === "generator.inference.capacity") {
@@ -816,7 +817,7 @@ describe("model account priority for an agent step", () => {
     }
     if (reference.startsWith("jev.") && !reference.startsWith("jev.connection.")) throw new Error("a classifier was asked to generate")
     if (reference === "thinking.workflows.counts") return {
-      lines: workflow.graph.lines.map((line) => ({ line: line.id, tasks: "event" in line.from ? 1 : 0 })),
+      lines,
       steps: [{ step: "work", tasks: running.size }],
     }
     if (reference === "thinking.worker.runOf") return { step: "work", status: running.has(args.run) ? "running" : "completed" }
@@ -836,6 +837,7 @@ describe("model account priority for an agent step", () => {
   beforeEach(async () => {
     capacity = new Map([["installed-primary", true], ["installed-backup", true]])
     running = new Set()
+    lines = workflow.graph.lines.map((line) => ({ line: line.id, tasks: "event" in line.from ? 1 : 0 }))
     nextRun = 0
     connectors.generator = { types: [generate], held: { [ORGANIZATION]: ["first", "second"] } }
     connectors.jev = { types: [classify], held: { [ORGANIZATION]: ["classify"] } }
@@ -875,6 +877,17 @@ describe("model account priority for an agent step", () => {
     expect((await callFor("counts", { workflow: "thinking" })).steps).toEqual([{ step: "work", tasks: 1, modelPriority: ["installed-primary", "installed-backup"] }])
     expect(await takeAgent()).toMatchObject({ modelResource: "primary" })
     expect(nextRun).toBe(2)
+  })
+
+  test("the model capacity warning includes a manual queue even when the step has one declared input", async () => {
+    capacity.clear()
+    for (const row of lines) row.tasks = 0
+    const step = { step: "work", tasks: 0, modelPriority: ["installed-primary", "installed-backup"] }
+    expect((await callFor("counts", { workflow: "thinking" })).steps).toEqual([step])
+    lines.push({ line: manualEntryQueue(step.step).line, tasks: 1 })
+    expect(await callFor("counts", { workflow: "thinking" })).toEqual({
+      lines, steps: [{ ...step, blockedReason: "Waiting for model account capacity" }],
+    })
   })
 
   test("busy accounts hold new work until a running claim finishes, even when both report capacity", async () => {

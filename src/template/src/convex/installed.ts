@@ -1,4 +1,4 @@
-import { githubIdentity } from "jive-connector-github"
+import { githubGitHost, githubIdentity } from "jive-connector-github"
 import type { InstalledConnector } from "jive-abstract-organization/app/index.js"
 
 export { organization } from "./organization"
@@ -19,5 +19,5 @@ export const workflowNames: ReadonlyArray<string> = []
  * connections. A GitHub sign-in that enables repositories lets this server commit added packages to its own repository.
  */
 export const connectors: ReadonlyArray<InstalledConnector> = [
-  { mount: "github", identity: githubIdentity, requestedResources: true },
+  { mount: "github", identity: githubIdentity, gitHost: githubGitHost, requestedResources: true },
 ]

@@ -46,6 +46,17 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
         () => newClient().action(makeFunctionReference<"action">(path), {}),
       ]) await expect(call()).rejects.toThrow("Could not find public function")
     }
+    // These public reads must authenticate the member before looking up even an unknown workflow.
+    const workflow = "missing"
+    for (const { name, args } of [
+      { name: "workflow", args: { workflow } },
+      { name: "counts", args: { workflow } },
+      { name: "taskIds", args: { workflow, paginationOpts: { numItems: 1, cursor: null } } },
+      { name: "task", args: { workflow, task: "t1" } },
+    ]) {
+      await expect(newClient().query(makeFunctionReference<"query">(`workflowView:${name}`), args))
+        .rejects.toMatchObject({ data: { tag: "WorkflowAccessRefused" } })
+    }
     for (const name of ["connections", "serverEnvironment"]) {
       await expect(newClient().query(makeFunctionReference<"query">(`connectors:${name}`), {})).rejects.toThrow("Could not find public function")
     }
