@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test"
 import { fileURLToPath } from "node:url"
 import { convexTest } from "convex-test"
-import { componentsGeneric, defineSchema, defineTable, internalQueryGeneric, makeFunctionReference } from "convex/server"
-import { v } from "convex/values"
+import { componentsGeneric, defineSchema, defineTable, internalQueryGeneric, makeFunctionReference, mutationGeneric } from "convex/server"
+import { v, type Value } from "convex/values"
 import { Schema } from "effect"
-import { TaskSchema, Workflow } from "@jive-sh/workflow-platform"
+import { manualEntryQueue, TaskSchema, Workflow } from "@jive-sh/workflow-platform"
 import { issuerMembership } from "../app/ssh/membership"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
 import { workflowAdmissionTables } from "../app/workflows/admission"
@@ -44,10 +44,22 @@ const grant = { organizationId: v.string(), account: v.string(), operation: v.st
 const refused = { status: "refused" }
 const unsupported = { status: "unsupported" }
 
-async function fixture(options: { noIssuer?: boolean; disabled?: boolean; createOnly?: boolean; policyFailure?: boolean } = {}) {
+async function fixture(options: {
+  noIssuer?: boolean; disabled?: boolean; createOnly?: boolean; policyFailure?: boolean; moveReply?: Value
+} = {}) {
   const path = fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url))
   const modules = Object.fromEntries([...new Bun.Glob("**/*.ts").scanSync(path)]
     .filter((file) => !file.endsWith(".test.ts")).map((file) => [`./component/${file}`, () => import(path + file)]))
+  const { moveReply } = options
+  if (moveReply !== undefined) {
+    modules["./component/tasks.ts"] = async () => ({
+      ...await import(path + "tasks.ts"),
+      moveTo: mutationGeneric({
+        args: { workflow: v.string(), task: v.id("tasks"), step: v.string() },
+        handler: () => moveReply,
+      }),
+    })
+  }
   const installation = {
     workflowNames: [workflow], workflows: [release], components: componentsGeneric(),
     connectors: { organization, installed: [] },
@@ -106,6 +118,7 @@ async function fixture(options: { noIssuer?: boolean; disabled?: boolean; create
     ctx.db.insert("fixtureGrants", { organizationId, account: identity.subject, operation }))
   return {
     app, owner, identity, state, operator, write, environment, grant: grantOperation,
+    notes: (task: string) => app.query(component.tasks.notes, { task }),
     checks: () => app.run((ctx) => ctx.db.query("workflowTaskChecks").collect()),
     ids: async () => (await app.query(component.tasks.ids, { workflow, paginationOpts: { cursor: null, numItems: 10 } })).page,
     read: (task: string) => app.query(makeFunctionReference<"query">("workflows:task"), { workflow, task }),
@@ -147,6 +160,7 @@ test("missing issuer, tenant binding or operation policy leaves even owners unsu
     }
     expect(await f.checks()).toEqual([])
     expect(f.state.decisions).toEqual([])
+    expect(await f.ids()).toEqual([])
   }
 })
 
@@ -183,6 +197,7 @@ test("only the current policy for this person and operation can authorize even a
   const id = await f.grant("MoveTo")
   for (const change of [{ role: "member" }, { subject: "another" }]) {
     const other = f.app.withIdentity({ ...f.identity, ...change })
+    expect(await other.action(writeTask, { request: create })).toEqual(refused)
     expect(await other.action(writeTask, { request: move(task) })).toEqual(refused)
   }
   expect(await f.write(move(task))).toEqual({ status: "ok", value: null })
@@ -303,7 +318,7 @@ test("an unavailable operation policy cannot leak diagnostics or trigger another
   expect(await f.ids()).toEqual([])
 })
 
-test("paused, ambiguous, active and invalid writes preserve the task and return only the contracted status", async () => {
+test("paused and invalid writes leave the task unchanged, including moves to a step with two inputs", async () => {
   const f = await fixture()
   const task = await f.createTask()
   await f.grant("MoveTo")
@@ -311,18 +326,72 @@ test("paused, ambiguous, active and invalid writes preserve the task and return 
   expect(await f.write({ ...create, fields: { version: 3 } })).toEqual(refused)
   expect(await f.write({ ...create, event: "timer" })).toEqual(refused)
   expect(await f.write({ ...move(task), step: "missing" })).toEqual(refused)
-  expect(await f.write({ ...move(task), step: "build" })).toEqual({ status: "ambiguous" })
-  const pause = await f.app.run((ctx) => ctx.db.insert("workflowAdmission", { paused: true }))
+  await f.app.run((ctx) => ctx.db.insert("workflowAdmission", { paused: true }))
   expect(await f.write(create)).toEqual(refused)
   expect(await f.write(move(task))).toEqual(refused)
+  expect(await f.write({ ...move(task), step: "build" })).toEqual(refused)
   expect(await f.read(task)).toEqual(before)
-  await f.app.run((ctx) => ctx.db.patch(pause, { paused: false }))
+})
+
+test("an owner can move to a step with two inputs without replaying either event", async () => {
+  const f = await fixture()
+  const task = await f.createTask()
+  await f.grant("MoveTo")
+  expect(await f.write(move(task))).toEqual({ status: "ok", value: null })
+  const destination = { ...move(task), step: "build" }
+  expect(await f.write(destination)).toEqual({ status: "ok", value: null })
+  const moved = await f.read(task)
+  expect(moved.places).toEqual([{ startedBy: "arrive", place: manualEntryQueue("build").place }])
+  expect(moved.fields).toEqual(create.fields)
+  expect(moved.stepRuns).toEqual([])
+  const notes = await f.notes(task)
+  expect(await f.write(destination)).toEqual({ status: "ok", value: null })
+  expect(await f.read(task)).toEqual(moved)
+  expect(await f.notes(task)).toEqual(notes)
+  expect(await f.ids()).toEqual([task])
+})
+
+test("the operator preserves a safe step name exactly and rejects malformed component replies", async () => {
+  const active = { status: "active", step: "Réviser le paquet" }
+  const valid = await fixture({ moveReply: active })
+  const task = await valid.createTask()
+  await valid.grant("MoveTo")
+  expect(await valid.write(move(task))).toEqual(active)
+  for (const moveReply of [
+    { status: "active" }, { status: "active", step: "" }, { status: "active", step: " build" },
+    { status: "active", step: "build\nreview" }, { status: "active", step: "build\u202ereview" },
+    { status: "active", step: "build", diagnostic: "private" },
+  ]) {
+    const f = await fixture({ moveReply })
+    const task = await f.createTask()
+    await f.grant("MoveTo")
+    expect(await f.write(move(task))).toEqual({ status: "unavailable" })
+    expect(f.state.decisions).toEqual(["Create", "MoveTo"])
+  }
+})
+
+test("only a currently authorized move reports the running step, even for a destination with two inputs", async () => {
+  const f = await fixture()
+  const task = await f.createTask()
+  const grant = await f.grant("MoveTo")
+  expect(await f.write(move(task))).toEqual({ status: "ok", value: null })
   const taken = await f.app.mutation(makeFunctionReference<"mutation">("workflows:take"), {
-    worker: "worker", steps: [{ workflow, step: "build" }], leaseMs: 60_000,
+    worker: "worker", steps: [{ workflow, step: "review" }], leaseMs: 60_000,
   })
   expect(taken.task.id).toBe(task)
   const active = await f.read(task)
-  expect(await f.write(move(task))).toEqual({ status: "active" })
+  const notes = await f.notes(task)
+  const request = { ...move(task), step: "build" }
+  expect(await f.write(request)).toEqual({ status: "active", step: "review" })
+  const member = f.app.withIdentity({ ...f.identity, role: "member" })
+  expect(await member.action(writeTask, { request })).toEqual(refused)
+  await f.app.run((ctx) => ctx.db.delete(grant))
+  expect(await f.write(request)).toEqual(refused)
+  await f.grant("MoveTo")
+  f.state.revokeAt = f.state.nonces.length + 3
+  expect(await f.write(request)).toEqual({ status: "unavailable" })
+  expect(await f.write(request)).toEqual(refused)
   expect(await f.read(task)).toEqual(active)
+  expect(await f.notes(task)).toEqual(notes)
   expect(await f.ids()).toEqual([task])
 })

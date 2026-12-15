@@ -33,7 +33,7 @@ const definition = ({ name, submitted }: { name: string; submitted: "task" | "re
 const release = definition({ name: "release", submitted: "request" })
 const multiple = definition({ name: "multiple", submitted: "task" })
 const organization = "acme"
-const person = { issuer: WORKER_ISSUER, subject: "account", organization, role: "member" }
+const person = { issuer: WORKER_ISSUER, subject: "account", organization, role: "owner" }
 const create = { _tag: "Create", workflow: release.name, fields: { version: "1.2.0" } }
 const move = (task: string) => ({ _tag: "MoveTo", workflow: release.name, task, step: "review" })
 const write = makeFunctionReference<"mutation">("fixture:write")
@@ -48,13 +48,13 @@ async function fixture() {
     workflowNames: workflows.map(({ name }) => name), workflows, components: componentsGeneric(),
     connectors: { organization, installed: [] },
   }
-  const members = new Set([person.subject])
+  const owners = new Set([person.subject])
   const rights = new Set<string>()
   const checks: string[] = []
   const authority: TaskWriteAuthority = {
     async allows(input) {
       checks.push(input.write._tag)
-      return input.organization === organization && members.has(input.account) && rights.has(input.write._tag)
+      return input.organization === organization && owners.has(input.account) && rights.has(input.write._tag)
     },
   }
   const writer = workflowTaskWriter({ ...installation, authority })
@@ -69,7 +69,7 @@ async function fixture() {
   for (const name of installation.workflowNames) t.registerComponent(name, schema, modules)
   await t.action(makeFunctionReference<"action">("workflows:register"), {})
   return {
-    t, members, rights, checks, component: workflowInstallation(installation).installed(release.name).component,
+    t, owners, rights, checks, component: workflowInstallation(installation).installed(release.name).component,
     write: (request: unknown) => t.withIdentity(person).mutation(write, { request }),
     read: (task: string) => t.query(read, { workflow: release.name, task }),
   }
@@ -77,7 +77,7 @@ async function fixture() {
 
 test("a role grants no task operation, and a revoked grant cannot authorize even an unchanged move", async () => {
   const f = await fixture()
-  for (const identity of [person, { ...person, role: "owner" }]) {
+  for (const identity of [person, { ...person, role: "member", subject: "another" }]) {
     await expect(f.t.withIdentity(identity).mutation(write, { request: create })).rejects.toThrow("WorkflowAccessRefused")
   }
   f.rights.add("Create")
@@ -104,7 +104,7 @@ test("revoking membership stops both operations even with an unexpired identity 
   f.rights.add("MoveTo")
   const task = await f.write(create)
   const before = await f.read(task)
-  f.members.clear()
+  f.owners.clear()
   for (const request of [create, move(task)]) await expect(f.write(request)).rejects.toThrow("WorkflowAccessRefused")
   expect(await f.read(task)).toEqual(before)
   expect(f.checks).toEqual(["Create", "Create", "MoveTo"])
@@ -142,20 +142,31 @@ test("task schema, event kind, installed resources and pause still govern author
   expect((await f.read(task)).places[0].startedBy).toBe("arrive")
 })
 
-test("authorized changes cannot select a queue, displace a run or use an outdated installation", async () => {
+test("a manual move to a step with several inputs keeps the original arrival and uses a separate queue", async () => {
   const f = await fixture()
   f.rights.add("Create")
   f.rights.add("MoveTo")
   const task = await f.write(create)
   const before = await f.read(task)
-  await expect(f.write({ ...move(task), step: "build" })).rejects.toThrow("TaskMoveRefused")
+  const request = { ...move(task), step: "build" }
+  await expect(f.write({ ...request, queue: "arrive" })).rejects.toThrow("InvalidTaskWrite")
   expect(await f.read(task)).toEqual(before)
+  expect(await f.write(request)).toBeNull()
+  const moved = await f.read(task)
+  expect(moved.places).toEqual([{ startedBy: "arrive", place: expect.any(String) }])
+  const paginationOpts = { cursor: null, numItems: 10 }
+  for (const line of release.graph.lines.filter((line) => "event" in line.from)) {
+    const queue = await f.t.query(f.component.places.tasksAt, { workflow: release.name, place: { line: line.id }, paginationOpts })
+    expect(queue.page).toEqual([])
+  }
+  const queue = await f.t.query(f.component.places.tasksAt, { workflow: release.name, place: { inFrontOf: "build" }, paginationOpts })
+  expect(queue.page).toEqual([expect.objectContaining({ task, startedBy: "arrive", fields: create.fields })])
   const taken = await f.t.mutation(makeFunctionReference<"mutation">("workflows:take"), {
     worker: "worker", steps: [{ workflow: release.name, step: "build" }], leaseMs: 60_000,
   })
   expect(taken.task.id).toBe(task)
   const active = await f.read(task)
-  await expect(f.write(move(task))).rejects.toThrow("TaskInProgress")
+  expect(await f.write(move(task))).toEqual({ status: "active", step: "build" })
   expect(await f.read(task)).toEqual(active)
   await f.t.mutation(f.component.workflows.register, { graph: { ...release.graph, description: "updated" } })
   for (const request of [create, move(task)]) await expect(f.write(request)).rejects.toThrow("WorkflowNotRegistered")

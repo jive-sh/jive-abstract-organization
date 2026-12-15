@@ -1,4 +1,3 @@
-import { inputPlacesOf, placeAtStartOf } from "@jive-sh/workflow-platform"
 import {
   actionGeneric, defineSchema, defineTable, internalMutationGeneric, makeFunctionReference,
   type Auth, type DataModelFromSchemaDefinition, type GenericMutationCtx, type MutationBuilder, type RequestMetadata,
@@ -28,8 +27,8 @@ type Model = DataModelFromSchemaDefinition<typeof schema>
 const internalMutation: MutationBuilder<Model, "internal"> = internalMutationGeneric
 const result = v.union(
   v.object({ status: v.literal("ok"), value: v.union(v.string(), v.null()) }),
-  v.object({ status: v.union(v.literal("refused"), v.literal("unavailable"), v.literal("unsupported"),
-    v.literal("active"), v.literal("ambiguous")) }),
+  v.object({ status: v.literal("active"), step: v.string() }),
+  v.object({ status: v.union(v.literal("refused"), v.literal("unavailable"), v.literal("unsupported")) }),
 )
 const reply = v.union(result, v.object({ status: v.literal("supported"), version: v.literal(1), operation }))
 const refused = { status: "refused" } as const
@@ -64,27 +63,6 @@ const apply = makeFunctionReference<"mutation", { request: Value }, Infer<typeof
 const requestHash = (request: Value) => sha256(JSON.stringify(convexToJson(request)))
 const checkFor = ({ ctx, requestId }: { ctx: GenericMutationCtx<Model>; requestId: string }) =>
   ctx.db.query("workflowTaskChecks").withIndex("by_request", (q) => q.eq("requestId", requestId)).unique()
-
-function failure(input: { error: unknown; write: Decision["write"]; installation: WorkflowInstallation }): Infer<typeof result> {
-  const { error, write, installation } = input
-  if (!(error instanceof ConvexError)) return unavailable
-  const reason = decodeFailure(error.data)
-  if (Option.isNone(reason)) return unavailable
-  if (write._tag === "MoveTo") {
-    if (reason.value.tag === "TaskInProgress") return { status: "active" }
-    // TaskMoveRefused also covers pauses, limits and pending children. Only a non-unique input is ambiguous.
-    if (reason.value.tag === "TaskMoveRefused") {
-      const graph = installation.workflows.find((one) => one.name === write.workflow)?.graph
-      if (graph) {
-        const inputs = inputPlacesOf(graph, write.step)
-        if (inputs.length !== 1 || graph.lines.filter((line) => placeAtStartOf(line) === inputs[0]).length !== 1) {
-          return { status: "ambiguous" }
-        }
-      }
-    }
-  }
-  return refused
-}
 
 /** Proposed operator mount. Only writeTask is public. A probe never issues evidence or invokes the policy. */
 export function taskOperatorFunctions(input: Installation) {
@@ -201,9 +179,9 @@ export function taskOperatorFunctions(input: Installation) {
         })
         try {
           const value = await writer({ ctx, request })
-          return { status: "ok", value }
+          return value === null || typeof value === "string" ? { status: "ok", value } : value
         } catch (error) {
-          return failure({ error, write: command.value, installation: input })
+          return error instanceof ConvexError && Option.isSome(decodeFailure(error.data)) ? refused : unavailable
         }
       },
     }),

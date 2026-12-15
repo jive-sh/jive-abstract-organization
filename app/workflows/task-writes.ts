@@ -13,6 +13,8 @@ const TaskWrite = Schema.Union([
   Schema.TaggedStruct("MoveTo", { workflow: name, task: name, step: name }),
 ])
 export const decodeWrite = Schema.decodeUnknownOption(TaskWrite, { onExcessProperty: "error" })
+const MoveResult = Schema.NullOr(Schema.Struct({ status: Schema.Literal("active"), step: name }))
+const decodeMoveResult = Schema.decodeUnknownOption(MoveResult, { onExcessProperty: "error" })
 type Transaction = Pick<GenericMutationCtx<GenericDataModel>, "auth" | "runMutation" | "runQuery">
   & Parameters<typeof workflowsPaused>[0]
   & Parameters<OrganizationResources["refuseUnbound"]>[0]
@@ -34,7 +36,7 @@ export interface TaskWriteAuthority {
 export function workflowTaskWriter(input: WorkflowInstallation & { readonly authority: TaskWriteAuthority }) {
   const { installed, resources } = workflowInstallation(input)
   const organization = input.connectors.organization
-  return async ({ ctx, request }: { readonly ctx: Transaction; readonly request: unknown }): Promise<string | null> => {
+  return async ({ ctx, request }: { readonly ctx: Transaction; readonly request: unknown }): Promise<string | typeof MoveResult.Type> => {
     const account = await requireWorkflowAccount(ctx, { organization, ownerOnly: false })
     const maybeWrite = decodeWrite(request)
     if (Option.isNone(maybeWrite)) throw new ConvexError({ tag: "InvalidTaskWrite", message: "Invalid task command." })
@@ -52,7 +54,10 @@ export function workflowTaskWriter(input: WorkflowInstallation & { readonly auth
       throw new ConvexError({ tag: "WorkflowNotRegistered", message: "The installed workflow is not registered at this version." })
     }
     if (write._tag === "MoveTo") {
-      return ctx.runMutation(component.tasks.moveTo, { workflow, task: write.task, step: write.step })
+      const result = await ctx.runMutation(component.tasks.moveTo, { workflow, task: write.task, step: write.step })
+      const maybeMove = decodeMoveResult(result)
+      if (Option.isNone(maybeMove)) throw new Error("Invalid task move result.")
+      return maybeMove.value
     }
     // The component also serves scheduled work. Manual creation cannot impersonate a timer, list or change.
     const choices = current.graph.events.filter((event) => write.event === undefined
