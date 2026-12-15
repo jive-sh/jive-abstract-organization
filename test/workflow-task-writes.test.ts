@@ -4,12 +4,13 @@ import { convexTest } from "convex-test"
 import { componentsGeneric, defineSchema, internalMutationGeneric, makeFunctionReference } from "convex/server"
 import { v } from "convex/values"
 import { Schema } from "effect"
-import { TaskSchema, Workflow } from "@jive-sh/workflow-platform"
+import { lineIdOf, manualEntryQueue, type PlaceRef, TaskSchema, Workflow } from "@jive-sh/workflow-platform"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
 import { workflowAdmissionTables } from "../app/workflows/admission"
 import { workflowFunctions, workflowInstallation } from "../app/workflows/functions"
 import { resourceTables } from "../app/workflows/resources"
 import { workflowTaskWriter, type TaskWriteAuthority } from "../app/workflows/task-writes"
+import { workflowViewFunctions } from "../app/workflows/view"
 import { timed, timedWithResource } from "./sub-workflows/definitions"
 
 const definition = ({ name, submitted }: { name: string; submitted: "task" | "request" }) => Workflow.make({
@@ -61,6 +62,7 @@ async function fixture() {
   const t = convexTest(defineSchema({ ...resourceTables, ...workflowAdmissionTables }), {
     "./convex/_generated/api.ts": async () => ({}),
     "./convex/workflows.ts": async () => workflowFunctions(installation),
+    "./convex/workflowView.ts": async () => workflowViewFunctions({ organization, workflows, components: installation.components }),
     "./convex/fixture.ts": async () => ({
       write: internalMutationGeneric({ args: { request: v.any() }, handler: (ctx, { request }) => writer({ ctx, request }) }),
     }),
@@ -140,6 +142,64 @@ test("task schema, event kind, installed resources and pause still govern author
   await expect(f.write(create)).rejects.toThrow("WorkflowPaused")
   await expect(f.write(move(task))).rejects.toThrow("WorkflowPaused")
   expect((await f.read(task)).places[0].startedBy).toBe("arrive")
+})
+
+test("the organization counts manual entries once alongside normal arrivals, even after an input is removed", async () => {
+  const f = await fixture()
+  f.rights.add("Create")
+  f.rights.add("MoveTo")
+  const workflow = release.name
+  const normal = await f.write(create)
+  const manual = await f.write({ ...create, event: "submitted" })
+  const destination = { ...move(manual), step: "build" }
+  expect(await f.write(destination)).toBeNull()
+  expect(await f.write(destination)).toBeNull()
+
+  const member = f.t.withIdentity({ ...person, role: "member" })
+  const list = async () => {
+    const rows = await member.query(makeFunctionReference<"query">("workflowView:list"), {})
+    expect(rows).toEqual(await member.query(makeFunctionReference<"query">("workflows:list"), {}))
+    expect(rows).toEqual(await f.t.query(makeFunctionReference<"query">("workflows:installedWorkflows"), {}))
+    expect(rows.map((row: { name: string }) => row.name)).toEqual([workflow, multiple.name, timed.name, timedWithResource.name])
+    return rows[0].registered
+  }
+  const tasksAt = (place: PlaceRef) => member.query(makeFunctionReference<"query">("workflowView:tasksAt"), {
+    workflow, place, paginationOpts: { cursor: null, numItems: 10 },
+  })
+  const { line } = manualEntryQueue("build")
+  const counts = await member.query(makeFunctionReference<"query">("workflowView:counts"), { workflow })
+  expect(counts.lines.filter((row: { line: string }) => row.line === line)).toEqual([{ line, tasks: 1 }])
+  const item = expect.objectContaining({ task: manual, startedBy: "submitted", fields: create.fields, enteredAt: expect.any(Number) })
+  expect((await tasksAt({ line })).page).toEqual([item])
+  expect((await tasksAt({ inFrontOf: "build" })).page).toEqual([expect.objectContaining({ task: normal }), item])
+  expect(await list()).toMatchObject({ queued: 2, inSteps: 0, ends: [{ end: "done", tasks: 0 }], runLimit: { inProgress: 1 } })
+
+  // The new graph has one input to build and parks completed builds at an end state that also feeds review.
+  const lines = [
+    { from: { event: "arrive" }, to: { step: "build" } },
+    { from: { event: "submitted" }, to: { step: "review" } },
+    { from: { step: "build", endState: "ready" }, to: { end: "ready" } },
+    { from: { end: "ready" }, to: { step: "review" } },
+    { from: { step: "review", endState: "done" }, to: { end: "done" } },
+  ]
+  await f.t.mutation(f.component.workflows.register, { graph: {
+    ...release.graph, events: release.graph.events.filter((event) => event.id !== "changed"), endStates: ["ready", "done"],
+    lines: lines.map((line) => ({ ...line, id: lineIdOf(line) })),
+  } })
+  expect(await list()).toMatchObject({ queued: 2, inSteps: 0, runLimit: { inProgress: 1 } })
+  const take = () => f.t.mutation(makeFunctionReference<"mutation">("workflows:take"), {
+    worker: "worker", steps: [{ workflow, step: "build" }], leaseMs: 60_000,
+  })
+  const first = await take()
+  expect(first.task.id).toBe(normal)
+  await f.t.mutation(makeFunctionReference<"mutation">("workflows:complete"), { workflow, run: first.run, endState: "ready" })
+  const ends = [{ end: "ready", tasks: 1 }, { end: "done", tasks: 0 }]
+  expect(await list()).toMatchObject({ queued: 1, inSteps: 0, ends, runLimit: { inProgress: 2 } })
+  expect((await tasksAt({ inFrontOf: "review" })).page).toEqual([expect.objectContaining({ task: normal })])
+  expect((await tasksAt({ inFrontOf: "build" })).page).toEqual([item])
+  expect((await take()).task.id).toBe(manual)
+  expect((await tasksAt({ line })).page).toEqual([])
+  expect(await list()).toMatchObject({ queued: 0, inSteps: 1, ends, runLimit: { inProgress: 2 } })
 })
 
 test("a manual move to a step with several inputs keeps the original arrival and uses a separate queue", async () => {

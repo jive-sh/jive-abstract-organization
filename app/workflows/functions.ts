@@ -17,8 +17,10 @@ import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generat
 import type { Workflow } from "@jive-sh/workflow-platform"
 import {
   budgetsValidator,
+  endStateOfPlace,
   entryStepOfEvent,
   generativeResourceNames,
+  inputQueuesOf,
   parentRefValidator,
   SpendingLimit,
   placeRefValidator,
@@ -62,7 +64,8 @@ export const readInstalledOverview = async (ctx: GenericQueryCtx<GenericDataMode
     const name = workflow.definition.name
     const registered = await ctx.runQuery(workflow.component.workflows.get, { workflow: name })
     const counts = registered === null ? null : await ctx.runQuery(workflow.component.workflows.counts, { workflow: name })
-    const queuedLines = new Set(graph.lines.filter((line) => !("end" in line.from) && !("end" in line.to)).map((line) => line.id))
+    const queues = registered === null ? [] : inputQueuesOf(registered.graph)
+    const queuedLines = new Set(queues.filter((queue) => Option.isNone(endStateOfPlace(queue.place))).map((queue) => queue.line))
     rows.push({
       name,
       usesAgents: graph.steps.some((step) => step.kind === "agent"),
@@ -456,13 +459,13 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
         const bound = Object.fromEntries(requirements.flatMap((one) => one.status === "bound" ? [[one.name, one.binding] as const] : []))
         const allBound = requirements.every((one) => one.status === "bound")
         const waiting = new Set(counts.lines.filter((line) => line.tasks > 0).map((line) => line.line))
+        const queuedSteps = new Set(inputQueuesOf(graph).filter((queue) => waiting.has(queue.line)).map((queue) => queue.step))
         const held = (await readSpendingLimit(ctx)).holds
         const steps = await Promise.all(counts.steps.map(async (row) => {
           const names = priorities.get(row.step) ?? []
           if (names.length === 0 || !names.every((name) => Object.hasOwn(bound, name))) return row
           const modelPriority = names.map((name) => bound[name]!.instance)
-          const queued = graph.lines.some((line) => "step" in line.to && line.to.step === row.step && waiting.has(line.id))
-          if (queued && allBound && !held && !await resources.firstAvailableModel(ctx, args.workflow, names, bound)) {
+          if (queuedSteps.has(row.step) && allBound && !held && !await resources.firstAvailableModel(ctx, args.workflow, names, bound)) {
             return { ...row, modelPriority, blockedReason: "Waiting for model account capacity" }
           }
           return { ...row, modelPriority }
