@@ -20,8 +20,8 @@ jobs:
       GIT_HOST_SHA: 'c906aedee8a0895571f6e4f45d21fac098ee01d0'
       GH_CONNECTOR_SHA: '28fa22d82d5ea1569319561c4b70f25281ffe4c1'
       PLATFORM_SHA: '5d1f4b525fe802db4969891788a352f0da2378e4'
-      CLI_SHA: '6c4debf5032e734caa15f5a5cdf2bf094aca9bd4'
-      DOCS_SHA: '6b37599052c937a0d0648eef1a6e32fec2305a46'
+      CLI_SHA: '2c3eacbe9270bcc6603dea621990dd77a275f8d9'
+      DOCS_SHA: 'ec7f38e40b1491fa1d3c71b0e8fb09a34881464b'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
