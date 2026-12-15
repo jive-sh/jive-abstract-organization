@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import type { FunctionReturnType } from "convex/server"
+import type { GitHostComponentApi } from "jive-abstract-resource-provider-git-host"
 import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims"
 import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, WITH_GITHUB } from "./github-pipeline"
 import { computeFunctions } from "../app/compute/functions"
 import { workerReportPath } from "../app/compute/worker-report"
 import { connectorFunctions } from "../app/connectors/functions"
 import { installConnectors } from "../app/connectors/install"
+import { requiredRepositoryFunctions } from "../app/connectors/required-repositories"
 
 /**
  * The organization's connector functions as Convex runs them, over connector components that record each call made to
@@ -20,6 +23,16 @@ const job = {
 }
 const owner = { issuer: "https://api.jive.sh", subject: "account-7", organization: ORGANIZATION, role: "owner" }
 const member = { ...owner, role: "member" }
+type RepositoryReply = FunctionReturnType<GitHostComponentApi["repositories"]["get"]>
+const found = {
+  status: "found",
+  resource: {
+    id: "jive-sh/site", immutableId: job.repository_id, ownerImmutableId: OWNER, organization: ORGANIZATION, name: "site",
+    defaultBranch: "main", protected: false, visibility: "private", url: "https://github.com/jive-sh/site",
+  },
+} satisfies RepositoryReply
+const denied = { status: "refused", code: "accessDenied", reason: "No read grant." } as const
+const repositoryReplies = new Map<string, RepositoryReply>()
 
 let calls: Array<{ readonly function: string; readonly args: any }>
 /** What each connector's \`connection.forOrganization\` answers, per organization. */
@@ -29,8 +42,17 @@ const components: Record<string, any> = { gitHostGithub: componentOf("gitHostGit
 const run = async (reference: string, args: any) => {
   calls.push({ function: reference, args })
   const [mount, module, name] = reference.split(".") as [string, string, string]
-  if (module === "connection" && name === "types") return mount === "gitHostGithub" ? [{ provider: "git-host", type: "repository", permissions: ["read"] }] : [{ provider: "compute", type: "worker", permissions: ["run"] }]
-  if (module === "connection" && name === "forOrganization") return (held[mount]?.[args.organization] ?? []).map((connection) => ({ connection, account: { id: "a", name: "a" }, expiresAt: null }))
+  const type = mount === "gitHostGithub" ? { provider: "git-host", type: "repository", permissions: ["read"] } : { provider: "compute", type: "worker", permissions: ["run"] }
+  if (module === "connection" && name === "types") return [type]
+  if (module === "connection" && name === "forOrganization") return (held[mount]?.[args.organization] ?? []).map((connection) => ({
+    connection, account: { id: connection, name: `account-${connection}` }, expiresAt: null,
+    resources: [{ provider: type.provider, resourceType: type.type }],
+  }))
+  if (module === "repositories" && name === "get") {
+    const reply = repositoryReplies.get(args.connection)
+    if (reply === undefined || (reply.status === "found" && reply.resource.id !== args.id)) return { status: "missing" }
+    return reply
+  }
   if (module === "reports" && name === "report") return { status: args.secret === "right" ? "accepted" : "refused" }
   return { status: "answered" }
 }
@@ -43,6 +65,8 @@ const toComponents = () => calls.filter(({ function: name }) => !name.endsWith("
 
 beforeEach(() => {
   calls = []
+  repositoryReplies.clear()
+  repositoryReplies.set("g1", found)
   process.env[GITHUB_OWNER_ID_VARIABLE] = OWNER
   process.env["CONVEX_SITE_URL"] = "https://happy-otter-123.convex.site"
   held["gitHostGithub"] = { [ORGANIZATION]: ["g1"], other: ["g9"] }
@@ -129,13 +153,72 @@ describe("calling a connector through the CI gate", () => {
     invoke(connectors.call, identity, { connection: "gitHostGithub:g1", module: "repositories", function: "get", args: { id: "jive-sh/site" }, ...args })
 
   test("hands the connector the connection, and the job's repository as the holder its grant must name, in this organization", async () => {
-    expect(await call(job, {})).toEqual({ status: "answered" })
+    expect(await call(job, {})).toEqual(found)
     expect(toComponents()).toEqual([{ function: "gitHostGithub.repositories.get", args: { id: "jive-sh/site", connection: "g1", caller: { holder: "repository:42", organization: ORGANIZATION } } }])
   })
 
   test("hands a person's call to the connector as their account", async () => {
     await call(member, {})
     expect(toComponents()[0]!.args.caller).toEqual({ holder: "account:account-7", organization: ORGANIZATION })
+  })
+
+  test.each([
+    { name: "a confirmed denial", reply: denied },
+    { name: "an unclassified refusal", reply: { status: "refused", reason: denied.reason } as const },
+  ])("passes through $name without granting or trying another member connection", async ({ reply }) => {
+    held["gitHostGithub"] = { [ORGANIZATION]: ["g1", "g2"] }
+    repositoryReplies.set("g1", reply)
+    repositoryReplies.set("g2", found)
+    const args = { id: found.resource.id }
+    expect(await call(member, { args })).toEqual(reply)
+    expect(toComponents()).toEqual([{
+      function: "gitHostGithub.repositories.get",
+      args: { ...args, connection: "g1", caller: { holder: "account:account-7", organization: ORGANIZATION } },
+    }])
+    held["gitHostGithub"] = { [ORGANIZATION]: ["g2"] }
+    expect(await call(member, { args })).toEqual({ status: "refused", reason: "that is no connection of this organization's" })
+    expect(toComponents()).toHaveLength(1)
+  })
+
+  test("the owner repository-choice action retains its strict refusal shape", async () => {
+    repositoryReplies.set("g1", denied)
+    const { verifyRepositoryChoice } = requiredRepositoryFunctions({ organization: ORGANIZATION, installed, components })
+    expect(await invoke(verifyRepositoryChoice, owner, {
+      connection: "gitHostGithub:g1", resource: "infrastructureRepository", instance: found.resource.id,
+    })).toEqual({ status: "refused", reason: denied.reason })
+  })
+
+  test("reading a repository through either member connection leaves its CI assignment alone", async () => {
+    held["gitHostGithub"] = { [ORGANIZATION]: ["g1", "g2"] }
+    repositoryReplies.set("g2", found)
+    const automation = { id: "42", name: "jive-sh/site", connectionId: "gitHostGithub:g2" }
+    const unexpectedWrite = async () => { throw new Error("A member read must not select or seed an automation account.") }
+    const configured = connectorFunctions({
+      organization: ORGANIZATION, installed, components,
+      repositoryAccounts: {
+        async list(_ctx, mount) { return mount === "gitHostGithub" ? [automation] : [] },
+        resolve: unexpectedWrite, observeJob: unexpectedWrite, reconcileSignIn: unexpectedWrite,
+      },
+    })
+    const catalog = () => invoke(configured.groups, member)
+    const before = await catalog()
+    expect(before.canConnect).toBe(false)
+    expect(before.categories[0].connectors[0]).toMatchObject({
+      repositories: [automation], system: "github", resourceTypes: ["repository"],
+      connections: ["g1", "g2"].map((id) => ({
+        connectionId: `gitHostGithub:${id}`, accountName: `account-${id}`, resources: null, enabled: [{ provider: "git-host", resourceType: "repository" }],
+      })),
+    })
+    for (const connection of ["gitHostGithub:g1", "gitHostGithub:g2"]) {
+      expect(await invoke(configured.call, member, {
+        connection, module: "repositories", function: "get", args: { id: "jive-sh/site" },
+      })).toEqual(found)
+    }
+    expect(await catalog()).toEqual(before)
+    expect(toComponents()).toEqual(["g1", "g2"].map((connection) => ({
+      function: "gitHostGithub.repositories.get",
+      args: { id: "jive-sh/site", connection, caller: { holder: "account:account-7", organization: ORGANIZATION } },
+    })))
   })
 
   test.each([

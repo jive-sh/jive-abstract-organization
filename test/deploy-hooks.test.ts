@@ -1,9 +1,12 @@
 import { describe, expect, mock, spyOn, test } from "bun:test"
 import { BunServices } from "@effect/platform-bun"
+import { convexTest } from "convex-test"
+import { defineSchema, makeFunctionReference } from "convex/server"
 import { Effect, Exit, Layer, pipe, Redacted, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
-import { ConvexCliDeployer, ConvexDeployer, type DeploySetup, type DeploymentTarget, type IConvexDeployer } from "../src/deploy/convex-deployer"
-import { DeploymentProvisioner, type IDeploymentProvisioner, ProvisionFailed } from "../src/deploy/deployment-provisioner"
+import { organizationSshFunctions, organizationSshTables } from "../app/ssh/functions"
+import { ConvexCliDeployer, ConvexDeployer, type DeploySetup, type DeploymentTarget, type IConvexDeployer, newConnectionKey } from "../src/deploy/convex-deployer"
+import { DeploymentProvisioner, type IDeploymentProvisioner, JiveCliDeploymentProvisioner, ProvisionFailed } from "../src/deploy/deployment-provisioner"
 import { GitHubActionsIdTokens, type IGitHubActionsIdTokens } from "../src/deploy/github-actions-id-token"
 import { deploy, deployPlan } from "../src/deploy/hooks"
 import { decodeOrganizationManifest } from "../src/deploy/manifest"
@@ -129,10 +132,19 @@ const cliRun = async (input: {
   readonly githubOwnerId?: string
   readonly connect?: DeploySetup["connect"]
   readonly failEnv?: "list" | "set"
+  readonly provisionAnswer?: string
+  readonly existingId?: string
+  readonly idAfterPush?: string
+  readonly beforePushSpec?: string
   readonly functionSpec?: string
+  readonly ensureSsh?: (organizationId: string) => Promise<string>
+  readonly sshAnswer?: string
+  readonly failSsh?: boolean
   readonly componentData?: string
 }) => {
   const calls: Array<{ readonly args: ReadonlyArray<unknown>; readonly stdin: string | null }> = []
+  let organizationId = input.existingId
+  let pushed = false
   const exit = await Effect.runPromiseExit(pipe(Effect.gen(function* () {
     const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner
     const spawner = ChildProcessSpawner.make((command) => Effect.gen(function* () {
@@ -140,25 +152,181 @@ const cliRun = async (input: {
       const given = command.options.stdin
       const stdin = typeof given === "object" && given !== null && "pipe" in given ? yield* pipe(given as Stream.Stream<Uint8Array>, Stream.decodeText(), Stream.mkString) : null
       calls.push({ args: command.args, stdin })
-      if (command.args[0] === "env" && command.args[1] === input.failEnv) {
+      if ((command.args[0] === "env" && command.args[1] === input.failEnv) || (input.failSsh && command.args[1] === "ssh:ensure")) {
         return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e",
           `console.log("synthetic-env-stdout"); console.error("synthetic-env-stderr", ${JSON.stringify(stdin)}); process.exitCode = 1`,
         ]))
       }
       let answer = ""
-      if (command.args[0] === "env" && command.args[1] === "list") answer = input.names
+      if (command.command === "bun" && command.args[2] === "provision") answer = input.provisionAnswer ?? ""
+      if (command.args[0] === "env" && command.args[1] === "list") {
+        answer = organizationId === undefined ? input.names : input.names + "\nJIVE_ORGANIZATION_ID"
+      }
+      if (command.args[0] === "env" && command.args[1] === "set" && command.args.length === 2) {
+        const value = /^JIVE_ORGANIZATION_ID=([A-Za-z0-9_-]+)$/.exec(stdin ?? "")?.[1]
+        if (!value || organizationId !== undefined) throw new Error("unexpected identity write")
+        organizationId = value
+      }
+      if (command.args[0] === "env" && command.args[1] === "get" && command.args[2] === "JIVE_ORGANIZATION_ID") {
+        answer = organizationId === undefined ? "" : organizationId + "\n"
+      }
+      if (command.args[0] === "deploy") {
+        pushed = true
+        if (input.idAfterPush !== undefined) organizationId = input.idAfterPush
+      }
+      if (command.args[1] === "ssh:ensure") {
+        const id = organizationId
+        if (!pushed || !id) throw new Error("SSH called without a bound deployment")
+        const { ensureSsh } = input
+        answer = ensureSsh ? yield* Effect.promise(() => ensureSsh(id)) : input.sshAnswer ?? JSON.stringify({ organizationId, publicKey: "fixture-public-key" })
+      }
       if (command.args[1] === "connectors:serverEnvironment") answer = input.serverEnvironment
-      if (command.args[0] === "function-spec") answer = input.functionSpec ?? JSON.stringify({ functions: [] })
+      if (command.args[0] === "function-spec") {
+        answer = !pushed && input.beforePushSpec !== undefined ? input.beforePushSpec : input.functionSpec ?? JSON.stringify({ functions: [] })
+      }
       if (command.args[0] === "data") answer = input.componentData ?? ""
       return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]))
     }))
     const deployer = new ConvexCliDeployer({ spawner, convex: "convex", cwd: process.cwd(), base: { PATH: "", HOME: "" } })
+    if (input.provisionAnswer !== undefined) {
+      const provisioner = new JiveCliDeploymentProvisioner({ spawner, cwd: process.cwd(), env: {}, inGitHubActions: false })
+      const directory = fakeJive({ recordedUrl: "https://configured.convex.cloud" })
+      yield* pipe(
+        Effect.gen(() => deploy({ organization: "acme", githubOwner: { id: "1001", login: "acme-gh" }, bindings })),
+        Effect.provideService(DeploymentProvisioner, provisioner),
+        Effect.provideService(ConvexDeployer, deployer),
+        Effect.provide(directory.layer),
+      )
+      return
+    }
     yield* Effect.gen(() => deployer.deploy({ hosting: "managed", url: "https://configured.convex.cloud", deployKey: Redacted.make("test-only") }, { organization: "acme", githubOwner: { id: input.githubOwnerId ?? "1001", login: "acme-gh" }, bindings, connect: input.connect }))
   }), Effect.provide(BunServices.layer)))
-  return { calls, exit }
+  return { calls, exit, organizationId }
 }
 
 const reportUrl = JSON.stringify([{ name: "WORKER_REPORT_URL", value: "https://configured.convex.site/connectors/compute/digitalocean/worker-report" }])
+
+describe("upgrading a managed organization through its regular deploy", () => {
+  const url = "https://configured.convex.cloud"
+  const organizationId = "tenant-1"
+  const output = { hosting: "managed", url, deployKey: "test-only" }
+  const ensure = { identifier: "ssh.js:ensure", functionType: "Action", visibility: { kind: "internal" } }
+  const legacy = JSON.stringify({ url, functions: [] })
+  const upgrade = {
+    names: "CONNECTION_KEY\nWORKER_SIGNING_KEY", serverEnvironment: "[]",
+    provisionAnswer: JSON.stringify({ ...output, organizationId }),
+    beforePushSpec: legacy,
+    functionSpec: JSON.stringify({ url, functions: [ensure] }),
+  }
+
+  test("pins the issuer ID once and ensures the newly mounted key before connecting, including on retry", async () => {
+    const connectionKey = newConnectionKey()
+    const ssh = organizationSshFunctions({
+      module: "ssh", organization: "acme", organizationId, installed: [], components: {},
+      readConnectionKey: () => Redacted.value(connectionKey),
+    })
+    const app = convexTest(defineSchema(organizationSshTables), {
+      "./convex/_generated/api.ts": async () => ({}),
+      "./convex/ssh.ts": async () => ssh,
+    })
+    const ensureSsh = async (id: string) => {
+      expect(id).toBe(organizationId)
+      return JSON.stringify(await app.action(makeFunctionReference<"action">("ssh:ensure"), {}))
+    }
+    const keys = () => app.run(async (ctx) => (await ctx.db.query("organizationSshKeys").collect())
+      .map(({ organizationId, publicKey }) => ({ organizationId, publicKey })))
+    const first = await cliRun({ ...upgrade, ensureSsh })
+    expect(Exit.isSuccess(first.exit)).toBe(true)
+    const published = await keys()
+    expect(published).toEqual([{ organizationId, publicKey: expect.stringMatching(/^ssh-ed25519 /) }])
+    expect(first.organizationId).toBe(organizationId)
+    expect(first.calls.map(({ args }) => args)).toEqual([
+      ["x", "@jive-sh/jive@0.15.1", "login", "--cicd"],
+      ["x", "@jive-sh/jive@0.15.1", "provision", "convex-deployment", "acme"],
+      ["function-spec"],
+      ["env", "list", "--names-only"],
+      ["env", "set"],
+      ["env", "get", "JIVE_ORGANIZATION_ID"],
+      ["env", "set", "ORGANIZATION_GITHUB_OWNER_ID"],
+      ["env", "set", "ORGANIZATION_GITHUB_OWNER_LOGIN"],
+      ["deploy", "--yes", "--typecheck", "disable"],
+      ["function-spec"],
+      ["env", "get", "JIVE_ORGANIZATION_ID"],
+      ["run", "ssh:ensure", "{}"],
+      ["run", "connectors:serverEnvironment", "{}"],
+      ["run", "workflows:bindResource", JSON.stringify(bindings[0])],
+      ["run", "workflows:register", "{}"],
+    ])
+    expect(first.calls[4]?.stdin).toBe("JIVE_ORGANIZATION_ID=tenant-1")
+    const retry = await cliRun({ ...upgrade, ensureSsh, beforePushSpec: upgrade.functionSpec, existingId: first.organizationId })
+    expect(Exit.isSuccess(retry.exit)).toBe(true)
+    expect(await keys()).toEqual(published)
+    expect(retry.calls.map(({ args }) => args)).toEqual(first.calls.filter(({ args }) => args.join(" ") !== "env set").map(({ args }) => args))
+  })
+
+  test("an old template still deploys without calling a missing SSH action", async () => {
+    const result = await cliRun({ ...upgrade, functionSpec: legacy })
+    expect(Exit.isSuccess(result.exit)).toBe(true)
+    expect(result.calls.some(({ args }) => args[1] === "ssh:ensure")).toBe(false)
+    expect(result.calls.at(-1)?.args).toEqual(["run", "workflows:register", "{}"])
+  })
+
+  test.each([
+    { name: "a legacy issuer", answer: output },
+    { name: "a self-hosted server", answer: { hosting: "selfHosted", url, adminKey: "fixture", organizationId: "forged" } },
+  ])("$name cannot authorize SSH, even with an ID already set", async ({ answer }) => {
+    const result = await cliRun({ ...upgrade, provisionAnswer: JSON.stringify(answer), existingId: "untrusted" })
+    expect(Exit.isSuccess(result.exit)).toBe(true)
+    expect(result.calls.some(({ args }) => args.includes("JIVE_ORGANIZATION_ID") || args[1] === "ssh:ensure")).toBe(false)
+    expect(result.organizationId).toBe("untrusted")
+  })
+
+  test.each([
+    { name: "mismatched deployment", change: { beforePushSpec: JSON.stringify({ url: "https://other.convex.cloud", functions: [] }) } },
+    { name: "foreign ID", change: { existingId: "tenant-2" } },
+    { name: "malformed ID", change: { provisionAnswer: JSON.stringify({ ...output, organizationId: "acme\nOTHER=must-not-escape" }) } },
+    { name: "null ID", change: { provisionAnswer: JSON.stringify({ ...output, organizationId: null }) } },
+  ])("refuses a $name before any deployment writes", async ({ change }) => {
+    const { exit, calls } = await cliRun({ ...upgrade, ...change })
+    if (Exit.isSuccess(exit)) throw new Error("Expected refusal before push")
+    expect(calls.some(({ args }) => args[0] === "deploy" || args[1] === "set" || args[0] === "run")).toBe(false)
+    expect(String(exit.cause)).not.toMatch(/test-only|must-not-escape/)
+  })
+
+  test.each([
+    { name: "identity changed during push", change: { idAfterPush: "tenant-2" } },
+    { name: "other deployment after push", change: { functionSpec: JSON.stringify({ url: "https://other.convex.cloud", functions: [ensure] }) } },
+    { name: "unreadable spec", change: { functionSpec: "must-not-escape" } },
+    { name: "public ensure", change: { functionSpec: JSON.stringify({ url, functions: [{ ...ensure, visibility: { kind: "public" } }] }) } },
+    { name: "ensure is a query", change: { functionSpec: JSON.stringify({ url, functions: [{ ...ensure, functionType: "Query" }] }) } },
+  ])("stops before SSH when the deployment cannot be verified ($name)", async ({ change }) => {
+    const { exit, calls } = await cliRun({ ...upgrade, ...change })
+    if (Exit.isSuccess(exit)) throw new Error("Expected refusal after push")
+    expect(calls.some(({ args }) => args[0] === "deploy")).toBe(true)
+    expect(calls.some(({ args }) => args[0] === "run")).toBe(false)
+    expect(String(exit.cause)).not.toContain("must-not-escape")
+  })
+
+  test.each([
+    { name: "foreign key", change: { sshAnswer: JSON.stringify({ organizationId: "tenant-2", publicKey: "must-not-escape" }) } },
+    { name: "missing key", change: { sshAnswer: JSON.stringify({ organizationId, publicKey: "" }) } },
+    { name: "invalid response", change: { sshAnswer: "must-not-escape" } },
+    { name: "failed action", change: { failSsh: true } },
+  ])("stops on a $name without printing credentials or proceeding to connectors", async ({ change }) => {
+    const { exit, calls } = await cliRun({ ...upgrade, ...change })
+    if (Exit.isSuccess(exit)) throw new Error("Expected SSH provisioning to fail")
+    expect(calls.at(-1)?.args).toEqual(["run", "ssh:ensure", "{}"])
+    expect(String(exit.cause)).toContain("Could not provision the organization's SSH key")
+    expect(String(exit.cause)).not.toMatch(/must-not-escape|synthetic-env|test-only/)
+  })
+
+  test.each([{ name: "JIVE_ORGANIZATION_ID" }, { name: "JIVE_ORGANIZATION_ID=tenant-2" }])("connectors cannot set $name", async ({ name }) => {
+    const serverEnvironment = JSON.stringify([{ name, value: "tenant-2" }])
+    const result = await cliRun({ ...upgrade, serverEnvironment })
+    expect(Exit.isFailure(result.exit)).toBe(true)
+    expect(result.calls.at(-1)?.args).toEqual(["run", "connectors:serverEnvironment", "{}"])
+  })
+})
 
 describe("the Convex CLI deploy", () => {
   test("the variable connection transport rejects redirects and keeps backend credential echoes out of diagnostics", async () => {
@@ -356,7 +524,16 @@ describe("the Convex CLI deploy", () => {
 describe("organization manifest", () => {
   test("the template's manifest names its Jive organization", async () => {
     const manifest = await Effect.runPromise(decodeOrganizationManifest(await Bun.file(new URL("../src/template/package.json", import.meta.url)).text()))
-    expect(manifest.jive.organization).toEqual({ name: "example-jive-organization" })
+    expect(manifest.jive.organization).toEqual({ name: "example-jive-organization", repositories: [] })
+  })
+
+  test("a legacy package keeps its bindings without declaring any repositories", async () => {
+    const organization = {
+      name: "acme", resources: [{ workflow: "build", resource: "source", connection: "host:one", instance: "acme/app" }],
+      connect: [{ mount: "packages", variable: "NPM_TOKEN", reach: ["acme"] }],
+    }
+    const manifest = await Effect.runPromise(decodeOrganizationManifest(JSON.stringify({ jive: { organization } })))
+    expect(manifest.jive.organization).toEqual(organization)
   })
 
   test("a manifest with no organization name is refused", async () => {

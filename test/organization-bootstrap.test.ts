@@ -34,7 +34,7 @@ test("worker bootstrap guards the target, preserves keys, and recognizes a compl
     const backend = yield* Effect.acquireRelease(
       Effect.sync(() => Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
         const query = await request.json() as { path: string }
-        if (request.headers.get("Authorization") !== `Convex ${adminKey}` || query.path !== "_system/frontend/components:list") {
+        if (![`Convex ${adminKey}`, `Convex ${key}`].includes(request.headers.get("Authorization") ?? "") || query.path !== "_system/frontend/components:list") {
           return new Response(null, { status: 403 })
         }
         const { component } = await Bun.file(state).json()
@@ -66,10 +66,25 @@ if (command === "function-spec") console.log(JSON.stringify({ url: state.url, fu
   state.app ? [{ identifier: state.app === "existing" ? "existing.js:query" : "jiveBootstrap.js:organization" }] : [] }))
 else if (command === "data") { if (state.table) console.log(state.table) }
 else if (command === "run" && subcommand === "jiveBootstrap:organization") console.log(JSON.stringify(state.app))
+else if (command === "env" && subcommand === "get" && name === "JIVE_ORGANIZATION_ID") console.log(state.organizationId)
+else if (command === "run" && subcommand === "ssh:ensure") {
+  if (!state.app || !state.organizationId || name !== "{}") process.exit(6)
+  state.ensures++
+  fs.writeFileSync(filename, JSON.stringify(state))
+  console.log(JSON.stringify({ organizationId: state.organizationId, publicKey: "fixture" }))
+}
 else if (command === "env" && subcommand === "list") console.log(state.variables.join("\\n"))
 else if (command === "env" && subcommand === "set") {
-  if (!fs.readFileSync(0, "utf8") || process.argv.length !== 5) process.exit(3)
-  state.variables.push(name)
+  const value = fs.readFileSync(0, "utf8")
+  if (!name) {
+    const id = /^JIVE_ORGANIZATION_ID=([A-Za-z0-9_-]+)$/.exec(value)?.[1]
+    if (!id || state.organizationId && state.organizationId !== id) process.exit(3)
+    state.organizationId = id
+    state.variables.push("JIVE_ORGANIZATION_ID")
+  } else {
+    if (!value || process.argv.length !== 5 || name === "JIVE_ORGANIZATION_ID") process.exit(3)
+    state.variables.push(name)
+  }
   fs.writeFileSync(filename, JSON.stringify(state))
 }
 else if (command === "deploy") {
@@ -81,12 +96,13 @@ else if (command === "deploy") {
 else process.exit(5)
 `, { mode: 0o700 })
 
-    const initial = { url, app: "", table: "", component: "", variables: ["CONNECTION_KEY"], pushes: 0, failPush: false }
+    const initial = { url: backend.url.origin, organizationId: "", ensures: 0, app: "", table: "", component: "", variables: ["CONNECTION_KEY"], pushes: 0, failPush: false }
     const writeState = (changes: Partial<typeof initial> = {}) => fs.writeFileString(state, JSON.stringify({ ...initial, ...changes }))
     const readState = () => Effect.map(fs.readFileString(state), (contents): typeof initial => JSON.parse(contents))
-    const bootstrap = (name = organization, hosting: "managed" | "selfHosted" = "selfHosted") => bootstrapOrganization({
+    const bootstrap = (name = organization, hosting: "managed" | "selfHosted" = "selfHosted", organizationId?: string) => bootstrapOrganization({
+      organizationId,
       abstractDirectory: fixture, organization: name, target: hosting === "managed"
-        ? { hosting, url, deployKey: Redacted.make(key) }
+        ? { hosting, url: backend.url.origin, deployKey: Redacted.make(key) }
         : { hosting, url: backend.url.origin, adminKey: Redacted.make(adminKey) },
       base: { PATH: `${fixture}:${process.env.PATH ?? ""}`, HOME: fixture },
     })
@@ -112,6 +128,12 @@ else process.exit(5)
     expect(yield* bootstrap()).toBe("bootstrapped")
     expect(yield* bootstrap()).toBe("already-bootstrapped")
     expect(String(yield* Effect.flip(bootstrap("different-org")))).toMatch(/already contains/)
-    expect(yield* readState()).toMatchObject({ app: organization, variables: afterFailure.variables, pushes: 1 })
+    expect(yield* readState()).toMatchObject({ app: organization, variables: afterFailure.variables, pushes: 1, ensures: 0 })
+
+    yield* writeState()
+    expect(yield* bootstrap(organization, "managed", "tenant-1")).toBe("bootstrapped")
+    expect(yield* bootstrap(organization, "managed", "tenant-1")).toBe("already-bootstrapped")
+    expect(String(yield* Effect.flip(bootstrap(organization, "managed", "tenant-2")))).toContain("different organization")
+    expect(yield* readState()).toMatchObject({ organizationId: "tenant-1", pushes: 1, ensures: 2 })
   }).pipe(Effect.scoped, Effect.provide(BunServices.layer)))
 }, 20_000)

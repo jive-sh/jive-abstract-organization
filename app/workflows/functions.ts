@@ -17,8 +17,10 @@ import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generat
 import type { Workflow } from "@jive-sh/workflow-platform"
 import {
   budgetsValidator,
+  endStateOfPlace,
   entryStepOfEvent,
   generativeResourceNames,
+  inputQueuesOf,
   outsideFailureValidator,
   parentRefValidator,
   SpendingLimit,
@@ -63,7 +65,8 @@ export const readInstalledOverview = async (ctx: GenericQueryCtx<GenericDataMode
     const name = workflow.definition.name
     const registered = await ctx.runQuery(workflow.component.workflows.get, { workflow: name })
     const counts = registered === null ? null : await ctx.runQuery(workflow.component.workflows.counts, { workflow: name })
-    const queuedLines = new Set(graph.lines.filter((line) => !("end" in line.from) && !("end" in line.to)).map((line) => line.id))
+    const queues = registered === null ? [] : inputQueuesOf(registered.graph)
+    const queuedLines = new Set(queues.filter((queue) => Option.isNone(endStateOfPlace(queue.place))).map((queue) => queue.line))
     rows.push({
       name,
       usesAgents: graph.steps.some((step) => step.kind === "agent"),
@@ -105,6 +108,36 @@ const subWorkflowsNotInstalled = (workflows: ReadonlyArray<Workflow.WorkflowDefi
   )
 }
 
+export interface WorkflowInstallation {
+  readonly workflowNames: ReadonlyArray<string>
+  readonly workflows: ReadonlyArray<Workflow.WorkflowDefinition<any, any>>
+  readonly components: Readonly<Record<string, object>>
+  readonly connectors: { readonly organization: string; readonly installed: ReadonlyArray<InstalledConnector> }
+  /** Where uses of the workflows' resources are recorded beside their step runs (`machineLaunchUses` with the compute launcher), read for `requirements`. */
+  readonly otherUses?: ReadonlyArray<ResourceUseRecords>
+}
+
+export const workflowInstallation = (input: WorkflowInstallation) => {
+  refuseWorkflowListsThatDiffer({ workflowNames: input.workflowNames, workflows: input.workflows })
+  const list: ReadonlyArray<InstalledWorkflow> = input.workflows.map((definition) => {
+    // Convex types `componentsGeneric()` loosely; each entry is the platform's component, installed by installWorkflows.
+    const component = input.components[definition.name] as ComponentApi<any> | undefined
+    if (component === undefined) {
+      throw new ConvexError({ tag: "WorkflowNotInstalled", message: `${definition.name} has no component; convex.config.ts installs it with installWorkflows` })
+    }
+    return { definition, component }
+  })
+  const byName = installedByName(list)
+  const installed = (name: string): InstalledWorkflow => {
+    const workflow = byName.get(name)
+    if (workflow === undefined) throw new ConvexError({ tag: "WorkflowNotRegistered", message: `workflow ${name} is not installed in this organization` })
+    return workflow
+  }
+  const inventory = new ConnectorInventory({ ...input.connectors, components: input.components })
+  const resources = new OrganizationResources(byName, inventory, input.otherUses)
+  return { list, installed, inventory, resources }
+}
+
 /**
  * The Convex functions of an organization's workflows, each routed to the component of the workflow it names. The app
  * functions verify a person's organization token. Runtime operations stay internal, and workers reach the few they may
@@ -125,31 +158,8 @@ const subWorkflowsNotInstalled = (workflows: ReadonlyArray<Workflow.WorkflowDefi
  * name and its connector list (`installed.ts`, the one `installConnectors` mounts): a resource is bound to one of those
  * connectors' connections, read from them when the binding is checked.
  */
-export const workflowFunctions = (input: {
-  readonly workflowNames: ReadonlyArray<string>
-  readonly workflows: ReadonlyArray<Workflow.WorkflowDefinition<any, any>>
-  readonly components: Readonly<Record<string, object>>
-  readonly connectors: { readonly organization: string; readonly installed: ReadonlyArray<InstalledConnector> }
-  /** Where uses of the workflows' resources are recorded beside their step runs (`machineLaunchUses` with the compute launcher), read for `requirements`. */
-  readonly otherUses?: ReadonlyArray<ResourceUseRecords>
-}) => {
-  refuseWorkflowListsThatDiffer({ workflowNames: input.workflowNames, workflows: input.workflows })
-  const list: ReadonlyArray<InstalledWorkflow> = input.workflows.map((definition) => {
-    // Convex types `componentsGeneric()` loosely; each entry is the platform's component, installed by installWorkflows.
-    const component = input.components[definition.name] as ComponentApi<any> | undefined
-    if (component === undefined) {
-      throw new ConvexError({ tag: "WorkflowNotInstalled", message: `${definition.name} has no component; convex.config.ts installs it with installWorkflows` })
-    }
-    return { definition, component }
-  })
-  const byName = installedByName(list)
-  const installed = (name: string): InstalledWorkflow => {
-    const workflow = byName.get(name)
-    if (workflow === undefined) throw new ConvexError({ tag: "WorkflowNotRegistered", message: `workflow ${name} is not installed in this organization` })
-    return workflow
-  }
-  const inventory = new ConnectorInventory({ ...input.connectors, components: input.components })
-  const resources = new OrganizationResources(byName, inventory, input.otherUses)
+export const workflowFunctions = (input: WorkflowInstallation) => {
+  const { list, installed, inventory, resources } = workflowInstallation(input)
   const requirePerson = (ctx: { auth: Auth }, ownerOnly = false) => requireWorkflowPerson(ctx, { organization: input.connectors.organization, ownerOnly })
   const checkedFields = (workflow: string, fields: unknown) => {
     const result = encodedTaskFields({ workflow: installed(workflow).definition, fields })
@@ -450,13 +460,13 @@ export const workflowFunctions = (input: {
         const bound = Object.fromEntries(requirements.flatMap((one) => one.status === "bound" ? [[one.name, one.binding] as const] : []))
         const allBound = requirements.every((one) => one.status === "bound")
         const waiting = new Set(counts.lines.filter((line) => line.tasks > 0).map((line) => line.line))
+        const queuedSteps = new Set(inputQueuesOf(graph).filter((queue) => waiting.has(queue.line)).map((queue) => queue.step))
         const held = (await readSpendingLimit(ctx)).holds
         const steps = await Promise.all(counts.steps.map(async (row) => {
           const names = priorities.get(row.step) ?? []
           if (names.length === 0 || !names.every((name) => Object.hasOwn(bound, name))) return row
           const modelPriority = names.map((name) => bound[name]!.instance)
-          const queued = graph.lines.some((line) => "step" in line.to && line.to.step === row.step && waiting.has(line.id))
-          if (queued && allBound && !held && !await resources.firstAvailableModel(ctx, args.workflow, names, bound)) {
+          if (queuedSteps.has(row.step) && allBound && !held && !await resources.firstAvailableModel(ctx, args.workflow, names, bound)) {
             return { ...row, modelPriority, blockedReason: "Waiting for model account capacity" }
           }
           return { ...row, modelPriority }

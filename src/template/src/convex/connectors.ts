@@ -1,5 +1,5 @@
 import { componentsGeneric } from "convex/server"
-import { connectorFunctions } from "jive-abstract-organization/app/index.js"
+import { connectorFunctions, issuerMembership } from "jive-abstract-organization/app/index.js"
 import { requiredRepositoryFunctions } from "jive-abstract-organization/app/connectors/required-repositories.js"
 import { connectors, organization } from "./installed"
 
@@ -10,7 +10,13 @@ import { connectors, organization } from "./installed"
  * caller's grant before it acts; `caller` says who the server takes the caller for, which the deploy checks with its
  * own job's token. `groups`, `startSignIn` and `pollSignIn` are the app's Connectors flow, for the organization's people.
  */
-export const { connections, serverEnvironment, call, issue, allow, caller, connectFromVariable, sealForImport, groups, startSignIn, pollSignIn } = connectorFunctions({ organization, installed: connectors, components: componentsGeneric() })
+export const {
+  connections, serverEnvironment, call, issue, allow, caller, connectFromVariable, sealForImport, groups,
+  request, startSignIn, pollSignIn, organizationSshKey,
+} = connectorFunctions({
+  organization, installed: connectors, components: componentsGeneric(),
+  gitHostSignIn: { module: "connectors", authority: issuerMembership() },
+})
 
 /** Repository choices for an owner setting up the organization's infrastructure repository. */
 export const { repositoryChoices, verifyRepositoryChoice } = requiredRepositoryFunctions({ organization, installed: connectors, components: componentsGeneric() })

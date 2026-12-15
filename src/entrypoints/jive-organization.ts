@@ -41,7 +41,10 @@ const program = Effect.gen(function* () {
       deployKey: process.env.CONVEX_DEPLOY_KEY,
       adminKey: process.env.CONVEX_SELF_HOSTED_ADMIN_KEY,
     })
-    const status = yield* bootstrapOrganization({ ...request, abstractDirectory: path.resolve(root, abstractDirectory), base })
+    const status = yield* bootstrapOrganization({
+      ...request, abstractDirectory: path.resolve(root, abstractDirectory), base,
+      organizationId: process.env.JIVE_BOOTSTRAP_ORGANIZATION_ID,
+    })
     return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify({ status })}\n`))
   }
   const manifestText = yield* fileSystem.readFileString(path.join(root, "package.json"))

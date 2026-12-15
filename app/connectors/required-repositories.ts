@@ -95,7 +95,7 @@ export const requiredRepositoryFunctions = (input: {
         const { component, account, connection } = target
         return await withRead(ctx, target, async (caller) => {
           const found = await ctx.runAction(component.repositories.get, { connection, caller, id: args.instance })
-          if (found.status === "refused") return found
+          if (found.status === "refused") return refused(found.reason)
           if (found.status === "missing") return refused("The connection cannot see that repository.")
           const repo = found.resource
           if (typeof repo.ownerImmutableId !== "string" || repo.ownerImmutableId === "") {
