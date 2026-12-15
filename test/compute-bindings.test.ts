@@ -230,7 +230,7 @@ test("activation installs one platform wake even after a redeploy and an empty q
   await app.run((ctx) => ctx.scheduler.cancel(jobs[0]!._id))
 })
 
-test("a wrong organization, disabled type, expired connection or wildcard cannot bind a pool", async () => {
+test("a wrong organization, disabled type or wildcard cannot bind a pool", async () => {
   expect(() => computeLauncherFunctions({ ...installation, organization: "foreign" })).toThrow()
   const { app, account, grants, prepare, permissions } = fixture()
   await prepare()
@@ -243,12 +243,22 @@ test("a wrong organization, disabled type, expired connection or wildcard cannot
   permissions.worker = ["run"]
   permissions.filesystem = ["administer"]
   await expect(app.mutation(bind, { ...project, connection, instance: share.instance })).rejects.toThrow()
-  account.expiresAt = 1
-  await expect(app.mutation(bind, direct)).rejects.toThrow()
-  account.expiresAt = null
   account.resources.shift()
   await expect(app.mutation(bind, direct)).rejects.toThrow()
   expect(grants).toEqual([])
+})
+
+test("an expired access token does not revoke an attached compute binding", async () => {
+  const { app, account, grants, prepare, calls } = fixture()
+  await prepare()
+  account.expiresAt = 1
+  const bind = makeFunctionReference<"mutation">("workflows:bindResource")
+  await app.mutation(bind, direct)
+  expect(grants).toEqual([{
+    connection: "owned", organization: installation.organization, holder: "workflow:build",
+    grants: [{ resourceType: "worker", instance: direct.instance, permission: "run" }],
+  }])
+  expect(calls).toEqual([])
 })
 
 test("a mounted share cannot act as the workflow's compute worker or read another share", async () => {
