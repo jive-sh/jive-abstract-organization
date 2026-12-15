@@ -185,6 +185,7 @@ passed organization 'legacy workers finish their own run'
 passed organization "deploy migrates before grants"
 passed organization "is an ES256 JWT"
 passed organization "a mounted share cannot act as the workflow"
+passed organization "an outside failure reaches the component"
 diff -qr "$PAIR/generate/component/_generated" "node_modules/$platform/component/_generated"
 pack organization dist/base
 pack organization dist/linux-x64
@@ -212,9 +213,11 @@ build_check
 
 cd "$PAIR/consumer"
 jq -e --arg p "$platform" --arg a "$abstract" --arg w "$workflow" --arg d "$ocean" --arg c "$compute" '
-  .dependencies[$p]=="2.3.0" and .dependencies[$a]=="0.26.0" and
+  .dependencies[$p]=="2.5.0" and .dependencies[$a]=="0.27.0" and
   .dependencies[$w]=="0.3.0" and .dependencies[$d]=="0.3.0" and .dependencies[$c]=="0.3.0" and
   .dependencies["jive-connector-github"]=="0.4.0" and
+  .dependencies["jive-agentic-workflow-skill-refinement"]=="0.5.0" and
+  .dependencies["jive-connector-npm"]=="0.2.2" and
   (.scripts["jive:cicd:audit"] == "jive-organization cicd audit && bun test test/compute-cutover.test.ts && bash ci/compute-proof.test.sh && bash ci/compute-dispatch.test.sh")' package.json
 install_archives "$platform" "$workflow" "$abstract" "$abstract-linux-x64"
 mv before.json package.json
