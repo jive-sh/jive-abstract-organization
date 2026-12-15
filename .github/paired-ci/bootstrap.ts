@@ -7,6 +7,7 @@ import type { ComponentApi as Platform } from "@jive-sh/workflow-platform/compon
 import { getRefusal } from "jive-abstract-connector"
 import { gitHost, type GitHostConnectionHooks } from "jive-abstract-resource-provider-git-host"
 import { objectStore } from "jive-abstract-resource-provider-object-store"
+import { staticSiteHost } from "jive-abstract-resource-provider-static-site-host"
 import type { TaskWritePolicy } from "jive-abstract-organization/app/index.js"
 import { githubGitHost, githubIdentity } from "jive-connector-github"
 import type { ComponentApi as GitHub } from "jive-connector-github/_generated/component.js"
@@ -40,6 +41,11 @@ test("the default bootstrap mounts the packed GitHub provider and no workflows",
     expect(Bun.resolveSync(connector, from)).toBe(resolve(modules, connector, "dist/index.js"))
   }
   expect(objectStore.resourceTypes.bucket.operations.listObjects.requires).toBe("read")
+  expect(staticSiteHost.resourceTypes.site.operations.provision).toMatchObject({
+    args: {}, requires: "administer", idempotent: true,
+  })
+  const siteProvider = "jive-abstract-resource-provider-static-site-host"
+  expect(Bun.resolveSync(siteProvider, resolve(github, "component"))).toBe(resolve(modules, siteProvider, "dist/index.js"))
   for (const name of [provider, "jive-abstract-resource-provider-static-site-host", "jive-abstract-resource-provider-object-store"]) {
     expect(Bun.resolveSync(connector, resolve(modules, name, "dist"))).toBe(resolve(modules, connector, "dist/index.js"))
   }
@@ -60,6 +66,10 @@ test("the generated app API separates member actions from provisioning and uses 
   expectTypeOf<keyof typeof components>().toEqualTypeOf<"github">()
   expectTypeOf<typeof components.github>().toEqualTypeOf<GitHub<"github">>()
   type Connection = typeof components.github.connection
+  type Sites = typeof components.github.sites
+  expectTypeOf<FunctionArgs<Sites["provision"]>>().toEqualTypeOf<FunctionArgs<Sites["get"]>>()
+  type SiteReady<Reply> = Extract<Reply, { status: "ready" }>
+  expectTypeOf<SiteReady<FunctionReturnType<Sites["provision"]>>>().toEqualTypeOf<SiteReady<FunctionReturnType<Sites["create"]>>>()
   type Read = Parameters<GitHostConnectionHooks["commitIdentity"]>[0]
   expectTypeOf<FunctionArgs<Connection["commitIdentity"]>["pin"]>().toEqualTypeOf<Read["pin"]>()
   expectTypeOf<FunctionArgs<Connection["checkoutTree"]>["pin"]>().toEqualTypeOf<Read["pin"]>()

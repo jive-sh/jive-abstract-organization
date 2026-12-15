@@ -19,7 +19,8 @@ jobs:
       CONNECTOR_SHA: '2a38a120a64925b2dd1bda888047279d2a481f98'
       CONNECTOR_VERSION: '0.11.0-local'
       GIT_HOST_SHA: '9629a82f9d8751761b4fe19f1fbc8dbe31003c90'
-      GH_CONNECTOR_SHA: '2f8445f6b1f56d125ff5b0635cb479f47e136ba7'
+      SITE_HOST_SHA: '79e3944557a52d6131db8adcc4446aae39aa8481'
+      GH_CONNECTOR_SHA: 'd012413ae3313117632eaa94ba5b6f31b2bc696a'
       PLATFORM_SHA: '1fcb02898302dc33b0796cb3a7268777515ec30c'
       PLATFORM_VERSION: '2.5.1-local'
       CLI_SHA: '4c17049837ba420b9ffa5295dd360bacea72f813'
@@ -41,6 +42,12 @@ jobs:
           repository: jive-sh/jive-abstract-resource-provider-git-host
           ref: ${{ env.GIT_HOST_SHA }}
           path: git-host
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: jive-sh/jive-abstract-resource-provider-static-site-host
+          ref: ${{ env.SITE_HOST_SHA }}
+          path: site-host
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -89,6 +96,7 @@ jobs:
           }
           prepare connector "$CONNECTOR_SHA"
           prepare git-host "$GIT_HOST_SHA"
+          prepare site-host "$SITE_HOST_SHA"
           prepare github "$GH_CONNECTOR_SHA"
           prepare platform "$PLATFORM_SHA"
           prepare cli "$CLI_SHA"
@@ -260,16 +268,36 @@ jobs:
             cmp "$PAIR/connector/src/index.ts" "$modules/jive-abstract-connector/src/index.ts"
             cmp "$PAIR/connector/src/internal/public/connector.ts" "$modules/jive-abstract-connector/src/internal/public/connector.ts"
           }
+          install_site_host() {
+            local package=jive-abstract-resource-provider-static-site-host
+            install_candidate site-host "$1/$package" "$package" 0.1.0-local
+            cmp "$PAIR/site-host/src/internal/public/static-site-host.ts" "$1/$package/src/internal/public/static-site-host.ts"
+            diff -qr "$PAIR/site-host/dist/base/dist" "$1/$package/dist"
+          }
           install_provider() {
             local modules=$1 provider="$1/jive-abstract-resource-provider-git-host"
             install_connector "$modules"
+            install_site_host "$modules"
             install_candidate git-host "$provider" jive-abstract-resource-provider-git-host 0.3.0-local
             cmp "$PAIR/git-host/src/index.ts" "$provider/src/index.ts"
             cmp "$PAIR/git-host/src/internal/public/git-host.ts" "$provider/src/internal/public/git-host.ts"
             cmp "$PAIR/git-host/dist/base/dist/internal/public/git-host.js" "$provider/dist/internal/public/git-host.js"
           }
-          declare -f install_candidate install_connector install_provider > "$PAIR/install-candidate.sh"
+          declare -f install_candidate install_connector install_site_host install_provider > "$PAIR/install-candidate.sh"
           source "$PAIR/loopback.sh"
+          (
+            cd "$PAIR/site-host"
+            # Also check against the provider's original frozen dependency graph.
+            loopback HOME="$PAIR" bun run jive:cicd:audit
+            install_connector node_modules
+            bun run jive:cicd:build
+            install_connector node_modules
+            loopback HOME="$PAIR" bun run jive:cicd:audit
+            cd dist/base
+            bun pm pack --quiet --filename "$PAIR/site-host.tgz"
+          )
+          sha256sum "$PAIR/site-host.tgz"
+          install_site_host "$PAIR/cli/node_modules"
           (
             cd "$PAIR/git-host"
             install_connector node_modules
@@ -320,7 +348,7 @@ jobs:
           # Generate from the pinned component in the isolated copy. Save only the four tracked declarations.
           convex "$PAIR/codegen" codegen --component-dir src/component --typecheck disable
           grep -Fq 'code?: "accessDenied"' src/component/_generated/component.ts
-          for operation in commitIdentity checkoutTree ensureOrganizationSshKey; do
+          for operation in commitIdentity checkoutTree ensureOrganizationSshKey provision; do
             grep -Fq "$operation: FunctionReference<" src/component/_generated/component.ts
           done
           for file in api component dataModel server; do
@@ -367,14 +395,15 @@ jobs:
           cp -R "$GITHUB_WORKSPACE/github/example/convex" convex
           test -s convex/convex.config.ts
           test ! -e convex/_generated
-          # Match the connector abstract's audit app. Only its two unpublished dependencies need overrides.
+          # Use the same unpublished dependencies as the packed connector.
           jq --arg pair "$PAIR" '{
             name: "audit-app", private: true, type: "module",
             dependencies: { convex: .devDependencies.convex, (.name): ("file:" + $pair + "/github.tgz") },
             devDependencies: { typescript: .devDependencies.typescript },
             overrides: {
               "jive-abstract-connector": ("file:" + $pair + "/connector.tgz"),
-              "jive-abstract-resource-provider-git-host": ("file:" + $pair + "/git-host.tgz")
+              "jive-abstract-resource-provider-git-host": ("file:" + $pair + "/git-host.tgz"),
+              "jive-abstract-resource-provider-static-site-host": ("file:" + $pair + "/site-host.tgz")
             }
           }' "$GITHUB_WORKSPACE/github/package.json" > package.json
           home="$PAIR/github-example-home"
@@ -393,7 +422,7 @@ jobs:
           }
           installed=node_modules/jive-connector-github
           diff -qr "$PAIR/github/dist/package/dist" "$installed/dist"
-          for package in jive-abstract-connector jive-abstract-resource-provider-git-host; do
+          for package in jive-abstract-connector jive-abstract-resource-provider-git-host jive-abstract-resource-provider-static-site-host; do
             test ! -e "$installed/node_modules/$package"
             diff -qr "$PAIR/github/node_modules/$package/dist" "node_modules/$package/dist"
           done
@@ -421,7 +450,7 @@ jobs:
             }
           done
 
-      - name: Check the pinned CLI against the workflow component and documented SSH selections
+      - name: Check the pinned CLI against the site provider, workflow component and documented SSH selections
         timeout-minutes: 4
         run: |
           set -euo pipefail
@@ -430,6 +459,8 @@ jobs:
           cd "$PAIR/cli"
           platform=node_modules/@jive-sh/workflow-platform
           cp "$PAIR/organization/.github/paired-ci/cli-workflow-types.ts" src/paired-workflow-types.ts
+          site=src/modules/organizations/paired-site-provision.test.ts
+          cp "$PAIR/organization/.github/paired-ci/cli-site-provision.test.ts" "$site"
           wrappers=src/modules/ssh-wrappers
           cp "$PAIR/organization/.github/paired-ci/ssh-selection.ts" "$wrappers/ssh-selection.test.ts"
           git -C "$GITHUB_WORKSPACE/docs" show "$DOCS_SHA:test/fixtures/ssh-selection.json" > "$wrappers/ssh-selection.json"
@@ -443,7 +474,7 @@ jobs:
             echo "::error::CLI type check failed (exit $status). Private output withheld."
             exit "$status"
           }
-          for file in src/paired-workflow-types.ts src/modules/jive-server/workflow-view.ts \
+          for file in "$site" src/paired-workflow-types.ts src/modules/jive-server/workflow-view.ts \
             src/modules/jive-server/operator-actions.ts src/modules/jive-server/operator-protocol.ts \
             src/modules/organizations/workflow-read.ts src/modules/organizations/workflow-task-write.ts \
             "$wrappers/ssh-selection.test.ts" "$wrappers/ssh-selection.json" \
@@ -453,6 +484,25 @@ jobs:
               exit 1
             }
           done
+          suite cli-site-provision bun test "./$site"
+          # The actual package entrypoint must discover the packed provider without a daemon.
+          offline="$PAIR/home-site-help"
+          mkdir -p "$offline/tmp"
+          loopback HOME="$offline" TMPDIR="$offline/tmp" bun build --compile --compile-autoload-package-json \
+            --target bun-linux-x64 --root "$PWD" --outfile "$offline/jive" ./src/entrypoints/jive.ts
+          (
+            cd "$offline"
+            site_help() {
+              loopback HOME="$offline" TMPDIR="$offline/tmp" CI=true NO_COLOR=1 "$offline/jive" org acme resource "$@" --help
+            }
+            site_help static-site-host.docs > choices
+            grep -Fxq '  provision' choices
+            if grep -Eq '^  (publish|publication)$' choices; then exit 1; fi
+            site_help static-site-host.docs provision > supported
+            grep -Fq 'No input is required' supported
+            site_help git-host.site provision > unsupported
+            grep -Fq 'does not support that operation' unsupported
+          )
           # The examples sign relative files in the disposable CLI copy.
           printf 'release\n' > release.tar
           printf 'commit\n' > commit
@@ -482,10 +532,12 @@ jobs:
           for fixture in organization-ssh named-resources named-resource-operations named-resource-object-store named-resource-template connector-management workflow-task-writes task-operator; do
             test -s "test/$fixture.test.ts"
           done
+          cp .github/paired-ci/site-provision.test.ts test/named-resource-site-provision.test.ts
           suite organization bun run jive:cicd:audit
+          grep -Fq 'named-resource-site-provision.test.ts:' "$PAIR/organization.log"
           (cd dist/base && bun pm pack --quiet --filename "$PAIR/organization.tgz")
           sha256sum "$PAIR/organization.tgz"
-          for project in connector git-host github platform organization cli; do
+          for project in connector git-host site-host github platform organization cli; do
             cmp "$GITHUB_WORKSPACE/$project/bun.lock" "$PAIR/$project/bun.lock"
             cmp "$GITHUB_WORKSPACE/$project/package.json" "$PAIR/$project/package.json"
           done
@@ -510,6 +562,7 @@ jobs:
           jq -e --arg connectorVersion "$CONNECTOR_VERSION" \
             --slurpfile org .abstract/package.json --slurpfile source "$PAIR/organization/package.json" \
             --slurpfile github "$PAIR/github/dist/package/package.json" --slurpfile provider "$PAIR/git-host/dist/base/package.json" \
+            --slurpfile site "$PAIR/site-host/dist/base/package.json" \
             --slurpfile connector "$PAIR/connector/dist/base/package.json" '
             .dependencies as $d | $org[0].dependencies as $a | $github[0].dependencies as $g |
             .overrides == null and .resolutions == null and
@@ -525,6 +578,7 @@ jobs:
             $d["jive-abstract-resource-provider-git-host"] == $a["jive-abstract-resource-provider-git-host"] and
             $d["jive-abstract-resource-provider-git-host"] == $g["jive-abstract-resource-provider-git-host"] and
             $d["jive-abstract-resource-provider-static-site-host"] == $g["jive-abstract-resource-provider-static-site-host"] and
+            ($d["jive-abstract-resource-provider-static-site-host"] + "-local") == $site[0].version and
             ($a["jive-abstract-connector"] + "-local") == $connectorVersion and
             $g["jive-abstract-connector"] == "0.10.2"' package.json >/dev/null
           mv package.json "$PAIR/rendered-package.json"
@@ -532,9 +586,11 @@ jobs:
             .overrides = {
               "jive-abstract-connector": ("file:" + $pair + "/connector.tgz"),
               "jive-abstract-resource-provider-git-host": ("file:" + $pair + "/git-host.tgz"),
+              "jive-abstract-resource-provider-static-site-host": ("file:" + $pair + "/site-host.tgz"),
               "@jive-sh/workflow-platform": ("file:" + $pair + "/platform.tgz")
             } |
             .dependencies["jive-abstract-resource-provider-git-host"] = .overrides["jive-abstract-resource-provider-git-host"] |
+            .dependencies["jive-abstract-resource-provider-static-site-host"] = .overrides["jive-abstract-resource-provider-static-site-host"] |
             .dependencies["@jive-sh/workflow-platform"] = .overrides["@jive-sh/workflow-platform"] |
             .dependencies["jive-connector-github"] = ("file:" + $pair + "/github.tgz")
           ' "$PAIR/rendered-package.json" > package.json
@@ -579,6 +635,7 @@ jobs:
           diff -qr .abstract/app "$modules/jive-abstract-organization/app"
           cmp "$PAIR/connector/dist/base/dist/internal/public/connector.js" "$modules/jive-abstract-connector/dist/internal/public/connector.js"
           cmp "$PAIR/git-host/dist/base/dist/internal/public/git-host.js" "$modules/jive-abstract-resource-provider-git-host/dist/internal/public/git-host.js"
+          diff -qr "$PAIR/site-host/dist/base/dist" "$modules/jive-abstract-resource-provider-static-site-host/dist"
           diff -qr "$PAIR/github/dist/package/dist" "$modules/jive-connector-github/dist"
           cmp "$PAIR/platform/component/tasks.ts" "$modules/@jive-sh/workflow-platform/component/tasks.ts"
           check_declarations() {
