@@ -217,8 +217,8 @@ build_check
 
 cd "$PAIR/consumer"
 jq -e --arg p "$platform" --arg a "$abstract" --arg w "$workflow" --arg d "$ocean" --arg c "$compute" '
-  .dependencies[$p]=="2.5.0" and .dependencies[$a]=="0.27.1" and
-  .dependencies[$w]=="0.3.0" and .dependencies[$d]=="0.3.0" and .dependencies[$c]=="0.3.0" and
+  .dependencies[$p]=="2.5.1" and .dependencies[$a]=="0.27.2" and
+  .dependencies[$w]=="0.3.1" and .dependencies[$d]=="0.3.1" and .dependencies[$c]=="0.3.0" and
   .dependencies["jive-connector-github"]=="0.4.0" and
   .dependencies["jive-agentic-workflow-skill-refinement"]=="0.5.0" and
   .dependencies["jive-connector-npm"]=="0.2.2" and
@@ -240,6 +240,7 @@ audit installed bun test ./test/paired-compute.test.ts
 audit cutover bun run jive:cicd:audit
 passed cutover 'a retained worker finishes only its existing run'
 passed cutover 'the trusted launch row prevents a writable worker'
+passed cutover 'only the live pinned run can rendezvous'
 passed cutover 'the installed launcher migrates the stored owner'
 cp -R "$ci/fixtures" ci/
 audit shared bun test ./ci/fixtures/record.test.ts

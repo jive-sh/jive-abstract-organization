@@ -88,7 +88,7 @@ fi
 
 mode=$1
 if [[ $mode == workflow ]]; then
-  source_at check jive-agentic-workflow-compute-check jive-agentic-workflow-compute-check 0.3.0
+  source_at check jive-agentic-workflow-compute-check jive-agentic-workflow-compute-check 0.3.1
   source "$ci/compose.sh"
   exit 0
 fi
@@ -102,9 +102,9 @@ source_at organization jive-abstract-organization jive-abstract-organization 0.2
   .github app/ssh app/git-setup app/git-authorization app/connectors/git-host-registration.ts app/workflows/task-operator.ts \
   app/workflows/task-writes.ts src/template/src/convex/ssh.ts
 if [[ $mode == full || $mode == fixture ]]; then
-  source_at check jive-agentic-workflow-compute-check jive-agentic-workflow-compute-check 0.3.0
+  source_at check jive-agentic-workflow-compute-check jive-agentic-workflow-compute-check 0.3.1
 fi
 if [[ $mode == full || $mode == fixture ]]; then
-  source_at consumer organization jive-sh-organization 0.15.1
+  source_at consumer organization jive-sh-organization 0.15.2
 fi
 source "$ci/compose.sh"
