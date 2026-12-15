@@ -1,7 +1,10 @@
 import { componentsGeneric } from "convex/server"
-import { connectorFunctions, issuerMembership } from "jive-abstract-organization/app/index.js"
+import { connectorFunctions, issuerMembership, repositoryAccountFunctions } from "jive-abstract-organization/app/index.js"
 import { requiredRepositoryFunctions } from "jive-abstract-organization/app/connectors/required-repositories.js"
 import { connectors, organization } from "./installed"
+
+const installation = { organization, installed: connectors, components: componentsGeneric() }
+const { list } = repositoryAccountFunctions({ ...installation, module: "repositoryAccounts", additionalAccountMounts: [] })
 
 /**
  * The functions over the organization's connectors. `connections` (the organization's own inventory),
@@ -14,9 +17,10 @@ export const {
   connections, serverEnvironment, call, issue, allow, caller, connectFromVariable, sealForImport, groups,
   request, startSignIn, pollSignIn, organizationSshKey,
 } = connectorFunctions({
-  organization, installed: connectors, components: componentsGeneric(),
+  ...installation,
+  repositoryAccountReader: { list },
   gitHostSignIn: { module: "connectors", authority: issuerMembership() },
 })
 
 /** Repository choices for an owner setting up the organization's infrastructure repository. */
-export const { repositoryChoices, verifyRepositoryChoice } = requiredRepositoryFunctions({ organization, installed: connectors, components: componentsGeneric() })
+export const { repositoryChoices, verifyRepositoryChoice } = requiredRepositoryFunctions(installation)

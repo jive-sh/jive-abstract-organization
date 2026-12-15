@@ -26,16 +26,18 @@ export const connectorFunctions = (input: {
   readonly organization: string
   readonly installed: ReadonlyArray<InstalledConnector>
   readonly components: Readonly<Record<string, object>>
-  /**
-   * For each connector the deploy connects from a pipeline variable (`jive.organization.connect` in `package.json`),
-   * how that variable's value becomes the connector's sign-in (`npmBlob` for npm's token). Connector-specific, so the
-   * organization's app gives it from the connector's own package.
-   */
+  /** Show repository choices without enabling automatic assignment on sign-in or in CI. */
+  readonly repositoryAccountReader?: Pick<RepositoryAccounts, "list">
   readonly repositoryAccounts?: RepositoryAccounts
   readonly npmProvisionOnUnprotectedRef?: boolean
   readonly installBlocked?: string
   readonly gitHostSignIn?: import("./git-host-sign-in").GitHostSignInConfig
   readonly signInDiagnosticMounts?: readonly string[]
+  /**
+   * For each connector the deploy connects from a pipeline variable (`jive.organization.connect` in `package.json`),
+   * how that variable's value becomes the connector's sign-in (`npmBlob` for npm's token). Connector-specific, so the
+   * organization's app gives it from the connector's own package.
+   */
   readonly signInOf?: Readonly<Record<string, (value: string) => string>>
 }) => {
   const { organization } = input

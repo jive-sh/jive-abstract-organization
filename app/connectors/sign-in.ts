@@ -115,6 +115,7 @@ export const signInFunctions = (input: {
   readonly organization: string
   readonly installed: ReadonlyArray<InstalledConnector>
   readonly components: Readonly<Record<string, object>>
+  readonly repositoryAccountReader?: Pick<RepositoryAccounts, "list">
   readonly repositoryAccounts?: RepositoryAccounts
   readonly installBlocked?: string
   readonly gitHostSignIn?: GitHostSignInConfig
@@ -164,6 +165,7 @@ export const signInFunctions = (input: {
       handler: async (ctx) => {
         const who = await callerOfCall(ctx, { organization, pipelineIdentities })
         if (who.status !== "allowed" || who.caller.kind !== "person") throw new Error("Only a member of this organization may read its connectors.")
+        const accounts = input.repositoryAccounts === undefined ? input.repositoryAccountReader : input.repositoryAccounts
         const categories = new Map<string, { kind: string; name: string; connectors: Array<GroupedConnector> }>()
         for (const connector of input.installed) {
           const types: ReadonlyArray<{ readonly provider: string; readonly type: string }> = await ctx.runQuery(component(connector.mount).connection.types, {})
@@ -172,7 +174,7 @@ export const signInFunctions = (input: {
           const offers = connector.requestedResources === true
             ? await ctx.runQuery(component(connector.mount).connection.offers, {}) as Array<Infer<typeof offer>>
             : []
-          const repositories = await input.repositoryAccounts?.list(ctx, connector.mount)
+          const repositories = await accounts?.list(ctx, connector.mount)
           const declaration = declarationOf(connector)
           const connect = signsInHere(declaration) ? declaration : null
           const choice = gitHost.choice(connector)

@@ -535,6 +535,8 @@ jobs:
           cp .github/paired-ci/site-provision.test.ts test/named-resource-site-provision.test.ts
           suite organization bun run jive:cicd:audit
           grep -Fq 'named-resource-site-provision.test.ts:' "$PAIR/organization.log"
+          grep -Fq 'connector-operator.test.ts:' "$PAIR/organization.log"
+          grep -Fq 'connector-account-template.test.ts:' "$PAIR/organization.log"
           (cd dist/base && bun pm pack --quiet --filename "$PAIR/organization.tgz")
           sha256sum "$PAIR/organization.tgz"
           for project in connector git-host site-host github platform organization cli; do

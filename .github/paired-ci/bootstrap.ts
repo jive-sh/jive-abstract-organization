@@ -82,6 +82,13 @@ test("the generated app API separates member actions from provisioning and uses 
   expectTypeOf<Extract<keyof typeof api.connectors, "organizationSshKey">>().toEqualTypeOf<never>()
   expectTypeOf<keyof typeof api.gitSetup>().toEqualTypeOf<"repositories" | "access" | "identity" | "tree">()
   expectTypeOf<keyof typeof api.namedResources>().toEqualTypeOf<"index" | "call">()
+  expectTypeOf<keyof typeof api.repositoryAccounts>().toEqualTypeOf<"reassign">()
+  expectTypeOf<FunctionArgs<typeof api.repositoryAccounts.reassign>>().toEqualTypeOf<{
+    mount: string
+    repositoryId: string
+    connectionId: string
+  }>()
+  expectTypeOf<FunctionReturnType<typeof api.repositoryAccounts.reassign>>().toEqualTypeOf<boolean>()
   expectTypeOf<QueryCtx>().toEqualTypeOf<GenericQueryCtx<DataModel>>()
   expectTypeOf<Doc<"organizationSshKeys">["organizationId"]>().toEqualTypeOf<string>()
   type Ids = Platform["tasks"]["ids"]
@@ -99,5 +106,6 @@ test("the generated app API separates member actions from provisioning and uses 
   expectTypeOf<MoveResult>().toEqualTypeOf<FunctionReturnType<Move>>()
   expect(getFunctionName(internal.connectors.organizationSshKey)).toBe("connectors:organizationSshKey")
   expect(getFunctionName(api.dependencies.changeConnector)).toBe("dependencies:changeConnector")
+  expect(getFunctionName(api.repositoryAccounts.reassign)).toBe("repositoryAccounts:reassign")
   expect(getFunctionName(api.workflows.writeTask)).toBe("workflows:writeTask")
 })
