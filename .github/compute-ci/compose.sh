@@ -132,6 +132,7 @@ if [[ $mode == fixture ]]; then
   cd "$PAIR/consumer"
   echo "Verify proof ownership and cleanup with the consumer's synthetic shell cases"
   isolated bash ci/compute-proof.test.sh
+  isolated bash ci/compute-dispatch.test.sh
   return
 fi
 
@@ -214,7 +215,7 @@ jq -e --arg p "$platform" --arg a "$abstract" --arg w "$workflow" --arg d "$ocea
   .dependencies[$p]=="2.3.0" and .dependencies[$a]=="0.26.0" and
   .dependencies[$w]=="0.3.0" and .dependencies[$d]=="0.3.0" and .dependencies[$c]=="0.3.0" and
   .dependencies["jive-connector-github"]=="0.4.0" and
-  (.scripts["jive:cicd:audit"] == "jive-organization cicd audit && bun test test/compute-cutover.test.ts && bash ci/compute-proof.test.sh")' package.json
+  (.scripts["jive:cicd:audit"] == "jive-organization cicd audit && bun test test/compute-cutover.test.ts && bash ci/compute-proof.test.sh && bash ci/compute-dispatch.test.sh")' package.json
 install_archives "$platform" "$workflow" "$abstract" "$abstract-linux-x64"
 mv before.json package.json
 sha256sum -c "$PAIR/consumer.sha256"
