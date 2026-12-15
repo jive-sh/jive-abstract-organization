@@ -1,9 +1,13 @@
 import type { RepositoryAccounts } from "../connectors/repository-accounts"
 import { actionGeneric, defineTable, internalActionGeneric, internalMutationGeneric, internalQueryGeneric, makeFunctionReference, queryGeneric, type FunctionReference } from "convex/server"
 import { v } from "convex/values"
-import { Result } from "effect"
+import type { GenericActionCtx, GenericDataModel } from "convex/server"
+import { Effect, Result } from "effect"
+import { ConnectorManagement, type ConnectorManagementOptions } from "./connector-management"
+import type { ConnectorCommit, IConnectorManagement } from "./connector-management-contract"
+import { withoutConnector } from "./connector-management-removal"
 import { isLockDispatch, isLockResult, matchesLockRun, sha256, type LockDispatch, type LockResult } from "./lock-preparation"
-import { kindNamed, type DependencyKind, type PublishedPackage } from "./kinds"
+import { connectorKind, kindNamed, type DependencyKind, type PublishedPackage } from "./kinds"
 import { HttpPackageCatalog, JIVE_PACKAGE_INDEX_URL, NPM_REGISTRY_URL, type PackageCatalog } from "./package-catalog"
 import { personOf } from "./person"
 import { readSourceArchive } from "./source-archive"
@@ -34,22 +38,24 @@ const lockResult = v.object({ ...lockDispatchFields, manifest: v.string(), confi
 const lockSource = v.object({ id: v.string(), immutableId: v.string(), ownerImmutableId: v.string(), branch: v.string() })
 const LOCK_WAIT_MS = 230_000
 
+const addition = v.object({
+  package: v.string(),
+  kind: v.union(v.literal("connector"), v.literal("workflow")),
+  version: v.string(),
+  commit: v.string(),
+  repository: v.string(),
+  addedBy: v.string(),
+  addedAt: v.number(),
+  // Proposal: retain the owner's selection as private intent only. It cannot enable a resource or confer a grant.
+  requested: v.optional(v.array(v.object({ provider: v.string(), resourceType: v.string() }))),
+})
+
 export const dependencyTables = {
   dependencyLockRuns: defineTable({
     runId: v.string(), source: lockSource, dispatch: v.object(lockDispatchFields), expiresAt: v.number(), result: v.optional(lockResult),
   }).index("by_run", ["runId"]),
-  dependencyAdditions: defineTable({
-    package: v.string(),
-    kind: v.union(v.literal("connector"), v.literal("workflow")),
-    version: v.string(),
-    commit: v.string(),
-    repository: v.string(),
-    addedBy: v.string(),
-    addedAt: v.number(),
-  }).index("by_package", ["package"]),
+  dependencyAdditions: defineTable(addition.fields).index("by_package", ["package"]),
 }
-
-const addition = v.object({ package: v.string(), kind: v.union(v.literal("connector"), v.literal("workflow")), version: v.string(), commit: v.string(), repository: v.string(), addedBy: v.string(), addedAt: v.number() })
 
 const answer = v.union(
   v.object({ status: v.literal("committed"), package: v.string(), version: v.string(), commit: v.string(), repository: v.string() }),
@@ -134,6 +140,8 @@ export const dependencyFunctions = (input: {
   readonly trackedLockAdd?: boolean
   readonly sourceHead?: (repository: SourceRepository) => Promise<string | null>
   readonly installBlocked?: string
+  /** Proposal. Only the tenant can supply current membership, provider offers and existing grants. */
+  readonly management?: ConnectorManagementOptions
   readonly resolveBunLock?: (input: {
     readonly dispatch: LockDispatch
     readonly source: SourceRepository
@@ -218,15 +226,20 @@ export const dependencyFunctions = (input: {
     readonly kind: DependencyKind
     readonly published: PublishedPackage
     readonly proof?: boolean
+    readonly management?: ConnectorCommit
   }): Promise<CommitResult> => {
     const { git, repository, kind, published } = args
     const component = componentOf(git.mount)!
     const caller = { holder: DEPENDENCIES_HOLDER, organization }
-    const head = input.sourceHead === undefined ? repository.branch : await input.sourceHead(repository)
-    if (head === null || (input.sourceHead !== undefined && !/^[0-9a-f]{40}$/.test(head))) return refused("Could not verify the repository’s deployment branch.")
+    const expected = args.management?.access.head
+    const pinnedRead = expected !== undefined || input.sourceHead !== undefined
+    const head = input.sourceHead === undefined ? (expected ?? repository.branch) : await input.sourceHead(repository)
+    if (head === null || (pinnedRead && !/^[0-9a-f]{40}$/.test(head)) || (expected !== undefined && expected !== head)) {
+      return refused("Could not verify the repository’s deployment branch.")
+    }
     const archiveArgs = {
       connection: git.connection, caller, id: repository.id, ref: head,
-      ...(input.sourceHead === undefined ? {} : { pin: { repositoryImmutableId: repository.immutableId, ownerImmutableId: repository.ownerImmutableId } }),
+      ...(pinnedRead ? { pin: { repositoryImmutableId: repository.immutableId, ownerImmutableId: repository.ownerImmutableId } } : {}),
     }
     const link = await ctx.runAction(component.repositories.archiveLink, archiveArgs)
     if (link.status !== "issued") return refused(link.status === "refused" ? link.reason : `${repository.id} has no ${repository.branch} branch the connection can read`)
@@ -240,17 +253,26 @@ export const dependencyFunctions = (input: {
     }
     const snapshot = readSourceArchive({ archive, wanted: [MANIFEST_FILE, BUN_LOCKFILE, ...kind.files] })
     if (Result.isFailure(snapshot)) return refused(snapshot.failure)
-    if (input.sourceHead !== undefined && snapshot.success.commit !== head) return refused("The archive does not match the verified deployment head.")
+    if (pinnedRead && snapshot.success.commit !== head) return refused("The archive does not match the verified deployment head.")
+    const change = args.management?.change
+    if (change?._tag === "Uninstall" && snapshot.success.paths.some((path) => LOCKFILES.includes(path))) {
+      return refused("The signed lock preparation workflow only supports additions.")
+    }
     const enabled = args.proof === true || trackedLockAdd()
     const lockfile = snapshot.success.paths.find((path) => LOCKFILES.includes(path) && (path !== BUN_LOCKFILE || (!enabled && input.resolveBunLock === undefined)))
     if (lockfile !== undefined) return refused(`${repository.id} commits ${lockfile}, which a commit of package.json alone would leave stale and its pipeline's frozen install would refuse`)
     const manifest = snapshot.success.files[MANIFEST_FILE]
     if (manifest === undefined) return refused(`${repository.id} has no ${MANIFEST_FILE}`)
-    const pinned = withDependency({ manifest, name: published.name, version: published.version })
-    if (Result.isFailure(pinned)) return refused(pinned.failure)
-    const installed = kind.install({ files: snapshot.success.files, published })
-    if (Result.isFailure(installed)) return refused(installed.failure)
-    const files: Record<string, string> = { ...installed.success, [MANIFEST_FILE]: pinned.success }
+    const edits = change?._tag === "Uninstall"
+      ? withoutConnector({ manifest, files: snapshot.success.files, published, mount: change.mount })
+      : Result.gen(function* () {
+        const updated = yield* withDependency({ manifest, name: published.name, version: published.version })
+        const config = yield* kind.install({ files: snapshot.success.files, published })
+        return { manifest: updated, config }
+      })
+    if (Result.isFailure(edits)) return refused(edits.failure)
+    const { manifest: updated, config } = edits.success
+    const files: Record<string, string> = { ...config, [MANIFEST_FILE]: updated }
     const allowed = new Set([MANIFEST_FILE, ...kind.files])
     const outside = Object.keys(files).filter((path) => !allowed.has(path))
     if (outside.length > 0) return refused(`adding ${published.name} would change ${outside.join(", ")}, which it may not`)
@@ -266,6 +288,7 @@ export const dependencyFunctions = (input: {
       try {
         const dispatch = { package: published.name, version: published.version, expectedHead: snapshot.success.commit }
         if (!isLockDispatch(dispatch)) return refused("the package or version cannot be dispatched for lock preparation")
+        if (args.management && !await Effect.runPromise(args.management.recheck)) return refused("Connector access changed.")
         let result: LockResult
         let proofRunId: string | undefined
         if (input.resolveBunLock !== undefined) {
@@ -292,6 +315,7 @@ export const dependencyFunctions = (input: {
             }
             if (received === null) {
               // A branch can advance after the connector's dispatch preflight. Only a fresh archive proves a retry is safe.
+              if (args.management) return refused("The organization workflow did not return a prepared lock.")
               if (input.sourceHead !== undefined) {
                 const latest = await input.sourceHead(repository)
                 if (latest !== null && latest !== dispatch.expectedHead) return "conflict"
@@ -313,10 +337,10 @@ export const dependencyFunctions = (input: {
           }
         }
         if (!isLockResult(result) || result.package !== dispatch.package || result.version !== dispatch.version || result.expectedHead !== dispatch.expectedHead ||
-            result.manifest !== pinned.success || result.manifestSha256 !== await sha256(pinned.success) ||
+            result.manifest !== updated || result.manifestSha256 !== await sha256(updated) ||
             result.baseLockSha256 !== await sha256(oldLock) ||
-            Object.keys(result.config).length !== Object.keys(installed.success).length ||
-            Object.entries(installed.success).some(([path, text]) => result.config[path] !== text)) {
+            Object.keys(result.config).length !== Object.keys(config).length ||
+            Object.entries(config).some(([path, text]) => result.config[path] !== text)) {
           return refused("the prepared lockfile was generated from different inputs")
         }
         if (result.lockfile.trim() === "" || result.lockfile === oldLock) return refused("Bun returned no updated lockfile")
@@ -329,11 +353,12 @@ export const dependencyFunctions = (input: {
       }
     }
     if (args.proof === true) return refused("No signed lockfile preparation result was received.")
+    if (args.management && !await Effect.runPromise(args.management.recheck)) return refused("Connector access changed.")
     const written = await ctx.runAction(component.repositories.commitSource, {
       connection: git.connection, caller, id: repository.id,
       repositoryImmutableId: repository.immutableId, ownerImmutableId: repository.ownerImmutableId,
       branch: repository.branch, expectedHead: snapshot.success.commit,
-      title: `Add ${published.name} ${published.version}`,
+      title: `${change?._tag === "Uninstall" ? "Remove" : "Add"} ${published.name} ${published.version}`,
       files: Object.entries(files).map(([path, text]) => ({ path, contents: base64Of(text) })),
     })
     if (written.status === "conflict") return "conflict"
@@ -342,7 +367,32 @@ export const dependencyFunctions = (input: {
     return { status: "committed", package: published.name, version: published.version, commit: written.commit, repository: repository.id }
   }
 
+  // A service for an authenticated tenant action, deliberately not a registered Convex function.
+  const connectorManagement = (ctx: Pick<GenericActionCtx<GenericDataModel>, "auth" | "runQuery" | "runAction" | "runMutation">): IConnectorManagement =>
+    new ConnectorManagement(input, {
+      ctx, holder: DEPENDENCIES_HOLDER, catalog: catalog(),
+      source: () => sourceRepositoryOf(process.env),
+      installBlocked: () => !trackedLockAdd() && input.installBlocked !== undefined,
+      async commit(management) {
+        const { access, published, change } = management
+        // Never call pinnedGit or grantCommit here. A conflict invalidates the selection, so there is no retry.
+        const outcome = await commitOnce(ctx, {
+          git: access.writer, repository: access.repository, kind: connectorKind, published, management,
+        })
+        if (outcome === "conflict" || outcome.status !== "committed" || !/^[0-9a-f]{40}$/.test(outcome.commit)) return false
+        if (change._tag === "Install") {
+          await ctx.runMutation(record, {
+            package: outcome.package, kind: "connector", version: outcome.version, commit: outcome.commit,
+            repository: outcome.repository, addedBy: access.account, addedAt: Date.now(),
+            requested: change.requested.map(({ provider, resourceType }) => ({ provider, resourceType })),
+          })
+        }
+        return true
+      },
+    })
+
   return {
+    connectorManagement,
     /**
      * Adds a package of Jive's public index to the organization (an owner only): commits it, pinned at npm's latest
      * version, to the organization's own repository, which the organization's pipeline then deploys. Answers the
@@ -389,7 +439,16 @@ export const dependencyFunctions = (input: {
         if (person?.role !== "owner") return { available: false, reason: "Owners only" }
         const repository = sourceRepositoryOf(process.env)
         if (Result.isFailure(repository)) return { available: false, reason: "The organization’s deployment repository is unavailable." }
-        if ((await pinnedGit(ctx, repository.success)).length !== 1) return { available: false, reason: needsWriter(repository.success.id).reason }
+        // resolve seeds pins and pinnedGit may create grants. Neither is a read-only availability check.
+        if (input.management) {
+          const service = connectorManagement(ctx)
+          const index = await Effect.runPromise(Effect.result(Effect.gen(() => service.index({ _tag: "Install", name: organization }))))
+          if (Result.isFailure(index)) return { available: false, reason: needsWriter(repository.success.id).reason }
+        } else {
+          if (input.repositoryAccounts || input.checkWriteAccess) return { available: false, reason: needsWriter(repository.success.id).reason }
+          const writers = withoutReplacedWriters({ writers: await gitHostConnections(ctx), connectors: input.connectors })
+          if (writers.length !== 1) return { available: false, reason: needsWriter(repository.success.id).reason }
+        }
         const blocked = trackedLockAdd() ? undefined : input.installBlocked
         return blocked === undefined ? { available: true } : { available: false, reason: blocked }
       },
@@ -426,7 +485,7 @@ export const dependencyFunctions = (input: {
         const rows = await ctx.db.query("dependencyAdditions").order("desc").take(50)
         return {
           status: "read" as const,
-          additions: rows.map(({ _id, _creationTime, ...row }: any) => ({ ...row, deployed: input.dependencies[row.package] === row.version })),
+          additions: rows.map(({ _id, _creationTime, requested: _privateIntent, ...row }) => ({ ...row, deployed: input.dependencies[row.package] === row.version })),
         }
       },
     }),

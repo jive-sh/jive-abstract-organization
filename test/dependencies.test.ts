@@ -1,8 +1,8 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { getFunctionName } from "convex/server"
-import { Result } from "effect"
+import { getFunctionName, type FunctionReturnType } from "convex/server"
+import { Effect, Result } from "effect"
 import { sha256, type LockDispatch } from "../app/dependencies/lock-preparation"
 import { preparationArtifacts, preparationSourceFiles } from "../app/dependencies/preparation-artifacts"
 import { DEPENDENCIES_HOLDER, dependencyFunctions } from "../app/dependencies/functions"
@@ -662,6 +662,147 @@ describe("tracked Bun lockfile", () => {
       .toEqual({ status: "refused", reason: "Bun resolution failed" })
     expect(host.head()).toBe(before)
     expect(db.rows).toEqual([])
+  })
+})
+
+describe("proposed tenant connector management through the existing dependency writer", () => {
+  const jira = publishedConnector("jive-connector-jira")
+  const requested = [{ provider: "task-board", resourceType: "task" }]
+  const mount = "taskBoardJira"
+  const install = { _tag: "Install", name: ORGANIZATION } as const
+  const uninstall = { _tag: "Uninstall", name: ORGANIZATION } as const
+
+  function managed(options: {
+    installed?: boolean
+    resolveBunLock?: Parameters<typeof dependencyFunctions>[0]["resolveBunLock"]
+  } = {}) {
+    const state = { active: true, head: host.head() }
+    const account = "account-alex"
+    const writer = { mount: "github", connection: "connection-1", providerAccountId: "owner-1" }
+    const functions = dependencyFunctions({
+      organization: ORGANIZATION, module: "dependencies", components, catalog, checkWriteAccess: true,
+      connectors: options.installed ? [{ mount: writer.mount }, { mount }] : [{ mount: writer.mount }],
+      dependencies: options.installed ? { [jira.name]: jira.version } : {},
+      resolveBunLock: options.resolveBunLock,
+      management: {
+        organizationId: "org-1",
+        authority: {
+          async currentAccess({ organization, organizationId, repository, holder }) {
+            return state.active ? { organization, organizationId, repository, holder, writer, account, role: "owner",
+              revision: "current", head: state.head, read: true, writeSource: true, expiresAt: Date.now() + 60_000 } : null
+          },
+          async offers() { return { revision: "listed", packages: [{ name: jira.name, version: jira.version, offers: requested }] } },
+          async removalEvidence(target) {
+            return { ...target, published: jira, bindings: 0, connections: 0, storedData: 0, grants: 0, dependencies: 0, protectedUntilDeployment: true }
+          },
+        },
+      },
+    })
+    const old = ctxFor(person("owner"))
+    const query = async (call: string, args: unknown): Promise<unknown> => {
+      if (call === mount + ".connection.forOrganization") return []
+      if (call === "github.connection.forOrganization") return host.connections.map((connection) => ({
+        ...connection, account: { id: writer.providerAccountId }, resources: [{ provider: "git-host", resourceType: "repository" }],
+      }))
+      return host.run(call, args)
+    }
+    const action = async (call: string, args: unknown): Promise<unknown> => {
+      if (call === "github.repositories.sourceWriteAccess") {
+        return { writable: host.grants.some((grant) => grant.holder === DEPENDENCIES_HOLDER && grant.permission === "read") }
+      }
+      return host.run(call, args)
+    }
+    const ctx: Parameters<typeof functions.connectorManagement>[0] = {
+      auth: { getUserIdentity: async () => ({ ...person("owner"), tokenIdentifier: "owner" }) },
+      runQuery: (ref, ...args) => query(String(ref), args[0]) as Promise<FunctionReturnType<typeof ref>>,
+      runAction: (ref, ...args) => action(String(ref), args[0]) as Promise<FunctionReturnType<typeof ref>>,
+      runMutation: (ref, ...args) => old.runMutation(ref, args[0]) as Promise<FunctionReturnType<typeof ref>>,
+    }
+    const service = functions.connectorManagement(ctx)
+    const revision = async (query: typeof install | typeof uninstall) =>
+      (await Effect.runPromise(Effect.gen(() => service.index(query)))).revision
+    const submit = (request: Parameters<typeof service.change>[0]) =>
+      Effect.runPromise(Effect.result(Effect.gen(() => service.change(request))))
+    const availability = functions.installAvailability as typeof functions.installAvailability & {
+      _handler(ctx: Parameters<typeof functions.connectorManagement>[0], args: {}): Promise<{ available: boolean }>
+    }
+    return { state, revision, submit, available: () => availability._handler(ctx, {}) }
+  }
+
+  function existingGrants() {
+    return ["read", "write-source"].map((permission) => ({
+      holder: DEPENDENCIES_HOLDER, resourceType: "repository", instance: REPOSITORY.id, immutableId: REPOSITORY.immutableId, permission,
+    }))
+  }
+
+  test("availability cannot supply a missing grant, and an installation and its inverse never replace any grant", async () => {
+    const add = managed()
+    expect(await add.available()).toMatchObject({ available: false })
+    expect(host.grants).toEqual([])
+    expect(host.calls.some((call) => call.function.endsWith(".allow"))).toBe(false)
+    host.grants = existingGrants()
+    expect(await add.available()).toEqual({ available: true })
+    const revision = await add.revision(install)
+    expect(await add.submit({ ...install, package: jira.name, requested, revision })).toEqual(Result.succeed("accepted"))
+    expect(db.rows).toMatchObject([{ package: jira.name, requested, addedBy: "account-alex" }])
+    expect(JSON.stringify(db.rows)).not.toContain(TOKEN)
+    expect(host.calls.find((call) => call.function.endsWith(".archiveLink"))?.args).toMatchObject({
+      ref: add.state.head, pin: { repositoryImmutableId: REPOSITORY.immutableId, ownerImmutableId: REPOSITORY.ownerImmutableId },
+    })
+    expect(host.file(INSTALLED_FILE)).toContain("identity: jiraIdentity")
+    const remove = managed({ installed: true })
+    expect(await remove.submit({ ...uninstall, mount, revision: await remove.revision(uninstall) })).toEqual(Result.succeed("accepted"))
+    expect(host.file("package.json")).toBe(MANIFEST.trimEnd())
+    expect(host.file(INSTALLED_FILE)).toBe(INSTALLED.trimEnd())
+    expect(host.file(CONVEX_CONFIG_FILE)).toBe(CONFIG.trimEnd())
+    expect(host.calls.filter((call) => call.function.endsWith(".commitSource"))).toHaveLength(2)
+    expect(host.calls.some((call) => call.function.endsWith(".allow"))).toBe(false)
+    expect(host.grants).toEqual(existingGrants())
+    expect(db.rows).toHaveLength(1)
+  })
+
+  test("the approved revision never follows a branch conflict", async () => {
+    host.grants = existingGrants()
+    const add = managed()
+    host.moveBeforeCommit = 1
+    const revision = await add.revision(install)
+    expect(await add.submit({ ...install, package: jira.name, requested, revision })).toEqual(Result.fail("refused"))
+    expect(host.calls.filter((call) => call.function.endsWith(".commitSource"))).toHaveLength(1)
+    expect(db.rows).toEqual([])
+  })
+
+  test("a different archive head is refused before any source write", async () => {
+    host.grants = existingGrants()
+    const add = managed()
+    add.state.head = "0".repeat(40)
+    const revision = await add.revision(install)
+    expect(await add.submit({ ...install, package: jira.name, requested, revision })).toEqual(Result.fail("refused"))
+    expect(host.calls.some((call) => call.function.endsWith(".commitSource"))).toBe(false)
+  })
+
+  test("a tracked lock requires exact preparation and current authority after it returns", async () => {
+    host = new FakeGitHost({ ...TEMPLATE_FILES, "bun.lock": "old lock\n" })
+    host.grants = existingGrants()
+    const mode = { value: "changed" }
+    const add = managed({ resolveBunLock: async ({ dispatch }) => {
+      const artifacts = preparationArtifacts(TEMPLATE_FILES, jira)
+      const manifest = mode.value === "changed" ? artifacts.manifest + "\n" : artifacts.manifest
+      if (mode.value === "revoked") add.state.active = false
+      return Result.succeed({ ...dispatch, ...artifacts, manifest, manifestSha256: await sha256(manifest),
+        baseLockSha256: await sha256("old lock\n"), lockfile: "new lock\n" })
+    } })
+    const request = { ...install, package: jira.name, requested, revision: await add.revision(install) }
+    expect(await add.submit(request)).toEqual(Result.fail("refused"))
+    mode.value = "revoked"
+    expect(await add.submit(request)).toEqual(Result.fail("refused"))
+    expect(host.calls.some((call) => call.function.endsWith(".commitSource"))).toBe(false)
+    add.state.active = true
+    mode.value = "valid"
+    expect(await add.submit(request)).toEqual(Result.succeed("accepted"))
+    expect(host.file("bun.lock")).toBe("new lock")
+    const remove = managed({ installed: true, resolveBunLock: async () => Result.fail("add only") })
+    expect(await remove.submit({ ...uninstall, mount, revision: await remove.revision(uninstall) })).toEqual(Result.fail("refused"))
+    expect(host.calls.filter((call) => call.function.endsWith(".commitSource"))).toHaveLength(1)
   })
 })
 

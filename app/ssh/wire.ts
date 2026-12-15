@@ -1,0 +1,49 @@
+import { Bytes } from "effect"
+import type { SignRequest } from "./authority"
+
+const algorithm = "ssh-ed25519"
+const text = (value: string) => new TextEncoder().encode(value)
+
+function field(value: string | Uint8Array) {
+  const bytes = typeof value === "string" ? text(value) : value
+  const length = new Uint8Array(4)
+  new DataView(length.buffer).setUint32(0, bytes.length)
+  return Bytes.concat([length, bytes])
+}
+
+// RFC 8709 encodes both keys and agent signatures as an algorithm string and a binary string.
+export const sshBlob = (bytes: Uint8Array) => Bytes.concat([field(algorithm), field(bytes)])
+export const publicKeyLine = (raw: Uint8Array) => `${algorithm} ${btoa(String.fromCharCode(...sshBlob(raw)))} jive.sh`
+
+export function validPublicKey(line: string): boolean {
+  const encoded = /^ssh-ed25519 ([A-Za-z0-9+/]{68}) jive\.sh$/.exec(line)?.[1]
+  if (encoded === undefined) return false
+  const blob = Uint8Array.from(atob(encoded), (character) => character.charCodeAt(0))
+  return publicKeyLine(blob.slice(-32)) === line
+}
+
+/**
+ * Check the exact bytes an agent receives. Neither a Git SSHSIG digest nor RFC 4252 user authentication
+ * identifies a repository. The authority must independently bind these bytes to the requested operation.
+ */
+export function validSshMessage({ publicKey, data: buffer, use }: SignRequest): boolean {
+  if (!validPublicKey(publicKey)) return false
+  const data = new Uint8Array(buffer)
+  if (use.operation === "sign" || use.operation === "file") {
+    const namespace = use.operation === "sign" ? "git" : use.namespace
+    if (!namespace || namespace.includes("\0") || (use.operation === "file" && namespace === "git")) return false
+    return [{ hash: "sha512", size: 64 }, { hash: "sha256", size: 32 }].some(({ hash, size }) =>
+      data.length >= size && Bytes.Equivalence(data, Bytes.concat([
+        text("SSHSIG"), field(namespace), field(""), field(hash), field(data.subarray(-size)),
+      ])))
+  }
+  const user = use.operation === "ssh" ? use.user : "git"
+  if (!user || user.includes("\0") || data.length < 4) return false
+  const size = new DataView(buffer).getUint32(0)
+  if (size !== 32 && size !== 48 && size !== 64) return false
+  const key = Uint8Array.from(atob(publicKey.split(" ")[1]!), (character) => character.charCodeAt(0))
+  return Bytes.Equivalence(data, Bytes.concat([
+    field(data.subarray(4, 4 + size)), Uint8Array.of(50), field(user), field("ssh-connection"),
+    field("publickey"), Uint8Array.of(1), field(algorithm), field(key),
+  ]))
+}

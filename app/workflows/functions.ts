@@ -104,6 +104,36 @@ const subWorkflowsNotInstalled = (workflows: ReadonlyArray<Workflow.WorkflowDefi
   )
 }
 
+export interface WorkflowInstallation {
+  readonly workflowNames: ReadonlyArray<string>
+  readonly workflows: ReadonlyArray<Workflow.WorkflowDefinition<any, any>>
+  readonly components: Readonly<Record<string, object>>
+  readonly connectors: { readonly organization: string; readonly installed: ReadonlyArray<InstalledConnector> }
+  /** Where uses of the workflows' resources are recorded beside their step runs (`machineLaunchUses` with the compute launcher), read for `requirements`. */
+  readonly otherUses?: ReadonlyArray<ResourceUseRecords>
+}
+
+export const workflowInstallation = (input: WorkflowInstallation) => {
+  refuseWorkflowListsThatDiffer({ workflowNames: input.workflowNames, workflows: input.workflows })
+  const list: ReadonlyArray<InstalledWorkflow> = input.workflows.map((definition) => {
+    // Convex types `componentsGeneric()` loosely; each entry is the platform's component, installed by installWorkflows.
+    const component = input.components[definition.name] as ComponentApi<any> | undefined
+    if (component === undefined) {
+      throw new ConvexError({ tag: "WorkflowNotInstalled", message: `${definition.name} has no component; convex.config.ts installs it with installWorkflows` })
+    }
+    return { definition, component }
+  })
+  const byName = installedByName(list)
+  const installed = (name: string): InstalledWorkflow => {
+    const workflow = byName.get(name)
+    if (workflow === undefined) throw new ConvexError({ tag: "WorkflowNotRegistered", message: `workflow ${name} is not installed in this organization` })
+    return workflow
+  }
+  const inventory = new ConnectorInventory({ ...input.connectors, components: input.components })
+  const resources = new OrganizationResources(byName, inventory, input.otherUses)
+  return { list, installed, inventory, resources }
+}
+
 /**
  * The Convex functions of an organization's workflows, each routed to the component of the workflow it names. The app
  * functions verify a person's organization token. Runtime operations stay internal, and workers reach the few they may
@@ -124,31 +154,8 @@ const subWorkflowsNotInstalled = (workflows: ReadonlyArray<Workflow.WorkflowDefi
  * name and its connector list (`installed.ts`, the one `installConnectors` mounts): a resource is bound to one of those
  * connectors' connections, read from them when the binding is checked.
  */
-export const workflowFunctions = (input: {
-  readonly workflowNames: ReadonlyArray<string>
-  readonly workflows: ReadonlyArray<Workflow.WorkflowDefinition<any, any>>
-  readonly components: Readonly<Record<string, object>>
-  readonly connectors: { readonly organization: string; readonly installed: ReadonlyArray<InstalledConnector> }
-  /** Where uses of the workflows' resources are recorded beside their step runs (`machineLaunchUses` with the compute launcher), read for `requirements`. */
-  readonly otherUses?: ReadonlyArray<ResourceUseRecords>
-}) => {
-  refuseWorkflowListsThatDiffer({ workflowNames: input.workflowNames, workflows: input.workflows })
-  const list: ReadonlyArray<InstalledWorkflow> = input.workflows.map((definition) => {
-    // Convex types `componentsGeneric()` loosely; each entry is the platform's component, installed by installWorkflows.
-    const component = input.components[definition.name] as ComponentApi<any> | undefined
-    if (component === undefined) {
-      throw new ConvexError({ tag: "WorkflowNotInstalled", message: `${definition.name} has no component; convex.config.ts installs it with installWorkflows` })
-    }
-    return { definition, component }
-  })
-  const byName = installedByName(list)
-  const installed = (name: string): InstalledWorkflow => {
-    const workflow = byName.get(name)
-    if (workflow === undefined) throw new ConvexError({ tag: "WorkflowNotRegistered", message: `workflow ${name} is not installed in this organization` })
-    return workflow
-  }
-  const inventory = new ConnectorInventory({ ...input.connectors, components: input.components })
-  const resources = new OrganizationResources(byName, inventory, input.otherUses)
+export const workflowFunctions = (input: WorkflowInstallation) => {
+  const { list, installed, inventory, resources } = workflowInstallation(input)
   const requirePerson = (ctx: { auth: Auth }, ownerOnly = false) => requireWorkflowPerson(ctx, { organization: input.connectors.organization, ownerOnly })
   const checkedFields = (workflow: string, fields: unknown) => {
     const result = encodedTaskFields({ workflow: installed(workflow).definition, fields })

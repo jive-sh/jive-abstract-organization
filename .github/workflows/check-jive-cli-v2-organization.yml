@@ -16,9 +16,10 @@ jobs:
       run:
         shell: bash
     env:
-      CONNECTOR_SHA: '088533266190b9921c527ec31ba3e3229898f9c4'
-      GH_CONNECTOR_SHA: 'b21cbca8861d920138737396fb914cf36515f244'
-      PLATFORM_SHA: 'b8aceb2d89e9615212c8a947f7120a5d29ab24cb'
+      CONNECTOR_SHA: '77f3007d09baf622a0105be8f5a2d30d45c46cb8'
+      GIT_HOST_SHA: '8974173103e3328ffb1b201e74648ccee0b8068c'
+      GH_CONNECTOR_SHA: '907a2906ff567064af7a5234b3432cf00d1ce115'
+      PLATFORM_SHA: 'e82bb78f7fef21e81898f28ff62f42cbf7212f89'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -30,6 +31,12 @@ jobs:
           repository: jive-sh/jive-abstract-connector
           ref: ${{ env.CONNECTOR_SHA }}
           path: connector
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: jive-sh/jive-abstract-resource-provider-git-host
+          ref: ${{ env.GIT_HOST_SHA }}
+          path: git-host
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -65,9 +72,36 @@ jobs:
             cmp "$source/bun.lock" "$pair/$source/bun.lock"
           }
           prepare connector "$CONNECTOR_SHA"
+          prepare git-host "$GIT_HOST_SHA"
           prepare github "$GH_CONNECTOR_SHA"
           prepare platform "$PLATFORM_SHA"
           prepare organization "$GITHUB_SHA"
+
+          # Only loopback is available to the fixtures. Drop privileges before running package code.
+          loopback() {
+            sudo -n unshare --net -- bash -euc '
+              ip link set lo up
+              exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs "$@"
+            ' bash env -i PATH="$PATH" "$@"
+          }
+          suite() {
+            local name=$1
+            shift
+            local home="$PAIR/home-$name" log="$PAIR/$name.log"
+            mkdir -p "$home/tmp"
+            echo "Checking $name"
+            loopback HOME="$home" TMPDIR="$home/tmp" PAIR="$PAIR" NO_COLOR=1 "$@" </dev/null > "$log" 2>&1 || {
+              local status=$?
+              grep -Eo '^[-a-zA-Z0-9_./]+\([0-9]+,[0-9]+\): error TS[0-9]+' "$log" || true
+              echo "::error::$name failed (exit $status). Private test output withheld."
+              exit "$status"
+            }
+            grep -E '^[[:space:]]*[1-9][0-9]* pass$' "$log" || {
+              echo "::error::No passing tests reported for $name"
+              exit 1
+            }
+          }
+          declare -f loopback suite > "$pair/loopback.sh"
 
       - name: Pack the connector library, its Linux CLI and the workflow platform
         timeout-minutes: 8
@@ -81,6 +115,17 @@ jobs:
           bun run jive:cicd:build
           (cd dist/base && bun pm pack --quiet --filename "$PAIR/platform.tgz")
           sha256sum "$PAIR/connector.tgz" "$PAIR/connector-linux.tgz" "$PAIR/platform.tgz"
+
+      - name: Check connector grants and manual workflow moves on loopback
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          umask 077
+          source "$PAIR/loopback.sh"
+          cd "$PAIR/connector"
+          suite connector bun run jive:cicd:audit
+          cd "$PAIR/platform"
+          suite move-to bun test ./component/move-to.test.ts
 
       - name: Prepare a private loopback backend for codegen and the connector fixture
         timeout-minutes: 4
@@ -130,6 +175,18 @@ jobs:
             ln -s "$PAIR/backend" "$home/backend"
           done
 
+          # Convex 1.51.0 requests the latest version even for anonymous keygen with a cached binary.
+          # Supply just that metadata offline. Keep the real CLI and digest-checked backend.
+          cat > "$PAIR/convex" <<CLI
+          #!/usr/bin/env node
+          const request = globalThis.fetch
+          globalThis.fetch = (input, init) => input === "https://version.convex.dev/v1/local_backend_version"
+            ? Promise.resolve(Response.json({ version: "$version" }))
+            : request(input, init)
+          import("../convex/bin/main.js")
+          CLI
+          chmod 700 "$PAIR/convex"
+
       - name: Install paired packages and check the regenerated GitHub API against the exact connector contract
         timeout-minutes: 10
         run: |
@@ -153,25 +210,50 @@ jobs:
               elif .version != $version then error("Expected " + $name + " version " + $version)
               else {name, version} end' "$target/package.json"
           }
-          declare -f install_candidate > "$PAIR/install-candidate.sh"
-          for project in github organization; do
-            modules="$PAIR/$project/node_modules"
+          install_connector() {
+            local modules=$1
             install_candidate connector "$modules/jive-abstract-connector" jive-abstract-connector 0.10.2-local
             # The local file dependency uses its platform alias as the package name.
             install_candidate connector-linux "$modules/jive-abstract-connector-linux-x64" jive-abstract-connector-linux-x64 0.10.2-local-linux-x64
             cmp "$PAIR/connector/dist/base/dist/internal/public/connector.js" "$modules/jive-abstract-connector/dist/internal/public/connector.js"
             cmp "$PAIR/connector/dist/linux-x64/multi-call-binary" "$modules/jive-abstract-connector-linux-x64/multi-call-binary"
-          done
+            cmp "$PAIR/connector/src/index.ts" "$modules/jive-abstract-connector/src/index.ts"
+            cmp "$PAIR/connector/src/internal/public/connector.ts" "$modules/jive-abstract-connector/src/internal/public/connector.ts"
+          }
+          install_provider() {
+            local modules=$1 provider="$1/jive-abstract-resource-provider-git-host"
+            install_connector "$modules"
+            install_candidate git-host "$provider" jive-abstract-resource-provider-git-host 0.3.0-local
+            cmp "$PAIR/git-host/src/index.ts" "$provider/src/index.ts"
+            cmp "$PAIR/git-host/src/internal/public/git-host.ts" "$provider/src/internal/public/git-host.ts"
+            cmp "$PAIR/git-host/dist/base/dist/internal/public/git-host.js" "$provider/dist/internal/public/git-host.js"
+          }
+          declare -f install_candidate install_connector install_provider > "$PAIR/install-candidate.sh"
+          source "$PAIR/loopback.sh"
+          (
+            cd "$PAIR/git-host"
+            install_connector node_modules
+            bun run jive:cicd:build
+            install_connector node_modules
+            loopback HOME="$PAIR" bun run jive:cicd:audit
+            cd dist/base
+            bun pm pack --quiet --filename "$PAIR/git-host.tgz"
+          )
+          sha256sum "$PAIR/git-host.tgz"
+          install_provider "$PAIR/github/node_modules"
+          install_provider "$PAIR/organization/node_modules"
           platform="$PAIR/organization/node_modules/@jive-sh/workflow-platform"
           install_candidate platform "$platform" @jive-sh/workflow-platform 2.2.0-local
           cmp platform/component/tasks.ts "$platform/component/tasks.ts"
           cmp platform/component/_generated/component.ts "$platform/component/_generated/component.ts"
+          grep -Fq 'moveTo: FunctionReference<' "$platform/component/_generated/component.ts"
 
           cd "$PAIR/github"
+          cp --remove-destination "$PAIR/convex" node_modules/.bin/convex
           convex() {
             echo "Anonymous Convex $1"
-            timeout -k 5s 100s env -i HOME="$PAIR/codegen" PATH="$PATH" TMPDIR="$PAIR/codegen/tmp" \
-              CONVEX_AGENT_MODE=anonymous node_modules/.bin/convex "$@" </dev/null > "$PAIR/codegen/$1.log" 2>&1 || {
+            loopback HOME="$PAIR/codegen" TMPDIR="$PAIR/codegen/tmp" CONVEX_AGENT_MODE=anonymous \
+              timeout -k 5s 100s node_modules/.bin/convex "$@" </dev/null > "$PAIR/codegen/$1.log" 2>&1 || {
               local status=$?
               echo "::error::Convex $1 failed (exit $status). Private backend output withheld."
               exit "$status"
@@ -207,22 +289,20 @@ jobs:
           # Local installation runs bun add --no-save and can restore lockfile
           # dependencies. Audit the same archives used for the source build.
           source "$PAIR/install-candidate.sh"
-          install_candidate connector node_modules/jive-abstract-connector jive-abstract-connector 0.10.2-local
-          install_candidate connector-linux node_modules/jive-abstract-connector-linux-x64 jive-abstract-connector-linux-x64 0.10.2-local-linux-x64
+          source "$PAIR/loopback.sh"
+          install_provider node_modules
           install_candidate platform node_modules/@jive-sh/workflow-platform @jive-sh/workflow-platform 2.2.0-local
           install_candidate github node_modules/jive-connector-github jive-connector-github 0.4.1-local
           cmp "$PAIR/platform/component/_generated/component.ts" node_modules/@jive-sh/workflow-platform/component/_generated/component.ts
           cmp "$PAIR/github/src/component/_generated/component.ts" node_modules/jive-connector-github/src/component/_generated/component.ts
-          bun run jive:cicd:audit > "$PAIR/audit.log" 2>&1 || {
-            status=$?
-            grep -Eo '^[-a-zA-Z0-9_./]+\([0-9]+,[0-9]+\): error TS[0-9]+' "$PAIR/audit.log" || true
-            echo "::error::Organization audit failed (exit $status). Private test output withheld."
-            exit "$status"
-          }
-          grep -E '^[[:space:]]*[0-9]+ (pass|fail|skip)$' "$PAIR/audit.log" || true
+          diff -qr "$PAIR/github/dist/package/dist" node_modules/jive-connector-github/dist
+          for fixture in organization-ssh named-resources named-resource-operations connector-management; do
+            test -s "test/$fixture.test.ts"
+          done
+          suite organization bun run jive:cicd:audit
           (cd dist/base && bun pm pack --quiet --filename "$PAIR/organization.tgz")
           sha256sum "$PAIR/organization.tgz"
-          for project in connector github platform organization; do
+          for project in connector git-host github platform organization; do
             cmp "$GITHUB_WORKSPACE/$project/bun.lock" "$PAIR/$project/bun.lock"
             cmp "$GITHUB_WORKSPACE/$project/package.json" "$PAIR/$project/package.json"
           done
@@ -231,6 +311,8 @@ jobs:
         timeout-minutes: 4
         run: |
           set -euo pipefail
+          umask 077
+          source "$PAIR/loopback.sh"
           mkdir "$PAIR/consumer"
           cd "$PAIR/consumer"
           cp -a "$PAIR/organization/node_modules" .
@@ -242,8 +324,64 @@ jobs:
           mkdir test
           cp "$PAIR/organization/.github/paired-ci/workflow-view.ts" test/workflow-view.test.ts
           cp "$PAIR/organization/test/sub-workflows/definitions.ts" .
-          bun test --timeout 60000 ./test/workflow-view.test.ts
+          suite rendered bun test --timeout 60000 ./test/workflow-view.test.ts
+          # Compile the rendered consumer against the generated mutation and the proposed provider types.
+          cat > test/paired-provider.test.ts <<'TYPES'
+          import { expect, expectTypeOf, test } from "bun:test"
+          import { resolve } from "node:path"
+          import type { FunctionReference } from "convex/server"
+          import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
+          import { gitHost, type GitHostConnectionHooks, type GitHostKeyAuthority } from "jive-abstract-resource-provider-git-host"
+          import { organizationSshFunctions, organizationSshTables } from "jive-abstract-organization/app/index.js"
+          import type { gitHubConnectionHooks } from "../github/src/git-host/connection"
+
+          test("the installed GitHub connector and organization use the paired provider and connector", () => {
+            const modules = resolve("node_modules")
+            const provider = "jive-abstract-resource-provider-git-host"
+            const connector = "jive-abstract-connector"
+            for (const importer of ["jive-connector-github/dist/component", "jive-connector-github/dist/git-host", "jive-abstract-organization/app/ssh"]) {
+              expect(Bun.resolveSync(provider, resolve(modules, importer))).toBe(resolve(modules, provider, "dist/index.js"))
+              expect(Bun.resolveSync(connector, resolve(modules, importer))).toBe(resolve(modules, connector, "dist/index.js"))
+            }
+            expect(Bun.resolveSync(connector, resolve(modules, provider, "dist/internal/public"))).toBe(resolve(modules, connector, "dist/index.js"))
+            expect(gitHost.connectionHooks.commitIdentity.requires).toBe("read")
+            expect(typeof organizationSshFunctions).toBe("function")
+            expect(organizationSshTables.organizationSshKeys).toBeDefined()
+            expectTypeOf<ReturnType<typeof gitHubConnectionHooks>>().toEqualTypeOf<GitHostConnectionHooks>()
+            expectTypeOf<NonNullable<Parameters<typeof gitHubConnectionHooks>[0]["authority"]>>().toEqualTypeOf<GitHostKeyAuthority>()
+            expectTypeOf<ComponentApi["tasks"]["moveTo"]>().toEqualTypeOf<
+              FunctionReference<"mutation", "internal", { workflow: string; task: string; step: string }, null>
+            >()
+          })
+          TYPES
+          # The proposed hooks are internal to the component. Point the unchanged fixtures' relative
+          # imports at the emitted JS in the installed tarball, without exposing a package subpath or route.
+          mkdir github
+          ln -s ../node_modules/jive-connector-github/dist github/src
+          test -s github/src/git-host/connection.js
+          test -s github/src/git-host/connection.d.ts
+          cp -R "$PAIR/github/test" github/test
+          suite provider bun test ./test/paired-provider.test.ts
           node_modules/.bin/tsc --noEmit -p tsconfig.json
+
+      - name: Check GitHub grants, commit identity and both SSH key titles against the installed archives
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          umask 077
+          source "$PAIR/loopback.sh"
+          cd "$PAIR/consumer"
+          suite github-component bun test ./github/test/component.test.ts ./github/test/github.test.ts ./github/test/credential.test.ts
+          suite git-host-connection bun test ./github/test/git-host-connection.test.ts
+          for required in \
+            "checks the current holder, organization, reach, read permission and repository pin before returning the public author" \
+            "titles both registrations with each Jive organization and leaves existing keys and titles alone on replay" \
+            "rechecks the organization's current key and consent immediately before writing"; do
+            grep -Fq "(pass) $required" "$PAIR/git-host-connection.log" || {
+              echo "::error::Missing passing case for $required"
+              exit 1
+            }
+          done
 
       - name: Require accessDenied before a grant, on the wrong account and after revocation
         timeout-minutes: 7
@@ -254,9 +392,10 @@ jobs:
           # A zero-test filter can exit successfully. Require a passing coded case, never a legacy run.
           case_name="a member's grant, refusal and revocation leave the automation account pinned \(coded refusals\)"
           log="$PAIR/member.log"
-          timeout -k 10s 330s env -i HOME="$PAIR/organization/.home-connectors" PATH="$PATH" \
-            TMPDIR="$PAIR/organization/.home-connectors/tmp" NO_COLOR=1 \
-            bun test ./integration-connectors/connectors.test.ts -t "$case_name" </dev/null > "$log" 2>&1 || {
+          source "$PAIR/loopback.sh"
+          cp --remove-destination "$PAIR/convex" node_modules/.bin/convex
+          loopback HOME="$PAIR/organization/.home-connectors" TMPDIR="$PAIR/organization/.home-connectors/tmp" NO_COLOR=1 \
+            timeout -k 10s 330s bun test ./integration-connectors/connectors.test.ts -t "$case_name" </dev/null > "$log" 2>&1 || {
             status=$?
             echo "::error::The member integration failed (exit $status). Private fixture output withheld."
             exit "$status"
