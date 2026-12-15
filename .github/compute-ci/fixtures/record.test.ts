@@ -1,20 +1,16 @@
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { resolve } from "node:path"
-import { computeLauncherFunctions, computeLauncherTables, lineIdOf, type WorkflowGraph } from "@jive-sh/workflow-platform"
-import schema from "@jive-sh/workflow-platform/component/schema.ts"
+import { Workflow } from "@jive-sh/workflow-platform"
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
-import { computeCheck } from "jive-agentic-workflow-compute-check/workflows"
-import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric } from "convex/server"
-import { v } from "convex/values"
-import { convexTest } from "convex-test"
+import { workflowHolder } from "jive-abstract-organization/app/index.js"
+import { computeCheck, computeMountCheck } from "jive-agentic-workflow-compute-check/workflows"
+import { defineSchema } from "convex/server"
+import { bind, computeMount, dispatch, installedApp, inventory, organization, register, request, unbind, useFixtureSigner } from "./fixture-app"
+import { recordingProvider } from "./recording-provider"
 import fixture from "./shared-inputs.json"
+import "./dispatcher"
+import "./lifecycle"
 
-const directory = resolve("node_modules/@jive-sh/workflow-platform/component")
-const modules = Object.fromEntries([...new Bun.Glob("**/*.ts").scanSync(directory)]
-  .filter(file => !file.endsWith(".test.ts"))
-  .map(file => ["./component/" + file, () => import(resolve(directory, file))]))
-const connection = "computeDigitalOcean:fixture"
 const bindings = new Map(Object.entries(fixture.bindings))
 const declarations = new Map(Object.entries(fixture.resources))
 const digest = (text: string) => createHash("sha256").update(text).digest("hex")
@@ -22,100 +18,142 @@ type Mount = { filesystem: string; path: string; readOnly: boolean }
 type Launch = { step: string; worker: string; mounts: Mount[] }
 type Evidence = { step: string; filesystem: string; path: string; sha256: string }
 
+const bucketMount = "objectStore"
+
+test("installed compute checks require run on the declared worker of each machine step", () => {
+  for (const { graph } of [computeCheck, computeMountCheck]) {
+    const steps = graph.steps.filter(step => step.machine)
+    expect(steps.length).toBeGreaterThan(0)
+    for (const step of steps) {
+      const names = (step.access?.resources ?? []).filter(name => graph.resources?.[name]?.type === "worker")
+      expect(names).toHaveLength(1)
+      expect(graph.resources?.[names[0]!]).toEqual({ provider: "compute", type: "worker", permissions: ["run"] })
+    }
+  }
+})
+
 test("the installed launcher resolves shared inputs before asking the recording provider to create workers", async () => {
-  process.env.CONVEX_CLOUD_URL = "http://127.0.0.1:3210"
+  await useFixtureSigner()
   const launches: Launch[] = []
   const unboundLaunches: Launch[] = []
   const objectReads: { step: string; bucket: string; key: string }[] = []
   const published: Evidence[] = []
   const consumers: (Evidence & { write: "denied" })[] = []
   const volume = new Map<string, string>()
-  for (const item of [...fixture.steps, fixture.steps[1]!]) {
-    const unbound = launches.length === fixture.steps.length
-    const workflow = item.id.split(".")[0]!
-    const step = item.id.split(".")[1]!
-    const resources: NonNullable<WorkflowGraph["resources"]> = {}
-    const requirements = item.access.map(name => {
-      const declaration = declarations.get(name)!
-      const { provider, type, permissions } = declaration
-      // Worker run grants are minted by the launcher. Only the provider sees pool/share IDs.
-      if (type === "worker") expect(permissions).toEqual(["run"])
-      resources[name] = type === "worker" ? { provider, type } : declaration
-      const id = bindings.get(name)!
-      if (unbound && name === "inputs") return { name, status: "unbound" as const, reason: "missing binding" }
-      return { name, status: "bound" as const, binding: { provider, type,
-        connection: provider === "compute" ? connection : "objectStore:fixture",
-        instance: type === "filesystem" ? "shared/" + id : id } }
-    })
-    const graph: WorkflowGraph = {
-      name: workflow, resources, events: [{ id: "request", kind: "request" }],
+  const reader = fixture.steps[1]!
+  const cases = [
+    ...fixture.steps.map(item => ({ item, remove: "" })),
+    { item: reader, remove: reader.mounts[0]!.filesystem },
+    { item: reader, remove: reader.worker },
+  ]
+  for (const { item, remove } of cases) {
+    const [workflow, step] = item.id.split(".")
+    if (!workflow || !step) throw Error("Invalid fixture step")
+    const resources = Object.fromEntries(item.access.map(name => {
+      const declaration = declarations.get(name)
+      if (!declaration || !bindings.has(name)) throw Error("Undeclared fixture resource")
+      return [name, declaration]
+    }))
+    expect(resources[item.worker]).toEqual({ provider: "compute", type: "worker", permissions: ["run"] })
+    const definition = Workflow.make({
+      name: workflow, resources, task: computeCheck.task, events: { request: { kind: "request" } },
       budgets: { cpu: 1, agents: 0 }, endStates: ["done"],
-      steps: [{ id: step, kind: "code", endStates: ["done"], access: { resources: item.access },
-        machine: { command: ["false"], image: "fixture/never-run", timeoutSeconds: 60,
-          cpus: 1, memoryGib: 1, network: { kind: "none" }, filesystems: item.mounts } }],
-      lines: [{ from: { event: "request" }, to: { step } }, { from: { step, endState: "done" }, to: { end: "done" } }]
-        .map(line => ({ ...line, id: lineIdOf(line) })),
-    }
-    const components: Record<string, object> = componentsGeneric()
-    const api = components[workflow] as ComponentApi
-    let resolutions = 0
-    const launcher = computeLauncherFunctions({
-      module: "launcher", organization: "fixture", mount: "computeDigitalOcean", workerModule: "workers",
-      workflows: [{ ...computeCheck, name: workflow, graph }], components,
-      inventory: { connections: async () => [{ connection }] },
-      resources: {
-        requirementsFor: async () => { resolutions++; return requirements },
-        grantsOn: async () => requirements.flatMap(r => r.status === "bound" && r.binding.type === "filesystem"
-          ? [{ resourceType: "filesystem", instance: r.binding.instance, permission: "mount" }] : []),
-        reconcileGrants: async () => {},
-      },
-      readSpendingLimit: async () => ({ holds: false }), workflowHolder: name => "workflow:" + name,
-      organizationIssuer: () => "http://127.0.0.1:3211", signingKey: () => "fixture", signWorkerToken: async () => "fixture",
-    })
-    const t = convexTest(defineSchema(computeLauncherTables), {
-      "./_generated/api.ts": async () => ({}), "./launcher.ts": async () => launcher,
-    })
-    t.registerComponent(workflow, schema, modules)
-    const lookup = { caller: v.any(), connection: v.string(), id: v.string() }
-    const unexpected = actionGeneric({ args: lookup, handler: () => { throw Error("Unexpected provider operation") } })
-    t.registerComponent("computeDigitalOcean", defineSchema({}), {
-      "./_generated/api.ts": async () => ({}),
-      "./connection.ts": async () => ({ allow: mutationGeneric({
-        args: { connection: v.string(), organization: v.string(), holder: v.string(), grants: v.array(v.any()) },
-        handler: (_, args) => {
-          expect(args.grants).toContainEqual({ resourceType: "worker", instance: bindings.get(item.worker), permission: "run" })
-          return null
-        },
-      }) }),
-      "./workers.ts": async () => ({
-        get: unexpected, remove: unexpected,
-        create: actionGeneric({ args: { caller: v.any(), connection: v.string(), spec: v.any() }, handler: (_, { spec }) => {
-          const observed = spec.environment.JIVE_WORKFLOW + "." + spec.environment.JIVE_COMPUTE_STEP
-          const mounts = spec.filesystems.map((entry: Mount) => {
-            expect(entry.filesystem).toStartWith("shared/")
-            return { ...entry, filesystem: entry.filesystem.slice("shared/".length) }
-          })
-          const record = { step: observed, worker: spec.pool, mounts }
-          if (unbound) unboundLaunches.push(record)
-          else launches.push(record)
-          return { status: "ready", resource: { state: "starting" } }
-        } }),
+      steps: builder => ({
+        [step]: builder.code({
+          endStates: ["done"], access: { resources: item.access },
+          machine: { module: "fixture/workflows", most: 1, command: ["false"], image: "fixture/never-run", timeoutSeconds: 60,
+            cpus: 1, memoryGib: 1, network: { kind: "none" }, filesystems: item.mounts },
+          run: function* () { throw Error("Recording fixture cannot execute a workload") },
+        }),
       }),
+      lines: [{ from: { event: "request" }, to: { step } }, { from: { step, endState: "done" }, to: { end: "done" } }],
     })
-    await t.mutation(api.workflows.register, { graph, package: { name: "fixture", version: "1.0.0" } })
-    await t.mutation(api.tasks.create, { workflow, event: "request", fields: {} })
-    const before = launches.length
-    const turns = await t.action(makeFunctionReference<"action">("launcher:launch"), {})
+    const app = installedApp(definition, [computeMount, bucketMount])
+    const { t, components, launcher } = app
+    const api = components[workflow] as ComponentApi
+    expect(Object.hasOwn(launcher, "check")).toBe(false)
+    const provider = recordingProvider(app)
+    const instanceOf = (name: string) => (resources[name].type === "filesystem" ? "shared/" : "") + bindings.get(name)!
+    t.registerComponent(bucketMount, defineSchema({}), {
+      "./connector/_generated/api.ts": async () => ({}),
+      "./connector/connection.ts": async () => inventory([fixture.resources.inputsArchive]),
+    })
+    const pool = bindings.get(item.worker)!
+    const caller = { organization, holder: workflowHolder(workflow) }
+    const address = { connection: "fixture", caller, id: pool }
+    const sibling = pool + "/sibling"
+    provider.remember({ ...address, caller: { ...caller, holder: workflowHolder("other") } }, sibling, Date.now() + 60_000)
+    await t.run(ctx => ctx.db.insert("computePreparation", { organization, mount: computeMount, active: true }))
+    await t.action(register, {})
+    for (const resource of item.access) {
+      const { provider, type } = resources[resource]
+      const mount = provider === "compute" ? computeMount : bucketMount
+      await t.mutation(bind, { workflow, resource, provider, type, connection: mount + ":fixture", instance: instanceOf(resource) })
+    }
+    const expected = item.access.filter(name => resources[name].provider === "compute").map(name => ({
+      resourceType: resources[name].type, instance: instanceOf(name), permission: resources[name].permissions[0],
+    }))
+    const grants = (await provider.writes()).at(-1)!
+    expect(grants).toMatchObject({ ...caller, connection: "fixture" })
+    expect(grants.grants).toHaveLength(expected.length)
+    for (const grant of expected) expect(grants.grants).toContainEqual(grant)
+    const task = { workflow, event: "request", fields: {} }
+    await t.mutation(request, task)
+    if (remove) {
+      await t.mutation(unbind, { workflow, resource: remove })
+      await expect(t.mutation(request, task)).rejects.toThrow("unbound")
+    }
+    const writesAfterBinding = await provider.writes()
+    const turns = await t.action(dispatch, {})
     await t.finishAllScheduledFunctions(() => {})
-    expect(resolutions).toBeGreaterThan(0)
-    if (unbound) {
+    expect(await provider.writes()).toEqual(writesAfterBinding)
+    if (remove) {
+      for (const { step, worker, mounts } of provider.creates) unboundLaunches.push({ step, worker, mounts })
+      expect(provider.actions).toEqual([])
+      expect(writesAfterBinding.at(-1)?.grants.some(grant => grant.instance === instanceOf(remove))).toBe(false)
       expect(turns).toMatchObject([{ workflow, started: [], drain: [] }])
       expect(await t.run(ctx => ctx.db.query("computeLaunches").collect())).toEqual([])
       expect((await t.query(api.workflows.counts, { workflow })).lines[0]?.tasks).toBe(1)
       continue
     }
-    expect(launches).toHaveLength(before + 1)
-    const launch = launches[before]!
+    expect(provider.creates).toHaveLength(1)
+    const recorded = provider.creates[0]!
+    expect(recorded.resource).toBe(item.worker)
+    const launch = { step: recorded.step, worker: recorded.worker, mounts: recorded.mounts.map(entry => {
+      expect(entry.filesystem).toStartWith("shared/")
+      return { ...entry, filesystem: entry.filesystem.slice("shared/".length) }
+    }) }
+    launches.push(launch)
+    const workerId = [...provider.workers.keys()].find(id => id !== sibling)
+    if (!workerId || !workerId.startsWith(pool + "/")) throw Error("No bound worker")
+    expect(provider.actions).toEqual([{ operation: "create", connection: "fixture", worker: workerId }])
+    const workers = provider.refs
+    const retry = { pool, name: workerId.slice(pool.length + 1), image: "fixture/never-run", command: ["false"],
+      cpus: 1, memoryGib: 1, timeoutSeconds: 60, network: { kind: "none" }, environment: {}, filesystems: [] }
+    expect(await t.action(workers.createBound, { ...address, spec: retry })).toMatchObject({ status: "ready", resource: { id: workerId } })
+    expect(await t.action(workers.createBound, { ...address, spec: { ...retry, pool: "wrong" } })).toMatchObject({ status: "refused" })
+    for (const probe of [
+      { ...address, worker: sibling },
+      { ...address, worker: workerId, caller: { ...caller, holder: workflowHolder("other") } },
+      { ...address, worker: workerId, caller: { ...caller, organization: "other" } },
+      { ...address, worker: workerId, connection: "other" },
+      { ...address, worker: workerId, id: "other" },
+    ]) {
+      const { worker, ...target } = probe
+      expect(await t.action(workers.createBound, { ...target, spec: { ...retry, pool: target.id, name: worker.split("/")[1] } })).toMatchObject({ status: "refused" })
+      for (const operation of [workers.getBound, workers.removeBound]) {
+        expect(await t.action(operation, probe)).toMatchObject({ status: "refused" })
+      }
+    }
+    // A second real launcher turn reads the terminal result and removes just its own worker.
+    expect(provider.creates).toHaveLength(1)
+    provider.actions.length = 0
+    provider.finish()
+    await t.action(dispatch, {})
+    await t.finishAllScheduledFunctions(() => {})
+    expect(provider.actions).toEqual(["get", "remove"].map(operation => ({ operation, connection: "fixture", worker: workerId })))
+    expect([...provider.workers.keys()]).toEqual([sibling])
+    expect(await provider.writes()).toEqual(writesAfterBinding)
     const mount = launch.mounts[0]!
     const { filesystem, path } = mount
     const key = filesystem + ":" + path
@@ -124,9 +162,9 @@ test("the installed launcher resolves shared inputs before asking the recording 
       volume.set(key, text)
     }
     if (item.access.includes("inputsArchive")) {
-      const archive = requirements.find(r => r.name === "inputsArchive")
-      if (archive?.status !== "bound") throw Error("Missing bucket")
-      objectReads.push({ step: launch.step, bucket: archive.binding.instance, key: fixture.object.key })
+      const archive = await t.run(ctx => ctx.db.query("resourceBindings").withIndex("by_workflow_resource", q => q.eq("workflow", workflow).eq("resource", "inputsArchive")).unique())
+      if (!archive) throw Error("Missing bucket")
+      objectReads.push({ step: launch.step, bucket: archive.instance, key: fixture.object.key })
       const sha256 = digest(fixture.object.text)
       expect(sha256).toBe(fixture.object.sha256)
       write(fixture.object.text)

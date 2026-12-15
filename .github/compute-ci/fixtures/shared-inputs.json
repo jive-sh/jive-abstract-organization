@@ -47,9 +47,9 @@
     "inputsWriter": "fixture-inputs",
     "inputs": "fixture-inputs",
     "inputsArchive": "fixture-account/default/fixture-bucket",
-    "codeMachines": "fixture-codeMachines",
-    "compileMachines": "fixture-compileMachines",
-    "browserMachines": "fixture-browserMachines"
+    "codeMachines": "fixture-code-machines",
+    "compileMachines": "fixture-compile-machines",
+    "browserMachines": "fixture-browser-machines"
   },
   "object": {
     "key": "fixture/part-00",

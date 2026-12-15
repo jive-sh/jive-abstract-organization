@@ -7,8 +7,23 @@ import { mutation } from "@jive-sh/workflow-platform/component/_generated/server
 import { machineDemand } from "@jive-sh/workflow-platform/component/worker.ts"
 import { computeLauncherFunctions, computeLauncherTables as tables, workerFunctions } from "jive-abstract-organization/app/index.js"
 import { compute } from "jive-abstract-resource-provider-compute"
+import type { ComponentApi as DigitalOcean } from "jive-connector-digitalocean/_generated/component.js"
+import type { FunctionReference } from "convex/server"
+
+// The real consumer audit and the paired smoke typecheck compile these against the installed declarations.
+type Workers = DigitalOcean["workers"]
+type BoundContract<Op extends "create" | "get" | "remove", Extra> =
+  FunctionReference<"action", "internal", FunctionArgs<Workers[Op]> & Extra, FunctionReturnType<Workers[Op]>>
+type BoundOperations = {
+  createBound: BoundContract<"create", { id: string }>
+  getBound: BoundContract<"get", { worker: string }>
+  removeBound: BoundContract<"remove", { worker: string }>
+}
+type InstalledOperations = Pick<Workers, keyof BoundOperations>
+const compatible: [InstalledOperations extends BoundOperations ? true : false, BoundOperations extends InstalledOperations ? true : false] = [true, true]
 
 test("installed runtime, generated references and component use the paired launcher API", () => {
+  expect(compatible).toEqual([true, true])
   const args: FunctionArgs<ComponentApi["worker"]["machineDemand"]> = { workflow: "build", live: [], available: [] }
   const result: FunctionReturnType<ComponentApi["worker"]["machineDemand"]> = { start: [], drain: [], more: false }
   expect([args.workflow, result.start.length]).toEqual(["build", 0])
