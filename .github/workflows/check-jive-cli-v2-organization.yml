@@ -200,7 +200,7 @@ jobs:
           chmod 700 "$launcher"
           # A new version between the download and either setup must not start an unconstrained binary.
           chmod 500 "$PAIR/binaries"
-          for home in "$PAIR/codegen" "$PAIR/bootstrap-home" "$PAIR/organization/.home-connectors"; do
+          for home in "$PAIR/codegen" "$PAIR/bootstrap-home" "$PAIR/github-example-home" "$PAIR/organization/.home-connectors"; do
             mkdir -p "$home/.cache/convex" "$home/tmp"
             ln -s "$PAIR/binaries" "$home/.cache/convex/binaries"
             ln -s "$PAIR/backend" "$home/backend"
@@ -332,6 +332,8 @@ jobs:
           git -C "$GITHUB_WORKSPACE/github" diff --no-ext-diff --no-color HEAD -- src/component/_generated > "$RUNNER_TEMP/github-declarations.patch"
           test ! -s "$RUNNER_TEMP/github-declarations.patch"
           git -C "$GITHUB_WORKSPACE/github" restore --worktree -- src/component/_generated
+          # A newly generated file would escape the four tracked-file comparisons above.
+          diff -qr "$GITHUB_WORKSPACE/github/src/component/_generated" src/component/_generated
           bun run jive:cicd:build
           cmp node_modules/.bin/jive-connector "$PAIR/connector/dist/linux-x64/multi-call-binary"
           test -s dist/contract-check.ts
@@ -353,6 +355,55 @@ jobs:
           path: ${{ runner.temp }}/github-declarations.patch
           retention-days: 3
           if-no-files-found: ignore
+
+      - name: Install the packed GitHub connector in its standalone example and run the Convex audit
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          umask 077
+          source "$PAIR/loopback.sh"
+          mkdir "$PAIR/github-example"
+          cd "$PAIR/github-example"
+          cp -R "$GITHUB_WORKSPACE/github/example/convex" convex
+          test -s convex/convex.config.ts
+          test ! -e convex/_generated
+          # Match the connector abstract's audit app. Only its two unpublished dependencies need overrides.
+          jq --arg pair "$PAIR" '{
+            name: "audit-app", private: true, type: "module",
+            dependencies: { convex: .devDependencies.convex, (.name): ("file:" + $pair + "/github.tgz") },
+            devDependencies: { typescript: .devDependencies.typescript },
+            overrides: {
+              "jive-abstract-connector": ("file:" + $pair + "/connector.tgz"),
+              "jive-abstract-resource-provider-git-host": ("file:" + $pair + "/git-host.tgz")
+            }
+          }' "$GITHUB_WORKSPACE/github/package.json" > package.json
+          home="$PAIR/github-example-home"
+          # Resolve once without credentials or lifecycle scripts. Reinstall from scratch on loopback.
+          env -i PATH="$PATH" HOME="$home" TMPDIR="$home/tmp" BUN_INSTALL_CACHE_DIR="$home/cache" \
+            bun install --ignore-scripts </dev/null > "$home/fetch.log" 2>&1 || {
+            echo "::error::GitHub example dependency fetch failed. Private install output withheld."
+            exit 1
+          }
+          mv node_modules "$home/fetched"
+          test -s bun.lock
+          loopback HOME="$home" TMPDIR="$home/tmp" BUN_INSTALL_CACHE_DIR="$home/cache" \
+            bun install --frozen-lockfile --ignore-scripts </dev/null > "$home/install.log" 2>&1 || {
+            echo "::error::GitHub example frozen install failed. Private install output withheld."
+            exit 1
+          }
+          installed=node_modules/jive-connector-github
+          diff -qr "$PAIR/github/dist/package/dist" "$installed/dist"
+          for package in jive-abstract-connector jive-abstract-resource-provider-git-host; do
+            test ! -e "$installed/node_modules/$package"
+            diff -qr "$PAIR/github/node_modules/$package/dist" "node_modules/$package/dist"
+          done
+          init_codegen "$home"
+          convex "$home" dev --once
+          for file in api dataModel server; do
+            test -s "convex/_generated/$file.d.ts"
+          done
+          diff -qr "$PAIR/github/dist/package/dist" "$installed/dist"
+          echo "The standalone example loaded the packed GitHub connector on the anonymous loopback backend."
 
       - name: Run the full GitHub connector test suite against the candidate dependencies
         timeout-minutes: 5
@@ -672,7 +723,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ $PAIR == "$RUNNER_TEMP"/paired.???????? ]]
-          for file in "$PAIR/codegen/backend.pids" "$PAIR/bootstrap-home/backend.pids" "$PAIR/organization/.home-connectors/backend.pids"; do
+          for file in "$PAIR/codegen/backend.pids" "$PAIR/bootstrap-home/backend.pids" "$PAIR/github-example-home/backend.pids" "$PAIR/organization/.home-connectors/backend.pids"; do
             [[ -f $file ]] || continue
             while read -r pid; do
               [[ $pid =~ ^[1-9][0-9]*$ ]] || exit 1
