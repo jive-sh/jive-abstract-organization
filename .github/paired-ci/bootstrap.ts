@@ -5,6 +5,7 @@ import { getFunctionName, type FunctionArgs, type FunctionReturnType, type Gener
 import type { ComponentApi as Platform } from "@jive-sh/workflow-platform/component/_generated/component.js"
 import { getRefusal } from "jive-abstract-connector"
 import { gitHost, type GitHostConnectionHooks } from "jive-abstract-resource-provider-git-host"
+import type { TaskWritePolicy } from "jive-abstract-organization/app/index.js"
 import { githubGitHost, githubIdentity } from "jive-connector-github"
 import type { ComponentApi as GitHub } from "jive-connector-github/_generated/component.js"
 import { api, internal, type components } from "../src/convex/_generated/api"
@@ -62,8 +63,19 @@ test("the generated app API separates member actions from provisioning and uses 
   expectTypeOf<keyof typeof api.namedResources>().toEqualTypeOf<"index" | "call">()
   expectTypeOf<QueryCtx>().toEqualTypeOf<GenericQueryCtx<DataModel>>()
   expectTypeOf<Doc<"organizationSshKeys">["organizationId"]>().toEqualTypeOf<string>()
-  expectTypeOf<FunctionReturnType<typeof api.workflowView.taskIds>>()
-    .toEqualTypeOf<FunctionReturnType<Platform["tasks"]["ids"]>>()
+  type Ids = Platform["tasks"]["ids"]
+  expectTypeOf<FunctionArgs<typeof api.workflowView.taskIds>>().toEqualTypeOf<FunctionArgs<Ids>>()
+  expectTypeOf<FunctionReturnType<typeof api.workflowView.taskIds>>().toEqualTypeOf<FunctionReturnType<Ids>>()
+
+  // The action accepts v.any(). Compare the decoded request that actually reaches the policy.
+  type Move = Platform["tasks"]["moveTo"]
+  type Write = Parameters<NonNullable<TaskWritePolicy["MoveTo"]>>[0]["write"]
+  type Request = Extract<Write, { _tag: "MoveTo" }>
+  expectTypeOf<Omit<Request, "_tag">>().toEqualTypeOf<Readonly<FunctionArgs<Move>>>()
+  type Reply = FunctionReturnType<typeof api.workflows.writeTask>
+  type Success = Extract<Reply, { status: "ok" }>["value"]
+  type MoveResult = Exclude<Success, string> | Extract<Reply, { status: "active" }>
+  expectTypeOf<MoveResult>().toEqualTypeOf<FunctionReturnType<Move>>()
   expect(getFunctionName(internal.connectors.organizationSshKey)).toBe("connectors:organizationSshKey")
   expect(getFunctionName(api.dependencies.changeConnector)).toBe("dependencies:changeConnector")
   expect(getFunctionName(api.workflows.writeTask)).toBe("workflows:writeTask")

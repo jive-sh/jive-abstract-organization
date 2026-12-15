@@ -20,6 +20,7 @@ jobs:
       GIT_HOST_SHA: 'c906aedee8a0895571f6e4f45d21fac098ee01d0'
       GH_CONNECTOR_SHA: '28fa22d82d5ea1569319561c4b70f25281ffe4c1'
       PLATFORM_SHA: '5d1f4b525fe802db4969891788a352f0da2378e4'
+      CLI_SHA: '6c4debf5032e734caa15f5a5cdf2bf094aca9bd4'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -50,6 +51,12 @@ jobs:
           ref: ${{ env.PLATFORM_SHA }}
           path: platform
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: jive-sh/jive
+          ref: ${{ env.CLI_SHA }}
+          path: cli
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: '1.4.5'
@@ -75,6 +82,7 @@ jobs:
           prepare git-host "$GIT_HOST_SHA"
           prepare github "$GH_CONNECTOR_SHA"
           prepare platform "$PLATFORM_SHA"
+          prepare cli "$CLI_SHA"
           prepare organization "$GITHUB_SHA"
 
           # Only loopback is available to the fixtures. Drop privileges before running package code.
@@ -250,11 +258,13 @@ jobs:
           sha256sum "$PAIR/git-host.tgz"
           install_provider "$PAIR/github/node_modules"
           install_provider "$PAIR/organization/node_modules"
-          platform="$PAIR/organization/node_modules/@jive-sh/workflow-platform"
-          install_candidate platform "$platform" @jive-sh/workflow-platform 2.2.0-local
-          cmp platform/component/tasks.ts "$platform/component/tasks.ts"
-          cmp platform/component/_generated/component.ts "$platform/component/_generated/component.ts"
-          grep -Fq 'moveTo: FunctionReference<' "$platform/component/_generated/component.ts"
+          for project in organization cli; do
+            platform="$PAIR/$project/node_modules/@jive-sh/workflow-platform"
+            install_candidate platform "$platform" @jive-sh/workflow-platform 2.2.0-local
+            cmp platform/component/tasks.ts "$platform/component/tasks.ts"
+            cmp platform/component/_generated/component.ts "$platform/component/_generated/component.ts"
+            grep -Fq 'moveTo: FunctionReference<' "$platform/component/_generated/component.ts"
+          done
 
           cd "$PAIR/github"
           convex() {
@@ -316,6 +326,35 @@ jobs:
           retention-days: 3
           if-no-files-found: ignore
 
+      - name: Check the pinned CLI task projections against the packed workflow component
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          umask 077
+          source "$PAIR/loopback.sh"
+          cd "$PAIR/cli"
+          platform=node_modules/@jive-sh/workflow-platform
+          cp "$PAIR/organization/.github/paired-ci/cli-workflow-types.ts" src/paired-workflow-types.ts
+          home="$PAIR/home-cli-types"
+          mkdir -p "$home/tmp"
+          log="$home/types.log"
+          loopback HOME="$home" TMPDIR="$home/tmp" node_modules/.bin/tsc --noEmit --pretty false -p tsconfig.json --listFiles \
+            </dev/null > "$log" 2>&1 || {
+            status=$?
+            grep -Eo '^[-@a-zA-Z0-9_./]+\([0-9]+,[0-9]+\): error TS[0-9]+' "$log" || true
+            echo "::error::CLI workflow type check failed (exit $status). Private output withheld."
+            exit "$status"
+          }
+          for file in src/paired-workflow-types.ts src/modules/jive-server/workflow-view.ts \
+            src/modules/jive-server/operator-actions.ts src/modules/jive-server/operator-protocol.ts \
+            src/modules/organizations/workflow-read.ts src/modules/organizations/workflow-task-write.ts \
+            "$platform/component/_generated/component.ts"; do
+            grep -Fx -e "$PWD/$file" -e "$file" -e "./$file" "$log" || {
+              echo "::error::The CLI type check did not include $file"
+              exit 1
+            }
+          done
+
       - name: Build and audit the organization with the installed candidates
         timeout-minutes: 8
         run: |
@@ -339,7 +378,7 @@ jobs:
           suite organization bun run jive:cicd:audit
           (cd dist/base && bun pm pack --quiet --filename "$PAIR/organization.tgz")
           sha256sum "$PAIR/organization.tgz"
-          for project in connector git-host github platform organization; do
+          for project in connector git-host github platform organization cli; do
             cmp "$GITHUB_WORKSPACE/$project/bun.lock" "$PAIR/$project/bun.lock"
             cmp "$GITHUB_WORKSPACE/$project/package.json" "$PAIR/$project/package.json"
           done
