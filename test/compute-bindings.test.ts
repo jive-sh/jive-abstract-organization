@@ -28,6 +28,8 @@ const target = { name: "inputs", provider: "compute", type: "filesystem" }
 const share = { ...target, connection, instance: "jive-compute-test/data", create: { sizeGib: 100, region: "nyc3" } }
 const poolGrant = { resourceType: "worker", instance: "jive-compute-test", permission: "run" }
 const mountGrant = { resourceType: "filesystem", instance: share.instance, permission: "mount" }
+const shareA = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+const shareB = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 const project = { workflow: "build", resource: "data" }
 const direct = { workflow: "build", resource: "machines", connection, instance: "jive-compute-test" }
 const decode = (namedResources: unknown[], resources: unknown[]) => decodeOrganizationManifest(JSON.stringify({
@@ -48,6 +50,22 @@ test("deployment resolves exact names and keeps direct bindings", async () => {
     [{ ...share, type: "worker", instance: "jive-compute-test" }], [{ ...share, organization: "elsewhere" }]]) {
     expect(Exit.isFailure(await Effect.runPromiseExit(decode(entries, [])))).toBe(true)
   }
+})
+
+test("the organization manifest preserves a mount pin on either binding form", async () => {
+  const expected = { ...project, connection, instance: share.instance, immutableId: shareA }
+  const { create: _, ...existing } = share
+  const named = await Effect.runPromise(decode([existing], [{ ...project, ...target, immutableId: shareA }]))
+  expect(resolveBindings(named.jive.organization)).toEqual([{ ...expected, provider: "compute", type: "filesystem" }])
+  const direct = await Effect.runPromise(decode([], [expected]))
+  expect(resolveBindings(direct.jive.organization)).toEqual([expected])
+})
+
+test("pinned manifest bindings identify existing shares", async () => {
+  const pinned = { ...project, immutableId: shareA }
+  await expect(Effect.runPromise(decode([share], [{ ...pinned, ...target }]))).rejects.toThrow()
+  await expect(Effect.runPromise(decode([share], [{ ...pinned, connection, instance: share.instance }]))).rejects.toThrow()
+  await expect(Effect.runPromise(decode([], [{ ...pinned, connection, instance: share.instance, immutableId: shareA + "\n" }]))).rejects.toThrow()
 })
 
 const workflow = Workflow.make({
@@ -75,7 +93,7 @@ const installation = {
   workflows: [workflow],
 }
 
-function fixture(connectorMount = mount, withModel = false) {
+function fixture(connectorMount = mount, withModel = false, system = "digitalocean") {
   const definition = { ...workflow, graph: structuredClone(workflow.graph) }
   const capacity = { available: true }
   const model = { provider: "agentic", type: "generative-inference", permissions: ["generate"] }
@@ -89,7 +107,7 @@ function fixture(connectorMount = mount, withModel = false) {
   }
   const input = {
     ...installation, workflows: [definition], mount: connectorMount,
-    connectors: { organization, installed: installation.connectors.installed.map((one) => ({ ...one, mount: connectorMount })) },
+    connectors: { organization, installed: installation.connectors.installed.map((one) => ({ ...one, mount: connectorMount, identity: { ...one.identity, system } })) },
   }
   if (withModel) input.connectors.installed.push({ mount: "generator", identity: { system: "generator", name: "Generator", connect: null } })
   const launcher = computeLauncherFunctions(input)
@@ -122,7 +140,7 @@ function fixture(connectorMount = mount, withModel = false) {
   })
   const migration = { owner: organization, conflict: false, count: 0, owners: [] as string[] }
   const calls: string[] = []
-  const grants: Array<{ connection: string; organization: string; holder: string; grants: Array<{ resourceType: string; instance: string; permission: string }> }> = []
+  const grants: Array<{ connection: string; organization: string; holder: string; grants: Array<{ resourceType: string; instance: string; permission: string; immutableId?: string }> }> = []
   const accounts = [account]
   const permissions = { worker: ["run"], filesystem: ["mount", "administer"] }
   const refusals: string[] = []
@@ -259,6 +277,66 @@ test("an expired access token does not revoke an attached compute binding", asyn
     grants: [{ resourceType: "worker", instance: direct.instance, permission: "run" }],
   }])
   expect(calls).toEqual([])
+})
+
+test("registration rebuilds the exact workflow grants from the persisted share pin", async () => {
+  const { app, definition, grants, prepare, calls } = fixture()
+  const bind = makeFunctionReference<"mutation">("workflows:bindResource")
+  const register = makeFunctionReference<"action">("workflows:register")
+  const mount = { ...project, connection, instance: share.instance, immutableId: shareA }
+  await prepare()
+  await expect(app.mutation(bind, { ...direct, immutableId: shareA })).rejects.toThrow("declared DigitalOcean filesystem mount")
+  await expect(app.mutation(bind, { ...mount, immutableId: "not-a-uuid" })).rejects.toThrow("share UUID")
+  definition.graph = { ...definition.graph, resources: { ...definition.graph.resources,
+    administration: { provider: "compute", type: "filesystem", permissions: ["administer"] },
+  } }
+  await expect(app.mutation(bind, { ...mount, resource: "administration" })).rejects.toThrow("declared DigitalOcean filesystem mount")
+  await app.mutation(bind, direct)
+  await app.mutation(bind, mount)
+  await app.mutation(bind, { ...project, connection, resource: "administration", instance: share.instance })
+  await app.action(register, {})
+  const current = () => grants.at(-1)
+  const expected = {
+    connection: "owned", organization, holder: "workflow:build",
+    grants: [poolGrant, { ...mountGrant, immutableId: shareA }, { ...mountGrant, permission: "administer" }],
+  }
+  expect(current()).toEqual(expected)
+  const stored = await app.run((ctx) => ctx.db.query("resourceBindings").withIndex("by_workflow_resource", (q) =>
+    q.eq("workflow", project.workflow).eq("resource", project.resource)).unique())
+  expect(stored).toMatchObject(mount)
+  await app.action(register, {})
+  expect(current()).toEqual(expected)
+  expect(calls).toEqual([])
+})
+
+test("a connector without verified DigitalOcean mount pin support refuses a pinned binding", async () => {
+  const { app, grants, prepare } = fixture(mount, false, "other")
+  await prepare()
+  await expect(app.mutation(makeFunctionReference<"mutation">("workflows:bindResource"), {
+    ...project, connection, instance: share.instance, immutableId: shareA,
+  })).rejects.toThrow("declared DigitalOcean filesystem mount")
+  expect(grants).toEqual([])
+})
+
+test("another declaration cannot broaden the exact filesystem mount grant", async () => {
+  const { app, definition, grants, prepare } = fixture()
+  const bind = makeFunctionReference<"mutation">("workflows:bindResource")
+  await prepare()
+  definition.graph = { ...definition.graph, resources: { ...definition.graph.resources,
+    sibling: { provider: "compute", type: "filesystem", permissions: ["mount"] },
+  } }
+  const mount = { ...project, connection, instance: share.instance }
+  const sibling = { ...mount, resource: "sibling" }
+  await app.mutation(bind, { ...mount, immutableId: shareA })
+  for (const pin of [{}, { immutableId: shareB }]) {
+    await expect(app.mutation(bind, { ...sibling, ...pin })).rejects.toThrow("must agree on the immutable share ID")
+  }
+  expect(grants).toHaveLength(1)
+  expect(await app.run((ctx) => ctx.db.query("resourceBindings").collect())).toHaveLength(1)
+  await app.mutation(bind, { ...sibling, immutableId: shareA })
+  expect(grants.at(-1)?.grants).toEqual([
+    { ...mountGrant, immutableId: shareA }, { ...mountGrant, immutableId: shareA },
+  ])
 })
 
 test("a mounted share cannot act as the workflow's compute worker or read another share", async () => {
@@ -442,7 +520,8 @@ test("legacy workers finish their own run, drain before replacement and cannot t
     await app.mutation(component.workflows.register, { graph: changed })
     expect(await current.mutation(take, offer("compile"))).toBeNull()
     definition.graph = workflow.graph
-    await app.mutation(component.workflows.register, { graph: workflow.graph })
+    await app.action(makeFunctionReference<"action">("workflows:register"), {})
+    expect(grants.at(-1)?.grants).toEqual([poolGrant, mountGrant])
     const acquired = await current.mutation(take, offer("compile"))
     expect(acquired).toMatchObject({ workflow: "build", step: "compile" })
     await app.mutation(bind, { ...project, connection, instance: "jive-compute-test/rebound" })
@@ -562,7 +641,7 @@ test("a worker binding never keeps a revoked filesystem grant alive on the same 
   expect(current()).toEqual([poolGrant])
 })
 
-for (const change of ["activation", "model", "filesystem"] as const) {
+for (const change of ["activation", "model", "filesystem", "share pin"] as const) {
   test(`the scheduled action checks current ${change} before provider create without acquiring a model`, async () => {
     const { app, calls, prepare, definition, capacity, grants } = fixture(mount, true)
     const component = components["build"] as ComponentApi
@@ -577,7 +656,8 @@ for (const change of ["activation", "model", "filesystem"] as const) {
     try {
       await prepare()
       await app.mutation(bind, direct)
-      await app.mutation(bind, { ...project, connection, instance: share.instance })
+      const filesystem = { ...project, connection, instance: share.instance }
+      await app.mutation(bind, { ...filesystem, ...(change === "share pin" ? { immutableId: shareA } : {}) })
       await app.mutation(bind, { workflow: "build", resource: "model", connection: "generator:team", instance: "primary" })
       await app.mutation(component.workflows.register, { graph: definition.graph })
       await app.mutation(component.tasks.create, { workflow: "build", event: "arrive", fields: { item: "input" } })
@@ -593,6 +673,7 @@ for (const change of ["activation", "model", "filesystem"] as const) {
         if (change === "model") capacity.available = false
         if (change === "activation") await ctx.runMutation(makeFunctionReference<"mutation">("computeLauncher:prepare"), { organization })
         if (change === "filesystem") await ctx.runMutation(bind, { ...project, connection, instance: "jive-compute-test/new" })
+        if (change === "share pin") await ctx.runMutation(bind, { ...filesystem, immutableId: shareB })
         return started[0]
       })
       await app.finishAllScheduledFunctions(() => {})
@@ -601,7 +682,8 @@ for (const change of ["activation", "model", "filesystem"] as const) {
         .toMatchObject({ state: "ended", result: "not started: assignment unavailable" })
       expect(await app.run((ctx) => ctx.db.query("modelRunClaims").first())).toBeNull()
       expect(grants.at(-1)?.grants).toEqual([poolGrant, {
-        resourceType: "filesystem", instance: change === "filesystem" ? "jive-compute-test/new" : share.instance, permission: "mount",
+        ...mountGrant, instance: change === "filesystem" ? "jive-compute-test/new" : share.instance,
+        ...(change === "share pin" ? { immutableId: shareB } : {}),
       }])
     } finally {
       for (const key of Object.keys(environment)) {

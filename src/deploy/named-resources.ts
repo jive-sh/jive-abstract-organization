@@ -1,5 +1,5 @@
 import { Schema } from "effect"
-import { validComputeInstance } from "../shared/compute-instance"
+import { validComputeInstance, validDigitalOceanShareId } from "../shared/compute-instance"
 
 /** The surrounding package allows unrelated keys. Resource declarations must not discard a misspelled field. */
 function exact<Fields extends Schema.Struct.Fields>(fields: Fields) {
@@ -14,8 +14,9 @@ const target = {
   type: Schema.Literals(["worker", "filesystem"]),
 }
 const address = { connection: Schema.NonEmptyString, instance: Schema.NonEmptyString }
-export const ResourceBinding = exact({ ...local, ...address })
-export const ManifestBinding = Schema.Union([ResourceBinding, exact({ ...local, ...target })])
+const binding = { ...local, immutableId: Schema.optionalKey(Schema.String.check(Schema.makeFilter(validDigitalOceanShareId))) }
+export const ResourceBinding = exact({ ...binding, ...address })
+export const ManifestBinding = Schema.Union([ResourceBinding, exact({ ...binding, ...target })])
 export const NamedResource = exact({
   ...target,
   ...address,
@@ -51,7 +52,15 @@ export function consistentResources({ namedResources = [], resources = [] }: Res
   const bound = new Set<string>()
   for (const binding of resources) {
     const key = JSON.stringify([binding.workflow, binding.resource])
-    if (bound.has(key) || (!Schema.is(ResourceBinding)(binding) && !registration(namedResources, binding))) return false
+    if (bound.has(key)) return false
+    if (Schema.is(ResourceBinding)(binding)) {
+      if (binding.immutableId !== undefined && namedResources.some((entry) =>
+        entry.create && entry.connection === binding.connection && entry.instance === binding.instance,
+      )) return false
+    } else {
+      const entry = registration(namedResources, binding)
+      if (!entry || (binding.immutableId !== undefined && (entry.type !== "filesystem" || entry.create))) return false
+    }
     bound.add(key)
   }
   return true
@@ -59,10 +68,12 @@ export function consistentResources({ namedResources = [], resources = [] }: Res
 
 export function resolveBindings({ namedResources = [], resources = [] }: Resources) {
   return resources.map((binding) => {
-    if (Schema.is(ResourceBinding)(binding)) return { workflow: binding.workflow, resource: binding.resource, connection: binding.connection, instance: binding.instance }
+    const { workflow, resource, immutableId } = binding
+    const local = { workflow, resource, ...(immutableId === undefined ? {} : { immutableId }) }
+    if (Schema.is(ResourceBinding)(binding)) return { ...local, connection: binding.connection, instance: binding.instance }
     const entry = registration(namedResources, binding)
     if (!entry) throw new Error("Missing named compute resource")
-    const { workflow, resource, provider, type } = binding
-    return { workflow, resource, provider, type, connection: entry.connection, instance: entry.instance }
+    const { provider, type } = binding
+    return { ...local, provider, type, connection: entry.connection, instance: entry.instance }
   })
 }

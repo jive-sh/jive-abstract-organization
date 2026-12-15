@@ -7,3 +7,8 @@ export function validComputeInstance(type: string, instance: string): boolean {
   const parsed = id?.parse(instance)
   return !!parsed && parsed.id === instance && isSafeId(parsed)
 }
+
+/** DigitalOcean identifies each physical share by UUID, including after name reuse. */
+export function validDigitalOceanShareId(value: string): boolean {
+  return value.length === 36 && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)
+}

@@ -233,7 +233,7 @@ export class ConvexCliDeployer implements IConvexDeployer {
         Effect.catch(() => pipe(confirmMigrationPlanAbsent({ url: target.url, key }), Effect.as([]))),
       )
       const prepare = functions.find((fn) => "identifier" in fn && fn.identifier === "computeLauncher.js:prepare")
-      const compute = setup.namedResources?.length || setup.bindings.some((binding) => binding.provider === "compute")
+      const compute = setup.namedResources?.length || setup.bindings.some((binding) => binding.provider === "compute" || binding.immutableId !== undefined)
       if (prepare || compute) {
         for (const [name, type] of computeExports) {
           if (!functions.some((fn) => "identifier" in fn && fn.identifier === `computeLauncher.js:${name}` &&

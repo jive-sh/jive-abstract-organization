@@ -51,6 +51,7 @@ export interface ConnectorGrant {
   readonly resourceType: string
   readonly instance: string
   readonly permission: string
+  readonly immutableId?: string
 }
 
 /** What the inventory calls on a connector component: its public `connection.types`, `connection.forOrganization` and `connection.allow`. */
@@ -136,7 +137,9 @@ export class ConnectorInventory {
       connection: address.componentConnection,
       organization: this.input.organization,
       holder: input.holder,
-      grants: input.grants.map(({ resourceType, instance, permission }) => ({ resourceType, instance, permission })),
+      grants: input.grants.map(({ resourceType, instance, permission, immutableId }) => ({
+        resourceType, instance, permission, ...(immutableId === undefined ? {} : { immutableId }),
+      })),
     })
   }
 

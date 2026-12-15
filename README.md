@@ -543,6 +543,10 @@ Existing bindings that specify `workflow`, `resource`, `connection` and `instanc
 Deployment matches the provider, name and type, then writes the resolved connection and instance to the existing
 `resourceBindings` table. Names stay in the manifest. They confer no CLI access or additional grants.
 
+With `jive-connector-digitalocean@0.3.1`, set `immutableId` on the filesystem binding in `jive.organization.resources` to the provider's share UUID.
+The workflow must declare `mount` on that filesystem. The connector refuses the mount if the same name resolves to a different share.
+If several declarations of one workflow grant `mount` on the same connection and filesystem, use the same pin on each.
+
 The example binds an existing share and cannot create one. To allow a paid share to be created if missing,
 add `"create": { "sizeGib": 100, "region": "nyc3" }` to its declaration. Deployment then calls the internal `workflows:provisionResource`
 action before binding. Export that action from `workflowFunctions` in `workflows.ts`. The deploy repository needs

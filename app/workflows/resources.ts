@@ -2,7 +2,7 @@ import { type DataModelFromSchemaDefinition, defineSchema, defineTable, type Gen
 import { ConvexError, v, type Infer } from "convex/values"
 import { boundResourceValidator, computeLauncherTables, computeWorker, resourceDeclarationValidator, type BoundResource, type ResourceDeclaration } from "@jive-sh/workflow-platform"
 import type { Connection, ConnectorGrant, ConnectorInventory, InventoryReader, InventoryWriter } from "../connectors/inventory"
-import { validComputeInstance } from "../../src/shared/compute-instance"
+import { validComputeInstance, validDigitalOceanShareId } from "../../src/shared/compute-instance"
 import type { InstalledWorkflow } from "./functions"
 import { canonicalBindingId } from "./resource-call"
 
@@ -12,7 +12,7 @@ const MAX_CONNECTOR_GRANTS = 8192
 export const resourceBindingArgs = {
   workflow: v.string(), resource: v.string(), connection: v.string(), instance: v.string(),
 }
-const resourceBindingValidator = v.object(resourceBindingArgs)
+export const resourceBindingValidator = v.object({ ...resourceBindingArgs, immutableId: v.optional(v.string()) })
 type ResourceBinding = Infer<typeof resourceBindingValidator>
 
 /**
@@ -35,6 +35,7 @@ export const resourceTables = {
     provider: v.string(),
     type: v.string(),
     instance: v.string(),
+    immutableId: resourceBindingValidator.fields.immutableId,
   }).index("by_workflow_resource", ["workflow", "resource"])
     .index("by_provider_workflow", ["provider", "workflow"])
     .index("by_provider_type", ["provider", "type"]),
@@ -88,6 +89,7 @@ const inWords = (resource: ResourceDeclaration) => `${resource.provider} ${resou
 export const workflowHolder = (workflow: string): string => `workflow:${workflow}`
 
 const isComputeWorker = (declared: ResourceDeclaration) => declared.provider === computeWorker.provider && declared.type === computeWorker.type
+const isComputeFilesystem = (declared: ResourceDeclaration) => declared.provider === "compute" && declared.type === "filesystem"
 
 /**
  * Which resources the organization's workflows depend on, and what the organization bound each to. `byName` is every
@@ -132,15 +134,19 @@ export class OrganizationResources {
     if (binding.provider !== input.declared.provider || binding.type !== input.declared.type) {
       return { reason: `it is bound as a ${inWords(binding)}, and the workflow now declares a ${inWords(input.declared)}` }
     }
-    const bound = { connection: binding.connection, provider: binding.provider, type: binding.type, instance: binding.instance }
-    if (binding.provider === "compute") {
-      return await this.computeAvailable(ctx, binding.connection, binding.type, binding.instance, input.declared.permissions ?? [])
+    const { connection, provider, type, instance, immutableId } = binding
+    const bound = { connection, provider, type, instance, ...(immutableId === undefined ? {} : { immutableId }) }
+    if (provider === "compute") {
+      if (immutableId !== undefined && this.inventory.addressOf(connection)?.connector.identity.system !== "digitalocean") {
+        return { reason: "the installed connector does not support the filesystem mount pin" }
+      }
+      return await this.computeAvailable(ctx, connection, type, instance, input.declared.permissions ?? [])
         ? { bound } : { reason: "the compute resource is unavailable on the organization's connection" }
     }
-    const connection = await this.inventory.connection(ctx, binding.connection)
-    if (connection === null) return { reason: `its connection ${binding.connection} is no longer one of the organization's` }
-    if (!connection.types.some((type) => type.provider === input.declared.provider && type.type === input.declared.type)) {
-      return { reason: `its connection ${binding.connection} (${connection.system}) no longer provides a ${inWords(input.declared)}` }
+    const account = await this.inventory.connection(ctx, connection)
+    if (account === null) return { reason: `its connection ${connection} is no longer one of the organization's` }
+    if (!account.types.some((type) => type.provider === input.declared.provider && type.type === input.declared.type)) {
+      return { reason: `its connection ${connection} (${account.system}) no longer provides a ${inWords(input.declared)}` }
     }
     return { bound }
   }
@@ -265,11 +271,28 @@ export class OrganizationResources {
     if (!account) return
     const holder = workflowHolder(input.workflow)
     const grants: ConnectorGrant[] = []
+    const mountPins = new Map<string, string | undefined>()
     for (const [resource, declared] of this.declaredBy(input.workflow)) {
       const binding = await this.bindingOf(ctx, { workflow: input.workflow, resource })
       if (binding === null || binding.connection !== input.connection || binding.provider !== declared.provider || binding.type !== declared.type) continue
-      if (binding.provider === "compute" && !await this.computeAvailable(ctx, binding.connection, binding.type, binding.instance, declared.permissions ?? [])) continue
-      for (const permission of declared.permissions ?? []) grants.push({ resourceType: declared.type, instance: binding.instance, permission })
+      const permissions = declared.permissions ?? []
+      const { instance, immutableId } = binding
+      const mountsFilesystem = isComputeFilesystem(declared) && permissions.includes("mount")
+      if (mountsFilesystem) {
+        if (immutableId !== undefined && account.system !== "digitalocean") {
+          throw new ConvexError({ tag: "ResourcePinInvalid", message: "The installed connector does not support the filesystem mount pin." })
+        }
+        // The connector combines matching grants. A second grant must authorize the same share.
+        if (mountPins.has(instance) && mountPins.get(instance) !== immutableId) {
+          throw new ConvexError({ tag: "ResourcePinConflict", message: `Mount bindings for ${instance} on ${input.connection} must agree on the immutable share ID.` })
+        }
+        mountPins.set(instance, immutableId)
+      }
+      if (binding.provider === "compute" && !await this.computeAvailable(ctx, binding.connection, binding.type, instance, permissions)) continue
+      for (const permission of permissions) grants.push({
+        resourceType: declared.type, instance, permission,
+        ...(mountsFilesystem && permission === "mount" && immutableId !== undefined ? { immutableId } : {}),
+      })
     }
     if (grants.length > MAX_CONNECTOR_GRANTS) throw new Error("Too many connector grants to replace safely")
     if (account.types.some(isComputeWorker)) {
@@ -323,10 +346,19 @@ export class OrganizationResources {
     if (input.instance.trim() === "" || input.instance === "*") {
       throw new ConvexError({ tag: "ResourceInstanceInvalid", message: `${what} is bound to one resource, named by its id, never to ${input.instance === "*" ? "every one" : "none"}` })
     }
+    const { immutableId } = input
+    if (immutableId !== undefined && (connection.system !== "digitalocean" || !isComputeFilesystem(declared) ||
+        !declared.permissions?.includes("mount") || !validDigitalOceanShareId(immutableId))) {
+      throw new ConvexError({ tag: "ResourcePinInvalid", message: `${what} can pin only a declared DigitalOcean filesystem mount to a share UUID.` })
+    }
     if (declared.provider === "compute" && !(await this.computeAvailable(ctx, input.connection, declared.type, input.instance, declared.permissions ?? []))) {
       throw new ConvexError({ tag: "ResourceInstanceInvalid", message: "The compute resource is unavailable on this connection." })
     }
-    const row = { workflow: input.workflow, resource: input.resource, connection: input.connection, instance: canonicalBindingId(declared, input.instance), provider: declared.provider, type: declared.type }
+    const row = {
+      workflow: input.workflow, resource: input.resource, connection: input.connection,
+      instance: canonicalBindingId(declared, input.instance), provider: declared.provider, type: declared.type,
+      ...(immutableId === undefined ? {} : { immutableId }),
+    }
     const existing = await this.bindingOf(ctx, input)
     if (existing === null) await ctx.db.insert("resourceBindings", row)
     else await ctx.db.replace(existing._id, row)
@@ -348,7 +380,8 @@ export class OrganizationResources {
         if (binding.provider === "compute") await this.regrant(ctx, { workflow: binding.workflow, connection: input.from })
         continue
       }
-      await this.bind(ctx, { workflow: binding.workflow, resource: binding.resource, connection: input.to, instance: binding.instance })
+      const { workflow, resource, instance, immutableId } = binding
+      await this.bind(ctx, { workflow, resource, connection: input.to, instance, ...(immutableId === undefined ? {} : { immutableId }) })
     }
     return bindings.length
   }

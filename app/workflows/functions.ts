@@ -37,7 +37,7 @@ import { installedByName, refuseWorkflowListsThatDiffer } from "./install"
 import { checkWorkflowNeeds, workflowNeedsInput, workflowNeedsResult } from "./needs"
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory"
 import { resourceFunctionOf } from "../connectors/resource-function"
-import { OrganizationResources, resourceBindingArgs, resourceRequirementWithUseValidator, type ResourceUseRecords, unboundResourceValidator, workflowHolder } from "./resources"
+import { OrganizationResources, resourceBindingArgs, resourceBindingValidator, resourceRequirementWithUseValidator, type ResourceUseRecords, unboundResourceValidator, workflowHolder } from "./resources"
 import { encodedTaskFields } from "./task-fields"
 import { readSpendingLimit, recordSpendingReading, spendingReadArgs } from "./spending-limit"
 import { workflowsPaused } from "./admission"
@@ -303,7 +303,7 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
     provisionResource: provisionResource(input.connectors.organization, inventory, input.components),
     /** Binds a resource a workflow declares to one resource (`instance`) of one of the organization's connections. */
     bindResource: internalMutationGeneric({
-      args: { ...resourceBindingArgs, provider: v.optional(v.string()), type: v.optional(v.string()) },
+      args: { ...resourceBindingValidator.fields, provider: v.optional(v.string()), type: v.optional(v.string()) },
       returns: v.null(),
       handler: async (ctx, { provider, type, ...args }) => {
         if (provider !== undefined || type !== undefined) {
