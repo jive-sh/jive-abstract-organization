@@ -21,6 +21,7 @@ jobs:
       GH_CONNECTOR_SHA: '28fa22d82d5ea1569319561c4b70f25281ffe4c1'
       PLATFORM_SHA: '5d1f4b525fe802db4969891788a352f0da2378e4'
       CLI_SHA: '6c4debf5032e734caa15f5a5cdf2bf094aca9bd4'
+      DOCS_SHA: '6b37599052c937a0d0648eef1a6e32fec2305a46'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -56,6 +57,12 @@ jobs:
           repository: jive-sh/jive
           ref: ${{ env.CLI_SHA }}
           path: cli
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: jive-sh/docs
+          ref: ${{ env.DOCS_SHA }}
+          path: docs
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -326,7 +333,7 @@ jobs:
           retention-days: 3
           if-no-files-found: ignore
 
-      - name: Check the pinned CLI task projections against the packed workflow component
+      - name: Check the pinned CLI against the workflow component and documented SSH selections
         timeout-minutes: 4
         run: |
           set -euo pipefail
@@ -335,6 +342,9 @@ jobs:
           cd "$PAIR/cli"
           platform=node_modules/@jive-sh/workflow-platform
           cp "$PAIR/organization/.github/paired-ci/cli-workflow-types.ts" src/paired-workflow-types.ts
+          wrappers=src/modules/ssh-wrappers
+          cp "$PAIR/organization/.github/paired-ci/ssh-selection.ts" "$wrappers/ssh-selection.test.ts"
+          git -C "$GITHUB_WORKSPACE/docs" show "$DOCS_SHA:test/fixtures/ssh-selection.json" > "$wrappers/ssh-selection.json"
           home="$PAIR/home-cli-types"
           mkdir -p "$home/tmp"
           log="$home/types.log"
@@ -342,18 +352,27 @@ jobs:
             </dev/null > "$log" 2>&1 || {
             status=$?
             grep -Eo '^[-@a-zA-Z0-9_./]+\([0-9]+,[0-9]+\): error TS[0-9]+' "$log" || true
-            echo "::error::CLI workflow type check failed (exit $status). Private output withheld."
+            echo "::error::CLI type check failed (exit $status). Private output withheld."
             exit "$status"
           }
           for file in src/paired-workflow-types.ts src/modules/jive-server/workflow-view.ts \
             src/modules/jive-server/operator-actions.ts src/modules/jive-server/operator-protocol.ts \
             src/modules/organizations/workflow-read.ts src/modules/organizations/workflow-task-write.ts \
+            "$wrappers/ssh-selection.test.ts" "$wrappers/ssh-selection.json" \
             "$platform/component/_generated/component.ts"; do
             grep -Fx -e "$PWD/$file" -e "$file" -e "./$file" "$log" || {
               echo "::error::The CLI type check did not include $file"
               exit 1
             }
           done
+          # The examples sign relative files in the disposable CLI copy.
+          printf 'release\n' > release.tar
+          printf 'commit\n' > commit
+          suite ssh-selection bun test "./$wrappers/ssh-selection.test.ts"
+          grep -Eq '^[[:space:]]*17 pass$' "$PAIR/ssh-selection.log" || {
+            echo "::error::Expected all 17 documented SSH selection cases to pass"
+            exit 1
+          }
 
       - name: Build and audit the organization with the installed candidates
         timeout-minutes: 8
