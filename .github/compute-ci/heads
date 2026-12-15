@@ -1,6 +1,6 @@
 mode=pair
 # Replace each marker once with a reviewed full commit ID. No branch or latest lookup.
-platform=68a389e5dce4b4bb7cd22544aac829b6091edb83
+platform=de6b656a79c6fc6b5ad15922ca4f3e0ee0354b78
 organization=be5b1da7eab7cb8feaa9144b1e284eb21004cc72
 check=NEEDS_COMPUTE_CHECK
 consumer=NEEDS_JIVE_ORGANIZATION
