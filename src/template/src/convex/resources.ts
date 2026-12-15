@@ -1,6 +1,7 @@
 import { componentsGeneric } from "convex/server"
 import { issuerMembership, resourceOperatorFunctions, type NamedResourceRegistration } from "jive-abstract-organization/app/index.js"
 import { gitHost } from "jive-abstract-resource-provider-git-host"
+import { objectStore } from "jive-abstract-resource-provider-object-store"
 import { staticSiteHost } from "jive-abstract-resource-provider-static-site-host"
 import manifest from "../../package.json"
 import { connectors, organization } from "./installed"
@@ -19,7 +20,7 @@ export function installedResources() {
     configuration: manifest.jive.organization,
     installed: connectors,
     components: componentsGeneric(),
-    providers: [gitHost, staticSiteHost],
+    providers: [gitHost, staticSiteHost, objectStore],
     registrations,
     authority: issuerMembership(),
   })

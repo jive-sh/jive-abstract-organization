@@ -12,7 +12,7 @@ import { WORKER_ISSUER } from "../app/worker-access/claims"
 const organization = "acme"
 const account = "person"
 const member = { issuer: WORKER_ISSUER, subject: account, organization, role: "member" as const }
-const target = { provider: "object-store", name: "build-artifacts" }
+const target = { provider: "test-store", name: "build-artifacts" }
 const source = { workflow: "deploy", resource: "store" }
 const id = "team/build"
 const bound = { provider: target.provider, type: "bucket", instance: id, connection: "store:second" }

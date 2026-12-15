@@ -13,6 +13,7 @@
     "effect": "4.1.7",
     "jive-abstract-organization": "link:../..",
     "jive-abstract-resource-provider-git-host": "0.3.0",
+    "jive-abstract-resource-provider-object-store": "0.2.0",
     "jive-abstract-resource-provider-static-site-host": "0.1.0",
     "jive-connector-github": "0.4.1"
   },

@@ -770,6 +770,31 @@ and can read its environment. Only run an abstract whose publisher you trust.
 
 `bun run jive:cicd:build` builds the template into `dist/base/template`, which `jive create` reads.
 
+## Binding a bucket for the CLI (unreleased proposal)
+
+In the template's [resources.ts](src/template/src/convex/resources.ts), `registrations` starts empty.
+The template includes `objectStore` from the published
+`jive-abstract-resource-provider-object-store@0.2.0` in `providers`. Register each bucket explicitly by
+instance (`account/location/name`) and connection (`<mount>:<connection-id>`). For example, `acme`
+could add this entry to `registrations` to expose `object-store.build-artifacts`.
+
+```ts
+{
+  provider: "object-store", name: "build-artifacts", type: "bucket",
+  instance: "acme/default/build-artifacts", connection: "store:second"
+}
+```
+
+```sh
+jive org acme resource object-store.build-artifacts listObjects --input '{"prefix":"releases/"}'
+```
+
+The mounted connector must implement `buckets.listObjects` with buckets enabled on the exact bound
+account. The signed-in member must already have explicit `read` permission on that bucket through that
+connection. Neither installing a connector nor binding a workflow resource registers a CLI name.
+Registration grants no access. The CLI proposal covers listing keys and sizes only. It excludes
+`getObject`, signed downloads, mutations and provisioning.
+
 ## Declaring Git repositories
 
 In the proposed Git setup interface, an organization lists its repositories in `jive.organization.repositories`
