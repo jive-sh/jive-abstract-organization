@@ -244,6 +244,7 @@ so the app passes the `workflowView` module's references to `mountWorkflowView` 
 | `list` | Every installed workflow, in install order: whether it has agent and code steps, and once registered its version, its tasks queued on lines, in steps and at each end state, and its budgets |
 | `workflow` | `{ workflow }`: the graph it runs and its version |
 | `counts` | `{ workflow }`: its tasks on each line, in each step and at each end state |
+| `taskIds` | `{ workflow, paginationOpts }` returns a page of retained task IDs in creation order, including tasks whose places no longer appear in the current graph. |
 | `tasksAt` | `{ workflow, place, paginationOpts }`: the tasks at a line, a step, the queue in front of a step or an end state, oldest first |
 | `stepStats` | `{ workflow, step, since, until? }`: a step's runs, spend, end states and time per task |
 | `stepRuns` | `{ workflow, step, since?, paginationOpts }`: a step's runs, newest first |
@@ -257,6 +258,19 @@ so the app passes the `workflowView` module's references to `mountWorkflowView` 
 Each answers only a person of this organization, owner or member; no token, a worker's, a CI job's or another
 organization's member's is refused (`WorkflowAccessRefused`), and a workflow the organization doesn't install is
 `WorkflowNotRegistered`. The mutations require an owner.
+
+The [organization template](src/template/src/convex/workflowView.ts) exports `workflow`, `counts`, `taskIds`
+and `task` from `workflowViewFunctions`. To upgrade, use a version of `@jive-sh/workflow-platform`
+that provides `tasks.ids` and a version of `jive-abstract-organization` that provides `taskIds`. Add the missing
+exports to `src/convex/workflowView.ts`, keep your dashboard exports and redeploy.
+
+The CLI lists workflows through `workflows:list`. Task listing and ID completion use `workflowView:taskIds`.
+Start with a null cursor. If `pageStatus` is `SplitRequired`, discard that page even when `isDone` is true.
+Retry from the same cursor with fewer items, or fail if a single item still produces an incomplete page.
+For each complete page, pass `continueCursor` to the next request until `isDone` is true.
+The member check runs for every page. Older deployments with only `counts` and `tasksAt` cannot enumerate tasks
+at removed places, so the CLI refuses to print a partial list. A task record includes notes on retained step runs.
+The component's separate note history and the worker functions in `workflows.ts` stay internal.
 
 While admission is stopped, new agent, code and sub-workflow steps wait on their queues, and timer turns are skipped.
 Steps already running can finish. Resume wakes queued sub-workflow steps and existing limits still apply.

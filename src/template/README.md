@@ -11,6 +11,9 @@ or the organization runs it (self-hosted), as the organization chose when it was
   workflows than `installed.ts` does. A workflow joins by adding the names its package exports from
   `<package>/workflow-names` to `installed.ts`'s `workflowNames`, and the definitions it exports from
   `<package>/workflows` to `installedWorkflows.ts`'s `workflows`, as Add workflow does.
+- `workflowView.ts` exports member queries for the registered graph, counts, retained IDs and a single task
+  with its retained step runs. The CLI uses `taskIds` to list all retained task IDs, including those at places
+  removed from the graph. Each page requires a person's access token for this organization.
 - `organization.ts` holds the organization's name. `auth.config.ts` imports it from there rather than from
   `installed.ts`, which loads every connector package, because Convex evaluates the auth config within one second when
   the app is pushed.
