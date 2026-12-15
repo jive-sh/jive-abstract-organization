@@ -6,6 +6,7 @@ import { computeLauncherFunctions, taskMigration, type MigrationOwner } from "@j
 import type { ComponentApi as Platform } from "@jive-sh/workflow-platform/component/_generated/component.js"
 import { getRefusal } from "jive-abstract-connector"
 import { gitHost, type GitHostConnectionHooks } from "jive-abstract-resource-provider-git-host"
+import { objectStore } from "jive-abstract-resource-provider-object-store"
 import type { TaskWritePolicy } from "jive-abstract-organization/app/index.js"
 import { githubGitHost, githubIdentity } from "jive-connector-github"
 import type { ComponentApi as GitHub } from "jive-connector-github/_generated/component.js"
@@ -38,7 +39,8 @@ test("the default bootstrap mounts the packed GitHub provider and no workflows",
     expect(Bun.resolveSync(provider, from)).toBe(resolve(modules, provider, "dist/index.js"))
     expect(Bun.resolveSync(connector, from)).toBe(resolve(modules, connector, "dist/index.js"))
   }
-  for (const name of [provider, "jive-abstract-resource-provider-static-site-host"]) {
+  expect(objectStore.resourceTypes.bucket.operations.listObjects.requires).toBe("read")
+  for (const name of [provider, "jive-abstract-resource-provider-static-site-host", "jive-abstract-resource-provider-object-store"]) {
     expect(Bun.resolveSync(connector, resolve(modules, name, "dist"))).toBe(resolve(modules, connector, "dist/index.js"))
   }
   expect(Bun.resolveSync("@jive-sh/workflow-platform", resolve(app, "workflows")))

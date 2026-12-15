@@ -18,7 +18,7 @@ const organizationId = "org-1"
 const member = { issuer: WORKER_ISSUER, subject: "person", role: "member" as const, organization, organizationId }
 const name = "artifacts"
 const instance = "team/build"
-const enabled = { provider: "object-store", resourceType: "bucket" }
+const enabled = { provider: "test-store", resourceType: "bucket" }
 const resource = v.object({ id: v.string() })
 const provision = {
   requires: "provision", idempotent: true, args: { region: v.string() },

@@ -8,6 +8,7 @@ import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflo
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory"
 import type { RepositoryAccounts } from "../connectors/repository-accounts"
 import type { resourceRequirementWithUseValidator } from "../workflows/resources"
+import { enabledAccount } from "./account"
 
 /**
  * Proposal. Publish an exact connection and instance, or explicitly name a workflow binding.
@@ -153,11 +154,8 @@ export function resourceSnapshot(input: ResourceDirectory) {
           return Option.isNone(sibling) || sibling.value.module === maybeType.value.module
         })) continue
         const attached = await ctx.runQuery(component.connection.forOrganization, { organization: input.organization })
-        const accounts = attached.filter((one) => one.connection === address.componentConnection)
-        const account = accounts[0]
-        if (accounts.length !== 1 || !account?.account.id.trim() ||
-            (account.expiresAt !== null && (!Number.isSafeInteger(account.expiresAt) || account.expiresAt <= Date.now())) ||
-            account.resources.filter((one) => one.provider === provider && one.resourceType === type).length !== 1) continue
+        const account = enabledAccount(attached, address.componentConnection, provider, type)
+        if (!account) continue
         if (job) {
           const pins = (await input.repositoryAccounts?.list(ctx, mount))?.filter((one) => one.id === job.id)
           if (pins?.length !== 1 || pins[0]?.connectionId !== connection || pins[0].name.toLowerCase() !== job.name.toLowerCase()) continue

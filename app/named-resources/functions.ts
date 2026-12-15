@@ -115,7 +115,7 @@ export function resourceHandlers(input: ResourceInstallation) {
       const result: unknown = await ctx.runAction(target.reference, {
         ...target.args, connection: target.address.componentConnection, caller: callerArgument(who, organization),
       })
-      const answer = operationResult({ binding: entry.binding, host: entry.host, type, operation: request.operation, result })
+      const answer = operationResult({ binding: entry.binding, host: entry.host, type, request, result })
       if (answer.status === "refused") return answer
       if (!Equal.equals(entries, await ctx.runQuery(snapshot, selection)) || !Equal.equals(who, await caller(ctx))) return refused()
       return answer
