@@ -19,7 +19,8 @@ jobs:
       CONNECTOR_SHA: '02a289eec7978fb48e24153c039ff817d18d3dff'
       GIT_HOST_SHA: 'c906aedee8a0895571f6e4f45d21fac098ee01d0'
       GH_CONNECTOR_SHA: '28fa22d82d5ea1569319561c4b70f25281ffe4c1'
-      PLATFORM_SHA: '5d1f4b525fe802db4969891788a352f0da2378e4'
+      PLATFORM_SHA: 'd0d90e3ab05212928fd331d6ae9f4d04abf9b1e0'
+      PLATFORM_VERSION: '2.4.0-local'
       CLI_SHA: '2c3eacbe9270bcc6603dea621990dd77a275f8d9'
       DOCS_SHA: 'ec7f38e40b1491fa1d3c71b0e8fb09a34881464b'
     steps:
@@ -139,7 +140,7 @@ jobs:
           (cd dist/base && bun pm pack --quiet --filename "$PAIR/platform.tgz")
           sha256sum "$PAIR/connector.tgz" "$PAIR/connector-linux.tgz" "$PAIR/platform.tgz"
 
-      - name: Check connector grants and manual workflow moves on loopback
+      - name: Check connector grants, manual workflow moves and retained task IDs on loopback
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -149,6 +150,10 @@ jobs:
           suite connector bun run jive:cicd:audit
           cd "$PAIR/platform"
           suite move-to bun test ./component/move-to.test.ts
+          suite task-ids bash -euo pipefail -c '
+            node_modules/.bin/tsc --noEmit -p tsconfig.check.json
+            bun test ./component/register-package.test.ts -t "retained IDs page across graph replacements"
+          '
 
       - name: Prepare a private loopback backend for codegen and the connector fixture
         timeout-minutes: 4
@@ -267,10 +272,12 @@ jobs:
           install_provider "$PAIR/organization/node_modules"
           for project in organization cli; do
             platform="$PAIR/$project/node_modules/@jive-sh/workflow-platform"
-            install_candidate platform "$platform" @jive-sh/workflow-platform 2.2.0-local
+            install_candidate platform "$platform" @jive-sh/workflow-platform "$PLATFORM_VERSION"
             cmp platform/component/tasks.ts "$platform/component/tasks.ts"
             cmp platform/component/_generated/component.ts "$platform/component/_generated/component.ts"
-            grep -Fq 'moveTo: FunctionReference<' "$platform/component/_generated/component.ts"
+            for operation in ids moveTo migrationOwner importTask machineDemand; do
+              grep -Fq "$operation: FunctionReference<" "$platform/component/_generated/component.ts"
+            done
           done
 
           cd "$PAIR/github"
@@ -386,7 +393,7 @@ jobs:
           source "$PAIR/install-candidate.sh"
           source "$PAIR/loopback.sh"
           install_provider node_modules
-          install_candidate platform node_modules/@jive-sh/workflow-platform @jive-sh/workflow-platform 2.2.0-local
+          install_candidate platform node_modules/@jive-sh/workflow-platform @jive-sh/workflow-platform "$PLATFORM_VERSION"
           install_candidate github node_modules/jive-connector-github jive-connector-github 0.4.1-local
           cmp "$PAIR/platform/component/_generated/component.ts" node_modules/@jive-sh/workflow-platform/component/_generated/component.ts
           cmp "$PAIR/github/src/component/_generated/component.ts" node_modules/jive-connector-github/src/component/_generated/component.ts
@@ -523,6 +530,16 @@ jobs:
           cmp "$PAIR/organization/app/workflows/view.ts" node_modules/jive-abstract-organization/app/workflows/view.ts
           cmp "$PAIR/organization/dist/base/template/src/convex/workflowView.ts.ejs" node_modules/jive-abstract-organization/template/src/convex/workflowView.ts.ejs
           jq -e '.name == "jive-abstract-organization" and .version == "0.25.2-local"' node_modules/jive-abstract-organization/package.json
+          # Run the shipped fixtures outside node_modules so the worker imports the paired organization.
+          (
+            cp -a node_modules/@jive-sh/workflow-platform platform
+            cd platform
+            suite migration bun test ./component/import.test.ts
+            suite migration-access bun test ./worker/migration-access.test.js
+            suite compute-launcher bun test ./component/compute-launcher.test.ts
+            suite compute-worker bun test ./worker/compute-worker.test.ts
+            suite compute-services bun test ./worker/compute-services.test.ts
+          )
           mkdir test
           cp "$PAIR/organization/.github/paired-ci/workflow-view.ts" test/workflow-view.test.ts
           cp "$PAIR/organization/test/sub-workflows/definitions.ts" .

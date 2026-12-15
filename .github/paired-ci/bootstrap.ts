@@ -1,7 +1,8 @@
 import { expect, expectTypeOf, test } from "bun:test"
 import { realpathSync } from "node:fs"
 import { resolve } from "node:path"
-import { getFunctionName, type FunctionArgs, type FunctionReturnType, type GenericQueryCtx } from "convex/server"
+import { getFunctionName, type FunctionArgs, type FunctionReference, type FunctionReturnType, type GenericQueryCtx } from "convex/server"
+import { computeLauncherFunctions, taskMigration, type MigrationOwner } from "@jive-sh/workflow-platform"
 import type { ComponentApi as Platform } from "@jive-sh/workflow-platform/component/_generated/component.js"
 import { getRefusal } from "jive-abstract-connector"
 import { gitHost, type GitHostConnectionHooks } from "jive-abstract-resource-provider-git-host"
@@ -42,6 +43,14 @@ test("the default bootstrap mounts the packed GitHub provider and no workflows",
   }
   expect(Bun.resolveSync("@jive-sh/workflow-platform", resolve(app, "workflows")))
     .toBe(resolve(modules, "@jive-sh/workflow-platform/dist/index.js"))
+})
+
+test("the packed platform exposes task migration and compute against the generated component", () => {
+  expect(typeof taskMigration).toBe("function")
+  expect(typeof computeLauncherFunctions).toBe("function")
+  expectTypeOf<Platform>().toExtend<Parameters<typeof taskMigration>[0]>()
+  expectTypeOf<FunctionReturnType<Platform["tasks"]["migrationOwner"]>>().toEqualTypeOf<MigrationOwner>()
+  expectTypeOf<Platform["worker"]["machineDemand"]>().toExtend<FunctionReference<"mutation", "internal">>()
 })
 
 // Refer to the generated declarations from a checked .ts file. The template skips library diagnostics.
