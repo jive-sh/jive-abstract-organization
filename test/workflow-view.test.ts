@@ -44,6 +44,7 @@ const member = { issuer: WORKER_ISSUER, subject: "account", organization: ORGANI
 const callers: ReadonlyArray<{ readonly name: string; readonly identity: Record<string, unknown> | null }> = [
   { name: "no token", identity: null },
   { name: "a worker's token", identity: { issuer: WORKER_ISSUER, subject: "worker", organization: ORGANIZATION, purpose: "steps", device: "machine-1" } },
+  { name: "a worker claiming a member role", identity: { ...member, purpose: "steps", device: "machine-1" } },
   { name: "a CI job's token", identity: { issuer: GITHUB_ACTIONS_ISSUER, subject: "repo:acme/site:ref:refs/heads/main", repository_owner_id: "1" } },
   { name: "a member of another organization", identity: { ...member, organization: "other" } },
 ]
@@ -90,6 +91,9 @@ describe("the member reads", () => {
   test("answer a member with the dashboard's names and arguments, passed to the workflow's component", async () => {
     const ctx = as(member)
     expect(await handlerOf(view.workflow)(ctx, { workflow: "review" })).toEqual({ graph: review.graph, version: "v1" })
+    const page = { workflow: "review", paginationOpts: { numItems: 20, cursor: "next" } }
+    await handlerOf(view.taskIds)(ctx, page)
+    expect(calls.at(-1)).toEqual({ reference: "review.tasks.ids", args: page })
     await handlerOf(view.tasksAt)(ctx, { workflow: "review", place: { inFrontOf: "work" }, paginationOpts: { numItems: 20, cursor: null } })
     expect(calls.at(-1)).toEqual({ reference: "review.places.tasksAt", args: { workflow: "review", place: { inFrontOf: "work" }, paginationOpts: { numItems: 20, cursor: null } } })
     await handlerOf(view.task)(ctx, { workflow: "review", task: "t1" })
@@ -101,13 +105,16 @@ describe("the member reads", () => {
 
   test.each(callers)("refuse $name", async ({ identity }) => {
     const before = calls.length
-    for (const name of ["list", "workflow", "counts", "tasksAt", "stepStats", "stepRuns", "task"] as const)
+    for (const name of ["list", "workflow", "counts", "taskIds", "tasksAt", "stepStats", "stepRuns", "task"] as const)
       expect(await refusal(handlerOf(view[name])(as(identity), { workflow: "review", step: "work", task: "t1", since: 0, place: { step: "work" }, paginationOpts: { numItems: 1, cursor: null } }))).toBe("WorkflowAccessRefused")
     expect(calls.length).toBe(before)
   })
 
-  test("refuse a workflow the organization doesn't install", async () => {
-    expect(await refusal(handlerOf(view.counts)(as(member), { workflow: "other" }))).toBe("WorkflowNotRegistered")
+  test("refuse an uninstalled workflow before querying a component", async () => {
+    const before = calls.length
+    for (const name of ["workflow", "counts", "taskIds", "tasksAt", "task"] as const)
+      expect(await refusal(handlerOf(view[name])(as(member), { workflow: "other", task: "t1" }))).toBe("WorkflowNotRegistered")
+    expect(calls.length).toBe(before)
   })
 })
 

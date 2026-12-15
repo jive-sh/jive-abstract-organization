@@ -2,6 +2,7 @@ import { Context, Data, Effect, pipe, Redacted, Schema } from "effect"
 import type { ChildProcessSpawner } from "effect/process"
 import { runCommand } from "./command"
 import type { DeploymentTarget } from "./convex-deployer"
+import { OrganizationId } from "./managed-organization"
 
 export class ProvisionFailed extends Data.TaggedError("ProvisionFailed")<{ readonly organization: string; readonly cause: unknown }> {
   override get message() {
@@ -21,7 +22,10 @@ export class DeploymentProvisioner extends Context.Service<DeploymentProvisioner
 
 /** What `jive provision convex-deployment <organization>` prints on stdout. */
 const ProvisionAnswer = Schema.Union([
-  Schema.Struct({ hosting: Schema.Literal("managed"), url: Schema.String, deployKey: Schema.String }),
+  Schema.Struct({
+    hosting: Schema.Literal("managed"), url: Schema.String, deployKey: Schema.String,
+    organizationId: Schema.optionalKey(OrganizationId),
+  }),
   Schema.Struct({ hosting: Schema.Literal("selfHosted"), url: Schema.String, adminKey: Schema.String }),
 ])
 
@@ -70,7 +74,7 @@ export class JiveCliDeploymentProvisioner implements IDeploymentProvisioner {
     }
     const target: DeploymentTarget =
       answer.hosting === "managed"
-        ? { hosting: "managed", url: answer.url, deployKey: Redacted.make(answer.deployKey) }
+        ? { ...answer, deployKey: Redacted.make(answer.deployKey) }
         : { hosting: "selfHosted", url: answer.url, adminKey: Redacted.make(answer.adminKey) }
     return target
   }

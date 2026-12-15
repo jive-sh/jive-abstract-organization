@@ -7,6 +7,7 @@ import { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../shared/work
 import { writeBootstrapTemplate } from "./bootstrap-template"
 import { runCommand } from "./command"
 import { adminClient, CONNECTION_KEY_VARIABLE, convexCommand, newConnectionKey, pushConvex, type DeploymentTarget } from "./convex-deployer"
+import { ManagedOrganization, ORGANIZATION_ID_VARIABLE, OrganizationId } from "./managed-organization"
 
 const BootstrapIdentity = "jiveBootstrap:organization"
 const BootstrapIdentifier = "jiveBootstrap.js:organization"
@@ -47,10 +48,15 @@ export const bootstrapTarget = (input: {
 
 export const bootstrapOrganization = Effect.fn(function* (input: {
   readonly abstractDirectory: string
+  readonly organizationId?: string | undefined
   readonly organization: string
   readonly target: DeploymentTarget
   readonly base: { readonly PATH: string; readonly HOME: string }
 }) {
+  const { organizationId } = input
+  if (organizationId !== undefined && (input.target.hosting !== "managed" || !Schema.is(OrganizationId)(organizationId))) {
+    return yield* Effect.fail(new Error("Invalid managed organization identity."))
+  }
   const fs = yield* FileSystem.FileSystem
   const path = yield* Path.Path
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
@@ -75,6 +81,8 @@ export const bootstrapOrganization = Effect.fn(function* (input: {
   const command = (args: ReadonlyArray<string>, description: string, secret?: Redacted.Redacted<string>) =>
     convex(args, Option.fromUndefinedOr(secret)).pipe(Effect.mapError(() => new Error(description)))
 
+  const managed = organizationId === undefined ? undefined : new ManagedOrganization({ convex, organizationId })
+
   const spec = yield* command(["function-spec"], "Could not inspect the Convex deployment's functions.").pipe(
     Effect.flatMap(({ stdout }) => Schema.decodeUnknownEffect(FunctionSpec)(stdout)),
     Effect.mapError(() => new Error("Could not read the Convex deployment's function spec.")),
@@ -84,7 +92,11 @@ export const bootstrapOrganization = Effect.fn(function* (input: {
   }
   if (spec.functions.some(({ identifier }) => identifier === BootstrapIdentifier)) {
     const { stdout } = yield* command(["run", BootstrapIdentity, "{}"], "Could not verify the existing bootstrap.")
-    if (stdout.trim() === JSON.stringify(input.organization)) return "already-bootstrapped" as const
+    if (stdout.trim() === JSON.stringify(input.organization)) {
+      // The previous push may have succeeded before provisioning returned.
+      if (managed) yield* managed.ensureSsh()
+      return "already-bootstrapped" as const
+    }
   }
   const occupied = new Error("The Convex deployment already contains an app or organization.")
   if (spec.functions.length !== 0) return yield* Effect.fail(occupied)
@@ -102,6 +114,10 @@ export const bootstrapOrganization = Effect.fn(function* (input: {
     return yield* Effect.fail(occupied)
   }
 
+  if (managed) yield* managed.bind(variables)
+  else if (variables.has(ORGANIZATION_ID_VARIABLE)) {
+    return yield* Effect.fail(new Error("The deployment belongs to a different organization."))
+  }
   if (!variables.has(CONNECTION_KEY_VARIABLE)) {
     yield* command(["env", "set", CONNECTION_KEY_VARIABLE], "Could not initialize the Convex connection key.", newConnectionKey())
   }
@@ -109,5 +125,6 @@ export const bootstrapOrganization = Effect.fn(function* (input: {
     yield* command(["env", "set", WORKER_SIGNING_KEY_VARIABLE], "Could not initialize the Convex worker signing key.", Redacted.make(yield* Effect.promise(newWorkerSigningKey)))
   }
   yield* pushConvex(convex).pipe(Effect.mapError(() => new Error("Could not push the default organization template to Convex.")))
+  if (managed) yield* managed.ensureSsh()
   return "bootstrapped" as const
 }, Effect.scoped)
