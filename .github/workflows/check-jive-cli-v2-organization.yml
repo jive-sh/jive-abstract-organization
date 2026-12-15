@@ -1,0 +1,277 @@
+name: Jive CLI v2 organization candidates
+
+on:
+  push:
+    branches: [check/jive-cli-v2-organization-20261215]
+
+permissions:
+  contents: read
+
+jobs:
+  paired:
+    if: github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    env:
+      CONNECTOR_SHA: '088533266190b9921c527ec31ba3e3229898f9c4'
+      GH_CONNECTOR_SHA: 'b21cbca8861d920138737396fb914cf36515f244'
+      PLATFORM_SHA: 'b8aceb2d89e9615212c8a947f7120a5d29ab24cb'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: organization
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: jive-sh/jive-abstract-connector
+          ref: ${{ env.CONNECTOR_SHA }}
+          path: connector
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: jive-sh/jive-connector-github
+          ref: ${{ env.GH_CONNECTOR_SHA }}
+          path: github
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: jive-sh/workflow-platform
+          ref: ${{ env.PLATFORM_SHA }}
+          path: platform
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: '1.4.5'
+          no-cache: true
+          token: ''
+
+      - name: Install each commit's frozen dependencies in a separate copy
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          pair=$(mktemp -d "$RUNNER_TEMP/paired.XXXXXXXX")
+          echo "PAIR=$pair" >> "$GITHUB_ENV"
+          prepare() {
+            local source=$1 sha=$2
+            [[ $sha =~ ^[0-9a-f]{40}$ && $(git -C "$source" rev-parse HEAD) == "$sha" ]]
+            echo "$source at $sha"
+            mkdir "$pair/$source"
+            git -C "$source" archive HEAD | tar -x -C "$pair/$source"
+            (cd "$pair/$source" && bun install --frozen-lockfile --ignore-scripts --linker hoisted)
+            cmp "$source/bun.lock" "$pair/$source/bun.lock"
+          }
+          prepare connector "$CONNECTOR_SHA"
+          prepare github "$GH_CONNECTOR_SHA"
+          prepare platform "$PLATFORM_SHA"
+          prepare organization "$GITHUB_SHA"
+
+      - name: Pack the connector library, its Linux CLI and the workflow platform
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          cd "$PAIR/connector"
+          bun run jive:cicd:build
+          (cd dist/base && bun pm pack --quiet --filename "$PAIR/connector.tgz")
+          (cd dist/linux-x64 && bun pm pack --quiet --filename "$PAIR/connector-linux.tgz")
+          cd "$PAIR/platform"
+          bun run jive:cicd:build
+          (cd dist/base && bun pm pack --quiet --filename "$PAIR/platform.tgz")
+          sha256sum "$PAIR/connector.tgz" "$PAIR/connector-linux.tgz" "$PAIR/platform.tgz"
+
+      - name: Prepare a private loopback backend for codegen and the connector fixture
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          umask 077
+          for project in github organization; do
+            jq -e '.version == "1.51.0"' "$PAIR/$project/node_modules/convex/package.json"
+            test -z "$(find "$PAIR/$project" -name node_modules -prune -o \( -name '.env*' -o -name .convex \) -print -quit)"
+          done
+          download() { curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 45 --retry 1 "$@"; }
+          version=$(download -H 'Convex-Client: npm-cli-1.51.0' https://version.convex.dev/v1/local_backend_version |
+            jq -er '.version | select(test("^precompiled-[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-f0-9]+$"))')
+          asset=convex-local-backend-x86_64-unknown-linux-gnu.zip
+          digest=$(download "https://api.github.com/repos/convex/convex-backend/releases/tags/$version" |
+            jq -er --arg asset "$asset" '.assets[] | select(.name == $asset) | .digest | capture("^sha256:(?<hex>[a-f0-9]{64})$").hex')
+          download "https://github.com/convex/convex-backend/releases/download/$version/$asset" -o "$PAIR/backend.zip"
+          printf '%s  %s\n' "$digest" "$PAIR/backend.zip" | sha256sum --check
+          unzip -p "$PAIR/backend.zip" convex-local-backend > "$PAIR/backend"
+          chmod 700 "$PAIR/backend"
+          echo "Convex backend $version"
+          # Convex 1.51.0 omits --interface during initial setup. Also constrain this short-lived listener.
+          mkdir -p "$PAIR/binaries/$version"
+          launcher="$PAIR/binaries/$version/convex-local-backend"
+          cat > "$launcher" <<'BACKEND'
+          #!/bin/bash
+          set -euo pipefail
+          unset SENTRY_DSN
+          if [[ $1 == keygen ]]; then exec "$HOME/backend" "$@"; fi
+          printf '%s\n' "$BASHPID" >> "$HOME/backend.pids"
+          if [[ $1 == --interface ]]; then
+            # The fixture starts its own backend after anonymous setup and before its first admin write.
+            [[ $2 == 127.0.0.1 && $3 == --port && $4 == 3274 && $5 == --site-proxy-port && $6 == 3275 ]]
+            grep -Fxq 'CONVEX_DEPLOYMENT=anonymous:anonymous-agent' .env.local
+            grep -Fxq 'CONVEX_URL=http://127.0.0.1:3274' .env.local
+            jq -e '.deploymentName == "anonymous-agent" and .cloudProjectId == null and
+              .ports.cloud == 3274 and .ports.site == 3275' .convex/local/default/config.json >/dev/null
+            exec "$HOME/backend" "$@"
+          fi
+          exec "$HOME/backend" --interface 127.0.0.1 --disable-beacon "$@"
+          BACKEND
+          chmod 700 "$launcher"
+          # A new version between the download and either setup must not start an unconstrained binary.
+          chmod 500 "$PAIR/binaries"
+          for home in "$PAIR/codegen" "$PAIR/organization/.home-connectors"; do
+            mkdir -p "$home/.cache/convex" "$home/tmp"
+            ln -s "$PAIR/binaries" "$home/.cache/convex/binaries"
+            ln -s "$PAIR/backend" "$home/backend"
+          done
+
+      - name: Install paired packages and check the regenerated GitHub API against the exact connector contract
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          umask 077
+          # Keep the frozen transitive dependencies (including nested jive-abstract-library and fflate).
+          # Replace whole package directories so no published source or cached CLI survives the install.
+          install_candidate() {
+            local archive=$1 target=$2 package=$3 version=$4
+            local previous
+            previous=$(mktemp -d "$PAIR/previous.XXXXXXXX")
+            [[ -d "$target" && ! -L "$target" ]]
+            mv "$target" "$previous/package"
+            mkdir "$target"
+            tar -xzf "$PAIR/$archive.tgz" --strip-components=1 -C "$target"
+            if [[ -d "$previous/package/node_modules" ]]; then
+              mv "$previous/package/node_modules" "$target/"
+            fi
+            jq -e --arg name "$package" --arg version "$version" \
+              'select(.name == $name and .version == $version) | {name, version}' "$target/package.json"
+          }
+          for project in github organization; do
+            modules="$PAIR/$project/node_modules"
+            install_candidate connector "$modules/jive-abstract-connector" jive-abstract-connector 0.10.2-local
+            install_candidate connector-linux "$modules/jive-abstract-connector-linux-x64" jive-abstract-connector 0.10.2-local-linux-x64
+            cmp "$PAIR/connector/dist/base/dist/internal/public/connector.js" "$modules/jive-abstract-connector/dist/internal/public/connector.js"
+            cmp "$PAIR/connector/dist/linux-x64/multi-call-binary" "$modules/jive-abstract-connector-linux-x64/multi-call-binary"
+          done
+          platform="$PAIR/organization/node_modules/@jive-sh/workflow-platform"
+          install_candidate platform "$platform" @jive-sh/workflow-platform 2.2.0-local
+          cmp platform/component/tasks.ts "$platform/component/tasks.ts"
+          cmp platform/component/_generated/component.ts "$platform/component/_generated/component.ts"
+
+          cd "$PAIR/github"
+          convex() {
+            echo "Anonymous Convex $1"
+            timeout -k 5s 100s env -i HOME="$PAIR/codegen" PATH="$PATH" TMPDIR="$PAIR/codegen/tmp" \
+              CONVEX_AGENT_MODE=anonymous node_modules/.bin/convex "$@" </dev/null > "$PAIR/codegen/$1.log" 2>&1 || {
+              local status=$?
+              echo "::error::Convex $1 failed (exit $status). Private backend output withheld."
+              exit "$status"
+            }
+          }
+          convex init
+          grep -Fxq 'CONVEX_DEPLOYMENT=anonymous:anonymous-agent' .env.local
+          port=$(jq -er 'select(.deploymentName == "anonymous-agent" and .cloudProjectId == null) | .ports.cloud | numbers' .convex/local/default/config.json)
+          grep -Fxq "CONVEX_URL=http://127.0.0.1:$port" .env.local
+          # The pinned GitHub declaration predates coded refusals. Regenerate only in this disposable copy.
+          convex codegen --component-dir src/component --typecheck disable
+          grep -Fq 'code?: "accessDenied"' src/component/_generated/component.ts
+          bun run jive:cicd:build
+          cmp node_modules/.bin/jive-connector "$PAIR/connector/dist/linux-x64/multi-call-binary"
+          test -s dist/contract-check.ts
+          node_modules/.bin/tsc --noEmit -p tsconfig.json
+          convex codegen --component-dir src/component --typecheck disable
+          diff -qr dist/package/src/component/_generated src/component/_generated
+          (cd dist/package && bun pm pack --quiet --filename "$PAIR/github.tgz")
+          sha256sum "$PAIR/github.tgz"
+          installed="$PAIR/organization/node_modules/jive-connector-github"
+          install_candidate github "$installed" jive-connector-github 0.4.1-local
+          diff -qr dist/package/dist "$installed/dist"
+          cmp src/component/_generated/component.ts "$installed/src/component/_generated/component.ts"
+
+      - name: Build and audit the organization with the installed candidates
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          cd "$PAIR/organization"
+          bun run jive:cicd:build
+          umask 077
+          bun run jive:cicd:audit > "$PAIR/audit.log" 2>&1 || {
+            status=$?
+            grep -Eo '^[-a-zA-Z0-9_./]+\([0-9]+,[0-9]+\): error TS[0-9]+' "$PAIR/audit.log" || true
+            echo "::error::Organization audit failed (exit $status). Private test output withheld."
+            exit "$status"
+          }
+          grep -E '^[[:space:]]*[0-9]+ (pass|fail|skip)$' "$PAIR/audit.log" || true
+          (cd dist/base && bun pm pack --quiet --filename "$PAIR/organization.tgz")
+          sha256sum "$PAIR/organization.tgz"
+          for project in connector github platform organization; do
+            cmp "$GITHUB_WORKSPACE/$project/bun.lock" "$PAIR/$project/bun.lock"
+            cmp "$GITHUB_WORKSPACE/$project/package.json" "$PAIR/$project/package.json"
+          done
+
+      - name: Check the rendered organization with an installed workflow
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          mkdir "$PAIR/consumer"
+          cd "$PAIR/consumer"
+          cp -a "$PAIR/organization/node_modules" .
+          mkdir node_modules/jive-abstract-organization
+          tar -xzf "$PAIR/organization.tgz" --strip-components=1 -C node_modules/jive-abstract-organization
+          cmp "$PAIR/organization/app/workflows/view.ts" node_modules/jive-abstract-organization/app/workflows/view.ts
+          cmp "$PAIR/organization/dist/base/template/src/convex/workflowView.ts.ejs" node_modules/jive-abstract-organization/template/src/convex/workflowView.ts.ejs
+          jq -e '.name == "jive-abstract-organization" and .version == "0.25.2-local"' node_modules/jive-abstract-organization/package.json
+          mkdir test
+          cp "$PAIR/organization/.github/paired-ci/workflow-view.ts" test/workflow-view.test.ts
+          cp "$PAIR/organization/test/sub-workflows/definitions.ts" .
+          bun test --timeout 60000 ./test/workflow-view.test.ts
+          node_modules/.bin/tsc --noEmit -p tsconfig.json
+
+      - name: Require accessDenied before a grant, on the wrong account and after revocation
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$PAIR/organization"
+          # A zero-test filter can exit successfully. Require a passing coded case, never a legacy run.
+          case_name="a member's grant, refusal and revocation leave the automation account pinned \(coded refusals\)"
+          log="$PAIR/member.log"
+          timeout -k 10s 330s env -i HOME="$PAIR/organization/.home-connectors" PATH="$PATH" \
+            TMPDIR="$PAIR/organization/.home-connectors/tmp" NO_COLOR=1 \
+            bun test ./integration-connectors/connectors.test.ts -t "$case_name" </dev/null > "$log" 2>&1 || {
+            status=$?
+            echo "::error::The member integration failed (exit $status). Private fixture output withheld."
+            exit "$status"
+          }
+          grep -Eq "^\(pass\) .*$case_name" "$log" || {
+            echo "::error::The member case did not pass with coded refusals"
+            exit 1
+          }
+          echo "The signed member received accessDenied, used only the granted GitHub account and lost access after revocation."
+
+      - name: Stop any remaining fixture backends and discard private state
+        if: always() && env.PAIR != ''
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          [[ $PAIR == "$RUNNER_TEMP"/paired.???????? ]]
+          for file in "$PAIR/codegen/backend.pids" "$PAIR/organization/.home-connectors/backend.pids"; do
+            [[ -f $file ]] || continue
+            while read -r pid; do
+              [[ $pid =~ ^[1-9][0-9]*$ ]] || exit 1
+              echo "PID $pid, command $PAIR/backend --interface 127.0.0.1 --disable-beacon (private arguments omitted)"
+              if [[ /proc/$pid/exe -ef "$PAIR/backend" ]]; then
+                kill -TERM "$pid" 2>/dev/null || true
+                sleep 1
+                if [[ /proc/$pid/exe -ef "$PAIR/backend" ]]; then kill -KILL "$pid"; fi
+              fi
+            done < "$file"
+          done
+          if [[ -d "$PAIR/binaries" ]]; then chmod 700 "$PAIR/binaries"; fi
+          rm -rf -- "$PAIR"
