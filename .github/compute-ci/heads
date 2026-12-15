@@ -1,6 +1,6 @@
 mode=workflow
 # Replace each marker once with a reviewed full commit ID. No branch or latest lookup.
-platform=5aab28059486a879afe21d31e5fc1ce21400c24b
+platform=87e64ca8800ea459bb7567940ac0b9fccf9f0683
 organization=66abde552bdb8c54b0bbf21642699b26e91042d8
 check=d3d4b26a7bd265d0fe99a02b6c5c39c61609a63c
 consumer=4f5470cfe97b7efd99dc537902df7f66b2a68bc8
