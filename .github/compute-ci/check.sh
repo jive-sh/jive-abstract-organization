@@ -92,7 +92,7 @@ if [[ $mode == workflow ]]; then
   source "$ci/compose.sh"
   exit 0
 fi
-[[ $mode == pair || $mode == full ]]
+[[ $mode == pair || $mode == full || $mode == fixture ]]
 if [[ $mode == full ]] && grep -Fxq "platform=68a389e5dce4b4bb7cd22544aac829b6091edb83" "$ci/heads"; then
   echo "::error::Full verification requires the reviewed successor to 68a389e."
   exit 1
@@ -101,8 +101,10 @@ source_at organization jive-abstract-organization jive-abstract-organization 0.2
   c7801bd7fb107188b0bb54179224defb56716a52 f120e3cc32e2322532e2b20e6cdff92fa33e8cc6 \
   .github app/ssh app/git-setup app/git-authorization app/connectors/git-host-registration.ts app/workflows/task-operator.ts \
   app/workflows/task-writes.ts src/template/src/convex/ssh.ts
-if [[ $mode == full ]]; then
+if [[ $mode == full || $mode == fixture ]]; then
   source_at check jive-agentic-workflow-compute-check jive-agentic-workflow-compute-check 0.3.0
+fi
+if [[ $mode == full ]]; then
   source_at consumer organization jive-sh-organization 0.14.0
 fi
 source "$ci/compose.sh"

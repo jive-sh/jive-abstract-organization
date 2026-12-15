@@ -1,6 +1,6 @@
-mode=workflow
+mode=fixture
 # Replace each marker once with a reviewed full commit ID. No branch or latest lookup.
-platform=87e64ca8800ea459bb7567940ac0b9fccf9f0683
-organization=66abde552bdb8c54b0bbf21642699b26e91042d8
+platform=3ea7e1049b9c3eb4d3696b860d65f14c6bf51eb6
+organization=13e97984dde19ee93e7fb6227b1f5a726e2534fb
 check=f25185f610c1b4ccfa18029ab0b9b11c45028d42
 consumer=b842ee9f474a3555ef206cbccdaefcda7d96c40e

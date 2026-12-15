@@ -111,6 +111,27 @@ if [[ $mode == workflow ]]; then
   return
 fi
 
+# These cases record provider calls in memory. The fixture uses no installed
+# DigitalOcean actions and verifies only the platform and organization contracts.
+if [[ $mode == fixture ]]; then
+  build_check
+  cd "$PAIR/organization"
+  install_archives "$platform"
+  bun run jive:cicd:build
+  pack organization dist/base
+  mv before.json package.json
+  for name in "$abstract" "$workflow"; do
+    mkdir "node_modules/$name"
+    tar -xzf "$PAIR/packs/$name.tgz" --strip-components=1 -C "node_modules/$name"
+  done
+  verify "$abstract" "$platform" "$workflow"
+  mkdir -p ci
+  cp -R "$ci/fixtures" ci/
+  audit shared bun test ./ci/fixtures/record.test.ts
+  isolated bun ci/fixtures/check-shared-inputs.ts trace.json
+  return
+fi
+
 # Full and paired audits need verified releases. Never substitute a local fake for an installed package.
 registry_package() {
   local name=$1 version=$2 key=$3 file="$PAIR/packs/$1.tgz" expected

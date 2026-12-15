@@ -29,7 +29,7 @@ jobs:
           [[ $GITHUB_REF == refs/heads/check/compute-launcher-paired-20261215 ]]
           if compgen -e | grep -Eq '^(CONVEX_|JIVE_DEPLOY_|NPM_TOKEN$|GH_TOKEN$|GITHUB_TOKEN$|ACTIONS_ID_TOKEN_)'; then exit 1; fi
           mode=$(sed -n "s/^mode=//p" .github/compute-ci/heads)
-          [[ $mode == parity || $mode == pair || $mode == full || $mode == workflow ]]
+          [[ $mode == parity || $mode == pair || $mode == full || $mode == workflow || $mode == fixture ]]
           echo "MODE=$mode" >> "$GITHUB_ENV"
           echo "Requested verification: $mode" >> "$GITHUB_STEP_SUMMARY"
           pair=$(mktemp -d "$RUNNER_TEMP/paired.XXXXXXXX")
