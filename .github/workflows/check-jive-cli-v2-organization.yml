@@ -2,7 +2,7 @@ name: Jive CLI v2 organization candidates
 
 on:
   push:
-    branches: [check/jive-cli-v2-org-session-20261215]
+    branches: [check/jive-cli-v2-org-share-20261215]
 
 permissions:
   contents: read
@@ -20,10 +20,10 @@ jobs:
       CONNECTOR_VERSION: '0.11.0-local'
       GIT_HOST_SHA: '9629a82f9d8751761b4fe19f1fbc8dbe31003c90'
       GH_CONNECTOR_SHA: '2f8445f6b1f56d125ff5b0635cb479f47e136ba7'
-      PLATFORM_SHA: '30e6307e77f6a093b7daf7d40a181b0623eee046'
-      PLATFORM_VERSION: '2.5.0-local'
-      CLI_SHA: 'dde3db9cc79ab9c2231cef7054e81505728c7aa4'
-      DOCS_SHA: 'd7edfef433c1ea1e3dbf773fd9469a92902c16b6'
+      PLATFORM_SHA: '1fcb02898302dc33b0796cb3a7268777515ec30c'
+      PLATFORM_VERSION: '2.5.1-local'
+      CLI_SHA: '079d88e14ad106ebd3aa09c18a05100b4e111355'
+      DOCS_SHA: 'e4f5e30560cc9c516ebec5566d2de77ce0e11bde'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -567,7 +567,7 @@ jobs:
           tar -xzf "$PAIR/organization.tgz" --strip-components=1 -C node_modules/jive-abstract-organization
           cmp "$PAIR/organization/app/workflows/view.ts" node_modules/jive-abstract-organization/app/workflows/view.ts
           cmp "$PAIR/organization/dist/base/template/src/convex/workflowView.ts.ejs" node_modules/jive-abstract-organization/template/src/convex/workflowView.ts.ejs
-          jq -e '.name == "jive-abstract-organization" and .version == "0.27.1-local"' node_modules/jive-abstract-organization/package.json
+          jq -e '.name == "jive-abstract-organization" and .version == "0.27.2-local"' node_modules/jive-abstract-organization/package.json
           # Run the shipped fixtures outside node_modules so the worker imports the paired organization.
           (
             cp -a node_modules/@jive-sh/workflow-platform platform
