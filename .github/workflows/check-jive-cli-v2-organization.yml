@@ -22,7 +22,7 @@ jobs:
       GH_CONNECTOR_SHA: '2f8445f6b1f56d125ff5b0635cb479f47e136ba7'
       PLATFORM_SHA: '30e6307e77f6a093b7daf7d40a181b0623eee046'
       PLATFORM_VERSION: '2.5.0-local'
-      CLI_SHA: '3b017ce36a8dc600505c544df420eb1043a07f25'
+      CLI_SHA: 'dde3db9cc79ab9c2231cef7054e81505728c7aa4'
       DOCS_SHA: 'd7edfef433c1ea1e3dbf773fd9469a92902c16b6'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
