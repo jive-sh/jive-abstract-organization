@@ -56,6 +56,8 @@ export class ConvexDeployer extends Context.Service<ConvexDeployer, IConvexDeplo
 /** The key every connector seals its connections under: a server's own, made once and never printed. */
 export const CONNECTION_KEY_VARIABLE = "CONNECTION_KEY"
 
+const reservedDeploymentVariables = new Set<string>([ORGANIZATION_ID_VARIABLE, CONNECTION_KEY_VARIABLE, WORKER_SIGNING_KEY_VARIABLE])
+
 /** A new `CONNECTION_KEY`: version 1 and 32 random bytes, `<version>:<base64>`, the form every connector reads. */
 export const newConnectionKey = (): Redacted.Redacted<string> => Redacted.make(`1:${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")}`)
 
@@ -264,7 +266,7 @@ export class ConvexCliDeployer implements IConvexDeployer {
         Effect.mapError(() => new Error("Could not read the connectors' environment variables.")),
       )
       // The CLI also accepts NAME=value and options instead of a bare variable name.
-      if (variables.some(({ name }) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || name === ORGANIZATION_ID_VARIABLE)) {
+      if (variables.some(({ name }) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || reservedDeploymentVariables.has(name))) {
         return yield* Effect.fail(new Error("A connector returned an invalid or reserved environment variable."))
       }
       for (const variable of variables) yield* setVariable(variable.name, Redacted.make(variable.value))

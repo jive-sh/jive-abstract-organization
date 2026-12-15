@@ -272,11 +272,24 @@ test("only a live Git host read can verify the bound repository and owner", asyn
   expect(state.unexpectedCalls).toBe(0)
 })
 
+test("legacy Git spelling resolves to the same repository and still requires both immutable IDs", async () => {
+  const { app, person, rowId, row, setFixtureGrants, state } = await fixture()
+  await setFixtureGrants([read])
+  await app.run((ctx) => ctx.db.replace(rowId, { ...row, instance: "Team/Web" }))
+  expect(await person.action(call, get)).toEqual(found)
+  expect(state.reads).toEqual([{ organization, holder: "account:person", id: instance }])
+  const original = state.resource
+  for (const change of [{ immutableId: "43" }, { ownerImmutableId: "18" }]) {
+    state.resource = { ...original, ...change }
+    expect(await person.action(call, get)).toEqual(refused)
+  }
+})
+
 test("the current binding is required on each use, even with only one connection", async () => {
   const { app, person, rowId, row, setFixtureGrants, state } = await fixture()
   await setFixtureGrants([read])
   expect(await person.action(call, get)).toEqual(found)
-  for (const change of [{ instance: "*" }, { instance: "Team/Web" }, { connection: "github:gone" }, { type: "organization" }]) {
+  for (const change of [{ instance: "*" }, { instance: "Team/Other" }, { connection: "github:gone" }, { type: "organization" }]) {
     await app.run((ctx) => ctx.db.replace(rowId, { ...row, ...change }))
     expect(await person.action(call, get)).toEqual(refused)
   }
