@@ -63,6 +63,14 @@ audit() {
   # A failing subprocess must never include fixture secrets or private backend responses in Actions logs.
   if ! isolated "$@" > "$log" 2>&1; then
     grep -Eo '[-[:alnum:]_./]+\.[cm]?[jt]sx?\([0-9]+,[0-9]+\): error TS[0-9]+' "$log" | head -60 || true
+    grep -E '^[[:space:]]*[0-9]+ (pass|fail|skip|errors?)$' "$log" || true
+    grep -Eo '(test|integration|integration-worker|integration-connectors|ci)/[a-zA-Z0-9_./-]+\.(ts|sh):[0-9]+(:[0-9]+)?' "$log" | sort -u | head -30 || true
+    grep -Eo '^([A-Za-z]+Error|error: ScriptNotFound|SyntaxError|error: Cannot find module)' "$log" | sort -u || true
+    while IFS= read -r title; do
+      if grep -Frq --include='*.test.ts' -- "$title" test src integration integration-worker integration-connectors 2>/dev/null; then
+        printf 'Failed source-declared case: %s\n' "$title"
+      fi
+    done < <(sed -nE 's/^\(fail\) ([a-zA-Z0-9 _.,()/-]{6,150})( \[[0-9.]+ms\])?$/\1/p' "$log" | head -20)
     echo "::error::$label failed. Private fixture output withheld."
     exit 1
   fi
