@@ -1,6 +1,7 @@
 # Sourced after parity. These local overrides never enter the producer repos or release packages.
 platform=@jive-sh/workflow-platform
 abstract=jive-abstract-organization
+connector=jive-abstract-connector
 workflow=jive-agentic-workflow-compute-check
 ocean=jive-connector-digitalocean
 compute=jive-abstract-resource-provider-compute
@@ -38,9 +39,6 @@ verify() {
 install_archives() {
   local name
   cp package.json before.json
-  if [[ $PWD == "$PAIR/organization" ]]; then
-    jq --arg d "$ocean" '.devDependencies[$d]="0.2.0"' before.json > package.json
-  fi
   for name in "$@"; do
     jq --arg n "$name" --arg file "file:$PAIR/packs/${name##*/}.tgz" '
       if .devDependencies[$n] then .devDependencies[$n]=$file
@@ -113,27 +111,45 @@ if [[ $mode == workflow ]]; then
   return
 fi
 
-# Compare the installed npm artifacts with the registry integrity values pinned at review.
+# Full and paired audits need verified releases. Never substitute a local fake for an installed package.
 registry_package() {
-  local name=$1 expected=$2 file="$PAIR/packs/$1.tgz"
-  curl -qfsS --proto "=https" --max-time 60 --retry 2 "https://registry.npmjs.org/$name/-/$name-0.2.0.tgz" -o "$file"
-  [[ $(openssl dgst -sha512 -binary "$file" | openssl base64 -A) == "$expected" ]]
+  local name=$1 version=$2 key=$3 file="$PAIR/packs/$1.tgz" expected
+  expected=$(sed -n "s/^${key}_integrity=//p" "$ci/heads")
+  [[ $expected =~ ^sha512-[A-Za-z0-9+/]{86}==$ ]] || { echo "Missing reviewed integrity for $name"; exit 1; }
+  curl -qfsS --proto "=https" --max-time 60 --retry 2 "https://registry.npmjs.org/$name/-/$name-$version.tgz" -o "$file"
+  [[ "sha512-$(openssl dgst -sha512 -binary "$file" | openssl base64 -A)" == "$expected" ]]
   mkdir "$PAIR/packs/$name"
   tar -xzf "$file" --strip-components=1 -C "$PAIR/packs/$name"
+  jq -e --arg name "$name" --arg version "$version" '.name==$name and .version==$version' "$PAIR/packs/$name/package.json"
 }
-registry_package "$compute" "WUj6CIha1U4l6El9VMJPlg2biFMV34ocVW1bHn+0xWSY9XSUmSNoF7lv/kDUl6JKwOSvNvmUFriUWJEEZww3jQ=="
-registry_package "$ocean" "LPVVm6x0i/zNQpIp1gvt5gOSZx7GKsxpwggysIfYgu21JPyxUy2d7Qu88yfjN1P0TFbGyMX21K+ovlUACRUSzg=="
+registry_package "$connector" 0.11.0 connector
+registry_package "$compute" 0.3.0 compute
+registry_package "$ocean" 0.3.0 ocean
+
+verify_compute() {
+  verify "$compute" "$ocean"
+  # Other installed connectors may require an older connector abstract. Check the actual compute paths.
+  local parent path
+  for parent in . "node_modules/$compute" "node_modules/$ocean" "node_modules/$abstract"; do
+    [[ -d $parent ]] || continue
+    if [[ $parent == . && $PWD == "$PAIR/consumer" ]] && ! jq -e --arg name "$connector" '.dependencies[$name] or .devDependencies[$name]' package.json >/dev/null; then continue; fi
+    path="$parent/node_modules/$connector"
+    if [[ ! -e $path ]]; then path="node_modules/$connector"; fi
+    [[ -d $path && ! -L $path ]]
+    diff -qr --exclude=node_modules --exclude=.bun-tag "$PAIR/packs/$connector" "$path"
+  done
+}
 
 cd "$PAIR/organization"
-jq -e --arg c "$compute" '.dependencies[$c]=="0.2.0" and
-  .dependencies["jive-abstract-connector"]=="0.10.2" and
+jq -e --arg c "$compute" --arg d "$ocean" '.dependencies[$c]=="0.3.0" and .devDependencies[$d]=="0.3.0" and
+  .dependencies["jive-abstract-connector"]=="0.11.0" and
   .dependencies["jive-abstract-resource-provider-git-host"]=="0.3.0" and
   .devDependencies["jive-connector-github"]=="0.4.1"' package.json
 install_archives "$platform"
 bun run jive:cicd:build
 verify "$platform"
 sha256sum -c "$PAIR/organization.sha256"
-verify "$compute" "$ocean"
+verify_compute
 mv before.json package.json
 for f in compute-bindings compute-launcher worker-claims worker-http device-worker-authority managed-worker-issuer; do
   test -s "test/$f.test.ts"
@@ -170,16 +186,15 @@ fi
 build_check
 
 cd "$PAIR/consumer"
-jq -e --arg p "$platform" --arg a "$abstract" --arg w "$workflow" --arg d "$ocean" '
+jq -e --arg p "$platform" --arg a "$abstract" --arg w "$workflow" --arg d "$ocean" --arg c "$compute" '
   .dependencies[$p]=="2.3.0" and .dependencies[$a]=="0.26.0" and
-  .dependencies[$w]=="0.3.0" and .dependencies[$d]=="0.2.0" and
+  .dependencies[$w]=="0.3.0" and .dependencies[$d]=="0.3.0" and .dependencies[$c]=="0.3.0" and
   .dependencies["jive-connector-github"]=="0.4.0" and
   (.scripts["jive:cicd:audit"] == "jive-organization cicd audit && bun test test/compute-cutover.test.ts && bash ci/compute-proof.test.sh")' package.json
 install_archives "$platform" "$workflow" "$abstract" "$abstract-linux-x64"
 mv before.json package.json
 sha256sum -c "$PAIR/consumer.sha256"
-verify "$compute" "$ocean"
-jq -e '.version=="0.2.0"' "node_modules/$compute/package.json"
+verify_compute
 cmp "node_modules/$platform/component/_generated/component.ts" "$PAIR/generate/component/_generated/component.ts"
 isolated bun run --silent jive:cicd:get-config > "$PAIR/config.json"
 jq -e '.cicd.deploy.branches == {"main":["Production"]} and .cicd.deploy.previews == false' "$PAIR/config.json"
