@@ -67,7 +67,7 @@ async function fixture(options: {
     return Effect.die("Unexpected system call")
   }
   const system: ConnectorSystem<typeof providers, string> = {
-    system: "github", legacyResources: [], refusals: {},
+    system: "github", legacyResources: [{ provider: target.provider, resourceType: registration.type }], refusals: {},
     tokenOf: (blob) => blob, secretsOf: (secret) => [secret],
     credentialFor: () => ({ request: { scopes: [], parameters: {} }, warning: "" }),
     exchange: ({ requested }) => Effect.succeed({
