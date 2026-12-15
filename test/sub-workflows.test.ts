@@ -72,6 +72,31 @@ test("registration records the workflow package and the member list reads the re
   expect(await list()).toContainEqual(expect.objectContaining({ name: "answerQuestion", registered: expect.objectContaining({ package: { ...source, version: "1.0.1" } }) }))
 })
 
+test("a member reads the installed graph, counts, task pages and retained run note through the public views", async () => {
+  const member = t.withIdentity({ issuer: WORKER_ISSUER, subject: "account", organization: "acme", role: "member" })
+  const view = (name: string) => makeFunctionReference<"query">(`workflowView:${name}`)
+  const workflow = "answerQuestion"
+  const task = await createTask(workflow, { name: "first question" })
+  expect(await member.query(view("workflow"), { workflow })).toMatchObject({ graph: { name: workflow }, version: expect.any(String) })
+  const taken = await takeChild()
+  expect(taken?.task.id).toBe(task)
+  expect(await member.query(view("counts"), { workflow })).toMatchObject({ steps: [{ step: "work", tasks: 1 }] })
+  const page = { workflow, place: { step: "work" }, paginationOpts: { numItems: 100, cursor: null } }
+  expect(await member.query(view("tasksAt"), page)).toMatchObject({ page: [{ task }], isDone: true })
+  await t.mutation(mutation("complete"), { workflow, run: taken!.run, endState: "done", note: "answered" })
+  expect(await member.query(view("task"), { workflow, task })).toMatchObject({
+    id: task, workflow, fields: { name: "first question" }, stepRuns: [{ step: "work", note: "answered" }],
+  })
+  expect(await member.query(view("task"), { workflow, task: "missing" })).toBeNull()
+  const second = await createTask(workflow, { name: "second question" })
+  const third = await createTask(workflow, { name: "third question" })
+  const first = await member.query(view("taskIds"), { workflow, paginationOpts: { numItems: 2, cursor: null } })
+  expect(first).toMatchObject({ page: [task, second], isDone: false })
+  const next = { workflow, paginationOpts: { numItems: 2, cursor: first.continueCursor } }
+  await expect(t.query(view("taskIds"), next)).rejects.toThrow("Only a member of this organization")
+  expect(await member.query(view("taskIds"), next)).toMatchObject({ page: [third], isDone: true })
+})
+
 test("the organization admits a timer turn only when its resource bindings and first step allow it", async () => {
   const timer = async (workflow: "timed" | "timedWithResource") => {
     const component = componentsGeneric()[workflow]!

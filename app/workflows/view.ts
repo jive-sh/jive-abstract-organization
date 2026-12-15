@@ -14,7 +14,8 @@ import { workflowsPaused, writeWorkflowPause } from "./admission"
 /**
  * WHAT A MEMBER SEES of the organization's workflows: the reads `@jive-sh/workflow-platform`'s dashboard makes
  * (`WorkforceQueries`: `workflow`, `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`), each under the same name and
- * arguments, and `list`, every installed workflow with its counts. The app exports them from its `workflowView` module
+ * arguments, plus `list` for installed workflows and `taskIds` for retained task IDs across graph versions.
+ * The app exports its reads from its `workflowView` module
  * and hands that module's references to `mountWorkflowView` as they are. Each answers only a person of this
  * organization, by the token Jive's server signed for them; a worker's or a CI job's token reads nothing. They change
  * nothing, except the owner controls that change run limits, budgets, spending limits, or pause workflow admission.
@@ -92,6 +93,14 @@ export const workflowViewFunctions = (input: {
           return ctx.runQuery(makeFunctionReference<"query">(`${WORKFLOW_FUNCTIONS_MODULE}:counts`), args)
         }
         return ctx.runQuery(component.workflows.counts, args)
+      },
+    }),
+    /** Every retained task ID in creation order, including tasks at places removed from the graph. */
+    taskIds: queryGeneric({
+      args: { workflow: v.string(), paginationOpts: paginationOptsValidator },
+      handler: async (ctx, args) => {
+        await member(ctx)
+        return ctx.runQuery(componentOf(args.workflow).tasks.ids, args)
       },
     }),
     /** The tasks at one place of a workflow's diagram (a line, a step, the queue in front of a step or an end state), oldest first, a page at a time. */

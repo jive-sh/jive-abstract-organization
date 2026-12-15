@@ -4,9 +4,11 @@ import { resolve } from "node:path"
 import { BunServices } from "@effect/platform-bun"
 import { ConvexHttpClient } from "convex/browser"
 import { makeFunctionReference } from "convex/server"
+import type { Infer } from "convex/values"
 import { Effect, pipe, Redacted } from "effect"
 import { ChildProcessSpawner } from "effect/process"
-import { seal } from "jive-abstract-connector"
+import * as connector from "jive-abstract-connector"
+import type { connectorGroupsValidator } from "../app/index"
 import { ConvexCliDeployer } from "../src/deploy/convex-deployer"
 
 /**
@@ -28,6 +30,9 @@ const convexCli = resolve(directory, "../node_modules/.bin/convex")
 const ORGANIZATION = "fixture"
 const OWNER_ID = "1001"
 const GITHUB_ACCESS_TOKEN = "gho_fixtureSecretAccessToken0123456789"
+const MEMBER_ACCESS_TOKEN = "gho_fixtureMemberAccessToken0123456789"
+const IMPORTED_ACCESS_TOKEN = "gho_importedConnectionToken42"
+const memberRepository = { id: "84", name: "fixture-gh/member-site" }
 let backend: ReturnType<typeof Bun.spawn> | undefined
 let adminKey = ""
 
@@ -73,12 +78,26 @@ const workerToken = (change: Record<string, unknown> = {}) => signed({
 
 // ---- GitHub's API, on this machine ---------------------------------------------------------------------------------
 
-const githubCalls: Array<{ readonly path: string; readonly authorization: string | null }> = []
+const githubCalls: Array<{ readonly path: string; readonly account: string }> = []
+const fixtureAccounts = new Map<string, string>()
+fixtureAccounts.set(`Bearer ${GITHUB_ACCESS_TOKEN}`, "primary")
+fixtureAccounts.set(`Bearer ${MEMBER_ACCESS_TOKEN}`, "member")
+fixtureAccounts.set(`Bearer ${IMPORTED_ACCESS_TOKEN}`, "imported")
 const githubApi = Bun.serve({
   hostname: "127.0.0.1", port: 0,
   fetch(request) {
-    if (new URL(request.url).pathname === "/fixture-jwks") return Response.json(githubJwks)
-    githubCalls.push({ path: new URL(request.url).pathname, authorization: request.headers.get("authorization") })
+    const path = new URL(request.url).pathname
+    if (path === "/fixture-jwks") return Response.json(githubJwks)
+    const account = fixtureAccounts.get(request.headers.get("authorization") ?? "") ?? "unknown"
+    githubCalls.push({ path, account })
+    if (request.method === "GET" && path === `/repos/${memberRepository.name}`) {
+      if (account === "primary") return Response.json({ message: GITHUB_ACCESS_TOKEN }, { status: 503 })
+      if (account === "member") return Response.json({
+        id: Number(memberRepository.id), full_name: memberRepository.name, name: "member-site",
+        owner: { id: Number(OWNER_ID), login: "fixture-gh" }, visibility: "private", default_branch: "main",
+        html_url: `https://github.com/${memberRepository.name}`,
+      })
+    }
     return Response.json({ message: "Not Found" }, { status: 404 })
   },
 })
@@ -244,7 +263,7 @@ const DIGITALOCEAN_RESOURCES: ReadonlyArray<Resource> = [{ provider: "compute", 
 /** Stores a connection the way a sign-in does, sealed under this server's key for `organization`, as its admin can. */
 const storeConnection = async (input: { readonly mount: string; readonly system: string; readonly organization: string; readonly reach: ReadonlyArray<string>; readonly blob: string; readonly account: string; readonly resources: ReadonlyArray<Resource> }) => {
   const key = (await cli(["env", "get", "CONNECTION_KEY"])).trim()
-  const sealed = await seal(key, input.blob, JSON.stringify([input.organization, input.system]))
+  const sealed = await connector.seal(key, input.blob, JSON.stringify([input.organization, input.system]))
   if (typeof sealed === "string") throw new Error(`sealing failed: ${sealed}`)
   const stored = await runAdmin("connection:store", {
     organization: input.organization, system: input.system, account: { id: input.account, name: input.account }, reach: input.reach,
@@ -323,7 +342,7 @@ describe("pipeline sites", () => {
       // The fake GitHub has no such site, so the connector answers missing, which comes back as a refusal.
       expect(answered).toEqual({ status: "refused", reason: "the repository fixture-gh/site has no GitHub Pages site" })
       expect(githubCalls.slice(before).length).toBeGreaterThan(0)
-      expect(githubCalls.slice(before).every(({ path, authorization }) => path.includes("fixture-gh/site") && authorization?.includes(GITHUB_ACCESS_TOKEN) === true)).toBe(true)
+      expect(githubCalls.slice(before).every(({ path, account }) => path.includes("fixture-gh/site") && account === "primary")).toBe(true)
       expect(JSON.stringify(answered)).not.toContain(GITHUB_ACCESS_TOKEN)
       expect(await archiveStored(archive)).toBe(false)
     })
@@ -417,7 +436,7 @@ describe("the organization's connectors", () => {
     const answered = await get(await jobToken())
     expect(answered).toEqual({ status: "missing" })
     expect(githubCalls.slice(before).map(({ path }) => path)).toContain("/repos/fixture-gh/site")
-    expect(githubCalls.slice(before).every(({ authorization }) => authorization?.includes(GITHUB_ACCESS_TOKEN) === true)).toBe(true)
+    expect(githubCalls.slice(before).every(({ account }) => account === "primary")).toBe(true)
     expect(JSON.stringify(answered)).not.toContain(GITHUB_ACCESS_TOKEN)
   })
 
@@ -461,6 +480,75 @@ describe("the organization's connectors", () => {
     // Even claiming a role, a worker's token is no person's.
     expect((await answer(async () => client(await workerToken({ role: "owner" })).query(makeFunctionReference<"query">("connectors:caller"), {}))).status).toBe("refused")
     expect((await get(await workerToken({ role: "owner" }))).status).toBe("refused")
+  })
+
+  // The frozen dependencies still use the legacy contract. When testing the candidate, require the
+  // mounted GitHub component to return the code declared by the organization's connector library.
+  const coded = Object.hasOwn(connector, "getRefusal")
+  test(`a member's grant, refusal and revocation leave the automation account pinned (${coded ? "coded" : "legacy"} refusals)`, async () => {
+    await runAdmin("connectors:observe", memberRepository)
+    await runAdmin("connectors:reconcile", { mount: "github", activate: true })
+    const second = await storeConnection({
+      mount: "github", system: "github", organization: ORGANIZATION, reach: ["fixture-gh"], account: "member-gh",
+      resources: GITHUB_RESOURCES, blob: JSON.stringify({ accessToken: MEMBER_ACCESS_TOKEN, refreshToken: null }),
+    })
+    const account = "member-8"
+    const member = client(await personToken({ sub: account, role: "member" }))
+    const groups = makeFunctionReference<"query", Record<string, never>, Infer<typeof connectorGroupsValidator>>("connectors:groups")
+    const catalog = async () => {
+      const { canConnect, categories } = await member.query(groups, {})
+      expect(canConnect).toBe(false)
+      return categories.find(({ kind }) => kind === "git-host")!.connectors.find(({ mount }) => mount === "github")!
+    }
+    const before = await catalog()
+    expect(before.repositories).toContainEqual({ ...memberRepository, connectionId: `github:${own}` })
+    for (const id of [own, second]) {
+      const connection = before.connections.find(({ connectionId }) => connectionId === `github:${id}`)
+      expect(connection?.enabled).toContainEqual({ provider: "git-host", resourceType: "repository" })
+    }
+    const read = (connection: string) => member.action(makeFunctionReference<"action">("connectors:call"), {
+      connection: `github:${connection}`, module: "repositories", function: "get", args: { id: memberRepository.name },
+    })
+    const grants = [{ resourceType: "repository", instance: memberRepository.name, permission: readPermission }]
+    const setGrants = (input: { connection: string; grants: typeof grants }) =>
+      runAdmin("connection:allow", { ...input, organization: ORGANIZATION, holder: `account:${account}` }, "github")
+    const denied = { status: "refused", reason: expect.any(String), ...(coded ? { code: "accessDenied" } : {}) }
+    const start = githubCalls.length
+    expect(await member.action(makeFunctionReference<"action">("connectors:allow"), {
+      connection: `github:${second}`, holder: { account: "self" }, grants,
+    })).toEqual({ status: "refused", reason: expect.any(String) })
+    expect(await read(second)).toEqual(denied)
+    expect(githubCalls).toHaveLength(start)
+
+    // Only the fixture admin changes grants. The same signed member repeats the same read after revocation.
+    await setGrants({ connection: second, grants })
+    try {
+      expect(await read(own)).toEqual(denied)
+      expect(githubCalls).toHaveLength(start)
+      expect(await read(second)).toEqual({
+        status: "found", resource: {
+          id: memberRepository.name, immutableId: memberRepository.id, ownerImmutableId: OWNER_ID, organization: "fixture-gh",
+          name: "member-site", visibility: "private", defaultBranch: "main", protected: false, url: `https://github.com/${memberRepository.name}`,
+        },
+      })
+      expect(githubCalls[start]).toEqual({ path: `/repos/${memberRepository.name}`, account: "member" })
+      expect(githubCalls.slice(start).every(({ account }) => account === "member")).toBe(true)
+      expect(await catalog()).toEqual(before)
+
+      await setGrants({ connection: own, grants })
+      const failure = githubCalls.length
+      const unavailable = await read(own)
+      expect(JSON.stringify(unavailable).includes(GITHUB_ACCESS_TOKEN)).toBe(false)
+      expect(unavailable).toEqual({ status: "refused", reason: "get on the repository failed" })
+      expect(githubCalls.slice(failure)).toEqual([{ path: `/repos/${memberRepository.name}`, account: "primary" }])
+    } finally {
+      await setGrants({ connection: second, grants: [] })
+      await setGrants({ connection: own, grants: [] })
+    }
+    const revoked = githubCalls.length
+    expect(await read(second)).toEqual(denied)
+    expect(githubCalls).toHaveLength(revoked)
+    expect(await catalog()).toEqual(before)
   })
 })
 
@@ -542,11 +630,11 @@ describe("compute", () => {
 
 describe("importing a connection", () => {
   test("a credential sealed here for import is one the connector opens, once the admin stores it", async () => {
-    const credential = JSON.stringify({ accessToken: "gho_importedConnectionToken42", refreshToken: null })
+    const credential = JSON.stringify({ accessToken: IMPORTED_ACCESS_TOKEN, refreshToken: null })
     const sealed = await runAdmin("connectors:sealForImport", { mount: "github", credential })
     expect(sealed).toMatchObject({ status: "sealed", keyVersion: 1, organization: ORGANIZATION, system: "github" })
-    expect(JSON.stringify(sealed)).not.toContain("gho_importedConnectionToken42")
-    // The organization already has a GitHub account here, so a second one waits for its admission to open.
+    expect(JSON.stringify(sealed)).not.toContain(IMPORTED_ACCESS_TOKEN)
+    // Admit additional accounts even when this test runs without the member fixture.
     await runAdmin("connection:activateAdditionalAccounts", { organization: ORGANIZATION }, "github")
     const stored = await runAdmin("connection:store", {
       organization: ORGANIZATION, system: "github", account: { id: "imported", name: "imported" }, reach: ["imported-gh"],
@@ -557,7 +645,7 @@ describe("importing a connection", () => {
     await runAdmin("connection:allow", { connection, organization: ORGANIZATION, holder: "repository:42", grants: [{ resourceType: "repository", instance: "imported-gh/site", permission: "read" }] }, "github")
     const before = githubCalls.length
     expect(await action(await jobToken(), "connectors:call", { connection: `github:${connection}`, module: "repositories", function: "get", args: { id: "imported-gh/site" } })).toEqual({ status: "missing" })
-    expect(githubCalls.slice(before).every(({ authorization }) => authorization?.includes("gho_importedConnectionToken42") === true)).toBe(true)
+    expect(githubCalls.slice(before).every(({ account }) => account === "imported")).toBe(true)
   })
 
   test("refuses a mount the organization doesn't install, and is no caller's", async () => {

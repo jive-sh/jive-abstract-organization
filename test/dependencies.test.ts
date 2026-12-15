@@ -1,8 +1,8 @@
-import { afterAll, beforeEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { getFunctionName } from "convex/server"
-import { Result } from "effect"
+import { getFunctionName, type FunctionReturnType } from "convex/server"
+import { Effect, Result } from "effect"
 import { sha256, type LockDispatch } from "../app/dependencies/lock-preparation"
 import { preparationArtifacts, preparationSourceFiles } from "../app/dependencies/preparation-artifacts"
 import { DEPENDENCIES_HOLDER, dependencyFunctions } from "../app/dependencies/functions"
@@ -47,8 +47,8 @@ const replacedOnce = (text: string, from: string, to: string): string => {
 
 /** The template's GitHub connector, as `installed.ts`, `convex.config.ts` and `package.json` wire it. */
 const TEMPLATE_GITHUB = {
-  identityImport: `import { githubIdentity } from "jive-connector-github"\n`,
-  entry: `  { mount: "github", identity: githubIdentity, requestedResources: true },\n`,
+  identityImport: `import { githubGitHost, githubIdentity } from "jive-connector-github"\n`,
+  entry: `  { mount: "github", identity: githubIdentity, gitHost: githubGitHost, requestedResources: true },\n`,
   componentImport: `import github from "jive-connector-github/convex.config.js"\n`,
   mount: `  github: { component: github, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n`,
   dependency: `,\n    "jive-connector-github": "0.4.1"`,
@@ -239,7 +239,9 @@ const add = (name: string, identity: Record<string, unknown> | null = person("ow
   (functionsFor().add as any)._handler(ctxFor(identity), { package: name })
 
 const originalFetch = globalThis.fetch
+let previousDeployment: Record<string, string | undefined>
 beforeEach(() => {
+  previousDeployment = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]))
   host = new FakeGitHost({ "package.json": MANIFEST, [INSTALLED_FILE]: INSTALLED, [CONVEX_CONFIG_FILE]: CONFIG, [INSTALLED_WORKFLOWS_FILE]: INSTALLED_WORKFLOWS, "README.md": "acme\n" })
   catalog = new FakeCatalog()
   db = new Database()
@@ -252,8 +254,12 @@ beforeEach(() => {
     return new Response(Uint8Array.from(host.archive(commit)))
   }) as typeof fetch
 })
-afterAll(() => {
+afterEach(() => {
   globalThis.fetch = originalFetch
+  for (const [key, value] of Object.entries(previousDeployment)) {
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
 })
 
 describe("an owner adds a connector", () => {
@@ -266,7 +272,7 @@ describe("an owner adds a connector", () => {
     expect(JSON.parse(host.file("package.json")).dependencies["jive-connector-jira"]).toBe("0.1.1")
     expect(Object.keys(JSON.parse(host.file("package.json")).dependencies)).toEqual([...Object.keys(JSON.parse(MANIFEST).dependencies), "jive-connector-jira"].sort())
     expect(host.file(INSTALLED_FILE)).toContain(`import { jiraIdentity } from "jive-connector-jira"`)
-    expect(host.file(INSTALLED_FILE)).toContain(`  { mount: "github", identity: githubIdentity, requestedResources: true },\n  { mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true },\n]`)
+    expect(host.file(INSTALLED_FILE)).toContain(`${TEMPLATE_GITHUB.entry}  { mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true },\n]`)
     expect(host.file(CONVEX_CONFIG_FILE)).toContain(`import taskBoardJira from "jive-connector-jira/convex.config.js"`)
     expect(host.file(CONVEX_CONFIG_FILE)).toContain(`  github: { component: github, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n  taskBoardJira: { component: taskBoardJira, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n} })`)
     expect(db.rows).toMatchObject([{ package: "jive-connector-jira", kind: "connector", version: "0.1.1", commit: host.head(), addedBy: "account-alex" }])
@@ -665,6 +671,147 @@ describe("tracked Bun lockfile", () => {
   })
 })
 
+describe("proposed tenant connector management through the existing dependency writer", () => {
+  const jira = publishedConnector("jive-connector-jira")
+  const requested = [{ provider: "task-board", resourceType: "task" }]
+  const mount = "taskBoardJira"
+  const install = { _tag: "Install", name: ORGANIZATION } as const
+  const uninstall = { _tag: "Uninstall", name: ORGANIZATION } as const
+
+  function managed(options: {
+    installed?: boolean
+    resolveBunLock?: Parameters<typeof dependencyFunctions>[0]["resolveBunLock"]
+  } = {}) {
+    const state = { active: true, head: host.head() }
+    const account = "account-alex"
+    const writer = { mount: "github", connection: "connection-1", providerAccountId: "owner-1" }
+    const functions = dependencyFunctions({
+      organization: ORGANIZATION, module: "dependencies", components, catalog, checkWriteAccess: true,
+      connectors: options.installed ? [{ mount: writer.mount }, { mount }] : [{ mount: writer.mount }],
+      dependencies: options.installed ? { [jira.name]: jira.version } : {},
+      resolveBunLock: options.resolveBunLock,
+      management: {
+        organizationId: "org-1",
+        authority: {
+          async currentAccess({ organization, organizationId, repository, holder }) {
+            return state.active ? { organization, organizationId, repository, holder, writer, account, role: "owner",
+              revision: "current", head: state.head, read: true, writeSource: true, expiresAt: Date.now() + 60_000 } : null
+          },
+          async offers() { return { revision: "listed", packages: [{ name: jira.name, version: jira.version, offers: requested }] } },
+          async removalEvidence(target) {
+            return { ...target, published: jira, bindings: 0, connections: 0, storedData: 0, grants: 0, dependencies: 0, protectedUntilDeployment: true }
+          },
+        },
+      },
+    })
+    const old = ctxFor(person("owner"))
+    const query = async (call: string, args: unknown): Promise<unknown> => {
+      if (call === mount + ".connection.forOrganization") return []
+      if (call === "github.connection.forOrganization") return host.connections.map((connection) => ({
+        ...connection, account: { id: writer.providerAccountId }, resources: [{ provider: "git-host", resourceType: "repository" }],
+      }))
+      return host.run(call, args)
+    }
+    const action = async (call: string, args: unknown): Promise<unknown> => {
+      if (call === "github.repositories.sourceWriteAccess") {
+        return { writable: host.grants.some((grant) => grant.holder === DEPENDENCIES_HOLDER && grant.permission === "read") }
+      }
+      return host.run(call, args)
+    }
+    const ctx: Parameters<typeof functions.connectorManagement>[0] = {
+      auth: { getUserIdentity: async () => ({ ...person("owner"), tokenIdentifier: "owner" }) },
+      runQuery: (ref, ...args) => query(String(ref), args[0]) as Promise<FunctionReturnType<typeof ref>>,
+      runAction: (ref, ...args) => action(String(ref), args[0]) as Promise<FunctionReturnType<typeof ref>>,
+      runMutation: (ref, ...args) => old.runMutation(ref, args[0]) as Promise<FunctionReturnType<typeof ref>>,
+    }
+    const service = functions.connectorManagement(ctx)
+    const revision = async (query: typeof install | typeof uninstall) =>
+      (await Effect.runPromise(Effect.gen(() => service.index(query)))).revision
+    const submit = (request: Parameters<typeof service.change>[0]) =>
+      Effect.runPromise(Effect.result(Effect.gen(() => service.change(request))))
+    const availability = functions.installAvailability as typeof functions.installAvailability & {
+      _handler(ctx: Parameters<typeof functions.connectorManagement>[0], args: {}): Promise<{ available: boolean }>
+    }
+    return { state, revision, submit, available: () => availability._handler(ctx, {}) }
+  }
+
+  function existingGrants() {
+    return ["read", "write-source"].map((permission) => ({
+      holder: DEPENDENCIES_HOLDER, resourceType: "repository", instance: REPOSITORY.id, immutableId: REPOSITORY.immutableId, permission,
+    }))
+  }
+
+  test("availability cannot supply a missing grant, and an installation and its inverse never replace any grant", async () => {
+    const add = managed()
+    expect(await add.available()).toMatchObject({ available: false })
+    expect(host.grants).toEqual([])
+    expect(host.calls.some((call) => call.function.endsWith(".allow"))).toBe(false)
+    host.grants = existingGrants()
+    expect(await add.available()).toEqual({ available: true })
+    const revision = await add.revision(install)
+    expect(await add.submit({ ...install, package: jira.name, requested, revision })).toEqual(Result.succeed("accepted"))
+    expect(db.rows).toMatchObject([{ package: jira.name, requested, addedBy: "account-alex" }])
+    expect(JSON.stringify(db.rows)).not.toContain(TOKEN)
+    expect(host.calls.find((call) => call.function.endsWith(".archiveLink"))?.args).toMatchObject({
+      ref: add.state.head, pin: { repositoryImmutableId: REPOSITORY.immutableId, ownerImmutableId: REPOSITORY.ownerImmutableId },
+    })
+    expect(host.file(INSTALLED_FILE)).toContain("identity: jiraIdentity")
+    const remove = managed({ installed: true })
+    expect(await remove.submit({ ...uninstall, mount, revision: await remove.revision(uninstall) })).toEqual(Result.succeed("accepted"))
+    expect(host.file("package.json")).toBe(MANIFEST.trimEnd())
+    expect(host.file(INSTALLED_FILE)).toBe(INSTALLED.trimEnd())
+    expect(host.file(CONVEX_CONFIG_FILE)).toBe(CONFIG.trimEnd())
+    expect(host.calls.filter((call) => call.function.endsWith(".commitSource"))).toHaveLength(2)
+    expect(host.calls.some((call) => call.function.endsWith(".allow"))).toBe(false)
+    expect(host.grants).toEqual(existingGrants())
+    expect(db.rows).toHaveLength(1)
+  })
+
+  test("the approved revision never follows a branch conflict", async () => {
+    host.grants = existingGrants()
+    const add = managed()
+    host.moveBeforeCommit = 1
+    const revision = await add.revision(install)
+    expect(await add.submit({ ...install, package: jira.name, requested, revision })).toEqual(Result.fail("refused"))
+    expect(host.calls.filter((call) => call.function.endsWith(".commitSource"))).toHaveLength(1)
+    expect(db.rows).toEqual([])
+  })
+
+  test("a different archive head is refused before any source write", async () => {
+    host.grants = existingGrants()
+    const add = managed()
+    add.state.head = "0".repeat(40)
+    const revision = await add.revision(install)
+    expect(await add.submit({ ...install, package: jira.name, requested, revision })).toEqual(Result.fail("refused"))
+    expect(host.calls.some((call) => call.function.endsWith(".commitSource"))).toBe(false)
+  })
+
+  test("a tracked lock requires exact preparation and current authority after it returns", async () => {
+    host = new FakeGitHost({ ...TEMPLATE_FILES, "bun.lock": "old lock\n" })
+    host.grants = existingGrants()
+    const mode = { value: "changed" }
+    const add = managed({ resolveBunLock: async ({ dispatch }) => {
+      const artifacts = preparationArtifacts(TEMPLATE_FILES, jira)
+      const manifest = mode.value === "changed" ? artifacts.manifest + "\n" : artifacts.manifest
+      if (mode.value === "revoked") add.state.active = false
+      return Result.succeed({ ...dispatch, ...artifacts, manifest, manifestSha256: await sha256(manifest),
+        baseLockSha256: await sha256("old lock\n"), lockfile: "new lock\n" })
+    } })
+    const request = { ...install, package: jira.name, requested, revision: await add.revision(install) }
+    expect(await add.submit(request)).toEqual(Result.fail("refused"))
+    mode.value = "revoked"
+    expect(await add.submit(request)).toEqual(Result.fail("refused"))
+    expect(host.calls.some((call) => call.function.endsWith(".commitSource"))).toBe(false)
+    add.state.active = true
+    mode.value = "valid"
+    expect(await add.submit(request)).toEqual(Result.succeed("accepted"))
+    expect(host.file("bun.lock")).toBe("new lock")
+    const remove = managed({ installed: true, resolveBunLock: async () => Result.fail("add only") })
+    expect(await remove.submit({ ...uninstall, mount, revision: await remove.revision(uninstall) })).toEqual(Result.fail("refused"))
+    expect(host.calls.filter((call) => call.function.endsWith(".commitSource"))).toHaveLength(1)
+  })
+})
+
 describe("the additions", () => {
   test("each reads deploying until the running server was built with its version, and members read them too", async () => {
     await add("jive-connector-jira")
@@ -718,7 +865,7 @@ describe("the pieces", () => {
   })
 
   test("the names an organization's installed.ts and convex.config.ts bind, as the template writes them", () => {
-    expect(boundNamesOf({ source: INSTALLED, file: INSTALLED_FILE })).toEqual(Result.succeed(["githubIdentity", "InstalledConnector", "workflowNames", "connectors"]))
+    expect(boundNamesOf({ source: INSTALLED, file: INSTALLED_FILE })).toEqual(Result.succeed(["githubGitHost", "githubIdentity", "InstalledConnector", "workflowNames", "connectors"]))
     expect(boundNamesOf({ source: CONFIG, file: CONVEX_CONFIG_FILE })).toEqual(Result.succeed(["defineApp", "workflowPlatform", "github", "connectorAppEnv", "installConnectors", "installWorkflows", "connectors", "workflowNames", "app"]))
   })
 

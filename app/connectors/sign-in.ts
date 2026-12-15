@@ -2,6 +2,7 @@ import { actionGeneric, queryGeneric } from "convex/server"
 import { v, type Infer } from "convex/values"
 import { GITHUB_OWNER_LOGIN_VARIABLE, pipelineIdentitiesOf } from "../ci-gate/claims"
 import { callerOfCall } from "./caller"
+import { GitHostSignIn, type GitHostSignInConfig } from "./git-host-sign-in"
 import type { InstalledConnector } from "./inventory"
 import type { RepositoryAccounts } from "./repository-accounts"
 
@@ -116,8 +117,10 @@ export const signInFunctions = (input: {
   readonly components: Readonly<Record<string, object>>
   readonly repositoryAccounts?: RepositoryAccounts
   readonly installBlocked?: string
+  readonly gitHostSignIn?: GitHostSignInConfig
 }) => {
   const { organization } = input
+  const gitHost = new GitHostSignIn(input)
   const pipelineIdentities = pipelineIdentitiesOf(input.installed)
   const component = (mount: string) => input.components[mount] as {
     connection: { types: any; forOrganization: any; offers: any; request: any }
@@ -153,6 +156,7 @@ export const signInFunctions = (input: {
   }
 
   return {
+    organizationSshKey: gitHost.organizationSshKey,
     /** The organization's connectors, grouped by the provider each implements, with their connections; any member reads it. */
     groups: queryGeneric({
       args: {},
@@ -171,6 +175,8 @@ export const signInFunctions = (input: {
           const repositories = await input.repositoryAccounts?.list(ctx, connector.mount)
           const declaration = declarationOf(connector)
           const connect = signsInHere(declaration) ? declaration : null
+          const choice = gitHost.choice(connector)
+          if (connect && choice) connect.inputs.push(choice)
           for (const kind of new Set(types.map(({ provider }) => provider))) {
             const category = categories.get(kind) ?? { kind, name: kindName(kind), connectors: [] }
             categories.set(kind, category)
@@ -206,22 +212,36 @@ export const signInFunctions = (input: {
     }),
     /** Starts an owner's sign-in to one connector: the device code to approve on the system's own page. */
     startSignIn: actionGeneric({
-      args: { mount: v.string(), inputs: v.record(v.string(), v.string()), requested: v.optional(v.array(requestedResource)) },
+      args: {
+        mount: v.string(), inputs: v.record(v.string(), v.string()), requested: v.optional(v.array(requestedResource)),
+        expectedConnectionId: v.optional(v.string()),
+      },
       returns: signInResultValidator,
       handler: async (ctx, args): Promise<SignInResult> => {
         const owner = await ownerOf(ctx)
         if ("status" in owner) return owner
         const found = deviceConnector(args.mount)
         if ("status" in found) return found
-        if (!validInputs(found.declaration, args.inputs)) return refused("Enter the requested connector inputs.")
+        const selection = gitHost.selection({ connector: found.connector, values: args.inputs })
+        if (!selection || !validInputs(found.declaration, selection.inputs)) return refused("Enter the requested connector inputs.")
+        const { inputs, register } = selection
+        if (!register && args.expectedConnectionId !== undefined) return UNAVAILABLE
         const requested = args.requested ?? []
         if (found.connector.requestedResources === true && requested.length === 0) return refused("Select at least one resource to enable.")
         if (found.connector.requestedResources !== true && requested.length > 0) return refused("This connector does not offer resource selection.")
-        await input.repositoryAccounts?.reconcileSignIn(ctx, args.mount, true)
-        const started = await ctx.runAction(component(args.mount).deviceSignIn!.start, {
-          owner: owner.account, organization, ...(Object.keys(args.inputs).length === 0 ? {} : { inputs: args.inputs }),
+        const registration = register
+          ? await gitHost.start({ ctx, account: owner.account, mount: args.mount, requested, expectedConnectionId: args.expectedConnectionId }).catch(() => null)
+          : {}
+        if (!registration && args.expectedConnectionId !== undefined) return UNAVAILABLE
+        if (!registration) return refused("Organization SSH registration requires a current owner, a provisioned key and repositories.")
+        // Replacing an attached account never needs to activate additional accounts.
+        if (args.expectedConnectionId === undefined) await input.repositoryAccounts?.reconcileSignIn(ctx, args.mount, true)
+        const start = ctx.runAction(component(args.mount).deviceSignIn!.start, {
+          owner: owner.account, organization, ...registration, ...(Object.keys(inputs).length === 0 ? {} : { inputs }),
           ...(found.connector.requestedResources === true ? { requested } : {}),
-        }) as DeviceStart | { status: "refused"; reason: string }
+        }) as Promise<DeviceStart | { status: "refused"; reason: string }>
+        const started = args.expectedConnectionId === undefined ? await start : await start.catch(() => null)
+        if (!started) return UNAVAILABLE
         return started.status === "refused" ? refused(started.reason) : showDevice(started)
       },
     }),
@@ -235,6 +255,11 @@ export const signInFunctions = (input: {
         const found = deviceConnector(args.mount)
         if ("status" in found) return found
         const signIn = component(args.mount).deviceSignIn!
+        const attempt = { ctx, account: owner.account, mount: args.mount, requestId: args.requestId }
+        const consent = gitHost.choice(found.connector)
+          ? await gitHost.poll(attempt).catch(() => null)
+          : { status: "ordinary" as const }
+        if (!consent) return UNAVAILABLE
         const result = await ctx.runAction(signIn.poll, { owner: owner.account, requestId: args.requestId, organization, uses: usesOf(found.connector) }) as DevicePoll
         switch (result.status) {
           case "pending": {
@@ -243,6 +268,12 @@ export const signInFunctions = (input: {
           }
           case "connected":
             if (result.connectionId === undefined) return UNAVAILABLE
+            if (consent.status === "requested") {
+              const resultOfRegistration = await gitHost.complete({ ...attempt, connection: result.connectionId, consent }).catch(() => null)
+              if (resultOfRegistration?.status === "accountMismatch") return refused("The selected connector account did not match.")
+              if (resultOfRegistration?.status === "conflict") return refused("Connected, but another account already uses this organization key. SSH is unavailable.")
+              if (resultOfRegistration?.status !== "ready") return refused("Connected, but organization SSH registration could not be confirmed.")
+            }
             await input.repositoryAccounts?.reconcileSignIn(ctx, args.mount, false)
             return { status: "completed", step: { kind: "done", connectionId: `${args.mount}:${result.connectionId}` } }
           case "expired": return EXPIRED
