@@ -65,6 +65,13 @@ test("the rendered member queries read a registered workflow and authorize each 
   for (const [path, contents] of Object.entries(source)) await Bun.write(resolve(root, path), contents)
 
   const appDir = resolve(root, "src/convex")
+  const operations = await import(resolve(appDir, "workflows.ts"))
+  expect(operations.writeTask.isPublic).toBe(true)
+  expect(operations.writeTask.isAction).toBe(true)
+  for (const name of ["recordTaskCheck", "applyTaskWrite", "createTask", "requeueTask", "moveToFront"]) {
+    expect(operations[name].isInternal).toBe(true)
+    expect(operations[name].isMutation).toBe(true)
+  }
   const views = await import(resolve(appDir, "workflowView.ts"))
   expect(Object.keys(views).sort()).toEqual(["counts", "task", "taskIds", "workflow"])
   for (const name of Object.keys(views)) {
@@ -78,16 +85,28 @@ test("the rendered member queries read a registered workflow and authorize each 
     expect(ssh[name].isPublic).toBe(true)
     expect(ssh[name].isAction).toBe(true)
   }
+  const gitSetup = await import(resolve(appDir, "gitSetup.ts"))
+  expect(Object.keys(gitSetup).sort()).toEqual(["access", "identity", "repositories", "tree"])
+  for (const name of Object.keys(gitSetup)) {
+    expect(gitSetup[name].isPublic).toBe(true)
+    expect(gitSetup[name].isAction).toBe(true)
+  }
   const schema = await import(resolve(appDir, "schema.ts"))
   expect(schema.default.tables.organizationSshKeys).toBeDefined()
   const app = convexTest(schema.default, {
     "./convex/_generated/api.ts": async () => ({}),
     "./convex/schema.ts": async () => schema,
     "./convex/ssh.ts": async () => ssh,
-    "./convex/workflows.ts": () => import(resolve(appDir, "workflows.ts")),
+    "./convex/gitSetup.ts": async () => gitSetup,
+    "./convex/workflows.ts": async () => operations,
     "./convex/workflowView.ts": async () => views,
   })
   await expect(app.action(makeFunctionReference<"action">("ssh:publicKey"), {})).rejects.toThrow("Organization SSH access is unavailable.")
+  const repository = { host: "github.com", id: "team/site", immutableId: "42", ownerImmutableId: "9" }
+  for (const name of Object.keys(gitSetup)) {
+    const args = name === "repositories" ? {} : { repository, connectionId: "github:first" }
+    await expect(app.action(makeFunctionReference<"action">("gitSetup:" + name), args)).rejects.toThrow("GitSetupUnavailable")
+  }
   const component = resolve(root, "node_modules/@jive-sh/workflow-platform/component")
   const modules = Object.fromEntries([...new Bun.Glob("**/*.ts").scanSync(component)]
     .filter((path) => !path.endsWith(".test.ts"))
@@ -99,6 +118,15 @@ test("the rendered member queries read a registered workflow and authorize each 
   await app.finishAllScheduledFunctions(() => {})
 
   const create = makeFunctionReference<"mutation", { workflow: string; fields: { name: string } }, string>("workflows:createTask")
+  expect(schema.default.tables.workflowTaskChecks).toBeDefined()
+  const writeTask = makeFunctionReference<"action">("workflows:writeTask")
+  const operator = app.withIdentity({ issuer: WORKER_ISSUER, subject: "account", organization, role: "owner" })
+  for (const request of [
+    { _tag: "Support", operation: "Create" }, { _tag: "Support", operation: "MoveTo" },
+    { _tag: "Create", workflow, fields: { name: "disabled" } },
+    { _tag: "MoveTo", workflow, task: "missing", step: "work" },
+  ]) expect(await operator.action(writeTask, { request })).toEqual({ status: "unsupported" })
+  expect(await app.run((ctx) => ctx.db.query("workflowTaskChecks").collect())).toEqual([])
   const first = await app.mutation(create, { workflow, fields: { name: "one" } })
   // Replace the entry line while the first task is still on it, as in the platform's retention test.
   const components: Record<string, object> = componentsGeneric()

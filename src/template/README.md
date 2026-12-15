@@ -23,6 +23,10 @@ or the organization runs it (self-hosted), as the organization chose when it was
   pinned dependency and its install entry to the source repository.
 - `jive.organization.name` in `package.json` names the Jive organization whose server this app is deployed to. Its
   deploy job gets the server's address and key from Jive, so the repository holds no secret for it.
+- The proposed `gitSetup.ts` actions read `jive.organization.repositories` from the same file. Each entry names a
+  Git host and a repository, for example `{ "host": "github.com", "id": "team/site", "immutableId": "42", "ownerImmutableId": "9" }`.
+  The Git host supplies the repository and owner IDs. An empty or omitted list declares none. A current member
+  needs an existing read grant on the selected connection. Declarations leave deployment assignments and grants unchanged.
 
 ## Tests
 

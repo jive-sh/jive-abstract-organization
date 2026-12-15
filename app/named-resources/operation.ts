@@ -47,7 +47,7 @@ export interface IdempotentProvision extends OperationDefinition<string> {
   readonly idempotent: true
 }
 
-const idempotent = (operation: OperationDefinition): operation is IdempotentProvision =>
+export const idempotent = (operation: OperationDefinition): operation is IdempotentProvision =>
   Object.hasOwn(operation, "idempotent") && Reflect.get(operation, "idempotent") === true
 
 /** Dispatch uses the provider's own action. Its connector checks the holder's live grant and reach on every use. */
@@ -105,6 +105,7 @@ function resultValidator(type: ResourceTypeDefinition, operation: string): Gener
 /** A provider result can contain a signed URL, an interactive challenge or private diagnostics. Never relay it raw. */
 export function operationResult(input: {
   binding: Entry["binding"]
+  host?: string
   type: ResourceTypeDefinition
   operation: string
   result: unknown
@@ -131,6 +132,8 @@ export function operationResult(input: {
   if (!binding.repository) return { status: expected, resource: { id } }
   const { organization, name, immutableId, ownerImmutableId } = resource
   if (typeof organization !== "string" || typeof name !== "string" ||
+      (input.host !== undefined && (typeof resource.url !== "string" ||
+        resource.url.toLowerCase() !== "https://" + input.host + "/" + id)) ||
       gitHost.resourceTypes.repository.id.ofParts({ organization, name })?.id !== id ||
       immutableId !== binding.repository.immutableId || ownerImmutableId !== binding.repository.ownerImmutableId) return refused()
   return { status: "found" as const, resource: { id, organization, name, immutableId, ownerImmutableId } }

@@ -8,8 +8,9 @@ import type { RepositoryWriter } from "./writers"
 const name = Schema.NonEmptyString.check(Schema.isTrimmed(), Schema.isPattern(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+$/u))
 const revision = Schema.NonEmptyString.check(Schema.isPattern(/^[^\s\p{Cc}\p{Cf}]+$/u))
 const word = Schema.NonEmptyString.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9_-]*$/))
-const resources = Schema.Array(Schema.Struct({ provider: word, resourceType: word })).check(
+export const connectorResources = Schema.Array(Schema.Struct({ provider: word, resourceType: word })).check(
   Schema.isNonEmpty(), Schema.isUnique(),
+  Schema.makeFilter((pairs) => new Set(pairs.map((pair) => pair.resourceType)).size === pairs.length),
 )
 export const mountName = Schema.NonEmptyString.check(Schema.isPattern(/^[A-Za-z_$][\w$]*$/))
 export const packageName = Schema.NonEmptyString.check(
@@ -23,7 +24,7 @@ export const queryOf = Schema.decodeUnknownOption(Schema.Struct({
   _tag: Schema.Literals(["Install", "Uninstall"]), name,
 }), strict)
 const Change = Schema.Union([
-  Schema.TaggedStruct("Install", { name, revision, package: packageName, requested: resources }),
+  Schema.TaggedStruct("Install", { name, revision, package: packageName, requested: connectorResources }),
   Schema.TaggedStruct("Uninstall", { name, revision, mount: mountName }),
 ])
 export const changeOf = Schema.decodeUnknownOption(Change, strict)
@@ -32,7 +33,7 @@ export type ConnectorChange = typeof Change.Type
 const Offers = Schema.Struct({
   revision,
   packages: Schema.Array(Schema.Struct({
-    name: packageName, version: Schema.NonEmptyString, offers: resources,
+    name: packageName, version: Schema.NonEmptyString, offers: connectorResources,
   })).check(Schema.makeFilter((packages) => new Set(packages.map((entry) => entry.name)).size === packages.length)),
 })
 export const offersOf = Schema.decodeUnknownOption(Offers, strict)

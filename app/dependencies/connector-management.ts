@@ -136,7 +136,8 @@ export class ConnectorManagement implements IConnectorManagement {
     const access = yield* this.access()
     yield* this.probe(access)
     const mounts = connectors.map(({ mount }) => mount)
-    if (!mounts.every(validMount) || new Set(mounts).size !== mounts.length) return yield* refused
+    if (!mounts.every((mount) => validMount(mount) && !Object.hasOwn(Object.prototype, mount)) ||
+        new Set(mounts).size !== mounts.length) return yield* refused
     const { organizationId, authority } = management
     const { account, head, writer, repository } = access
     const scope = { organization, operation: query._tag, organizationId, account, head, writer, repository, deployment: access.revision, mounts }
@@ -161,7 +162,7 @@ export class ConnectorManagement implements IConnectorManagement {
       const published = latest.success
       if (published.name !== name || published.version !== version) return yield* refused
       const manifest = connectorManifestOf(published)
-      if (Result.isFailure(manifest) || manifest.success.component === "__proto__" ||
+      if (Result.isFailure(manifest) || Object.hasOwn(Object.prototype, manifest.success.component) ||
           offers.some(({ provider }) => !Object.hasOwn(published.dependencies, "jive-abstract-resource-provider-" + provider))) return yield* refused
       if (!mounts.includes(manifest.success.component)) candidates.push({ published, offers })
     }

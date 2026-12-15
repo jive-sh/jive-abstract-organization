@@ -12,7 +12,7 @@ const TaskWrite = Schema.Union([
   Schema.TaggedStruct("Create", { workflow: name, fields: Schema.JsonObject, event: Schema.optionalKey(name) }),
   Schema.TaggedStruct("MoveTo", { workflow: name, task: name, step: name }),
 ])
-const decodeWrite = Schema.decodeUnknownOption(TaskWrite, { onExcessProperty: "error" })
+export const decodeWrite = Schema.decodeUnknownOption(TaskWrite, { onExcessProperty: "error" })
 type Transaction = Pick<GenericMutationCtx<GenericDataModel>, "auth" | "runMutation" | "runQuery">
   & Parameters<typeof workflowsPaused>[0]
   & Parameters<OrganizationResources["refuseUnbound"]>[0]
@@ -30,7 +30,7 @@ export interface TaskWriteAuthority {
   }): Promise<boolean>
 }
 
-/** Unregistered until a live authority exists. No component or caller identity comes from the command. */
+/** Only the organization supplies authority. No component or caller identity comes from the command. */
 export function workflowTaskWriter(input: WorkflowInstallation & { readonly authority: TaskWriteAuthority }) {
   const { installed, resources } = workflowInstallation(input)
   const organization = input.connectors.organization

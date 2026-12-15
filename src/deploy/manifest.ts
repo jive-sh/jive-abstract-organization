@@ -1,4 +1,5 @@
 import { Schema } from "effect"
+import { DeclaredRepositories } from "../shared/repositories"
 
 const ResourceBinding = Schema.Struct({
   workflow: Schema.NonEmptyString,
@@ -20,14 +21,15 @@ const ConnectFromVariable = Schema.Struct({
 export type ConnectFromVariable = typeof ConnectFromVariable.Type
 
 /**
- * The part of an organization package's `package.json` its deploy hooks read: `jive.organization.name`, the Jive
- * organization whose Convex server the package deploys. Whether that server is managed by Jive or self-hosted is the
+ * The deploy hooks read the organization's name and validate its optional Git repository declarations.
+ * Whether the organization's Convex server is managed by Jive or self-hosted is the
  * organization's choice, recorded on `@jive-sh/server` when the organization was created, never in the manifest.
  */
 export const OrganizationManifest = Schema.Struct({
   jive: Schema.Struct({
     organization: Schema.Struct({
       name: Schema.String,
+      repositories: Schema.optionalKey(DeclaredRepositories),
       npmProvisionOnUnprotectedRef: Schema.optionalKey(Schema.Boolean),
       resources: Schema.optionalKey(Schema.Array(ResourceBinding)),
       connect: Schema.optionalKey(Schema.Array(ConnectFromVariable)),

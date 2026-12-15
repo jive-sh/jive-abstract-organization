@@ -3,6 +3,8 @@ import { actionGeneric, defineTable, internalActionGeneric, internalMutationGene
 import { v } from "convex/values"
 import type { GenericActionCtx, GenericDataModel } from "convex/server"
 import { Effect, Result } from "effect"
+import type { ConnectorOperator } from "./connector-authority"
+import { connectorOperator } from "./connector-operator"
 import { ConnectorManagement, type ConnectorManagementOptions } from "./connector-management"
 import type { ConnectorCommit, IConnectorManagement } from "./connector-management-contract"
 import { withoutConnector } from "./connector-management-removal"
@@ -142,6 +144,8 @@ export const dependencyFunctions = (input: {
   readonly installBlocked?: string
   /** Proposal. Only the tenant can supply current membership, provider offers and existing grants. */
   readonly management?: ConnectorManagementOptions
+  /** Mount the managed CLI actions with the issuer and only the read side of the repository registry. */
+  readonly operator?: ConnectorOperator
   readonly resolveBunLock?: (input: {
     readonly dispatch: LockDispatch
     readonly source: SourceRepository
@@ -367,10 +371,14 @@ export const dependencyFunctions = (input: {
     return { status: "committed", package: published.name, version: published.version, commit: written.commit, repository: repository.id }
   }
 
-  // A service for an authenticated tenant action, deliberately not a registered Convex function.
-  const connectorManagement = (ctx: Pick<GenericActionCtx<GenericDataModel>, "auth" | "runQuery" | "runAction" | "runMutation">): IConnectorManagement =>
-    new ConnectorManagement(input, {
-      ctx, holder: DEPENDENCIES_HOLDER, catalog: catalog(),
+  // Both the mounted operator and callers embedding the service use the same guarded writer.
+  const connectorManagement = (
+    ctx: Pick<GenericActionCtx<GenericDataModel>, "auth" | "runQuery" | "runAction" | "runMutation">,
+    management = input.management,
+    releases: PackageCatalog = catalog(),
+  ): IConnectorManagement =>
+    new ConnectorManagement({ ...input, management }, {
+      ctx, holder: DEPENDENCIES_HOLDER, catalog: releases,
       source: () => sourceRepositoryOf(process.env),
       installBlocked: () => !trackedLockAdd() && input.installBlocked !== undefined,
       async commit(management) {
@@ -391,8 +399,12 @@ export const dependencyFunctions = (input: {
       },
     })
 
+  const actions = connectorOperator(input.operator ? { ...input, operator: input.operator } : undefined, connectorManagement)
   return {
     connectorManagement,
+    connectorWriter: actions.connectorWriter,
+    connectorIndex: actions.connectorIndex,
+    changeConnector: actions.changeConnector,
     /**
      * Adds a package of Jive's public index to the organization (an owner only): commits it, pinned at npm's latest
      * version, to the organization's own repository, which the organization's pipeline then deploys. Answers the
@@ -406,6 +418,7 @@ export const dependencyFunctions = (input: {
         if (person === null || person.role !== "owner") return refused("Only an owner of the organization adds a connector or a workflow.")
         const kind = kindNamed(args.package)
         if (kind === undefined) return refused(`${args.package} is neither a connector nor a workflow package`)
+        if (input.operator && kind === connectorKind) return refused("Choose connector resources through changeConnector.")
         const listed = await catalog().listed({ name: args.package, kind })
         if (Result.isFailure(listed)) return refused(listed.failure)
         if (!listed.success) return refused(`${args.package} isn't in Jive's public package index`)
@@ -440,7 +453,9 @@ export const dependencyFunctions = (input: {
         const repository = sourceRepositoryOf(process.env)
         if (Result.isFailure(repository)) return { available: false, reason: "The organization’s deployment repository is unavailable." }
         // resolve seeds pins and pinnedGit may create grants. Neither is a read-only availability check.
-        if (input.management) {
+        if (input.operator) {
+          if (!await actions.available(ctx)) return { available: false, reason: needsWriter(repository.success.id).reason }
+        } else if (input.management) {
           const service = connectorManagement(ctx)
           const index = await Effect.runPromise(Effect.result(Effect.gen(() => service.index({ _tag: "Install", name: organization }))))
           if (Result.isFailure(index)) return { available: false, reason: needsWriter(repository.success.id).reason }

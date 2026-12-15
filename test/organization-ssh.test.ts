@@ -2,6 +2,8 @@ import { expect, test } from "bun:test"
 import { convexTest } from "convex-test"
 import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, queryGeneric } from "convex/server"
 import { v } from "convex/values"
+import { gitHost } from "jive-abstract-resource-provider-git-host"
+import type { FunctionHandle } from "convex/server"
 import { Bytes, Redacted } from "effect"
 import { organizationSshFunctions, organizationSshTables, type OrganizationSshAuthority } from "../app/index"
 import type { SignRequest } from "../app/ssh/authority"
@@ -40,6 +42,7 @@ function fixture(options: { authority?: OrganizationSshAuthority | null; organiz
     connectionKey: Redacted.value(newConnectionKey()) as string | undefined,
     enabled: true, attached: true, canRead: true, providerAccountId: "host-1",
     connectionExpiresAt: null as number | null,
+    unregistered: new Set<string>(),
     resource: {
       ...repository, organization, name: "site", visibility: "private", defaultBranch: "main",
       protected: true, url: "https://example.test/acme/site",
@@ -48,6 +51,8 @@ function fixture(options: { authority?: OrganizationSshAuthority | null; organiz
   }
   const config = {
     organization: options.organization ?? organization, organizationId,
+    configuration: { name: options.organization ?? organization, repositories: [{ host: "example.test", ...repository }] },
+    environment: {},
     installed: [{ mount: "host", identity: { system: "example", name: "Host", connect: null } }],
     components: componentsGeneric(), readConnectionKey: () => state.connectionKey,
     authority: options.authority === null ? undefined : options.authority ?? (options.owner ? { currentMember: currentOwner } : permissions),
@@ -62,6 +67,18 @@ function fixture(options: { authority?: OrganizationSshAuthority | null; organiz
   app.registerComponent("host", defineSchema({}), {
     "./host/_generated/api.ts": async () => ({}),
     "./host/connection.ts": async () => ({
+      commitIdentity: actionGeneric({
+        args: gitHost.connectionHooks.commitIdentity.args.fields,
+        handler: () => ({ status: "found", gitIdentity: { name: "Example", email: "author@example.test" } }),
+      }),
+      organizationSshRegistration: actionGeneric({
+        args: { ...gitHost.connectionHooks.commitIdentity.args.fields, lookup: v.string() },
+        handler: async (ctx, { lookup, connection }) => {
+          if (state.unregistered.has(connection)) return { status: "authorizationRequired" }
+          const key = await ctx.runQuery(lookup as FunctionHandle<"query", {}, Published>, {})
+          return { ...key, status: "registered", accountId: connection === "first" ? state.providerAccountId : "host-2" }
+        },
+      }),
       types: queryGeneric({ args: {}, handler: () => [{ provider: "git-host", type: "repository", permissions: ["read"] }] }),
       forOrganization: queryGeneric({
         args: { organization: v.string() },
@@ -237,7 +254,7 @@ test("an organization named account uses its stable ID, never a local key filena
   await expect(person.action(sign, { ...request, publicKey: "~/.jive/ssh/account.pub" })).rejects.toThrow(unavailable)
 })
 
-test("the same organization key signs Git and authenticates transport across connections using the caller's current read grant", async () => {
+test("the same organization key signs Git and authenticates transport with a live read and separate operation proof", async () => {
   const { person, provision, state } = fixture()
   const { publicKey } = await provision()
   for (const operation of ["sign", "fetch", "push"] as const) {
@@ -250,8 +267,24 @@ test("the same organization key signs Git and authenticates transport across con
     expect(Object.keys(response)).toEqual(["signature"])
     await verify({ request, ...response })
     const expected = { connection, caller: { organization, holder: `account:${account}` }, id: repository.id }
-    expect(state.reads.splice(0)).toEqual([expected, expected])
+    expect(state.reads.splice(0)).toEqual(Array(4).fill(expected))
   }
+})
+
+test("a registration conflict or partial registration excludes only that connection and is checked again before releasing a signature", async () => {
+  const { person, provision, state } = fixture({ authority: { currentMember,
+    authorizeRepositoryUse: async ({ use }) => {
+      state.unregistered.add("first")
+      return { ...use, expiresAt: expiresAt() }
+    },
+  } })
+  const { publicKey } = await provision()
+  const request = { publicKey, use: git, data: signedFile("git") }
+  await expect(person.action(sign, request)).rejects.toThrow(unavailable)
+  expect(state.reads).toHaveLength(2)
+  await expect(person.action(sign, request)).rejects.toThrow(unavailable)
+  const other = { ...request, use: { ...git, connectionId: "host:second" } }
+  await verify({ request: other, ...await person.action(sign, other) })
 })
 
 test("repository reads cannot substitute for an operation grant, even for a matching repository", async () => {

@@ -611,7 +611,7 @@ from the template, a working sample organization at `src/template/` (`example-or
 `"example-organization": "name"`, the package's name, and `"example-jive-organization": "organization"`, the Jive
 organization it deploys. jive 0.28.0 and later also asks for `--repository <owner>/<name>`, the GitHub repository the
 package goes in, which can have any name its owner picks. The CLI prints the `jive load <owner> <name>` that adds
-the package once that repository exists. Nothing in the package records that name: its deploy reads the repository
+the package once that repository exists. The deploy identifies its source repository
 from its own GitHub Actions job (`GITHUB_REPOSITORY` and `GITHUB_REPOSITORY_ID`). The sample installs no workflow and one connector, `jive-connector-github`, mounted as
 `github`. An owner connects GitHub from the Jive app's connectors page: the organization's server runs the connector's
 device sign-in, and the owner picks which resource types to enable. A connection that enables repositories lets Add
@@ -643,6 +643,37 @@ with status 1. The organization and the rendered package already exist, so the o
 and can read its environment. Only run an abstract whose publisher you trust.
 
 `bun run jive:cicd:build` builds the template into `dist/base/template`, which `jive create` reads.
+
+## Declaring Git repositories
+
+In the proposed Git setup interface, an organization lists its repositories in `jive.organization.repositories`
+in `package.json`. For example, this organization declares one GitHub repository.
+
+```json
+{
+  "jive": {
+    "organization": {
+      "name": "acme",
+      "repositories": [
+        { "host": "github.com", "id": "team/site", "immutableId": "42", "ownerImmutableId": "9" }
+      ]
+    }
+  }
+}
+```
+
+Use the lowercase host and canonical `owner/name` from the Git host resource provider. The two strings
+`immutableId` and `ownerImmutableId` identify the repository and its current owner on that host. Omit
+`repositories` or use `[]` to declare none. Several Jive organizations can declare the same repository.
+Only one can hold its deployment assignment. A declaration leaves that assignment and all grants unchanged.
+If the package declares its own deployment source, the name and both IDs must agree with the deploy job.
+
+On a managed deployment, `gitSetup:repositories` lists the declared repositories a current member can read
+and the mounted connections that already allow those reads. Pass an exact `repository` and `connectionId` to
+`gitSetup:access` to check read access, `gitSetup:identity` for the connected account's Git author, or
+`gitSetup:tree` for the default branch's commit and its gitlinks. Supply a full commit SHA to read a pinned tree.
+Each child repository needs its own declaration and grant. If the provider cannot confirm a name or either ID,
+the read fails. These actions confer no signing, SSH or write permission.
 
 ## Deploying an organization
 

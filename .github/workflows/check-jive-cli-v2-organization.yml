@@ -16,9 +16,9 @@ jobs:
       run:
         shell: bash
     env:
-      CONNECTOR_SHA: '77f3007d09baf622a0105be8f5a2d30d45c46cb8'
-      GIT_HOST_SHA: '8974173103e3328ffb1b201e74648ccee0b8068c'
-      GH_CONNECTOR_SHA: '907a2906ff567064af7a5234b3432cf00d1ce115'
+      CONNECTOR_SHA: '9456568ea98894db73a191804e719c9525c9ca20'
+      GIT_HOST_SHA: 'c906aedee8a0895571f6e4f45d21fac098ee01d0'
+      GH_CONNECTOR_SHA: 'db379696032e6678a14ed6b43081dbbb9f9f99d2'
       PLATFORM_SHA: 'e82bb78f7fef21e81898f28ff62f42cbf7212f89'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -271,9 +271,20 @@ jobs:
           grep -Fxq 'CONVEX_DEPLOYMENT=anonymous:anonymous-agent' .env.local
           port=$(jq -er 'select(.deploymentName == "anonymous-agent" and .cloudProjectId == null) | .ports.cloud | numbers' .convex/local/default/config.json)
           grep -Fxq "CONVEX_URL=http://127.0.0.1:$port" .env.local
-          # The pinned GitHub declaration predates coded refusals. Regenerate only in this disposable copy.
+          # Generate from the pinned component in the isolated copy. Save only the four tracked declarations.
           convex codegen --component-dir src/component --typecheck disable
           grep -Fq 'code?: "accessDenied"' src/component/_generated/component.ts
+          for operation in commitIdentity checkoutTree ensureOrganizationSshKey; do
+            grep -Fq "$operation: FunctionReference<" src/component/_generated/component.ts
+          done
+          for file in api component dataModel server; do
+            source="src/component/_generated/$file.ts"
+            test -s "$source" && test ! -L "$source"
+            git -C "$GITHUB_WORKSPACE/github" ls-files --error-unmatch -- "$source"
+            cp -- "$source" "$GITHUB_WORKSPACE/github/$source"
+          done
+          git -C "$GITHUB_WORKSPACE/github" diff --no-ext-diff --no-color HEAD -- src/component/_generated > "$RUNNER_TEMP/github-declarations.patch"
+          git -C "$GITHUB_WORKSPACE/github" restore --worktree -- src/component/_generated
           bun run jive:cicd:build
           cmp node_modules/.bin/jive-connector "$PAIR/connector/dist/linux-x64/multi-call-binary"
           test -s dist/contract-check.ts
@@ -286,6 +297,15 @@ jobs:
           install_candidate github "$installed" jive-connector-github 0.4.1-local
           diff -qr dist/package/dist "$installed/dist"
           cmp src/component/_generated/component.ts "$installed/src/component/_generated/component.ts"
+
+      - name: Retain the generated Git host component declarations
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: github-component-declarations
+          path: ${{ runner.temp }}/github-declarations.patch
+          retention-days: 3
+          if-no-files-found: ignore
 
       - name: Build and audit the organization with the installed candidates
         timeout-minutes: 8
@@ -304,7 +324,7 @@ jobs:
           cmp "$PAIR/platform/component/_generated/component.ts" node_modules/@jive-sh/workflow-platform/component/_generated/component.ts
           cmp "$PAIR/github/src/component/_generated/component.ts" node_modules/jive-connector-github/src/component/_generated/component.ts
           diff -qr "$PAIR/github/dist/package/dist" node_modules/jive-connector-github/dist
-          for fixture in organization-ssh named-resources named-resource-operations connector-management workflow-task-writes; do
+          for fixture in organization-ssh named-resources named-resource-operations connector-management workflow-task-writes task-operator; do
             test -s "test/$fixture.test.ts"
           done
           suite organization bun run jive:cicd:audit
@@ -353,6 +373,7 @@ jobs:
             }
             expect(Bun.resolveSync(connector, resolve(modules, provider, "dist/internal/public"))).toBe(resolve(modules, connector, "dist/index.js"))
             expect(gitHost.connectionHooks.commitIdentity.requires).toBe("read")
+            expect(gitHost.connectionHooks.checkoutTree.requires).toBe("read")
             expect(typeof organizationSshFunctions).toBe("function")
             expect(organizationSshTables.organizationSshKeys).toBeDefined()
             expectTypeOf<ReturnType<typeof gitHubConnectionHooks>>().toEqualTypeOf<GitHostConnectionHooks>()

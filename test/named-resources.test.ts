@@ -8,6 +8,7 @@ import { GITHUB_OWNER_ID_VARIABLE, SHARED_PIPELINE_WORKFLOW_REF } from "../app/c
 import { repositoryAccountFunctions, repositoryAccountTables } from "../app/connectors/repository-accounts"
 import type { NamedResourceRegistration } from "../app/named-resources/directory"
 import { namedResourceFunctions, type NamedResourceAuthority } from "../app/named-resources/functions"
+import { resourceOperatorFunctions } from "../app/named-resources/operator"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
 import { workflowFunctions } from "../app/workflows/functions"
 import { resourceTables } from "../app/workflows/resources"
@@ -101,10 +102,17 @@ async function fixture(options: {
   const workflows = workflowFunctions({
     workflowNames: [source.workflow], workflows: [timedWithResource], components, connectors: config,
   })
+  const registrations: NamedResourceRegistration[] = []
+  const configuration = { name: organization, repositories: [{ host: "github.com", id: instance, ...pin }] }
+  const mounted = resourceOperatorFunctions({
+    ...config, module: "namedResources", organizationId, registrations, configuration, providers: [gitHost],
+    authority: options.authority === null ? undefined : options.authority ?? authority,
+  })
   const app = convexTest(defineSchema({ ...resourceTables, ...repositoryAccountTables }), {
     "./convex/_generated/api.ts": async () => ({}),
     "./convex/workflows.ts": async () => workflows,
     "./convex/named.ts": async () => named,
+    "./convex/namedResources.ts": async () => mounted,
   })
   app.registerComponent("github", defineSchema(connectionTables), {
     "./github/_generated/api.ts": async () => ({}),
@@ -123,8 +131,69 @@ async function fixture(options: {
   const person = app.withIdentity(member)
   const setFixtureGrants = (grants: Array<typeof read & { immutableId?: string }>, holder = "account:person") =>
     app.mutation(host.connection.allow, { connection: connected.connection, holder, organization, grants })
-  return { app, person, state, connection, row, rowId, setFixtureGrants }
+  return { app, person, state, connection, row, rowId, setFixtureGrants, registrations, configuration }
 }
+
+const operatorIndex = makeFunctionReference<"action">("namedResources:index")
+const operatorCall = makeFunctionReference<"action">("namedResources:call")
+const indexRequest = { request: { _tag: "Index" } }
+const getRequest = { request: { _tag: "GetRepository", ...target } }
+const denied = { status: "refused" }
+
+test("only explicitly published connections appear, and the mounted read checks the caller's grant and both host IDs", async () => {
+  const { person, connection, registrations, configuration, state, setFixtureGrants, app, rowId } = await fixture()
+  const empty = { status: "ok", value: { organization, bindings: [], groups: { categories: [] } } }
+  await setFixtureGrants([read], "workflow:" + source.workflow)
+  expect(await person.action(operatorIndex, indexRequest)).toEqual(empty)
+  expect(await person.action(operatorCall, getRequest)).toEqual(denied)
+  await app.run((ctx) => ctx.db.delete(rowId))
+  const declared = { ...target, type: "repository", instance, connection, host: "github.com" }
+  registrations.push(declared)
+  expect(await person.action(operatorIndex, indexRequest)).toMatchObject({
+    status: "ok", value: { bindings: [{ ...target, type: "repository", instance, connection, repository: pin }] },
+  })
+  expect(await person.action(operatorCall, getRequest)).toEqual(denied)
+  expect(state.reads).toEqual([])
+  await setFixtureGrants([read])
+  state.resource.url = "https://github.com/Team/Web"
+  expect(await person.action(operatorCall, getRequest)).toEqual({ status: "ok", value: identity })
+  const valid = state.resource
+  for (const change of [{ immutableId: "43" }, { ownerImmutableId: "18" }, { url: "https://elsewhere.test/team/web" }]) {
+    state.resource = { ...valid, ...change }
+    expect(await person.action(operatorCall, getRequest)).toEqual(denied)
+  }
+  state.resource = valid
+  await setFixtureGrants([])
+  expect(await person.action(operatorCall, getRequest)).toEqual(denied)
+  await setFixtureGrants([read])
+  registrations[0] = { ...declared, connection: "github:missing" }
+  expect(await person.action(operatorCall, getRequest)).toEqual(denied)
+  registrations[0] = declared
+  configuration.repositories.length = 0
+  expect(await person.action(operatorIndex, indexRequest)).toEqual(empty)
+  expect(await person.action(operatorCall, getRequest)).toEqual(denied)
+  expect(state.reads).toHaveLength(4)
+})
+
+test("probes check current membership twice without executing a resource or accepting an impersonated caller", async () => {
+  let checks = 0
+  const { app, person, state } = await fixture({
+    authority: { currentMember: async (request) => ++checks === 4 ? null : authority.currentMember(request) },
+  })
+  const probe = { request: { _tag: "Support", operation: "GetRepository" } }
+  expect(await person.action(operatorCall, probe)).toEqual({ status: "supported", version: 1, operation: "GetRepository" })
+  expect(await person.action(operatorCall, probe)).toEqual(denied)
+  expect(checks).toBe(4)
+  expect(await person.action(operatorIndex, probe)).toEqual({ status: "unsupported" })
+  expect(await person.action(operatorCall, { request: { ...getRequest.request, connection: "github:other" } })).toEqual(denied)
+  expect(await person.action(operatorCall, { request: { ...probe.request, caller: "owner" } })).toEqual(denied)
+  for (const change of [{ organization: "other" }, { role: "owner" }, { device: "worker" }, { organizationId: "other" }]) {
+    expect(await app.withIdentity({ ...member, ...change }).action(operatorCall, probe)).toEqual(denied)
+  }
+  const absent = await fixture({ authority: null })
+  expect(await absent.person.action(operatorCall, probe)).toEqual({ status: "unsupported" })
+  expect(state.reads).toEqual([])
+})
 
 test("only an explicit organization name appears, with the CLI's strict binding and enabled-connection projection", async () => {
   const { person, state, connection } = await fixture()
@@ -259,6 +328,8 @@ test("CI retains its repository holder and must already be pinned to the named c
     ref: "refs/heads/main", event_name: "push", runner_environment: "github-hosted", environment: "Production", iat: Math.floor(Date.now() / 1000),
   }
   const ci = app.withIdentity(job)
+  expect(await ci.action(operatorIndex, indexRequest)).toEqual(denied)
+  expect(await ci.action(operatorCall, getRequest)).toEqual(denied)
   await setFixtureGrants([read], "repository:55")
   expect(await ci.action(index, {})).toEqual(refused)
   expect(await ci.action(call, get)).toEqual(refused)

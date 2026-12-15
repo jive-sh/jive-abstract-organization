@@ -1,7 +1,14 @@
 import { componentsGeneric } from "convex/server"
-import { workflowFunctions } from "jive-abstract-organization/app/index.js"
+import { issuerMembership, taskOperatorFunctions, workflowFunctions } from "jive-abstract-organization/app/index.js"
 import { connectors, organization, workflowNames } from "./installed"
 import { workflows } from "./installedWorkflows"
+
+const installation = { workflowNames, workflows, components: componentsGeneric(), connectors: { organization, installed: connectors } }
+
+// Proposal. The organization must explicitly configure a policy for each supported task operation.
+export const { writeTask, recordTaskCheck, applyTaskWrite } = taskOperatorFunctions({
+  ...installation, membership: issuerMembership(),
+})
 
 /**
  * The functions over the organization's workflows: registering them, giving out their work, binding their resources to
@@ -51,4 +58,4 @@ export const {
   sweepSubWorkflowTasks,
   resourceOfRun,
   callResource,
-} = workflowFunctions({ workflowNames, workflows, components: componentsGeneric(), connectors: { organization, installed: connectors } })
+} = workflowFunctions(installation)

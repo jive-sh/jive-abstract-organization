@@ -59,7 +59,9 @@ function fixture(options: {
   const mount = { mount: "store", identity: { system: options.system ?? "storage", name: "Storage", connect: null } }
   const state = {
     permissions: [...permissions],
-    accounts: ["first", "second"].map((connection) => ({ connection, resources: [enabled] })),
+    accounts: ["first", "second"].map((connection) => ({
+      connection, resources: [enabled], account: { id: connection, name: "private-label" }, expiresAt: null as number | null,
+    })),
     binding: { ...bound },
     calls: [] as Array<{ operation: string; args: object }>,
     result: { status: "ready", resource: { id } } as object,
@@ -252,5 +254,15 @@ test("a binding changed during a call invalidates the answer and never retries",
   const { state, invoke } = fixture({ afterCall: () => { state.binding.connection = "store:first" } })
   state.result = { status: "found", resource: { id } }
   expect(await invoke({ operation: "get" })).toEqual(refused)
+  expect(state.calls).toHaveLength(1)
+})
+
+test("an expired connection or a replaced provider account cannot complete an operation", async () => {
+  const { state, invoke } = fixture({ afterCall: () => { state.accounts[1]!.account.id = "replacement" } })
+  state.accounts[1]!.expiresAt = Date.now() - 1
+  expect(await invoke({ operation: "update", input: { changes: {} } })).toEqual(refused)
+  expect(state.calls).toHaveLength(0)
+  state.accounts[1]!.expiresAt = null
+  expect(await invoke({ operation: "update", input: { changes: {} } })).toEqual(refused)
   expect(state.calls).toHaveLength(1)
 })

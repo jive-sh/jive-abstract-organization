@@ -32,10 +32,14 @@ const oid = /^[0-9a-f]{40}$/
 const hash = /^[0-9a-f]{64}$/
 const version = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
 
+export function isReleaseVersion(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 128 && version.test(value)
+}
+
 export function isLockDispatch(value: Record<string, unknown>): value is Record<string, unknown> & LockDispatch {
   return typeof value.package === "string" && value.package.length <= 214 &&
     /^jive-(?:connector|agentic-workflow)-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value.package) &&
-    typeof value.version === "string" && value.version.length <= 128 && version.test(value.version) &&
+    isReleaseVersion(value.version) &&
     typeof value.expectedHead === "string" && oid.test(value.expectedHead)
 }
 
