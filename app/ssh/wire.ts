@@ -31,14 +31,16 @@ export function validSshMessage({ publicKey, data: buffer, use }: SignRequest): 
   const data = new Uint8Array(buffer)
   if (use.operation === "sign" || use.operation === "file") {
     const namespace = use.operation === "file" ? use.namespace : "git"
-    if (!namespace || namespace.includes("\0") || (use.operation === "file" && namespace === "git")) return false
+    if (!namespace || /[\0\r\n]/.test(namespace) || (use.operation === "file" && namespace === "git")) return false
     return [{ hash: "sha512", size: 64 }, { hash: "sha256", size: 32 }].some(({ hash, size }) =>
       data.length >= size && Bytes.Equivalence(data, Bytes.concat([
         text("SSHSIG"), field(namespace), field(""), field(hash), field(data.subarray(-size)),
       ])))
   }
   const user = use.operation === "ssh" ? use.user : "git"
-  if (!user || user.includes("\0") || data.length < 4) return false
+  // The Git host uses the same key. An owner must not relabel its userauth packet as direct SSH.
+  if (!/^[A-Za-z0-9_.-]+$/.test(user) || (use.operation === "ssh" && user.toLowerCase() === "git") ||
+      data.length < 4) return false
   const size = new DataView(buffer).getUint32(0)
   if (size !== 32 && size !== 48 && size !== 64) return false
   const key = Uint8Array.from(atob(publicKey.split(" ")[1]!), (character) => character.charCodeAt(0))

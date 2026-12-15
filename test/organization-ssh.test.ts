@@ -5,6 +5,7 @@ import { v } from "convex/values"
 import { Bytes, Redacted } from "effect"
 import { organizationSshFunctions, organizationSshTables, type OrganizationSshAuthority } from "../app/index"
 import type { SignRequest } from "../app/ssh/authority"
+import { issuerMembership } from "../app/ssh/membership"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
 import { newConnectionKey } from "../src/deploy/convex-deployer"
 
@@ -20,13 +21,13 @@ const unavailable = "Organization SSH access is unavailable."
 const expiresAt = () => Date.now() + 60_000
 const currentMember: OrganizationSshAuthority["currentMember"] = async () =>
   ({ account, organization, organizationId, role: member.role, expiresAt: expiresAt() })
+const currentOwner: OrganizationSshAuthority["currentMember"] = async () =>
+  ({ account, organization, organizationId, role: "owner", expiresAt: expiresAt() })
 
-// The test authority alone supplies these independent permissions. No component can write grants.
+// This proof is specific to the Git fixture. Real repository reads cannot replace it.
 const permissions: OrganizationSshAuthority = {
   currentMember,
   authorizeRepositoryUse: async ({ use }) => ({ ...use, expiresAt: expiresAt() }),
-  authorizeHostUse: async ({ use }) => ({ ...use, hostKeyFingerprint: "server-key", expiresAt: expiresAt() }),
-  authorizeFileUse: async ({ use }) => ({ ...use, expiresAt: expiresAt() }),
 }
 
 type Published = { organizationId: string; publicKey: string }
@@ -34,10 +35,11 @@ const ensure = makeFunctionReference<"action", {}, Published>("ssh:ensure")
 const publicKeyOf = makeFunctionReference<"action", {}, (Published & { organization: string }) | null>("ssh:publicKey")
 const sign = makeFunctionReference<"action", SignRequest, { signature: ArrayBuffer }>("ssh:sign")
 
-function fixture(options: { authority?: OrganizationSshAuthority | null; organization?: string } = {}) {
+function fixture(options: { authority?: OrganizationSshAuthority | null; organization?: string; owner?: boolean } = {}) {
   const state = {
     connectionKey: Redacted.value(newConnectionKey()) as string | undefined,
     enabled: true, attached: true, canRead: true, providerAccountId: "host-1",
+    connectionExpiresAt: null as number | null,
     resource: {
       ...repository, organization, name: "site", visibility: "private", defaultBranch: "main",
       protected: true, url: "https://example.test/acme/site",
@@ -48,7 +50,7 @@ function fixture(options: { authority?: OrganizationSshAuthority | null; organiz
     organization: options.organization ?? organization, organizationId,
     installed: [{ mount: "host", identity: { system: "example", name: "Host", connect: null } }],
     components: componentsGeneric(), readConnectionKey: () => state.connectionKey,
-    authority: options.authority === null ? undefined : options.authority ?? permissions,
+    authority: options.authority === null ? undefined : options.authority ?? (options.owner ? { currentMember: currentOwner } : permissions),
   }
   const functions = organizationSshFunctions({ ...config, module: "ssh" })
   const app = convexTest(defineSchema(organizationSshTables), {
@@ -66,7 +68,7 @@ function fixture(options: { authority?: OrganizationSshAuthority | null; organiz
         handler: (_ctx, args) => args.organization !== organization || !state.attached ? [] :
           ["first", "second"].map((connection) => ({
             connection, account: { name: "display", id: connection === "first" ? state.providerAccountId : "host-2" },
-            expiresAt: null, resources: state.enabled ? [{ provider: "git-host", resourceType: "repository" }] : [],
+            expiresAt: state.connectionExpiresAt, resources: state.enabled ? [{ provider: "git-host", resourceType: "repository" }] : [],
           })),
       }),
     }),
@@ -81,7 +83,7 @@ function fixture(options: { authority?: OrganizationSshAuthority | null; organiz
       }),
     }),
   })
-  const person = app.withIdentity({ ...member, organization: config.organization })
+  const person = app.withIdentity({ ...member, organization: config.organization, role: options.owner ? "owner" : member.role })
   const rows = () => app.run((ctx) => ctx.db.query("organizationSshKeys").collect())
   return { app, person, state, functions, rows, provision: () => app.action(ensure, {}) }
 }
@@ -136,7 +138,7 @@ test("only internal provisioning creates a key, concurrent callers get the store
 })
 
 test("an unusable deployment key cannot create or replace an organization key", async () => {
-  const { state, provision, rows, person } = fixture()
+  const { state, provision, rows, person } = fixture({ owner: true })
   const saved = state.connectionKey
   state.connectionKey = undefined
   await expect(provision()).rejects.toThrow(unavailable)
@@ -154,7 +156,7 @@ test("an unusable deployment key cannot create or replace an organization key", 
 })
 
 test("a sealed key cannot move to a different tenant or a different public key", async () => {
-  const { app, provision, rows, person } = fixture()
+  const { app, provision, rows, person } = fixture({ owner: true })
   const foreign = await app.action(makeFunctionReference<"action", {}, Published>("other:ensure"), {})
   const source = (await rows())[0]!
   await expect(app.mutation(makeFunctionReference<"mutation">("ssh:store"), {
@@ -225,9 +227,8 @@ test("login withholds a public key when membership ends during the read", async 
 })
 
 test("an organization named account uses its stable ID, never a local key filename as identity", async () => {
-  const { person, provision } = fixture({ organization: "account", authority: {
-    ...permissions,
-    currentMember: async () => ({ organization: "account", organizationId, account, role: member.role, expiresAt: expiresAt() }),
+  const { person, provision } = fixture({ organization: "account", owner: true, authority: {
+    currentMember: async () => ({ organization: "account", organizationId, account, role: "owner", expiresAt: expiresAt() }),
   } })
   const published = await provision()
   expect(await person.action(publicKeyOf, {})).toEqual({ ...published, organization: "account" })
@@ -272,6 +273,9 @@ test("a detached or disabled connection, denied read, rename, transfer or replac
     await expect(person.action(sign, request)).rejects.toThrow(unavailable)
     state[flag] = true
   }
+  state.connectionExpiresAt = Date.now() - 1
+  await expect(person.action(sign, request)).rejects.toThrow(unavailable)
+  state.connectionExpiresAt = null
   const original = state.resource
   for (const change of [{ id: "acme/other" }, { name: "other" }, { organization: "foreign" },
     { immutableId: "123" }, { ownerImmutableId: "987" }]) {
@@ -318,37 +322,22 @@ test("changes while signing withhold the signature and the next call must reauth
   }
 })
 
-test("direct SSH agent requests and explicit file signatures need no repository and use only their own grants", async () => {
-  const authority = { currentMember, authorizeHostUse: permissions.authorizeHostUse, authorizeFileUse: permissions.authorizeFileUse }
-  const { person, provision, state } = fixture({ authority })
+test("owners can use SSH and sign files without a repository, but ownership alone cannot authorize Git", async () => {
+  const { person, provision, state } = fixture({ owner: true })
+  state.attached = state.enabled = state.canRead = false
   const { publicKey } = await provision()
   const hostRequest = { publicKey, use: ssh, data: authentication({ publicKey, user: ssh.user }) }
   const fileRequest = { publicKey, use: file, data: signedFile(file.namespace) }
-  for (const request of [hostRequest, fileRequest]) await verify({ request, ...await person.action(sign, request) })
+  const sha256 = { ...fileRequest, data: Bytes.concat([
+    text("SSHSIG"), field(file.namespace), field(""), field("sha256"), field(new Uint8Array(32).fill(23)),
+  ]).buffer }
+  for (const request of [hostRequest, fileRequest, sha256]) await verify({ request, ...await person.action(sign, request) })
   await expect(person.action(sign, { publicKey, use: git, data: signedFile("git") })).rejects.toThrow(unavailable)
-  expect(state.reads).toHaveLength(0)
-})
-
-test("direct server and file permissions are independent and scoped to the exact user or namespace", async () => {
-  const hostOnly = fixture({ authority: { currentMember, authorizeHostUse: permissions.authorizeHostUse } })
-  const fileOnly = fixture({ authority: { currentMember, authorizeFileUse: permissions.authorizeFileUse } })
-  const wrongTarget = fixture({ authority: {
-    currentMember,
-    authorizeHostUse: async ({ use }) => ({ ...use, user: "someone-else", hostKeyFingerprint: "server-key", expiresAt: expiresAt() }),
-    authorizeFileUse: async ({ use }) => ({ ...use, namespace: "another", expiresAt: expiresAt() }),
-  } })
-  for (const app of [hostOnly, fileOnly, wrongTarget]) {
-    const { publicKey } = await app.provision()
-    const hostRequest = { publicKey, use: ssh, data: authentication({ publicKey, user: ssh.user }) }
-    const fileRequest = { publicKey, use: file, data: Bytes.concat([
-      text("SSHSIG"), field(file.namespace), field(""), field("sha256"), field(new Uint8Array(32).fill(23)),
-    ]).buffer }
-    if (app === hostOnly) await verify({ request: hostRequest, ...await app.person.action(sign, hostRequest) })
-    else await expect(app.person.action(sign, hostRequest)).rejects.toThrow(unavailable)
-    if (app === fileOnly) await verify({ request: fileRequest, ...await app.person.action(sign, fileRequest) })
-    else await expect(app.person.action(sign, fileRequest)).rejects.toThrow(unavailable)
-    expect(app.state.reads).toHaveLength(0)
+  for (const operation of ["fetch", "push"] as const) {
+    await expect(person.action(sign, { publicKey, use: { ...git, operation }, data: authentication({ publicKey, user: "git" }) }))
+      .rejects.toThrow(unavailable)
   }
+  expect(state.reads).toHaveLength(0)
 })
 
 test("Git authority alone cannot sign files or authenticate to a server, including the git user", async () => {
@@ -361,23 +350,8 @@ test("Git authority alone cannot sign files or authenticate to a server, includi
   expect(state.reads).toHaveLength(0)
 })
 
-test("the proven host must stay the same and a file grant must still be live at delivery", async () => {
-  let hostReads = 0
-  let fileReads = 0
-  const { provision, person } = fixture({ authority: {
-    currentMember,
-    authorizeHostUse: async ({ use }) => ({ ...use, hostKeyFingerprint: `host-${++hostReads}`, expiresAt: expiresAt() }),
-    authorizeFileUse: async ({ use }) => ++fileReads === 1 ? { ...use, expiresAt: expiresAt() } : null,
-  } })
-  const { publicKey } = await provision()
-  await expect(person.action(sign, { publicKey, use: ssh, data: authentication({ publicKey, user: ssh.user }) })).rejects.toThrow(unavailable)
-  await expect(person.action(sign, { publicKey, use: file, data: signedFile(file.namespace) })).rejects.toThrow(unavailable)
-  expect(hostReads).toBe(2)
-  expect(fileReads).toBe(2)
-})
-
 test("even a permissive fixture cannot sign arbitrary data, switch keys or cross the SSH and Git namespaces", async () => {
-  const { app, person, provision } = fixture()
+  const { app, person, provision } = fixture({ owner: true, authority: { ...permissions, currentMember: currentOwner } })
   const { publicKey } = await provision()
   const other = await app.action(makeFunctionReference<"action", {}, Published>("other:ensure"), {})
   const transport = authentication({ publicKey, user: "git" })
@@ -391,11 +365,131 @@ test("even a permissive fixture cannot sign arbitrary data, switch keys or cross
     { publicKey: other.publicKey, use: git, data: signedFile("git") },
     { publicKey, use: ssh, data: authentication({ publicKey, user: "root" }) },
     { publicKey, use: ssh, data: signedFile("release") },
+    { publicKey, use: { operation: "ssh", user: "git" }, data: transport },
+    { publicKey, use: { operation: "ssh", user: "GIT" }, data: authentication({ publicKey, user: "GIT" }) },
+    { publicKey, use: ssh, data: authentication({ publicKey: other.publicKey, user: ssh.user }) },
+    { publicKey, use: ssh, data: Bytes.concat([new Uint8Array(authentication({ publicKey, user: ssh.user })), Uint8Array.of(1)]).buffer },
     { publicKey, use: file, data: signedFile("other") },
+    { publicKey, use: file, data: text("arbitrary").buffer },
+    { publicKey, use: file, data: signedFile("git") },
     { publicKey, use: { operation: "file", namespace: "git" }, data: signedFile("git") },
   ]
   for (const request of requests) await expect(person.action(sign, request)).rejects.toThrow(unavailable)
   await expect(person.action(makeFunctionReference<"action">("ssh:sign"), {
     ...requests[0], data: signedFile("git"), caller: { holder: "account:other" },
   })).rejects.toThrow()
+})
+
+const deployment = "https://acme-123.convex.cloud"
+const membershipCheck = "A".repeat(43)
+
+function managedFixture() {
+  const identity = {
+    ...member, role: "owner", organizationId, deployment, membershipCheck, membershipExpiresAt: expiresAt(),
+  }
+  const state = {
+    deployment,
+    calls: [] as Array<{ url: string; authorization: string | null; redirect?: string; body: string }>,
+    change: {} as Record<string, unknown>,
+    revokeAt: Infinity,
+    status: 200,
+    offline: false,
+  }
+  const authority = issuerMembership({
+    readDeployment: () => state.deployment,
+    request: async (url, init) => {
+      state.calls.push({
+        url: String(url), authorization: new Headers(init?.headers).get("authorization"),
+        redirect: init?.redirect, body: String(init?.body),
+      })
+      if (state.offline) throw new Error("private issuer diagnostic")
+      const { membershipCheck: reference, ...confirmed } = JSON.parse(String(init?.body)).args[0]
+      const revoked = state.calls.length >= state.revokeAt || reference !== membershipCheck
+      return Response.json({ status: "success", value: revoked ? null : { ...confirmed, ...state.change } }, { status: state.status })
+    },
+  })
+  const { app, provision, rows } = fixture({ authority })
+  return { app, provision, rows, identity, state, owner: app.withIdentity(identity) }
+}
+
+test("the issuer confirms every key read and owner signature twice with a fresh nonce and no bearer credential", async () => {
+  const { app, owner, identity, state, provision } = managedFixture()
+  const published = await provision()
+  expect(state.calls).toHaveLength(0)
+  const reader = app.withIdentity({ ...identity, role: "member" })
+  expect(await reader.action(publicKeyOf, {})).toEqual({ ...published, organization })
+  const { publicKey } = published
+  const host = { publicKey, use: ssh, data: authentication({ publicKey, user: ssh.user }) }
+  const release = { publicKey, use: file, data: signedFile(file.namespace) }
+  for (const request of [host, release]) await verify({ request, ...await owner.action(sign, request) })
+  expect(state.calls).toHaveLength(6)
+  const nonces = new Set<string>()
+  for (const [index, call] of state.calls.entries()) {
+    expect(call.url).toBe(WORKER_ISSUER + "/api/mutation")
+    expect(call.authorization).toBeNull()
+    expect(call.redirect).toBe("error")
+    const body = JSON.parse(call.body)
+    const nonce = body.args[0].nonce
+    expect(nonce).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/)
+    nonces.add(nonce)
+    expect(body).toEqual({
+      path: "organizations:currentMember", format: "convex_encoded_json",
+      args: [{ organization, organizationId, deployment, account, role: index < 2 ? "member" : "owner",
+        membershipCheck, expiresAt: identity.membershipExpiresAt, nonce }],
+    })
+  }
+  expect(nonces.size).toBe(6)
+  for (const request of [host, release]) await expect(reader.action(sign, request)).rejects.toThrow(unavailable)
+  await expect(owner.action(sign, { publicKey, use: git, data: signedFile("git") })).rejects.toThrow(unavailable)
+})
+
+test("unbound, expired, misdirected and non-person identities never reach the issuer or create a key", async () => {
+  const { app, identity, state, rows } = managedFixture()
+  for (const invalid of [
+    member, { ...identity, issuer: "https://foreign.test" }, { ...identity, organizationId: "other" },
+    { ...identity, deployment: "https://foreign-123.convex.cloud" }, { ...identity, organization: "other" },
+    { ...identity, membershipCheck: "invalid" }, { ...identity, membershipExpiresAt: Date.now() - 1 },
+    { ...identity, purpose: "work" }, { ...identity, device: "device" },
+  ]) await expect(app.withIdentity(invalid).action(publicKeyOf, {})).rejects.toThrow(unavailable)
+  state.deployment = "https://untrusted.test"
+  await expect(app.withIdentity({ ...identity, deployment: state.deployment }).action(publicKeyOf, {})).rejects.toThrow(unavailable)
+  expect(state.calls).toHaveLength(0)
+  expect(await rows()).toHaveLength(0)
+})
+
+test("a changed issuer response, replayed nonce or failed membership check discloses neither the public key nor issuer diagnostics", async () => {
+  const { owner, state, provision } = managedFixture()
+  const published = await provision()
+  expect(await owner.action(publicKeyOf, {})).toEqual({ ...published, organization })
+  const previous = JSON.parse(state.calls[0]!.body).args[0]
+  for (const change of [
+    { role: "member" }, { account: "other" }, { organizationId: "other" }, { organization: "other" },
+    { deployment: "https://other-123.convex.cloud" }, { expiresAt: Date.now() - 1 }, { nonce: previous.nonce },
+    { membershipCheck }, { role: null },
+  ]) {
+    state.change = change
+    await expect(owner.action(publicKeyOf, {})).rejects.toThrow(unavailable)
+  }
+  state.change = {}
+  state.status = 560
+  await expect(owner.action(publicKeyOf, {})).rejects.toThrow(unavailable)
+  state.status = 200
+  state.offline = true
+  await expect(owner.action(publicKeyOf, {})).rejects.toThrow(unavailable)
+})
+
+test("revocation during a key read, SSH authentication or file signing withholds the result and blocks reuse", async () => {
+  for (const operation of ["read", "ssh", "file"]) {
+    const { owner, state, provision } = managedFixture()
+    const { publicKey } = await provision()
+    state.revokeAt = 2
+    const call = () => operation === "read" ? owner.action(publicKeyOf, {})
+      : owner.action(sign, operation === "ssh"
+        ? { publicKey, use: ssh, data: authentication({ publicKey, user: ssh.user }) }
+        : { publicKey, use: file, data: signedFile(file.namespace) })
+    await expect(call()).rejects.toThrow(unavailable)
+    expect(state.calls).toHaveLength(2)
+    await expect(call()).rejects.toThrow(unavailable)
+    expect(state.calls).toHaveLength(3)
+  }
 })

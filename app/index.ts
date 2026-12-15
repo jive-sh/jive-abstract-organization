@@ -54,4 +54,5 @@ export { ORGANIZATION_REQUIRED_RESOURCES, type OrganizationRequiredResource } fr
 export { proposalFunctions, proposalTables } from "./workflows/proposals"
 export { workflowViewFunctions } from "./workflows/view"
 export { organizationSshFunctions, organizationSshTables } from "./ssh/functions"
-export type { OrganizationSshAuthority } from "./ssh/authority"
+export type { OrganizationSshAuthority, SignRequest as OrganizationSshSignRequest } from "./ssh/authority"
+export { issuerMembership } from "./ssh/membership"

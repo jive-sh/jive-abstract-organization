@@ -71,13 +71,23 @@ test("the rendered member queries read a registered workflow and authorize each 
     expect(views[name].isPublic).toBe(true)
     expect(views[name].isQuery).toBe(true)
   }
+  const ssh = await import(resolve(appDir, "ssh.ts"))
+  expect(Object.keys(ssh).sort()).toEqual(["ensure", "lookup", "publicKey", "sealedKey", "sign", "store"])
+  for (const name of ["ensure", "lookup", "sealedKey", "store"]) expect(ssh[name].isInternal).toBe(true)
+  for (const name of ["publicKey", "sign"]) {
+    expect(ssh[name].isPublic).toBe(true)
+    expect(ssh[name].isAction).toBe(true)
+  }
   const schema = await import(resolve(appDir, "schema.ts"))
+  expect(schema.default.tables.organizationSshKeys).toBeDefined()
   const app = convexTest(schema.default, {
     "./convex/_generated/api.ts": async () => ({}),
     "./convex/schema.ts": async () => schema,
+    "./convex/ssh.ts": async () => ssh,
     "./convex/workflows.ts": () => import(resolve(appDir, "workflows.ts")),
     "./convex/workflowView.ts": async () => views,
   })
+  await expect(app.action(makeFunctionReference<"action">("ssh:publicKey"), {})).rejects.toThrow("Organization SSH access is unavailable.")
   const component = resolve(root, "node_modules/@jive-sh/workflow-platform/component")
   const modules = Object.fromEntries([...new Bun.Glob("**/*.ts").scanSync(component)]
     .filter((path) => !path.endsWith(".test.ts"))

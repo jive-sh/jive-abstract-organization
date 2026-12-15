@@ -8,6 +8,8 @@ import { writeBootstrapTemplate } from "./bootstrap-template"
 import { runCommand } from "./command"
 import { adminClient, CONNECTION_KEY_VARIABLE, convexCommand, newConnectionKey, pushConvex, type DeploymentTarget } from "./convex-deployer"
 
+const OrganizationIdVariable = "JIVE_ORGANIZATION_ID"
+const SshPublicKey = Schema.fromJsonString(Schema.Struct({ organizationId: Schema.NonEmptyString, publicKey: Schema.NonEmptyString }))
 const BootstrapIdentity = "jiveBootstrap:organization"
 const BootstrapIdentifier = "jiveBootstrap.js:organization"
 const FunctionSpec = Schema.fromJsonString(Schema.Struct({
@@ -47,10 +49,15 @@ export const bootstrapTarget = (input: {
 
 export const bootstrapOrganization = Effect.fn(function* (input: {
   readonly abstractDirectory: string
+  readonly organizationId?: string | undefined
   readonly organization: string
   readonly target: DeploymentTarget
   readonly base: { readonly PATH: string; readonly HOME: string }
 }) {
+  const { organizationId } = input
+  if (organizationId !== undefined && (input.target.hosting !== "managed" || !/^[A-Za-z0-9_-]+$/.test(organizationId))) {
+    return yield* Effect.fail(new Error("Invalid managed organization identity."))
+  }
   const fs = yield* FileSystem.FileSystem
   const path = yield* Path.Path
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
@@ -75,6 +82,22 @@ export const bootstrapOrganization = Effect.fn(function* (input: {
   const command = (args: ReadonlyArray<string>, description: string, secret?: Redacted.Redacted<string>) =>
     convex(args, Option.fromUndefinedOr(secret)).pipe(Effect.mapError(() => new Error(description)))
 
+  const verifyIdentity = Effect.gen(function* () {
+    const { stdout } = yield* command(["env", "get", OrganizationIdVariable], "Could not read the deployment's organization ID.")
+    if (organizationId === undefined || stdout.trim() !== organizationId) {
+      return yield* Effect.fail(new Error("The deployment belongs to a different organization."))
+    }
+  })
+  const ensureSsh = Effect.gen(function* () {
+    // Older workers do not send an ID. A name alone cannot authorize key creation.
+    if (organizationId === undefined) return
+    yield* verifyIdentity
+    const failed = () => new Error("Could not provision the organization's SSH key.")
+    const { stdout } = yield* command(["run", "ssh:ensure", "{}"], failed().message)
+    const published = yield* Schema.decodeUnknownEffect(SshPublicKey)(stdout.trim()).pipe(Effect.mapError(failed))
+    if (published.organizationId !== organizationId) return yield* Effect.fail(failed())
+  })
+
   const spec = yield* command(["function-spec"], "Could not inspect the Convex deployment's functions.").pipe(
     Effect.flatMap(({ stdout }) => Schema.decodeUnknownEffect(FunctionSpec)(stdout)),
     Effect.mapError(() => new Error("Could not read the Convex deployment's function spec.")),
@@ -84,7 +107,11 @@ export const bootstrapOrganization = Effect.fn(function* (input: {
   }
   if (spec.functions.some(({ identifier }) => identifier === BootstrapIdentifier)) {
     const { stdout } = yield* command(["run", BootstrapIdentity, "{}"], "Could not verify the existing bootstrap.")
-    if (stdout.trim() === JSON.stringify(input.organization)) return "already-bootstrapped" as const
+    if (stdout.trim() === JSON.stringify(input.organization)) {
+      // The previous push may have succeeded before provisioning returned.
+      yield* ensureSsh
+      return "already-bootstrapped" as const
+    }
   }
   const occupied = new Error("The Convex deployment already contains an app or organization.")
   if (spec.functions.length !== 0) return yield* Effect.fail(occupied)
@@ -102,6 +129,10 @@ export const bootstrapOrganization = Effect.fn(function* (input: {
     return yield* Effect.fail(occupied)
   }
 
+  if (variables.has(OrganizationIdVariable)) yield* verifyIdentity
+  else if (organizationId !== undefined) {
+    yield* command(["env", "set", OrganizationIdVariable], "Could not bind the organization ID.", Redacted.make(organizationId))
+  }
   if (!variables.has(CONNECTION_KEY_VARIABLE)) {
     yield* command(["env", "set", CONNECTION_KEY_VARIABLE], "Could not initialize the Convex connection key.", newConnectionKey())
   }
@@ -109,5 +140,6 @@ export const bootstrapOrganization = Effect.fn(function* (input: {
     yield* command(["env", "set", WORKER_SIGNING_KEY_VARIABLE], "Could not initialize the Convex worker signing key.", Redacted.make(yield* Effect.promise(newWorkerSigningKey)))
   }
   yield* pushConvex(convex).pipe(Effect.mapError(() => new Error("Could not push the default organization template to Convex.")))
+  yield* ensureSsh
   return "bootstrapped" as const
 }, Effect.scoped)

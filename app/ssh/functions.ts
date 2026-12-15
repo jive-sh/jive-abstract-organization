@@ -21,22 +21,26 @@ type Model = DataModelFromSchemaDefinition<typeof schema>
 const internalQuery: QueryBuilder<Model, "internal"> = internalQueryGeneric
 const internalMutation: MutationBuilder<Model, "internal"> = internalMutationGeneric
 
-/**
- * Proposal, deliberately unmounted. The deployment must supply its stable organization ID and a live
- * authority. Only the organization's provisioning code can ensure a key. Login and signing never create one.
- */
-export function organizationSshFunctions(input: OrganizationSshInput & {
+/** Only internal provisioning creates a key. Login and signing must never replace a missing key. */
+export function organizationSshFunctions(input: Omit<OrganizationSshInput, "organizationId"> & {
+  readonly organizationId?: string
   readonly module: string
   readonly readConnectionKey?: () => string | undefined
 }) {
-  const { organizationId, organization } = input
-  if (!organizationId.trim() || !organization.trim()) return refuse()
-  const access = new OrganizationSshAccess({ ...input })
+  const { organization } = input
+  // A legacy deployment may load this module before provisioning. Refuse only the SSH operation.
+  const configuredId = () => {
+    const id = input.organizationId ?? process.env["JIVE_ORGANIZATION_ID"]
+    if (!id || !/^[A-Za-z0-9_-]+$/.test(id) || !organization || organization.trim() !== organization) return refuse()
+    return id
+  }
   const readConnectionKey = input.readConnectionKey ?? (() => process.env["CONNECTION_KEY"])
-  const row = (ctx: Pick<GenericQueryCtx<Model>, "db">) =>
-    ctx.db.query("organizationSshKeys").withIndex("by_organization", (q) => q.eq("organizationId", organizationId)).unique()
-  const publish = ({ publicKey }: { publicKey: string }) => {
-    if (!validPublicKey(publicKey)) return refuse()
+  const row = (ctx: Pick<GenericQueryCtx<Model>, "db">) => {
+    const organizationId = configuredId()
+    return ctx.db.query("organizationSshKeys").withIndex("by_organization", (q) => q.eq("organizationId", organizationId)).unique()
+  }
+  const publish = ({ organizationId, publicKey }: Infer<typeof published>) => {
+    if (organizationId !== configuredId() || !validPublicKey(publicKey)) return refuse()
     return { organizationId, publicKey }
   }
   const lookup = makeFunctionReference<"query", {}, Infer<typeof published> | null>(`${input.module}:lookup`)
@@ -64,7 +68,7 @@ export function organizationSshFunctions(input: OrganizationSshInput & {
       args: candidate.fields,
       returns: published,
       handler: async (ctx, key) => {
-        if (key.organizationId !== organizationId) return refuse()
+        if (key.organizationId !== configuredId()) return refuse()
         // Generation needs action randomness. Decide the winner inside the indexed read/insert transaction.
         const winner = await row(ctx)
         if (winner !== null) return publish(winner)
@@ -77,6 +81,7 @@ export function organizationSshFunctions(input: OrganizationSshInput & {
       args: {},
       returns: published,
       handler: async (ctx) => {
+        const organizationId = configuredId()
         const existing = await ctx.runQuery(lookup, {})
         if (existing !== null) return existing.organizationId === organizationId ? existing : refuse()
         const connectionKey = readConnectionKey()
@@ -90,10 +95,12 @@ export function organizationSshFunctions(input: OrganizationSshInput & {
       args: {},
       returns: v.union(v.object({ organization: v.string(), ...published.fields }), v.null()),
       handler: async (ctx) => {
+        const organizationId = configuredId()
+        const access = new OrganizationSshAccess({ ...input, organizationId })
         const before = await access.member(ctx).catch(refuse)
         const result = await ctx.runQuery(lookup, {}).catch(refuse)
         const after = await access.member(ctx).catch(refuse)
-        if (before.caller.account !== after.caller.account || before.caller.role !== after.caller.role ||
+        if (configuredId() !== organizationId || before.caller.account !== after.caller.account || before.caller.role !== after.caller.role ||
             before.expiresAt <= Date.now() || (result !== null && result.organizationId !== organizationId)) return refuse()
         return result === null ? null : { organization, ...result }
       },
@@ -102,6 +109,8 @@ export function organizationSshFunctions(input: OrganizationSshInput & {
       args: signRequest.fields,
       returns: v.object({ signature: v.bytes() }),
       handler: async (ctx, request) => {
+        const organizationId = configuredId()
+        const access = new OrganizationSshAccess({ ...input, organizationId })
         const before = await access.authorize({ ctx, request }).catch(refuse)
         const key = await ctx.runQuery(sealedKey, {}).catch(refuse)
         if (!key || key.publicKey !== request.publicKey || before.expiresAt <= Date.now()) return refuse()
@@ -111,7 +120,7 @@ export function organizationSshFunctions(input: OrganizationSshInput & {
 
         const current = await ctx.runQuery(sealedKey, {}).catch(refuse)
         const after = await access.authorize({ ctx, request }).catch(refuse)
-        if (!current || current.publicKey !== key.publicKey || current.sealed !== key.sealed ||
+        if (!current || configuredId() !== organizationId || current.publicKey !== key.publicKey || current.sealed !== key.sealed ||
             current.keyVersion !== key.keyVersion || readConnectionKey() !== connectionKey ||
             before.account !== after.account || before.role !== after.role || before.target !== after.target ||
             before.expiresAt <= Date.now() || after.expiresAt <= Date.now()) return refuse()
