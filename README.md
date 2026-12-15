@@ -501,7 +501,7 @@ A workflow declares the image, command, CPU, memory, network, timeout and filesy
 The organization chooses the provider account, worker pool and shared filesystems.
 The workflow platform starts and removes workers through those bindings.
 
-Use `@jive-sh/workflow-platform@^2.3.0` with a connector that implements the bound worker actions below.
+Use `@jive-sh/workflow-platform@^2.5.1` with a connector that implements the bound worker actions below.
 The DigitalOcean 0.2.0 filesystem API alone cannot launch these workers. Keep the existing `computeDigitalOcean` mount.
 
 ### Bind compute resources
@@ -546,6 +546,7 @@ Deployment matches the provider, name and type, then writes the resolved connect
 With `jive-connector-digitalocean@0.3.1`, set `immutableId` on the filesystem binding in `jive.organization.resources` to the provider's share UUID.
 The workflow must declare `mount` on that filesystem. The connector refuses the mount if the same name resolves to a different share.
 If several declarations of one workflow grant `mount` on the same connection and filesystem, use the same pin on each.
+Omit `create` from a resource declaration when any binding pins its share UUID.
 
 The example binds an existing share and cannot create one. To allow a paid share to be created if missing,
 add `"create": { "sizeGib": 100, "region": "nyc3" }` to its declaration. Deployment then calls the internal `workflows:provisionResource`
