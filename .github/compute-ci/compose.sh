@@ -86,7 +86,7 @@ bun run jive:cicd:build
 audit platform bun run jive:cicd:audit
 passed platform 'resolve mounts'
 passed platform 'cross-connection mount'
-passed platform "changing the filesystem instance blocks another take"
+passed platform "changing the filesystem name blocks another take"
 passed platform "changing the share pin blocks another take"
 passed platform "changing the first share pin on a legacy binding blocks another take"
 passed platform "a receiptless workflow row fences starts"
