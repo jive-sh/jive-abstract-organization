@@ -18,7 +18,7 @@ jobs:
     env:
       CONNECTOR_SHA: '1f4649d0008ce947b3b5df61e4024b91bfb32840'
       GIT_HOST_SHA: 'c906aedee8a0895571f6e4f45d21fac098ee01d0'
-      GH_CONNECTOR_SHA: 'dac0dc1e6b616f64559e1ec9938af5ba70afcea1'
+      GH_CONNECTOR_SHA: 'b360cfddca80eb1e94dbd64e1d6bb57d6c5eeecb'
       PLATFORM_SHA: 'e82bb78f7fef21e81898f28ff62f42cbf7212f89'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
