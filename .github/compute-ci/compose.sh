@@ -70,7 +70,7 @@ audit() {
       fi
     done < <(sed -nE 's/^\(fail\) ([a-zA-Z0-9 _.,()/-]{6,150})( \[[0-9.]+ms\])?$/\1/p' "$log" | head -20)
     if [[ $label == cutover ]]; then
-      grep -Eo 'The live worker[^"[:cntrl:]]{1,70}|The worker placement does not match the exact share|The run does not own the pinned proof bindings|The proof Droplet could not be verified while live|Invalid proof identity|Only a single paginated query[^"[:cntrl:]]{0,50}|Cannot read properties of (undefined|null) \\(reading .{1,35}\\)|Received promise resolved|Received: (null|undefined|false|true)' "$log" | sort -u | head -24 || true
+      grep -Eo 'The live worker.s launch assignment no longer matches the proof|The live worker does not match the pinned proof assignment|The worker placement does not match the exact share|The run does not own the pinned proof bindings|The proof Droplet could not be verified while live|This proof run has no matching placement receipt|Cleanup cannot change the proof verdict|Invalid proof identity|Only a single paginated query|Received promise resolved|Received: (null|undefined|false|true)' "$log" | sort -u | head -24 || true
     fi
     echo "::error::$label failed. Private fixture output withheld."
     exit 1
