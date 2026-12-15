@@ -9,9 +9,9 @@ import { callerOf } from "../callers"
 import type { OrganizationSshAuthority } from "../ssh/authority"
 import { validPublicKey } from "../ssh/wire"
 import { callerArgument } from "./caller"
-import { approvalArgs, protectApproval, readApproval, registrationBinding } from "./git-host-approval"
+import { approvalArgs, protectApproval, readApproval, registrationBinding, type Replacing } from "./git-host-approval"
 import { organizationKeyLookup } from "./git-host-registration"
-import type { InstalledConnector } from "./inventory"
+import { ConnectorInventory, type InstalledConnector } from "./inventory"
 
 type Context = GenericActionCtx<GenericDataModel>
 type Approval = Awaited<ReturnType<GitHostKeyAuthority["organizationSshKey"]>>
@@ -19,7 +19,7 @@ type Registration = Awaited<ReturnType<GitHostConnectionHooks["ensureOrganizatio
 type Check = Infer<typeof approvalArgs>
 type Device = { owner: string; organization: string; requestId: string }
 type Consent = { status: "ordinary" } | { status: "denied" } |
-  { status: "requested"; attempt: string; binding: string; expiresAt: number }
+  { status: "requested"; attempt: string; binding: string; expiresAt: number; replacing?: Replacing }
 type Host = GitHostComponentApi & {
   deviceSignIn: { registration: FunctionReference<"query", "internal", Device & { connection?: string }, Consent> }
   connection: { ensureOrganizationSshKey: FunctionReference<"action", "internal", Check & { authority: string }, Registration> }
@@ -69,7 +69,7 @@ export class GitHostSignIn {
     return this.input.components[mount] as Host | undefined
   }
 
-  private async owner(input: { ctx: Context; identity: UserIdentity | null; mount: string; account: string }) {
+  private async owner(input: { ctx: Context; identity: UserIdentity | null; mount: string; account: string; replacing?: Replacing }) {
     const { ctx, identity, mount, account } = input
     const { organization, gitHostSignIn } = this.input
     if (!identity || !gitHostSignIn || !this.host(mount)) return null
@@ -82,14 +82,25 @@ export class GitHostSignIn {
     const current = await gitHostSignIn.authority.currentMember({ identity, organization, organizationId })
     if (!current || current.account !== account || current.role !== "owner" || current.organization !== organization ||
         current.organizationId !== organizationId || !Number.isSafeInteger(current.expiresAt) || current.expiresAt <= Date.now()) return null
-    const binding = await registrationBinding({ organization, organizationId, mount, account, publicKey })
+    const binding = await registrationBinding({ organization, organizationId, mount, account, publicKey, replacing: input.replacing })
     return { identity, caller: callerArgument(who.caller, organization), binding, publicKey, expiresAt: current.expiresAt }
   }
 
-  async start(input: { ctx: Context; mount: string; account: string; requested: ResourceTypeRef[] }) {
+  async start(input: { ctx: Context; mount: string; account: string; requested: ResourceTypeRef[]; expectedConnectionId?: string }) {
     if (!input.requested.some(repository)) return null
-    const owner = await this.owner({ ...input, identity: await input.ctx.auth.getUserIdentity() })
-    return owner && { organizationSshKeyBinding: owner.binding }
+    const { ctx, mount, expectedConnectionId } = input
+    let replacing: Replacing | undefined
+    if (expectedConnectionId !== undefined) {
+      const address = new ConnectorInventory(this.input).addressOf(expectedConnectionId)
+      const host = this.host(mount)
+      if (!host || !address || address.connector.mount !== mount) return null
+      const connection = address.componentConnection
+      const accountId = await this.attached({ ctx, host, connection })
+      if (!accountId) return null
+      replacing = { connection, accountId }
+    }
+    const owner = await this.owner({ ...input, replacing, identity: await ctx.auth.getUserIdentity() })
+    return owner && { organizationSshKeyBinding: owner.binding, ...(replacing === undefined ? {} : { replacing }) }
   }
 
   async poll(input: { ctx: Context; mount: string; account: string; requestId: string }) {
@@ -99,7 +110,9 @@ export class GitHostSignIn {
     const consent = await ctx.runQuery(host.deviceSignIn.registration, { owner: account, organization: this.input.organization, requestId })
     if (consent.status === "ordinary") return consent
     if (consent.status !== "requested" || !consent.attempt || !Number.isSafeInteger(consent.expiresAt)) return null
-    const owner = await this.owner({ ...input, identity: await ctx.auth.getUserIdentity() })
+    const { replacing } = consent
+    if (replacing !== undefined && await this.attached({ ctx, host, connection: replacing.connection }) !== replacing.accountId) return null
+    const owner = await this.owner({ ...input, replacing, identity: await ctx.auth.getUserIdentity() })
     if (!owner || consent.binding !== owner.binding || consent.expiresAt <= Date.now()) return null
     return consent
   }
@@ -122,17 +135,22 @@ export class GitHostSignIn {
     const host = this.host(mount)
     const config = this.input.gitHostSignIn
     if (!host || !config) return denied
+    const { replacing } = consent
+    if (replacing !== undefined && replacing.connection !== connection) return { status: "accountMismatch" }
     const accountId = await this.attached({ ctx, host, connection })
-    const owner = await this.owner({ ctx, mount, account, identity: await ctx.auth.getUserIdentity() })
+    if (replacing !== undefined && replacing.accountId !== accountId) return { status: "accountMismatch" }
+    const owner = await this.owner({ ctx, mount, account, replacing, identity: await ctx.auth.getUserIdentity() })
     if (!accountId || !owner || owner.binding !== consent.binding || consent.expiresAt <= Date.now()) return denied
     const target = { connection, caller: owner.caller, requestId, attempt: consent.attempt }
-    const proof = await protectApproval({ ctx, target, mount, accountId, identity: owner.identity, binding: owner.binding })
+    const proof = await protectApproval({
+      ctx, target, mount, accountId, identity: owner.identity, binding: owner.binding, reconnect: replacing !== undefined,
+    })
     if (!proof) return denied
     const authority = await createFunctionHandle(makeFunctionReference<"action", Check, Approval>(`${config.module}:organizationSshKey`))
     const result = await ctx.runAction(host.connection.ensureOrganizationSshKey, { ...target, proof, authority })
     if (result.status !== "ready") return result
     return await this.attached({ ctx, host, connection }) === accountId && owner.expiresAt > Date.now() &&
-      consent.expiresAt > Date.now() && (await this.owner({ ctx, mount, account, identity: await ctx.auth.getUserIdentity() }))?.binding === owner.binding
+      consent.expiresAt > Date.now() && (await this.owner({ ctx, mount, account, replacing, identity: await ctx.auth.getUserIdentity() }))?.binding === owner.binding
       ? result : denied
   }
 
@@ -149,7 +167,8 @@ export class GitHostSignIn {
         const { identity, mount, accountId, binding } = proof
         const host = this.host(mount)
         if (!host || await this.attached({ ctx, host, connection: target.connection }) !== accountId) return denied
-        const current = await this.owner({ ctx, identity, mount, account: identity.subject })
+        const replacing = proof.reconnect ? { connection: target.connection, accountId } : undefined
+        const current = await this.owner({ ctx, identity, mount, account: identity.subject, replacing })
         if (!current || current.binding !== binding || current.caller.holder !== target.caller.holder ||
             current.caller.organization !== target.caller.organization) return denied
         return { status: "authorized", publicKey: current.publicKey, accountId }

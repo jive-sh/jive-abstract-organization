@@ -47,6 +47,8 @@ const query = (name: string) => makeFunctionReference<"query">("connectors:" + n
 function fixture() {
   const state = {
     publicKey: key, accountId: "42", attached: true, current: true, authorized: false,
+    connection: "first", duplicate: false, duringPoll: () => {}, rejectReplacement: false, activations: 0,
+    replacing: undefined as { connection: string; accountId: string } | undefined,
     starts: 0, polls: 0, binding: undefined as string | undefined, checks: [] as Approval[],
     outcome: undefined as Failure | undefined, replay: undefined as Check | undefined,
     duringCheck: () => {}, changeTarget: (target: Check) => target,
@@ -54,6 +56,13 @@ function fixture() {
   const functions = connectorFunctions({
     organization, installed: [{ mount, identity: githubIdentity, gitHost: githubGitHost, requestedResources: true }],
     components: componentsGeneric(),
+    repositoryAccounts: {
+      resolve: async () => null, list: async () => [], observeJob: async () => null,
+      reconcileSignIn: async (_ctx, _mount, activate) => {
+        if (activate) state.activations++
+        return null
+      },
+    },
     gitHostSignIn: {
       module: "connectors",
       authority: {
@@ -78,10 +87,15 @@ function fixture() {
     "./host/_generated/api.ts": async () => ({}),
     "./host/deviceSignIn.ts": async () => ({
       start: actionGeneric({
-        args: { ...device, requested: v.array(resource), organizationSshKeyBinding: v.optional(v.string()) },
+        args: {
+          ...device, requested: v.array(resource), organizationSshKeyBinding: v.optional(v.string()),
+          replacing: v.optional(v.object({ connection: v.string(), accountId: v.string() })),
+        },
         handler: (_ctx, args) => {
           state.starts++
+          if (state.rejectReplacement && args.replacing) throw new Error("Unsupported reconnect argument")
           state.binding = args.organizationSshKeyBinding
+          state.replacing = args.replacing
           return {
             status: "started", requestId, verificationUrl: "https://github.com/login/device",
             userCode: "ABCD-1234", expiresAt: expires(), pollAfterMs: 5000,
@@ -92,14 +106,18 @@ function fixture() {
         args: { ...device, requestId: v.string() },
         handler: (_ctx, args) => {
           if (args.owner !== account || args.organization !== organization || args.requestId !== requestId) return { status: "denied" }
-          return state.binding ? { status: "requested", binding: state.binding, attempt, expiresAt: expires() } : { status: "ordinary" }
+          return state.binding ? {
+            status: "requested", binding: state.binding, attempt, expiresAt: expires(),
+            ...(state.replacing === undefined ? {} : { replacing: state.replacing }),
+          } : { status: "ordinary" }
         },
       }),
       poll: actionGeneric({
         args: { ...device, requestId: v.string(), uses: v.array(v.object({ organization: v.string(), reach: v.array(v.string()) })) },
         handler: () => {
           state.polls++
-          return { status: "connected", account: "Different GitHub display name", connectionId: "first" }
+          state.duringPoll()
+          return { status: "connected", account: "Different GitHub display name", connectionId: state.connection }
         },
       }),
     }),
@@ -111,7 +129,7 @@ function fixture() {
         args: { organization: v.string() },
         handler: (_ctx, args) => !state.attached || args.organization !== organization ? [] : [
           { connection: "first", resources: requested, expiresAt: null, account: { id: state.accountId, name: "Different GitHub display name" } },
-          { connection: "second", resources: requested, expiresAt: null, account: { id: "99", name: "Another account" } },
+          { connection: state.duplicate ? "first" : "second", resources: requested, expiresAt: null, account: { id: "99", name: "Another account" } },
         ],
       }),
       ensureOrganizationSshKey: actionGeneric({
@@ -133,8 +151,10 @@ function fixture() {
   })
   const person = app.withIdentity(owner())
   const start = (values: Record<string, string> = inputs) => person.action(action("startSignIn"), { mount, inputs: values, requested })
+  const reconnect = (expectedConnectionId = "github:first") =>
+    person.action(action("startSignIn"), { mount, inputs, requested, expectedConnectionId })
   const poll = () => person.action(action("pollSignIn"), { mount, requestId })
-  return { app, person, state, start, poll }
+  return { app, person, state, start, reconnect, poll }
 }
 
 test("the installed connector advertises a separate consent choice and verifies the signed-in owner through completion", async () => {
@@ -145,6 +165,7 @@ test("the installed connector advertises a separate consent choice and verifies 
   expect(await person.query(query("request"), { mount, requested })).toEqual({ warning: "Repository access." })
   expect(await start()).toMatchObject({ status: "waiting", requestId })
   expect(state.binding).toMatch(/^[a-f0-9]{64}$/)
+  expect(state.activations).toBe(1)
   expect(await poll()).toEqual(connected)
   expect(state.checks).toEqual(Array.from({ length: 2 }, () => ({ status: "authorized", accountId: "42", publicKey: key })))
   expect(state.replay?.caller).toEqual({ holder: "account:" + account, organization })
@@ -154,6 +175,76 @@ test("the installed connector advertises a separate consent choice and verifies 
   expect(await app.action(action("organizationSshKey"), state.replay!)).toEqual({ status: "authorizationRequired" })
 })
 
+test("the selected connection and its immutable account are bound before the device code is issued", async () => {
+  const { state, reconnect, poll } = fixture()
+  expect(await reconnect()).toMatchObject({ status: "waiting" })
+  expect(state.replacing).toEqual({ connection: "first", accountId: "42" })
+  const first = state.binding
+  expect(await poll()).toEqual(connected)
+  expect(state.checks).toEqual(Array.from({ length: 2 }, () => ({ status: "authorized", accountId: "42", publicKey: key })))
+  state.accountId = "99"
+  expect(await reconnect()).toMatchObject({ status: "waiting" })
+  expect(state.binding).not.toBe(first)
+  const sameAccount = state.binding
+  expect(await reconnect("github:second")).toMatchObject({ status: "waiting" })
+  expect(state.binding).not.toBe(sameAccount)
+  expect(state.replacing).toEqual({ connection: "second", accountId: "99" })
+  expect(state.activations).toBe(0)
+})
+
+test("a connector without reconnect support never gets a second start without the selection", async () => {
+  const { state, reconnect } = fixture()
+  state.rejectReplacement = true
+  expect(await reconnect()).toEqual({ status: "refused", reason: "This connector sign-in is unavailable." })
+  expect(state.starts).toBe(1)
+  expect(state.activations).toBe(0)
+  expect(state.binding).toBeUndefined()
+})
+
+test("a selection cannot opt in, cross mounts or name an absent or ambiguous connection", async () => {
+  const { state, person, reconnect } = fixture()
+  for (const id of ["", "first", "other:first", "github:", "github:absent", "github:github:first"]) {
+    expect(await reconnect(id)).toMatchObject({ status: "refused" })
+  }
+  for (const values of [{}, { registerOrganizationSshKey: "No" }]) {
+    expect(await person.action(action("startSignIn"), { mount, inputs: values, requested, expectedConnectionId: "github:first" }))
+      .toMatchObject({ status: "refused" })
+  }
+  state.duplicate = true
+  expect(await reconnect()).toMatchObject({ status: "refused" })
+  state.duplicate = false
+  state.accountId = " "
+  expect(await reconnect()).toMatchObject({ status: "refused" })
+  expect(state.starts).toBe(0)
+})
+
+test.each(["detached", "revoked", "reassigned", "swapped", "stripped"])("a %s reconnect cannot reach the exchange", async (change) => {
+  const { state, reconnect, poll } = fixture()
+  expect(await reconnect()).toMatchObject({ status: "waiting" })
+  if (change === "detached") state.attached = false
+  if (change === "revoked") state.current = false
+  if (change === "reassigned") state.accountId = "43"
+  if (change === "swapped") state.replacing = { connection: "second", accountId: "99" }
+  if (change === "stripped") state.replacing = undefined
+  expect(await poll()).toMatchObject({ status: "refused" })
+  expect(state.polls).toBe(0)
+  expect(state.replay).toBeUndefined()
+})
+
+test.each(["another connection", "same connection with a different account"])("approval by %s cannot reach the key hook", async (change) => {
+  const { state, reconnect, poll } = fixture()
+  expect(await reconnect()).toMatchObject({ status: "waiting" })
+  state.duringPoll = () => {
+    if (change === "another connection") state.connection = "second"
+    else state.accountId = "99"
+  }
+  expect(await poll()).toEqual({ status: "refused", reason: "The selected connector account did not match." })
+  expect(state.polls).toBe(1)
+  expect(state.replay).toBeUndefined()
+  expect(state.checks).toEqual([])
+  expect(state.authorized).toBe(false)
+})
+
 test("ordinary resource selection and an explicit No preserve the old device flow without enrolling a key", async () => {
   const choices: Array<Record<string, string>> = [{}, { registerOrganizationSshKey: "No" }]
   for (const values of choices) {
@@ -161,6 +252,7 @@ test("ordinary resource selection and an explicit No preserve the old device flo
     state.publicKey = ""
     expect(await start(values)).toMatchObject({ status: "waiting" })
     expect(state.binding).toBeUndefined()
+    expect(state.replacing).toBeUndefined()
     expect(await poll()).toEqual(connected)
     expect(state.checks).toEqual([])
   }
@@ -168,7 +260,7 @@ test("ordinary resource selection and an explicit No preserve the old device flo
 
 test("neither clients nor generic connector calls can select a key, a principal, or a privileged operation", async () => {
   const { person, start, state } = fixture()
-  for (const field of ["publicKey", "caller", "organizationSshKeyBinding", "authority"]) {
+  for (const field of ["publicKey", "caller", "organizationSshKeyBinding", "authority", "accountId", "replacing", "expectedConnectionId"]) {
     expect(await start({ ...inputs, [field]: "forged" })).toMatchObject({ status: "refused" })
   }
   expect(await start({ registerOrganizationSshKey: "yes" })).toMatchObject({ status: "refused" })

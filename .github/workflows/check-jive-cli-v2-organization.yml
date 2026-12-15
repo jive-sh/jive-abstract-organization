@@ -16,9 +16,9 @@ jobs:
       run:
         shell: bash
     env:
-      CONNECTOR_SHA: '9456568ea98894db73a191804e719c9525c9ca20'
+      CONNECTOR_SHA: '1f4649d0008ce947b3b5df61e4024b91bfb32840'
       GIT_HOST_SHA: 'c906aedee8a0895571f6e4f45d21fac098ee01d0'
-      GH_CONNECTOR_SHA: 'a73ce6a190534589623ad841cb2f7b70c13716a7'
+      GH_CONNECTOR_SHA: 'dac0dc1e6b616f64559e1ec9938af5ba70afcea1'
       PLATFORM_SHA: 'e82bb78f7fef21e81898f28ff62f42cbf7212f89'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -177,7 +177,7 @@ jobs:
           chmod 700 "$launcher"
           # A new version between the download and either setup must not start an unconstrained binary.
           chmod 500 "$PAIR/binaries"
-          for home in "$PAIR/codegen" "$PAIR/organization/.home-connectors"; do
+          for home in "$PAIR/codegen" "$PAIR/bootstrap-home" "$PAIR/organization/.home-connectors"; do
             mkdir -p "$home/.cache/convex" "$home/tmp"
             ln -s "$PAIR/binaries" "$home/.cache/convex/binaries"
             ln -s "$PAIR/backend" "$home/backend"
@@ -257,22 +257,30 @@ jobs:
           grep -Fq 'moveTo: FunctionReference<' "$platform/component/_generated/component.ts"
 
           cd "$PAIR/github"
-          cp --remove-destination "$PAIR/convex" node_modules/.bin/convex
           convex() {
+            local home=$1
+            shift
             echo "Anonymous Convex $1"
-            loopback HOME="$PAIR/codegen" TMPDIR="$PAIR/codegen/tmp" CONVEX_AGENT_MODE=anonymous \
-              timeout -k 5s 100s node_modules/.bin/convex "$@" </dev/null > "$PAIR/codegen/$1.log" 2>&1 || {
+            loopback HOME="$home" TMPDIR="$home/tmp" CONVEX_AGENT_MODE=anonymous \
+              timeout -k 5s 100s node_modules/.bin/convex "$@" </dev/null > "$home/$1.log" 2>&1 || {
               local status=$?
               echo "::error::Convex $1 failed (exit $status). Private backend output withheld."
               exit "$status"
             }
           }
-          convex init
-          grep -Fxq 'CONVEX_DEPLOYMENT=anonymous:anonymous-agent' .env.local
-          port=$(jq -er 'select(.deploymentName == "anonymous-agent" and .cloudProjectId == null) | .ports.cloud | numbers' .convex/local/default/config.json)
-          grep -Fxq "CONVEX_URL=http://127.0.0.1:$port" .env.local
+          init_codegen() {
+            local home=$1 port
+            jq -e '.version == "1.51.0"' node_modules/convex/package.json >/dev/null
+            cp --remove-destination "$PAIR/convex" node_modules/.bin/convex
+            convex "$home" init
+            grep -Fxq 'CONVEX_DEPLOYMENT=anonymous:anonymous-agent' .env.local
+            port=$(jq -er 'select(.deploymentName == "anonymous-agent" and .cloudProjectId == null) | .ports.cloud | numbers' .convex/local/default/config.json)
+            grep -Fxq "CONVEX_URL=http://127.0.0.1:$port" .env.local
+          }
+          declare -f convex init_codegen >> "$PAIR/loopback.sh"
+          init_codegen "$PAIR/codegen"
           # Generate from the pinned component in the isolated copy. Save only the four tracked declarations.
-          convex codegen --component-dir src/component --typecheck disable
+          convex "$PAIR/codegen" codegen --component-dir src/component --typecheck disable
           grep -Fq 'code?: "accessDenied"' src/component/_generated/component.ts
           for operation in commitIdentity checkoutTree ensureOrganizationSshKey; do
             grep -Fq "$operation: FunctionReference<" src/component/_generated/component.ts
@@ -290,7 +298,7 @@ jobs:
           cmp node_modules/.bin/jive-connector "$PAIR/connector/dist/linux-x64/multi-call-binary"
           test -s dist/contract-check.ts
           node_modules/.bin/tsc --noEmit -p tsconfig.json
-          convex codegen --component-dir src/component --typecheck disable
+          convex "$PAIR/codegen" codegen --component-dir src/component --typecheck disable
           diff -qr dist/package/src/component/_generated src/component/_generated
           (cd dist/package && bun pm pack --quiet --filename "$PAIR/github.tgz")
           sha256sum "$PAIR/github.tgz"
@@ -335,6 +343,113 @@ jobs:
             cmp "$GITHUB_WORKSPACE/$project/bun.lock" "$PAIR/$project/bun.lock"
             cmp "$GITHUB_WORKSPACE/$project/package.json" "$PAIR/$project/package.json"
           done
+
+      - name: Install a clean default bootstrap from the paired archives
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          umask 077
+          source "$PAIR/loopback.sh"
+          mkdir "$PAIR/bootstrap" "$PAIR/bootstrap/.abstract"
+          unpack_abstract() { tar -xzf "$PAIR/organization.tgz" --strip-components=1 -C "$PAIR/bootstrap/.abstract"; }
+          unpack_abstract
+          cd "$PAIR/organization"
+          cmp src/deploy/bootstrap-template.ts "$PAIR/bootstrap/.abstract/src/deploy/bootstrap-template.ts"
+          cp .github/paired-ci/render-bootstrap.ts test/paired-bootstrap-render.test.ts
+          suite bootstrap-render bun test ./test/paired-bootstrap-render.test.ts
+          cd "$PAIR/bootstrap"
+          test -z "$(find . \( -name node_modules -o -name '.env*' -o -name .convex -o -name '.npmrc' -o -name bunfig.toml -o -name 'bun.lock*' \) -print -quit)"
+          test ! -e src/convex/_generated
+          # Check the real pins before substituting the unpublished archives. Keep the worker's file: abstract.
+          jq -e --slurpfile org .abstract/package.json --slurpfile source "$PAIR/organization/package.json" \
+            --slurpfile github "$PAIR/github/dist/package/package.json" --slurpfile provider "$PAIR/git-host/dist/base/package.json" \
+            --slurpfile connector "$PAIR/connector/dist/base/package.json" '
+            .dependencies as $d | $org[0].dependencies as $a | $github[0].dependencies as $g |
+            .overrides == null and .resolutions == null and
+            ($d["jive-connector-github"] + "-local") == $github[0].version and
+            ($d["jive-abstract-resource-provider-git-host"] + "-local") == $provider[0].version and
+            ($a["jive-abstract-connector"] + "-local") == $connector[0].version and
+            $d["jive-connector-github"] == $source[0].devDependencies["jive-connector-github"] and
+            $d["@jive-sh/workflow-platform"] == $org[0].peerDependencies["@jive-sh/workflow-platform"] and
+            $d["@jive-sh/workflow-platform"] == ("^" + $source[0].devDependencies["@jive-sh/workflow-platform"]) and
+            $d["jive-abstract-resource-provider-git-host"] == $a["jive-abstract-resource-provider-git-host"] and
+            $d["jive-abstract-resource-provider-git-host"] == $g["jive-abstract-resource-provider-git-host"] and
+            $d["jive-abstract-resource-provider-static-site-host"] == $g["jive-abstract-resource-provider-static-site-host"] and
+            $a["jive-abstract-connector"] == $g["jive-abstract-connector"]' package.json >/dev/null
+          mv package.json "$PAIR/rendered-package.json"
+          jq --arg pair "$PAIR" '
+            .overrides = {
+              "jive-abstract-connector": ("file:" + $pair + "/connector.tgz"),
+              "jive-abstract-resource-provider-git-host": ("file:" + $pair + "/git-host.tgz"),
+              "@jive-sh/workflow-platform": ("file:" + $pair + "/platform.tgz")
+            } |
+            .dependencies["jive-abstract-resource-provider-git-host"] = .overrides["jive-abstract-resource-provider-git-host"] |
+            .dependencies["@jive-sh/workflow-platform"] = .overrides["@jive-sh/workflow-platform"] |
+            .dependencies["jive-connector-github"] = ("file:" + $pair + "/github.tgz")
+          ' "$PAIR/rendered-package.json" > package.json
+
+          # Only the credential-free package fetch has network access. Install again from an empty tree on loopback.
+          home="$PAIR/bootstrap-install"
+          mkdir -p "$home/tmp"
+          env -i PATH="$PATH" HOME="$home" TMPDIR="$home/tmp" BUN_INSTALL_CACHE_DIR="$home/cache" \
+            bun install --ignore-scripts </dev/null > "$home/fetch.log" 2>&1 || {
+            echo "::error::Bootstrap dependency fetch failed. Private install output withheld."
+            exit 1
+          }
+          mv node_modules "$home/fetched"
+          # A file: dependency can have nested modules at its real path.
+          mv .abstract "$home/fetched-abstract"
+          mkdir .abstract
+          unpack_abstract
+          test -z "$(find . -name node_modules -print -quit)"
+          test -s bun.lock
+          loopback HOME="$home" TMPDIR="$home/tmp" BUN_INSTALL_CACHE_DIR="$home/cache" \
+            bun install --ignore-scripts --frozen-lockfile </dev/null > "$home/install.log" 2>&1 || {
+            echo "::error::Fresh bootstrap install failed. Private install output withheld."
+            exit 1
+          }
+          # The app reads its own dependency list. Never expose the test overrides to its code.
+          cp "$PAIR/rendered-package.json" package.json
+
+      - name: Generate and check the default bootstrap API without deploying
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          umask 077
+          source "$PAIR/loopback.sh"
+          cd "$PAIR/bootstrap"
+          modules="$PWD/node_modules"
+          cmp .abstract/package.json "$modules/jive-abstract-organization/package.json"
+          cmp "$PAIR/connector/src/internal/public/connector.ts" "$modules/jive-abstract-connector/src/internal/public/connector.ts"
+          cmp "$PAIR/git-host/src/internal/public/git-host.ts" "$modules/jive-abstract-resource-provider-git-host/src/internal/public/git-host.ts"
+          diff -qr .abstract/app "$modules/jive-abstract-organization/app"
+          cmp "$PAIR/connector/dist/base/dist/internal/public/connector.js" "$modules/jive-abstract-connector/dist/internal/public/connector.js"
+          cmp "$PAIR/git-host/dist/base/dist/internal/public/git-host.js" "$modules/jive-abstract-resource-provider-git-host/dist/internal/public/git-host.js"
+          diff -qr "$PAIR/github/dist/package/dist" "$modules/jive-connector-github/dist"
+          cmp "$PAIR/platform/component/tasks.ts" "$modules/@jive-sh/workflow-platform/component/tasks.ts"
+          check_declarations() {
+            cmp "$PAIR/github/src/component/_generated/component.ts" "$modules/jive-connector-github/src/component/_generated/component.ts"
+            cmp "$PAIR/github/dist/package/dist/component/_generated/component.d.ts" "$modules/jive-connector-github/dist/component/_generated/component.d.ts"
+            cmp "$PAIR/platform/component/_generated/component.ts" "$modules/@jive-sh/workflow-platform/component/_generated/component.ts"
+          }
+          check_declarations
+          init_codegen "$PAIR/bootstrap-home"
+          convex "$PAIR/bootstrap-home" codegen --typecheck disable
+          check_declarations
+          for file in api dataModel server; do
+            test -s "src/convex/_generated/$file.d.ts"
+          done
+          mkdir "$PAIR/bootstrap-home/state"
+          mv .env.local .convex "$PAIR/bootstrap-home/state/"
+          cp "$PAIR/organization/.github/paired-ci/bootstrap.ts" test/bootstrap.test.ts
+          suite bootstrap bash -euo pipefail -c '
+            node_modules/.bin/tsc --noEmit -p tsconfig.json --listFiles | tee "$PAIR/bootstrap-files"
+            grep -Eq "(^|/)test/bootstrap\.test\.ts$" "$PAIR/bootstrap-files"
+            grep -Eq "(^|/)src/convex/_generated/api\.d\.ts$" "$PAIR/bootstrap-files"
+            grep -Eq "(^|/)jive-connector-github/dist/component/_generated/component\.d\.ts$" "$PAIR/bootstrap-files"
+            grep -Eq "(^|/)workflow-platform/component/_generated/component\.ts$" "$PAIR/bootstrap-files"
+            bun test ./test/bootstrap.test.ts
+          '
 
       - name: Check the rendered organization with an installed workflow
         timeout-minutes: 4
@@ -442,7 +557,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ $PAIR == "$RUNNER_TEMP"/paired.???????? ]]
-          for file in "$PAIR/codegen/backend.pids" "$PAIR/organization/.home-connectors/backend.pids"; do
+          for file in "$PAIR/codegen/backend.pids" "$PAIR/bootstrap-home/backend.pids" "$PAIR/organization/.home-connectors/backend.pids"; do
             [[ -f $file ]] || continue
             while read -r pid; do
               [[ $pid =~ ^[1-9][0-9]*$ ]] || exit 1

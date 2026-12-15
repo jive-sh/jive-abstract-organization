@@ -24,6 +24,7 @@ const Owner = Schema.Struct({
 })
 const Approval = Schema.fromJsonString(Schema.Struct({
   identity: Owner, mount: Schema.NonEmptyString, accountId: Schema.NonEmptyString, binding: Schema.NonEmptyString,
+  reconnect: Schema.Boolean,
 }))
 const decodeOwner = Schema.decodeUnknownOption(Owner)
 const decodeApproval = Schema.decodeUnknownOption(Approval, { onExcessProperty: "error" })
@@ -39,14 +40,14 @@ async function context(input: { ctx: Context; target: Target }) {
 }
 
 export async function protectApproval(input: {
-  ctx: Context; target: Target; identity: UserIdentity; mount: string; accountId: string; binding: string
+  ctx: Context; target: Target; identity: UserIdentity; mount: string; accountId: string; binding: string; reconnect: boolean
 }) {
   const maybeOwner = decodeOwner(input.identity)
   const aad = await context(input)
   if (!aad || Option.isNone(maybeOwner)) return null
   const { mount, accountId, binding } = input
   const encrypted = await seal(process.env["CONNECTION_KEY"], JSON.stringify({
-    identity: maybeOwner.value, mount, accountId, binding,
+    identity: maybeOwner.value, mount, accountId, binding, reconnect: input.reconnect,
   }), aad)
   return typeof encrypted === "string" ? null : encrypted
 }
@@ -59,11 +60,17 @@ export async function readApproval(input: { ctx: Context; target: Infer<typeof a
   return Option.getOrNull(decodeApproval(result.plaintext))
 }
 
+export type Replacing = { connection: string; accountId: string }
+
 export async function registrationBinding(input: {
-  organization: string; organizationId: string; mount: string; account: string; publicKey: string
+  organization: string; organizationId: string; mount: string; account: string; publicKey: string; replacing?: Replacing
 }) {
-  const { organization, organizationId, mount, account, publicKey } = input
-  const bytes = new TextEncoder().encode(JSON.stringify({ organization, organizationId, mount, account, publicKey }))
+  const { organization, organizationId, mount, account, publicKey, replacing } = input
+  // Convex may reorder object fields. Always serialize both IDs in the same order.
+  const bytes = new TextEncoder().encode(JSON.stringify({
+    organization, organizationId, mount, account, publicKey,
+    replacing: replacing && { connection: replacing.connection, accountId: replacing.accountId },
+  }))
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("")
 }
