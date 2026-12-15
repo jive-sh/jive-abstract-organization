@@ -34,7 +34,7 @@ function fixture(installed = false) {
   }
   const state = {
     access, session: true, blocked: false, attached: true, writable: true,
-    account: writer.providerAccountId, enabled: true, indexed: true, latest: jira, version: jira.version,
+    account: writer.providerAccountId, enabled: true, legacy: false, indexed: true, latest: jira, version: jira.version,
     offers: [board, task], offerRevision: "offers-1", unavailable: false,
     usage: { bindings: 0, connections: 0, storedData: 0, grants: 0, dependencies: 0, protectedUntilDeployment: true },
     used: false, evidence: true, changes: [] as ConnectorChange[], probes: [] as object[],
@@ -92,7 +92,7 @@ function fixture(installed = false) {
         args: { organization: v.string() },
         handler: (_ctx, args) => args.organization !== organization || !state.attached ? [] : [{
           connection: writer.connection, account: { id: state.account, name: "private account" },
-          resources: state.enabled ? [{ provider: "git-host", resourceType: "repository" }] : [],
+          ...(state.legacy ? {} : { resources: state.enabled ? [{ provider: "git-host", resourceType: "repository" }] : [] }),
         }],
       }),
     }),
@@ -180,6 +180,7 @@ const changes: ReadonlyArray<{ name: string; change(state: State): void }> = [
   { name: "expired proof", change: (s) => { s.access = { ...s.access, expiresAt: 0 } } },
   { name: "another account", change: (s) => { s.access = { ...s.access, account: "other" } } },
   { name: "another tenant", change: (s) => { s.access = { ...s.access, organizationId: "other" } } },
+  { name: "a different grant holder", change: (s) => { s.access = { ...s.access, holder: "other" } } },
   { name: "changed deployment", change: (s) => { s.access = { ...s.access, revision: "new" } } },
   { name: "moved head", change: (s) => { s.access = { ...s.access, head: "b".repeat(40) } } },
   { name: "reused repository name", change: (s) => { s.access = { ...s.access, repository: { ...repository, immutableId: "101" } } } },
@@ -189,6 +190,7 @@ const changes: ReadonlyArray<{ name: string; change(state: State): void }> = [
   { name: "detached connection", change: (s) => { s.attached = false } },
   { name: "another provider account", change: (s) => { s.account = "replacement" } },
   { name: "disabled repositories", change: (s) => { s.enabled = false } },
+  { name: "a connector without enabled resource metadata", change: (s) => { s.legacy = true } },
   { name: "host refusal", change: (s) => { s.writable = false } },
   { name: "unlisted package", change: (s) => { s.indexed = false } },
   { name: "moved latest tag", change: (s) => { s.latest = { ...jira, version: "9.0.0" } } },
@@ -205,10 +207,12 @@ test.each([...changes])("rechecks $name at the write boundary", async ({ change 
   expect(state.changes).toEqual([])
 })
 
-test("a revocation during the catalog read cannot authorize a commit", async () => {
+test("a revocation during the catalog read prevents both discovery and a commit", async () => {
   const { read, write, state } = fixture()
   const { revision } = await read(install)
   state.afterOffers = () => { state.session = false }
+  expect(await read(install)).toBe("refused")
+  state.session = true
   expect(await write({ ...install, revision, package: jira.name, requested: [board] })).toBe("refused")
   expect(state.changes).toEqual([])
 })
@@ -240,7 +244,11 @@ test("removal requires complete, protected evidence for this version and no live
   expect(await write(request)).toBe("refused")
   Object.assign(tenant.connectors[0]!, { movesFrom: [] })
   const evidence = authority.removalEvidence!
+  delete authority.removalEvidence
+  expect(await write(request)).toBe("refused")
   authority.removalEvidence = async (target) => ({ ...target, ...empty, published: jira, head: "stale" })
+  expect(await write(request)).toBe("refused")
+  authority.removalEvidence = async (target) => ({ ...target, ...empty, published: { ...jira, version: "9.0.0" } })
   expect(await write(request)).toBe("refused")
   authority.removalEvidence = evidence
   expect(state.changes).toEqual([])

@@ -50,6 +50,8 @@ interface Snapshot {
 
 const validMount = Schema.is(mountName)
 const validPackage = Schema.is(packageName)
+const identifier = Schema.is(Schema.NonEmptyString.check(Schema.isTrimmed()))
+const commitId = Schema.is(Schema.String.check(Schema.isPattern(/^[0-9a-f]{40}$/)))
 const refused = Effect.fail("refused" as const)
 const unavailable = Effect.fail("unavailable" as const)
 // Neither the provider's errors nor the archive URL are safe to send to a CLI.
@@ -72,7 +74,7 @@ export class ConnectorManagement implements IConnectorManagement {
   private *access(): Effect.fn.Return<ConnectorAccess, Refusal> {
     const { organization, management, connectors } = this.tenant
     const { ctx, holder } = this.repository
-    if (!management?.organizationId.trim()) return yield* unavailable
+    if (!management || !identifier(management.organizationId)) return yield* unavailable
     const { organizationId, authority } = management
     const identity = yield* external(() => ctx.auth.getUserIdentity())
     const who = callerOf(identity, { organization, githubOwnerId: undefined, now: Date.now(), pipelineIdentities: [] })
@@ -83,15 +85,26 @@ export class ConnectorManagement implements IConnectorManagement {
     const access = yield* external(() => authority.currentAccess({ identity, organization, organizationId, repository, holder }))
     if (!access || access.organization !== organization || access.organizationId !== organizationId ||
         access.account !== who.caller.account || access.role !== "owner" || access.holder !== holder ||
-        access.read !== true || access.writeSource !== true || !access.revision?.trim() ||
-        access.repository.id !== repository.id || access.repository.immutableId !== repository.immutableId ||
+        access.read !== true || access.writeSource !== true || !identifier(access.revision) || !access.writer ||
+        access.repository?.id !== repository.id || access.repository.immutableId !== repository.immutableId ||
         access.repository.ownerImmutableId !== repository.ownerImmutableId || access.repository.branch !== repository.branch ||
-        !/^[0-9a-f]{40}$/.test(access.head) || !Number.isSafeInteger(access.expiresAt) || access.expiresAt <= Date.now()) return yield* refused
+        !commitId(access.head) || !Number.isSafeInteger(access.expiresAt) || access.expiresAt <= Date.now()) return yield* refused
 
     const { mount, connection, providerAccountId } = access.writer
-    if (!connection?.trim() || !providerAccountId?.trim() || !validMount(mount) ||
+    if (!identifier(connection) || !identifier(providerAccountId) || !validMount(mount) ||
         connectors.filter((one) => one.mount === mount).length !== 1) return yield* refused
     return { ...access, repository: { ...repository }, writer: { mount, connection, providerAccountId } }
+  }
+
+  // Catalog and component reads can outlive a session, a role or a repository pin.
+  private *stillCurrent(access: ConnectorAccess): Effect.fn.Return<ConnectorAccess, Refusal> {
+    const current = yield* this.access()
+    if (current.account !== access.account || current.revision !== access.revision || current.head !== access.head ||
+        current.writer.mount !== access.writer.mount || current.writer.connection !== access.writer.connection ||
+        current.writer.providerAccountId !== access.writer.providerAccountId || current.repository.id !== access.repository.id ||
+        current.repository.immutableId !== access.repository.immutableId || current.repository.ownerImmutableId !== access.repository.ownerImmutableId ||
+        current.repository.branch !== access.repository.branch) return yield* refused
+    return current
   }
 
   private *probe(access: ConnectorAccess): Effect.fn.Return<void, Refusal> {
@@ -100,18 +113,20 @@ export class ConnectorManagement implements IConnectorManagement {
     const host = this.tenant.components[mount] as GitHostComponentApi | undefined
     if (!host?.connection || !host.repositories?.sourceWriteAccess) return yield* unavailable
     const types = yield* external(() => ctx.runQuery(host.connection.types, {}))
-    if (!types.some(({ provider, type }) => provider === gitHost.kind && type === "repository")) return yield* refused
+    if (!Array.isArray(types) || !types.some((one) => one?.provider === gitHost.kind && one.type === "repository")) return yield* refused
     const attached = yield* external(() => ctx.runQuery(host.connection.forOrganization, { organization }))
-    const matches = attached.filter((one) => one.connection === connection)
-    if (matches.length !== 1 || matches[0]!.account.id !== providerAccountId ||
-        !matches[0]!.resources.some(({ provider, resourceType }) => provider === gitHost.kind && resourceType === "repository")) return yield* refused
+    if (!Array.isArray(attached)) return yield* unavailable
+    const matches = attached.filter((one) => one?.connection === connection)
+    const [selected] = matches
+    if (matches.length !== 1 || selected?.account?.id !== providerAccountId || !Array.isArray(selected.resources) ||
+        !selected.resources.some((one) => one?.provider === gitHost.kind && one.resourceType === "repository")) return yield* refused
 
     // This operation requires the holder's existing pinned read grant. It cannot prove write-source by itself.
     const probe = yield* external(() => ctx.runAction(host.repositories.sourceWriteAccess, {
       connection, caller: { holder, organization }, id: repository.id,
       repositoryImmutableId: repository.immutableId, ownerImmutableId: repository.ownerImmutableId,
     }))
-    if (!("writable" in probe) || probe.writable !== true || access.expiresAt <= Date.now()) return yield* refused
+    if (!probe || typeof probe !== "object" || "status" in probe || probe.writable !== true || access.expiresAt <= Date.now()) return yield* refused
   }
 
   private *snapshot(query: ConnectorQuery): Effect.fn.Return<Snapshot, Refusal> {
@@ -159,7 +174,9 @@ export class ConnectorManagement implements IConnectorManagement {
   *index(query: unknown): Effect.fn.Return<ConnectorIndex, Refusal> {
     const parsed = queryOf(query)
     if (Option.isNone(parsed)) return yield* refused
-    return (yield* this.snapshot(parsed.value)).index
+    const { access, index } = yield* this.snapshot(parsed.value)
+    yield* this.stillCurrent(access)
+    return index
   }
 
   private *unused(input: { access: ConnectorAccess; mount: string }): Effect.fn.Return<PublishedPackage, Refusal> {
@@ -170,7 +187,7 @@ export class ConnectorManagement implements IConnectorManagement {
         one.movesFrom?.some((from) => from.mount === mount))) return yield* refused
     const { organizationId, revision, head } = access
     const proof = yield* external(() => management.authority.removalEvidence!({ organization, organizationId, mount, revision, head }))
-    if (!proof || proof.organization !== organization || proof.organizationId !== organizationId || proof.mount !== mount ||
+    if (!proof?.published?.dependencies || proof.organization !== organization || proof.organizationId !== organizationId || proof.mount !== mount ||
         proof.revision !== revision || proof.head !== head || proof.protectedUntilDeployment !== true ||
         proof.bindings !== 0 || proof.connections !== 0 || proof.storedData !== 0 || proof.grants !== 0 ||
         proof.dependencies !== 0) return yield* refused
@@ -183,7 +200,7 @@ export class ConnectorManagement implements IConnectorManagement {
     const component = components[mount] as Pick<GitHostComponentApi, "connection"> | undefined
     if (!component?.connection) return yield* unavailable
     const connections = yield* external(() => this.repository.ctx.runQuery(component.connection.forOrganization, { organization }))
-    if (connections.length !== 0 || access.expiresAt <= Date.now()) return yield* refused
+    if (!Array.isArray(connections) || connections.length !== 0 || access.expiresAt <= Date.now()) return yield* refused
     return published
   }
 
@@ -199,14 +216,7 @@ export class ConnectorManagement implements IConnectorManagement {
       if (!selected || !validSelection({ offers: selected.offers, requested: change.requested })) return yield* refused
       published = selected.published
     }
-    // Listing releases or checking private component state can outlive a session or a repository pin.
-    const current = yield* this.access()
-    if (current.account !== access.account || current.revision !== access.revision || current.head !== access.head ||
-        current.writer.mount !== access.writer.mount || current.writer.connection !== access.writer.connection ||
-        current.writer.providerAccountId !== access.writer.providerAccountId || current.repository.id !== access.repository.id ||
-        current.repository.immutableId !== access.repository.immutableId || current.repository.ownerImmutableId !== access.repository.ownerImmutableId ||
-        current.repository.branch !== access.repository.branch) return yield* refused
-    return { access: current, published }
+    return { access: yield* this.stillCurrent(access), published }
   }
 
   *change(request: unknown): Effect.fn.Return<"accepted", Refusal> {

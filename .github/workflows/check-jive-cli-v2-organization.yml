@@ -296,7 +296,7 @@ jobs:
           cmp "$PAIR/platform/component/_generated/component.ts" node_modules/@jive-sh/workflow-platform/component/_generated/component.ts
           cmp "$PAIR/github/src/component/_generated/component.ts" node_modules/jive-connector-github/src/component/_generated/component.ts
           diff -qr "$PAIR/github/dist/package/dist" node_modules/jive-connector-github/dist
-          for fixture in organization-ssh named-resources named-resource-operations connector-management; do
+          for fixture in organization-ssh named-resources named-resource-operations connector-management workflow-task-writes; do
             test -s "test/$fixture.test.ts"
           done
           suite organization bun run jive:cicd:audit

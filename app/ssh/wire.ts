@@ -30,7 +30,7 @@ export function validSshMessage({ publicKey, data: buffer, use }: SignRequest): 
   if (!validPublicKey(publicKey)) return false
   const data = new Uint8Array(buffer)
   if (use.operation === "sign" || use.operation === "file") {
-    const namespace = use.operation === "sign" ? "git" : use.namespace
+    const namespace = use.operation === "file" ? use.namespace : "git"
     if (!namespace || namespace.includes("\0") || (use.operation === "file" && namespace === "git")) return false
     return [{ hash: "sha512", size: 64 }, { hash: "sha256", size: 32 }].some(({ hash, size }) =>
       data.length >= size && Bytes.Equivalence(data, Bytes.concat([
