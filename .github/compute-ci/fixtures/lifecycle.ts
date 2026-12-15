@@ -69,8 +69,8 @@ for (const change of ["revoke", "rebind attachment", "rebind pool"] as const) {
     provider.actions.length = 0
     expect(await t.action(workerAction, { worker })).toMatchObject({ status: "refused" })
     expect(await t.action(workerAction, { worker, operation: "refresh" })).toMatchObject({ status: "refused" })
-    expect(provider.actions).toEqual(Array.from({ length: 2 }, () => ({ operation: "get", connection: "fixture", worker })))
-    // A refused read short-circuits refresh. Probe removal independently, including the new authorized route.
+    expect(provider.actions).toEqual([])
+    // The platform stops at the binding. The connector must independently refuse direct reads and removal.
     for (const operation of [provider.refs.getBound, provider.refs.removeBound]) {
       expect(await t.action(operation, { ...address, worker })).toMatchObject({ status: "refused" })
       if (change === "rebind attachment") {
