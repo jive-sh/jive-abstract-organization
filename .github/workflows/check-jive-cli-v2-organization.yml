@@ -265,6 +265,8 @@ jobs:
             bun run jive:cicd:build
             install_connector node_modules
             loopback HOME="$PAIR" bun run jive:cicd:audit
+            # The provider audit type-checks its tests but does not run them.
+            suite git-host-reads bun test ./src/internal/public/checkout-tree.test.ts
             cd dist/base
             bun pm pack --quiet --filename "$PAIR/git-host.tgz"
           )
@@ -340,6 +342,22 @@ jobs:
           path: ${{ runner.temp }}/github-declarations.patch
           retention-days: 3
           if-no-files-found: ignore
+
+      - name: Run the full GitHub connector test suite against the candidate dependencies
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          umask 077
+          source "$PAIR/loopback.sh"
+          cd "$PAIR/github"
+          suite github-source bun test ./test
+          # The package consumer tests below cover only a subset of the source fixtures.
+          for file in test/*.test.ts; do
+            grep -Fq "$file:" "$PAIR/github-source.log" || {
+              echo "::error::A connector test file was not reported by Bun."
+              exit 1
+            }
+          done
 
       - name: Check the pinned CLI against the workflow component and documented SSH selections
         timeout-minutes: 4
