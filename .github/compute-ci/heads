@@ -2,5 +2,6 @@ mode=fixture
 # Replace each marker once with a reviewed full commit ID. No branch or latest lookup.
 platform=3ea7e1049b9c3eb4d3696b860d65f14c6bf51eb6
 organization=13e97984dde19ee93e7fb6227b1f5a726e2534fb
-check=f25185f610c1b4ccfa18029ab0b9b11c45028d42
+check=db7260da3d0fb70c0111e242ff101ed1c60b3a29
 consumer=b842ee9f474a3555ef206cbccdaefcda7d96c40e
+connector_integrity=sha512-y4bLRBL5Kx8BlmcB7js3i8mMoc6praRjqPSnP1Fr4UaPV1zP7gJGsdxB9Ag92dpUuXgmSLJ5nG5AqHajNF/DuQ==
