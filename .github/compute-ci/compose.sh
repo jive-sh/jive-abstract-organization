@@ -30,7 +30,7 @@ verify() {
     expected="$PAIR/packs/${name##*/}"
     [[ -d node_modules/$name && ! -L node_modules/$name ]]
     # The archive includes compiled code, sources, generated declarations and the Linux binary.
-    diff -qr --exclude=node_modules "$expected" "node_modules/$name"
+    diff -qr --exclude=node_modules --exclude=.bun-tag "$expected" "node_modules/$name"
     [[ -z $(find node_modules -mindepth 2 -path "*/node_modules/$name/package.json" -print -quit) ]]
   done
 }
