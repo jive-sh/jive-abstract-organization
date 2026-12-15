@@ -1,5 +1,5 @@
 import { ConvexError } from "convex/values"
-import { isLaunchedWorkerLive } from "../compute/launcher-tables"
+import { liveLaunch } from "../compute/launcher-tables"
 import { REFUSED, refuseWorkflow, workerOf, type Worker, type WorkerPurpose } from "./claims"
 import { organizationIssuer } from "./organization-tokens"
 
@@ -27,7 +27,10 @@ export const workerChecks = (input: { readonly organization: string }) => {
    */
   const worker = async (ctx: WorkerCtx, purpose: WorkerPurpose): Promise<Worker> => {
     const who = workerOf(await ctx.auth.getUserIdentity(), { organization: input.organization, purpose, ownIssuer: organizationIssuer() })
-    if (who.issuedBy === "organization" && who.device.startsWith("compute:") && !(await isLaunchedWorkerLive(ctx.db, who.device))) throw new ConvexError({ tag: "WorkerRefused", message: REFUSED })
+    if (who.issuedBy === "organization" && who.device.startsWith("compute:")) {
+      const launch = await liveLaunch(ctx.db, who.device, who.workflows)
+      if (!launch) throw new ConvexError({ tag: "WorkerRefused", message: REFUSED })
+    }
     return who
   }
 

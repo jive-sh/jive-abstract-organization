@@ -1,3 +1,4 @@
+import { enabledAccount } from "../named-resources/account"
 import type { FunctionReference } from "convex/server"
 import { v, type Infer } from "convex/values"
 import type { ConnectorIdentity } from "jive-abstract-connector"
@@ -150,6 +151,22 @@ export class ConnectorInventory {
       connection: address.componentConnection, caller: { organization: this.input.organization, holder }, id: bound.instance,
     })
     return capacity?.available === true
+  }
+
+  /** Check the enabled account as well as the component's catalog before handing out compute capabilities. */
+  async computeConnection(ctx: InventoryReader, connection: string, type: string) {
+    const address = this.addressOf(connection)
+    if (!address || !/^[^:\s\p{Cc}\p{Cf}]+:[^:\s\p{Cc}\p{Cf}]+$/u.test(connection)) return null
+    const { mount } = address.connector
+    if (this.input.installed.filter((one) => one.mount === mount).length !== 1) return null
+    const component = this.input.components[mount] as { connection: ConnectionModule } | undefined
+    if (!component?.connection) return null
+    const types = await ctx.runQuery(component.connection.types, {}) as Array<{ provider: string; type: string; permissions: string[] }>
+    const offered = types.filter((one) => one.type === type)
+    if (offered.length !== 1 || offered[0]?.provider !== "compute" || !Array.isArray(offered[0].permissions)) return null
+    const attached = await ctx.runQuery(component.connection.forOrganization, { organization: this.input.organization })
+    const account = enabledAccount(attached, address.componentConnection, "compute", type)
+    return account ? { mount, providerAccountId: account.account.id, permissions: offered[0].permissions } : null
   }
 
   /** One connection, reading only its own connector; null when it is no connection of this organization's. */

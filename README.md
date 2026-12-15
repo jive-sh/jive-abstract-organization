@@ -40,8 +40,8 @@ server, built from this abstract and deployed from the organization's repository
   organization's name from `organization.ts`, never from `installed.ts`, which loads every connector package.
 - For the app's function modules:
   - `connectorFunctions({ organization, installed, components, signInOf? })`, the functions over the connectors (below).
-  - `computeFunctions({ organization, mount, system, components })`: `allow`, `run`, `get`, `remove`, `createVolume` and
-    `removeVolume` over the organization's compute connector, and `workerReport`, the HTTP action `http.ts` routes at
+  - `computeFunctions({ organization, mount, system, components })`: `allow`, `run`, `get`, `remove`, `createFilesystem` and
+    `removeFilesystem` over the organization's compute connector, and `workerReport`, the HTTP action `http.ts` routes at
     `workerReportPath` (`/connectors/compute/digitalocean/worker-report` for DigitalOcean).
   - `pipelineSiteFunctions({ organization, mount, components, module })`: `archiveUploadUrl`, `publish`, `publication`
     and the internal `archiveSize`, over the organization's GitHub Pages connector.
@@ -58,8 +58,8 @@ server, built from this abstract and deployed from the organization's repository
     views, below). The app exports them from its `workflowView` module.
   - `proposalFunctions({ organization })`: proposed versions of its workflows (Proposals, below). The app exports them
     from its `proposals` module.
-  - `computeLauncherFunctions({ organization, module, mount, workerModule, workflows, machines, connectors, components })`:
-    the compute launcher (Compute, below), with `organizationWorkerJwks`, the HTTP action `http.ts` routes at
+  - `computeLauncherFunctions({ organization, module, mount, workerModule, workflows, connectors, components })`:
+    the workflow platform integration (Compute, below), with `organizationWorkerJwks`, the HTTP action `http.ts` routes at
     `ORGANIZATION_WORKER_JWKS_PATH`.
   - `workerFunctions` and `workerHttp`, the restricted interface the organization's workers use (below).
   - `dependencyFunctions({ organization, connectors, components, dependencies, module })`: Add connector and Add
@@ -67,7 +67,7 @@ server, built from this abstract and deployed from the organization's repository
   - `workflowCommentFunctions({ organization, workflows, answeredBy?, linkOf })`: comments on the elements of a
     workflow's diagram, which members add and a workflow answers (Workflow comments, below).
 - For `schema.ts`: `resourceTables` (what each declared resource is bound to), `workerTables`,
-  `computeLauncherTables` (the machines the launcher started), `proposalTables` (proposed versions), `commentTables`
+  `computeLauncherTables` (the platform's launch records), `proposalTables` (proposed versions), `commentTables`
   (workflow comments and their reactions), `spendingLimitTables` (the organization's spending limit, 0.15.0),
   and `workflowAdmissionTables` (the organization's workflow pause, 0.18.0).
 
@@ -487,54 +487,103 @@ Uploads expire after ten minutes. The server cleans up unpublished archives afte
 it removes a stored blob only when its server-issued marker identifies exactly one file.
 
 The same bearer and HTTP statuses apply to `/ci/caller` (`{}` → `{ status: "allowed", kind: "job", holder }`),
-`/ci/connectors/call`, `/ci/connectors/issue`, and `/ci/compute/{run,get,remove,create-volume,remove-volume}`.
+`/ci/connectors/call`, `/ci/connectors/issue`, and `/ci/compute/{run,get,remove,create-filesystem,remove-filesystem}`.
 Connector and compute operations use their existing arguments and response shapes.
 
 ## Compute
 
-`computeFunctions` moves Jive's server's `computeWorkers` here, with the same names and grants. `compute:run`, `get`,
-`remove`, `createVolume` and `removeVolume` act through the organization's one compute connection (or the one named, as
-`<mount>:<id>`), for a CI-gate job or a person, as their holder; `allow` is an owner's. The worker report route takes
-each worker's one report by its one-time secret and answers only 204 or 403.
+A workflow declares the image, command, CPU, memory, network, timeout and filesystem mounts for each compute step.
+The organization chooses the provider account, worker pool and shared filesystems.
+The workflow platform starts and removes workers through those bindings.
 
-### The compute launcher (0.7.0)
+### Bind compute resources
 
-The organization's server starts machines for its workflows' steps itself. A workflow opts a step in by declaring a
-compute worker resource and listing it in the step's access (`@jive-sh/workflow-platform` 1.6.0):
+In `package.json`, give each resource a name under `jive.organization.namedResources`. For example, the following
+organization binds the `build` workflow's `machines` and `data` resources to a pool and a shared filesystem.
 
-```ts
-resources: { machines: { provider: "compute", type: "worker" } },
-// in the step:
-access: { resources: ["machines"] },
+```json
+{
+  "jive": {
+    "organization": {
+      "name": "acme",
+      "namedResources": [
+        { "provider": "compute", "name": "builders", "type": "worker", "connection": "computeDigitalOcean:accountId", "instance": "pool" },
+        { "provider": "compute", "name": "inputs", "type": "filesystem", "connection": "computeDigitalOcean:accountId", "instance": "pool/data" }
+      ],
+      "resources": [
+        { "workflow": "build", "resource": "machines", "provider": "compute", "name": "builders", "type": "worker" },
+        { "workflow": "build", "resource": "data", "provider": "compute", "name": "inputs", "type": "filesystem" }
+      ]
+    }
+  }
+}
 ```
 
-The organization binds the resource to its compute connection with the pool its machines run in as the instance
-(`jive.organization.resources: [{ workflow, resource: "machines", connection: "computeDigitalOcean:<id>", instance:
-"<pool>" }]`), and gives it `ComputeMachines` in `computeLauncherFunctions`' `machines`: the packages each machine
-installs with Bun (the platform, `convex`, `effect` and the workflow's package, each `name@version`), the module
-exporting the workflow, CPUs, memory, timeout, network and `most`, the cap on machines at once. The image is
-`oven/bun:1` unless set.
+Replace `accountId` with the connection ID and `computeDigitalOcean` with the installed compute connector's mount. A worker binding names
+a pool. A filesystem binding names one share as `pool/name`. Both must use the same connection for the step to run.
+Existing bindings that specify `workflow`, `resource`, `connection` and `instance` directly still work.
+Deployment matches the provider, name and type, then writes the resolved connection and instance to the existing
+`resourceBindings` table. Names stay in the manifest. They confer no CLI access or additional grants.
 
-Each turn of `launch`, which the organization's cron runs, for each such resource:
+The example binds an existing share and cannot create one. To allow a paid share to be created if missing,
+add `"create": { "sizeGib": 100, "region": "nyc3" }` to its declaration. Deployment then calls the internal `workflows:provisionResource`
+action before binding. Export that action from `workflowFunctions` in `workflows.ts`. The deploy repository needs
+`mount` to look up this exact share and `administer` to create it if missing. Deployment grants neither permission.
+Creating a share incurs provider charges. Deployment stops if the provider refuses the request, reports a different
+size or region, or is still creating the share. Retry once the share is ready. Removing a declaration leaves the share intact.
 
-1. it asks the connector about each machine not yet ended, and records the ones that have;
-2. it counts the tasks queued on the lines into the resource's steps and the tasks in them;
-3. with none of either, it removes every machine of the resource;
-4. otherwise it starts one machine per queued task, up to the workflow's budget for those steps' kinds (CPU for code
-   steps, agents for agent steps) and `most`, less the machines it has.
+### Connect the platform to the app
 
-A machine runs under the holder `workflow:<name>`, whose grants the launcher sets to `run` in the pool and `run` on each
-of its own machines, never on every machine, together with what the workflow's other resources bound to the compute
-connection grant it (Connectors, above), since a holder's grants on a connection are one list. The machine's image holds
-what the machine itself provides, such as a toolchain; everything else a step uses is a resource it reaches through its
-connector (Resource calls, above). It runs the platform's compute worker with a token this server signs for
-that machine and workflow (Worker access, below), takes only the resource's steps, and exits when none is left, so the
-connector removes it. A resource that is unbound, or a workflow not registered yet, gets no machine, and `launch` says why.
-Pass `machineLaunchUses` in `workflowFunctions`' `otherUses`, so a machine that never starts or fails shows on the
-resource's `use` (Connectors, above).
+Keep the cron target `computeLauncher:launch`. In `computeLauncher.ts`, export the platform functions through the app.
 
-`check({ pool })` starts one machine in `pool` that only prints and exits, as `organization:compute-check`, to prove the
-connection boots machines and takes their reports back; `worker({ worker })` reads how any launched machine went.
+```ts
+import { componentsGeneric } from "convex/server"
+import { computeLauncherFunctions } from "jive-abstract-organization/app/index.js"
+import { connectors, organization } from "./installed"
+import { workflows } from "./installedWorkflows"
+
+export const { prepare, launch, check, worker, claim, settle, launched } = computeLauncherFunctions({
+  organization, module: "computeLauncher", mount: "computeDigitalOcean", workerModule: "workers",
+  workflows, components: componentsGeneric(), connectors: { organization, installed: connectors },
+})
+```
+
+The workflow step's `machine.most` caps concurrent workers within the workflow's budgets. The app supplies
+the organization's live bindings and signing key. The platform passes Convex handles for `workers.create`,
+`workers.get` and `workers.remove` to scheduled actions. A workflow gets `run` on its pool and its own worker IDs,
+plus its declared grants on that connection. A mount requires `mount` on the bound filesystem. The step chooses
+the path and whether to mount read-only. Only the worker receives its token, scoped to one workflow until its
+deadline. On every take, the app compares the recorded step and launch assignment with the registered graph,
+installed definition and current bindings in the transaction that claims the task. A new image, a different
+share on the same account or a changed grant prevents another take. The worker can still heartbeat and finish
+a run it owns. If a workflow moves its last worker binding, the old connection keeps `run` only on the exact
+live worker IDs until removal succeeds or the connector confirms absence. Failed removals retain cleanup access.
+
+Keep `resourceTables` and `computeLauncherTables` in the app schema and `machineLaunchUses` in `workflowFunctions`' `otherUses`.
+Before upgrading, suspend the old cron and manual checks, wait for in-flight launcher actions to finish, and
+verify zero queued and running compute tasks in the component counts, zero `starting` and `running` rows
+in `computeLaunches` and zero tracked workers awaiting removal at the provider. Keep the trigger suspended
+through the checks and deployment so an old action cannot race the new launcher. Leave ended rows in place. Keep the original mount, table, worker signing key and report route. Complete the connector's metadata
+migration and wait for the launch indexes before resuming the single cron. Older launch rows have no step or
+scheduled job. Their original workflow, deadline and terminal state still govern access and their history remains readable.
+
+Deployment calls the internal `computeLauncher:prepare` mutation before provisioning or binding. On
+`computeDigitalOcean`, it reads connections accessible to the organization and calls
+`connection.migrateFilesystems` with each stored owner, including `account:<owner>` for shared sign-ins.
+The connector converts legacy grants and explicit resource selections in place. The app updates the corresponding
+binding types in the same transaction. A mix of old and new grants aborts preparation. Replay leaves converted
+records alone. This migration never creates a share, copies credentials or changes worker records.
+
+The cron can refresh existing machines during preparation. It cannot start a machine until deployment calls
+`prepare` with `activate: true` after successful registration. A legacy token can still heartbeat and finish the
+run that device already took. It cannot take another one. For a scoped connector, pass its trusted pool name
+as `workerScopedPool` to both `computeLauncherFunctions` and `workerFunctions`. Keep the same value in the
+connector's `WORKER_SCOPED_POOL` setting. Workers outside that pool must finish under their original configuration.
+
+The internal `check({ pool })` starts a short diagnostic under `organization:compute-check`. Use `worker({ worker })`
+to read a worker's status. For people and CI jobs, `computeFunctions` exposes `run`, `get`, `remove`, `createFilesystem`
+and `removeFilesystem` under each caller's grants. Only an owner can call `allow`. Each worker reports once with its
+own secret through `/connectors/compute/digitalocean/worker-report`.
 
 ## Resource calls (0.14.0)
 
@@ -651,8 +700,8 @@ An organization package names its Jive organization in `jive.organization.name`,
   5. it connects each connector `jive.organization.connect` lists (`[{ mount, variable, reach }]`) from the job's own
      variable (`NPM_TOKEN`, which Jive's server hands the deploy job when `jive.cicd.requiredSecrets` lists it), over
      HTTP with the server's key, never on a command line;
-  6. it binds each resource `jive.organization.resources` lists (`[{ workflow, resource, connection, instance }]`) and
-     registers the workflows;
+  6. it prepares compute if installed, provisions only explicit creation requests, applies the direct and named
+     bindings, moves any replaced connections, registers the workflows and activates compute;
   7. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
      unless the gate lets it in.
 - `get-config` prints the package's `jive` block, `audit` type-checks it, and `build` and `upload-artifacts` have

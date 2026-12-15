@@ -1,3 +1,4 @@
+import type { NamedResource } from "./named-resources"
 import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE, sourceRepositoryOf } from "../shared/source-repository"
 import { ConvexHttpClient } from "convex/browser"
 import { makeFunctionReference } from "convex/server"
@@ -33,6 +34,7 @@ export interface DeploySetup {
   /** The immutable source repository that Add connector and Add workflow operate on. */
   readonly source?: { readonly name: string; readonly id: string } | undefined
   /** The workflow resources the manifest binds, applied after the push. */
+  readonly namedResources?: ReadonlyArray<NamedResource> | undefined
   readonly bindings: ReadonlyArray<ResourceBinding>
   /** The connectors connected from the job's pipeline variables, each with the variable's value, after the push. */
   readonly connect?: ReadonlyArray<{ readonly mount: string; readonly reach: ReadonlyArray<string>; readonly value: Redacted.Redacted<string> }>
@@ -219,19 +221,38 @@ export class ConvexCliDeployer implements IConvexDeployer {
       const variables = yield* Schema.decodeUnknownEffect(ServerEnvironment)(stdout.trim())
       for (const variable of variables) yield* setVariable(variable.name, Redacted.make(variable.value))
       for (const one of setup.connect ?? []) yield* connectFromVariable({ url: target.url, key: target.hosting === "managed" ? target.deployKey : target.adminKey, ...one })
-      for (const binding of setup.bindings) yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:bindResource`, JSON.stringify(binding)])
-      // Organizations opt in by exporting the complete migration API. Older organizations still register normally.
-      const supportsMoves = yield* pipe(
+      const functions = yield* pipe(
         convex(["function-spec"]),
         Effect.flatMap(({ stdout }) => Schema.decodeUnknownEffect(FunctionSpec)(stdout)),
-        Effect.map((spec) => requiredMoveExports.every((required) => spec.functions.some(
-          (fn) => "identifier" in fn && fn.identifier === required.identifier && fn.functionType === required.functionType && fn.visibility.kind === "internal",
-        ))),
-        Effect.catch(() => confirmMigrationPlanAbsent({ url: target.url, key })),
+        Effect.map((spec) => spec.functions),
+        Effect.catch(() => pipe(confirmMigrationPlanAbsent({ url: target.url, key }), Effect.as([]))),
       )
+      const prepare = functions.find((fn) => "identifier" in fn && fn.identifier === "computeLauncher.js:prepare")
+      const compute = setup.namedResources?.length || setup.bindings.some((binding) => binding.provider === "compute")
+      if ((prepare && (prepare.functionType !== "Mutation" || !("visibility" in prepare) || prepare.visibility.kind !== "internal")) ||
+          (compute && !prepare)) return yield* Effect.fail(new Error("Export computeLauncher:prepare as an internal mutation before binding compute."))
+      if (prepare) {
+        const provision = setup.namedResources?.filter((entry) => entry.create).map(({ connection, instance }) => ({ connection, instance }))
+        yield* convex(["run", "computeLauncher:prepare", JSON.stringify({
+          organization: setup.organization, ...(provision?.length ? { provision } : {}),
+        })])
+      }
+      for (const entry of setup.namedResources ?? []) {
+        if (!entry.create) continue
+        if (!setup.source) return yield* Effect.fail(new Error("Provisioning requires the deploy repository."))
+        yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:provisionResource`, JSON.stringify({
+          organization: setup.organization, repository: setup.source.id, connection: entry.connection, instance: entry.instance, ...entry.create,
+        })])
+      }
+      for (const binding of setup.bindings) yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:bindResource`, JSON.stringify(binding)])
+      // Organizations opt in by exporting the complete migration API. Older organizations still register normally.
+      const supportsMoves = requiredMoveExports.every((required) => functions.some(
+        (fn) => "identifier" in fn && fn.identifier === required.identifier && fn.functionType === required.functionType && fn.visibility.kind === "internal",
+      ))
       // Apply the manifest's bindings first so the migration can move bindings that still name a replaced connector.
       if (supportsMoves) yield* moveConnections({ organization: setup.organization, access: deploymentAccess })
       yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:register`, "{}"])
+      if (prepare) yield* convex(["run", "computeLauncher:prepare", JSON.stringify({ organization: setup.organization, activate: true })])
     })
     yield* pipe(deploy, Effect.mapError((cause) => new DeployFailed({ url: target.url, cause })))
   }

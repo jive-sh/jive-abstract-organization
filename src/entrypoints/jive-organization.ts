@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { resolveBindings } from "../deploy/named-resources"
 import { BunRuntime, BunServices } from "@effect/platform-bun"
 import { Cause, Effect, FileSystem, Layer, Logger, Option, Path, pipe, Redacted, Schema } from "effect"
 import { FetchHttpClient, HttpClient } from "effect/http"
@@ -91,7 +92,8 @@ const program = Effect.gen(function* () {
       return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify(plan)}\n`))
     }
     case "deploy": {
-      const { name, resources, connect } = yield* organization
+      const config = yield* organization
+      const { name, namedResources, connect } = config
       // GitHub sets it in every job: the owner of the organization's own repository, whose repositories the CI gate lets in.
       const sourceName = process.env.GITHUB_REPOSITORY
       const sourceId = process.env.GITHUB_REPOSITORY_ID
@@ -110,7 +112,7 @@ const program = Effect.gen(function* () {
         if (value === undefined || value === "") return yield* Effect.fail(new Error(`the deploy job has no ${one.variable}, which connects ${one.mount}; list it in jive.cicd.requiredSecrets`))
         fromVariables.push({ mount: one.mount, reach: one.reach, value: Redacted.make(value) })
       }
-      const deployed = yield* pipe(Effect.gen(() => deploy({ organization: name, source: { name: sourceName, id: sourceId }, githubOwner: { id: githubOwnerId, login: githubOwnerLogin }, bindings: resources, connect: fromVariables })), Effect.provide(services))
+      const deployed = yield* pipe(Effect.gen(() => deploy({ organization: name, source: { name: sourceName, id: sourceId }, githubOwner: { id: githubOwnerId, login: githubOwnerLogin }, bindings: resolveBindings(config), namedResources, connect: fromVariables })), Effect.provide(services))
       return yield* Effect.sync(() => process.stderr.write(`deployed the organization ${name} to its ${deployed.target.hosting} Convex server at ${deployed.target.url}, registered its workflows, and its CI gate let this job in as ${deployed.jobHolder}\n`))
     }
     default:

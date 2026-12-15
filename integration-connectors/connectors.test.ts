@@ -239,7 +239,7 @@ type Resource = { readonly provider: string; readonly resourceType: string }
 const GITHUB_RESOURCES: ReadonlyArray<Resource> = [
   { provider: "git-host", resourceType: "organization" }, { provider: "git-host", resourceType: "repository" }, { provider: "static-site-host", resourceType: "site" },
 ]
-const DIGITALOCEAN_RESOURCES: ReadonlyArray<Resource> = [{ provider: "compute", resourceType: "worker" }, { provider: "compute", resourceType: "volume" }]
+const DIGITALOCEAN_RESOURCES: ReadonlyArray<Resource> = [{ provider: "compute", resourceType: "worker" }, { provider: "compute", resourceType: "filesystem" }]
 
 /** Stores a connection the way a sign-in does, sealed under this server's key for `organization`, as its admin can. */
 const storeConnection = async (input: { readonly mount: string; readonly system: string; readonly organization: string; readonly reach: ReadonlyArray<string>; readonly blob: string; readonly account: string; readonly resources: ReadonlyArray<Resource> }) => {

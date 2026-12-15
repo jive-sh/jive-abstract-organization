@@ -1,7 +1,8 @@
 import { type DataModelFromSchemaDefinition, defineSchema, defineTable, type GenericMutationCtx, type GenericQueryCtx } from "convex/server"
 import { ConvexError, v, type Infer } from "convex/values"
-import { boundResourceValidator, computeWorker, resourceDeclarationValidator, type BoundResource, type ResourceDeclaration } from "@jive-sh/workflow-platform"
-import type { ConnectorGrant, ConnectorInventory, InventoryReader, InventoryWriter } from "../connectors/inventory"
+import { boundResourceValidator, computeLauncherTables, computeWorker, resourceDeclarationValidator, type BoundResource, type ResourceDeclaration } from "@jive-sh/workflow-platform"
+import type { Connection, ConnectorGrant, ConnectorInventory, InventoryReader, InventoryWriter } from "../connectors/inventory"
+import { validComputeInstance, validWorkerId } from "../../src/shared/compute-instance"
 import type { InstalledWorkflow } from "./functions"
 
 export const resourceBindingArgs = {
@@ -16,6 +17,7 @@ type ResourceBinding = Infer<typeof resourceBindingValidator>
  * the organization's own connectors (`ConnectorInventory`), never copied here.
  */
 export const resourceTables = {
+  computePreparation: defineTable({ organization: v.string(), mount: v.string(), active: v.boolean(), workerScopedPool: v.optional(v.string()) }),
   /** A run's selected account. An ended run's slot is reused on the next take for this binding. */
   modelRunClaims: defineTable({
     workflow: v.string(), run: v.string(), resource: v.string(), binding: boundResourceValidator,
@@ -69,7 +71,7 @@ export const resourceRequirementWithUseValidator = v.union(
 )
 type ResourceRequirementWithUse = Infer<typeof resourceRequirementWithUseValidator>
 
-const resourceSchema = defineSchema(resourceTables)
+const resourceSchema = defineSchema({ ...resourceTables, ...computeLauncherTables })
 type DataModel = DataModelFromSchemaDefinition<typeof resourceSchema>
 type Reads = Pick<GenericQueryCtx<DataModel>, "db" | "runQuery"> & InventoryReader
 type Writes = Pick<GenericMutationCtx<DataModel>, "db" | "runQuery"> & InventoryReader & InventoryWriter
@@ -106,6 +108,15 @@ export class OrganizationResources {
       .unique()
   }
 
+  private async computeAvailable(ctx: Reads, connection: string, type: string, instance: string, permissions: readonly string[]) {
+    if (!validComputeInstance(type, instance)) return false
+    const installation = await ctx.db.query("computePreparation").unique()
+    if (!installation || !connection.startsWith(installation.mount + ":")) return false
+    const pool = installation.workerScopedPool
+    if (pool !== undefined && (type === "worker" ? instance !== pool : !instance.startsWith(pool + "/"))) return false
+    const account = await this.inventory.computeConnection(ctx, connection, type)
+    return !!account && permissions.every((permission) => account.permissions.includes(permission))
+  }
 
   /** What `resource` is bound to now, or why it counts as unbound. */
   private async stateOf(ctx: Reads, input: { readonly workflow: string; readonly resource: string; readonly declared: ResourceDeclaration }): Promise<{ readonly bound: BoundResource } | { readonly reason: string }> {
@@ -114,12 +125,17 @@ export class OrganizationResources {
     if (binding.provider !== input.declared.provider || binding.type !== input.declared.type) {
       return { reason: `it is bound as a ${inWords(binding)}, and the workflow now declares a ${inWords(input.declared)}` }
     }
+    const bound = { connection: binding.connection, provider: binding.provider, type: binding.type, instance: binding.instance }
+    if (binding.provider === "compute") {
+      return await this.computeAvailable(ctx, binding.connection, binding.type, binding.instance, input.declared.permissions ?? [])
+        ? { bound } : { reason: "the compute resource is unavailable on the organization's connection" }
+    }
     const connection = await this.inventory.connection(ctx, binding.connection)
     if (connection === null) return { reason: `its connection ${binding.connection} is no longer one of the organization's` }
     if (!connection.types.some((type) => type.provider === input.declared.provider && type.type === input.declared.type)) {
       return { reason: `its connection ${binding.connection} (${connection.system}) no longer provides a ${inWords(input.declared)}` }
     }
-    return { bound: { connection: binding.connection, provider: binding.provider, type: binding.type, instance: binding.instance } }
+    return { bound }
   }
 
   private async unboundAmong(ctx: Reads, workflows: Iterable<string>): Promise<ReadonlyArray<UnboundResource>> {
@@ -236,7 +252,7 @@ export class OrganizationResources {
 
   /**
    * What `workflow`'s bindings on `connection` grant it there: each bound resource's declared permissions on its bound
-   * instance. A compute worker resource grants nothing here: the launcher grants its machines (`computeLauncherFunctions`),
+   * instance. A compute worker resource grants nothing here: the platform grants its machines,
    * and adds these to what it grants on its own connection.
    */
   async grantsOn(ctx: Reads, input: { readonly workflow: string; readonly connection: string }): Promise<ReadonlyArray<ConnectorGrant>> {
@@ -245,26 +261,47 @@ export class OrganizationResources {
       if (isComputeWorker(declared)) continue
       const binding = await this.bindingOf(ctx, { workflow: input.workflow, resource })
       if (binding === null || binding.connection !== input.connection || binding.provider !== declared.provider || binding.type !== declared.type) continue
+      if (binding.provider === "compute" && !await this.computeAvailable(ctx, binding.connection, binding.type, binding.instance, declared.permissions ?? [])) continue
       for (const permission of declared.permissions ?? []) grants.push({ resourceType: declared.type, instance: binding.instance, permission })
     }
     return grants
   }
 
-  /**
-   * Makes the workflow's grants on `connection` exactly what its bindings there grant. A connection the workflow's
-   * launcher runs machines on is left to the launcher, which grants both on each start, so this never takes away the
-   * grants its machines hold. A connection the organization no longer holds keeps nothing to take away; `checked` says
-   * the caller has just read that it holds it.
-   */
-  private async regrant(ctx: Writes, input: { readonly workflow: string; readonly connection: string; readonly checked: boolean }): Promise<void> {
+  /** A worker binding leaves the pool grant to the platform. After it moves, keep only exact IDs for cleanup. */
+  async reconcileGrants(ctx: Writes, input: { readonly workflow: string; readonly connection: string }, checked?: Connection): Promise<void> {
     for (const [resource, declared] of this.declaredBy(input.workflow)) {
       if (!isComputeWorker(declared)) continue
       const binding = await this.bindingOf(ctx, { workflow: input.workflow, resource })
       if (binding?.connection === input.connection) return
     }
-    if (this.inventory.addressOf(input.connection) === null) return
-    if (!input.checked && (await this.inventory.connection(ctx, input.connection)) === null) return
-    await this.inventory.allow(ctx, { connection: input.connection, holder: workflowHolder(input.workflow), grants: await this.grantsOn(ctx, input) })
+    const address = this.inventory.addressOf(input.connection)
+    if (!address) return
+    const account = checked ?? await this.inventory.connection(ctx, input.connection)
+    if (!account) return
+    const holder = workflowHolder(input.workflow)
+    const grants = [...await this.grantsOn(ctx, input)]
+    if (account.types.some(({ provider, type }) => provider === "compute" && type === "worker")) {
+      // Connector IDs are local to a mount. A matching ID on another connector conveys no authority.
+      const installation = await ctx.db.query("computePreparation").unique()
+      if (!installation) throw new Error("Prepare compute before replacing grants")
+      if (installation.mount === address.connector.mount) {
+        for (const state of ["starting", "running"] as const) {
+          const rows = await ctx.db.query("computeLaunches").withIndex("by_workflow_state", (q) =>
+            q.eq("workflow", input.workflow).eq("state", state)).collect()
+          for (const row of rows) {
+            if (row.holder !== holder || row.connection !== address.componentConnection ||
+                (row.assignment && row.assignment.mount !== installation.mount)) continue
+            // A terminal result or an expired token is not confirmation that removal succeeded.
+            if (!validWorkerId(row.worker) ||
+                (installation.workerScopedPool !== undefined && !row.worker.startsWith(installation.workerScopedPool + "/"))) {
+              throw new Error("Cannot replace grants while a worker outside the installed scope needs cleanup")
+            }
+            grants.push({ resourceType: "worker", instance: row.worker, permission: "run" })
+          }
+        }
+      }
+    }
+    await this.inventory.allow(ctx, { connection: input.connection, holder, grants })
   }
 
   /**
@@ -287,12 +324,15 @@ export class OrganizationResources {
     if (input.instance.trim() === "" || input.instance === "*") {
       throw new ConvexError({ tag: "ResourceInstanceInvalid", message: `${what} is bound to one resource, named by its id, never to ${input.instance === "*" ? "every one" : "none"}` })
     }
+    if (declared.provider === "compute" && !(await this.computeAvailable(ctx, input.connection, declared.type, input.instance, declared.permissions ?? []))) {
+      throw new ConvexError({ tag: "ResourceInstanceInvalid", message: "The compute resource is unavailable on this connection." })
+    }
     const row = { workflow: input.workflow, resource: input.resource, connection: input.connection, instance: input.instance, provider: declared.provider, type: declared.type }
     const existing = await this.bindingOf(ctx, input)
     if (existing === null) await ctx.db.insert("resourceBindings", row)
     else await ctx.db.replace(existing._id, row)
-    await this.regrant(ctx, { workflow: input.workflow, connection: input.connection, checked: true })
-    if (existing !== null && existing.connection !== input.connection) await this.regrant(ctx, { workflow: input.workflow, connection: existing.connection, checked: false })
+    await this.reconcileGrants(ctx, { workflow: input.workflow, connection: input.connection }, connection)
+    if (existing !== null && existing.connection !== input.connection) await this.reconcileGrants(ctx, { workflow: input.workflow, connection: existing.connection })
   }
 
   /**
@@ -318,7 +358,7 @@ export class OrganizationResources {
     const existing = await this.bindingOf(ctx, input)
     if (existing === null) return
     await ctx.db.delete(existing._id)
-    await this.regrant(ctx, { workflow: input.workflow, connection: existing.connection, checked: false })
+    await this.reconcileGrants(ctx, { workflow: input.workflow, connection: existing.connection })
   }
 
   /**

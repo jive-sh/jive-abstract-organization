@@ -1,12 +1,6 @@
 import { Schema } from "effect"
-
-const ResourceBinding = Schema.Struct({
-  workflow: Schema.NonEmptyString,
-  resource: Schema.NonEmptyString,
-  connection: Schema.NonEmptyString,
-  instance: Schema.NonEmptyString,
-})
-export type ResourceBinding = typeof ResourceBinding.Type
+import { consistentResources, ManifestBinding, NamedResource, ResourceBinding } from "./named-resources"
+export type ResourceBinding = typeof ResourceBinding.Type & { readonly provider?: string; readonly type?: string }
 
 /**
  * A connector the deploy connects from one of its job's pipeline variables (`NPM_TOKEN`, which Jive's server hands the
@@ -29,9 +23,10 @@ export const OrganizationManifest = Schema.Struct({
     organization: Schema.Struct({
       name: Schema.String,
       npmProvisionOnUnprotectedRef: Schema.optionalKey(Schema.Boolean),
-      resources: Schema.optionalKey(Schema.Array(ResourceBinding)),
+      namedResources: Schema.optionalKey(Schema.Array(NamedResource)),
+      resources: Schema.optionalKey(Schema.Array(ManifestBinding)),
       connect: Schema.optionalKey(Schema.Array(ConnectFromVariable)),
-    }),
+    }).check(Schema.makeFilter(consistentResources, { expected: "unique resource names, instances and workflow bindings with matching provider and type" })),
   }),
 })
 export type OrganizationManifest = typeof OrganizationManifest.Type

@@ -2,7 +2,7 @@ import { httpActionGeneric } from "convex/server"
 import type { WorkerPurpose } from "./claims"
 
 /**
- * TOKENS THE ORGANIZATION'S OWN SERVER SIGNS, for the compute workers its launcher starts (`compute/launcher.ts`). A
+ * TOKENS THE ORGANIZATION'S OWN SERVER SIGNS, for the compute workers the workflow platform starts. A
  * machine the organization starts is no signed-in machine of a person, so Jive's server has nothing to sign for it: the
  * organization's server signs a token naming that one worker and the one workflow it serves, lasting until the worker's
  * deadline, and refuses it once the worker is gone (`workerOf`'s caller checks the launcher's record).

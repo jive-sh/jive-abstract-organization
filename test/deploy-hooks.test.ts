@@ -131,6 +131,9 @@ const cliRun = async (input: {
   readonly failEnv?: "list" | "set"
   readonly functionSpec?: string
   readonly componentData?: string
+  readonly source?: DeploySetup["source"]
+  readonly namedResources?: DeploySetup["namedResources"]
+  readonly failPreparation?: boolean
 }) => {
   const calls: Array<{ readonly args: ReadonlyArray<unknown>; readonly stdin: string | null }> = []
   const exit = await Effect.runPromiseExit(pipe(Effect.gen(function* () {
@@ -140,7 +143,7 @@ const cliRun = async (input: {
       const given = command.options.stdin
       const stdin = typeof given === "object" && given !== null && "pipe" in given ? yield* pipe(given as Stream.Stream<Uint8Array>, Stream.decodeText(), Stream.mkString) : null
       calls.push({ args: command.args, stdin })
-      if (command.args[0] === "env" && command.args[1] === input.failEnv) {
+      if ((input.failPreparation && command.args[1] === "computeLauncher:prepare") || (command.args[0] === "env" && command.args[1] === input.failEnv)) {
         return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e",
           `console.log("synthetic-env-stdout"); console.error("synthetic-env-stderr", ${JSON.stringify(stdin)}); process.exitCode = 1`,
         ]))
@@ -153,7 +156,7 @@ const cliRun = async (input: {
       return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]))
     }))
     const deployer = new ConvexCliDeployer({ spawner, convex: "convex", cwd: process.cwd(), base: { PATH: "", HOME: "" } })
-    yield* Effect.gen(() => deployer.deploy({ hosting: "managed", url: "https://configured.convex.cloud", deployKey: Redacted.make("test-only") }, { organization: "acme", githubOwner: { id: input.githubOwnerId ?? "1001", login: "acme-gh" }, bindings, connect: input.connect }))
+    yield* Effect.gen(() => deployer.deploy({ hosting: "managed", url: "https://configured.convex.cloud", deployKey: Redacted.make("test-only") }, { organization: "acme", githubOwner: { id: input.githubOwnerId ?? "1001", login: "acme-gh" }, bindings, connect: input.connect, source: input.source, namedResources: input.namedResources }))
   }), Effect.provide(BunServices.layer)))
   return { calls, exit }
 }
@@ -221,8 +224,8 @@ describe("the Convex CLI deploy", () => {
       ["deploy", "--yes", "--typecheck", "disable"],
       ["run", "connectors:serverEnvironment", "{}"],
       ["env", "set", "WORKER_REPORT_URL"],
-      ["run", "workflows:bindResource", JSON.stringify(bindings[0])],
       ["function-spec"],
+      ["run", "workflows:bindResource", JSON.stringify(bindings[0])],
       ["run", "workflows:register", "{}"],
     ])
     const key = calls[1]!.stdin!
@@ -363,4 +366,33 @@ describe("organization manifest", () => {
     const exit = await Effect.runPromiseExit(decodeOrganizationManifest(JSON.stringify({ jive: { organization: { convexDeployment: { kind: "cloud", name: "acme" } } } })))
     expect(Exit.isFailure(exit)).toBe(true)
   })
+})
+
+test("deploy migrates before grants, binds without creating the proof share and activates only after registration", async () => {
+  const entry = {
+    provider: "compute", name: "inputs", type: "filesystem", connection: "computeDigitalOcean:owned",
+    instance: "jive-compute-test/inputs",
+  } as const
+  const prepare = { identifier: "computeLauncher.js:prepare", functionType: "Mutation", visibility: { kind: "internal" } }
+  const input = {
+    names: "CONNECTION_KEY\nWORKER_SIGNING_KEY", serverEnvironment: "[]", source: { name: "acme-gh/app", id: "42" },
+    functionSpec: JSON.stringify({ functions: [prepare] }), namedResources: [entry],
+  }
+  const result = await cliRun(input)
+  expect(Exit.isSuccess(result.exit)).toBe(true)
+  const order = result.calls.filter(({ args }) => args[0] === "run").map(({ args }) => args[1])
+  expect(order).toEqual(["connectors:serverEnvironment", "computeLauncher:prepare", "workflows:bindResource", "workflows:register", "computeLauncher:prepare"])
+  expect(result.calls.at(-1)?.args[2]).toBe(JSON.stringify({ organization: "acme", activate: true }))
+  const declared = [{ ...entry, connection: "otherCompute:owned", create: { sizeGib: 100, region: "nyc3" } }]
+  const explicit = await cliRun({ ...input, namedResources: declared })
+  expect(Exit.isSuccess(explicit.exit)).toBe(true)
+  expect(explicit.calls.filter(({ args }) => args[0] === "run").map(({ args }) => args[1])).toEqual([
+    "connectors:serverEnvironment", "computeLauncher:prepare", "workflows:provisionResource", "workflows:bindResource", "workflows:register", "computeLauncher:prepare",
+  ])
+  for (const failure of [{ failPreparation: true }, { functionSpec: JSON.stringify({ functions: [] }) },
+    { functionSpec: JSON.stringify({ functions: [{ ...prepare, visibility: { kind: "public" } }] }) }]) {
+    const failed = await cliRun({ ...input, ...failure, namedResources: declared })
+    expect(Exit.isFailure(failed.exit)).toBe(true)
+    expect(failed.calls.some(({ args }) => args[0] === "run" && String(args[1]).startsWith("workflows:"))).toBe(false)
+  }
 })

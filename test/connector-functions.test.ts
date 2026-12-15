@@ -111,7 +111,7 @@ describe("the organization's connection inventory", () => {
   test("a compute migration preserves the worker report route of the installed source", async () => {
     const replacement = {
       mount: "nextCompute", identity: { system: "next-compute", name: "Next compute", connect: null },
-      movesFrom: [{ mount: "computeDigitalOcean", covers: [{ provider: "compute", resourceType: "volume" }] }],
+      movesFrom: [{ mount: "computeDigitalOcean", covers: [{ provider: "compute", resourceType: "filesystem" }] }],
     }
     const configured = connectorFunctions({
       organization: ORGANIZATION,
@@ -218,10 +218,10 @@ describe("compute", () => {
     ])
   })
 
-  test("makes and removes volumes the same way", async () => {
-    await invoke(compute.createVolume, owner, { spec: { name: "cache" } })
-    await invoke(compute.removeVolume, owner, { id: "cache" })
-    expect(toComponents().map(({ function: name }) => name)).toEqual(["computeDigitalOcean.volumes.create", "computeDigitalOcean.volumes.remove"])
+  test("makes and removes filesystems the same way", async () => {
+    await invoke(compute.createFilesystem, owner, { spec: { pool: "jive-compute-test", name: "cache", sizeGib: 100, region: "nyc3" } })
+    await invoke(compute.removeFilesystem, owner, { id: "jive-compute-test/cache" })
+    expect(toComponents().map(({ function: name }) => name)).toEqual(["computeDigitalOcean.filesystems.create", "computeDigitalOcean.filesystems.remove"])
   })
 
   test("refuses a job the gate refuses, and a connection that isn't the organization's, before the connector is asked", async () => {
