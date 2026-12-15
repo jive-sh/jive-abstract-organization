@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import { convexTest } from "convex-test"
 import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, queryGeneric } from "convex/server"
 import { v } from "convex/values"
+import { gitHost } from "jive-abstract-resource-provider-git-host"
 import { gitSetupFunctions, issuerMembership, type GitSetupInput } from "../app/index"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
 
@@ -21,11 +22,11 @@ const tree = makeFunctionReference<"action">("gitSetup:tree")
 const getArgs = {
   connection: v.string(), caller: v.object({ organization: v.string(), holder: v.string() }), id: v.string(),
 }
-const hookArgs = { ...getArgs, pin: v.object({ repositoryImmutableId: v.string(), ownerImmutableId: v.string() }) }
 const host = { mount: "github", identity: { system: "example", name: "Host", connect: null } }
 const pin = { repositoryImmutableId: repository.immutableId, ownerImmutableId: repository.ownerImmutableId }
 
-function fixture(organization = "acme", issuer?: GitSetupInput["authority"]) {
+function fixture(input: { organization?: string; issuer?: GitSetupInput["authority"]; legacyHooks?: boolean } = {}) {
+  const { organization = "acme", issuer } = input
   const organizationId = "tenant-" + organization
   const expiresAt = Date.now() + 60_000
   const configuration = { name: organization, repositories: [{ ...repository }] }
@@ -78,21 +79,23 @@ function fixture(organization = "acme", issuer?: GitSetupInput["authority"]) {
           ...(state.legacy ? {} : { resources: state.enabled ? [{ provider: "git-host", resourceType: "repository" }] : [] }),
         })),
       }),
-      commitIdentity: actionGeneric({
-        args: hookArgs,
-        handler: (_ctx, args) => {
-          state.hooks.push({ name: "commitIdentity", args })
-          state.afterHook()
-          return state.author
-        },
-      }),
-      checkoutTree: actionGeneric({
-        args: { ...hookArgs, commit: v.optional(v.string()) },
-        handler: (_ctx, args) => {
-          state.hooks.push({ name: "checkoutTree", args })
-          state.afterHook()
-          return state.tree
-        },
+      ...(input.legacyHooks ? {} : {
+        commitIdentity: actionGeneric({
+          args: gitHost.connectionHooks.commitIdentity.args.fields,
+          handler: (_ctx, args) => {
+            state.hooks.push({ name: "commitIdentity", args })
+            state.afterHook()
+            return state.author
+          },
+        }),
+        checkoutTree: actionGeneric({
+          args: gitHost.connectionHooks.checkoutTree.args.fields,
+          handler: (_ctx, args) => {
+            state.hooks.push({ name: "checkoutTree", args })
+            state.afterHook()
+            return state.tree
+          },
+        }),
       }),
     }),
     "./host/repositories.ts": async () => ({
@@ -116,7 +119,7 @@ function fixture(organization = "acme", issuer?: GitSetupInput["authority"]) {
 
 test("two organizations declare the same repository independently and enumerate only the member's current grants", async () => {
   for (const organization of ["acme", "other"]) {
-    const { member, state, scope, configuration } = fixture(organization)
+    const { member, state, scope, configuration } = fixture({ organization })
     configuration.repositories.push({ ...repository, id: "team/private", immutableId: "44" })
     if (organization === "other") state.granted.delete("first")
     const connections = organization === "other" ? ["github:second"] : ["github:first", "github:second"]
@@ -192,7 +195,7 @@ test("the managed issuer rechecks the same session before and after a provider r
       return Response.json({ status: "success", value: revoked ? null : confirmed })
     },
   })
-  const { app, state, scope } = fixture("acme", issuer)
+  const { app, state, scope } = fixture({ issuer })
   const reader = app.withIdentity({
     ...person, organization: scope.organization, organizationId: scope.organizationId,
     deployment, membershipCheck, membershipExpiresAt: scope.expiresAt,
@@ -293,7 +296,15 @@ test("revocation, account substitution and declaration changes during a read dis
   await expect(member.action(repositories, {})).rejects.toThrow(unavailable)
 })
 
-test("missing hooks, refusals, diagnostics and invalid author data never become an identity or partial tree", async () => {
+test("a connector without protected hooks cannot return a substitute author or an empty tree", async () => {
+  const { member, state, scope } = fixture({ legacyHooks: true })
+  expect(await member.action(access, selection)).toEqual({ ...scope, ...selection })
+  await expect(member.action(identity, selection)).rejects.toThrow(unavailable)
+  await expect(member.action(tree, selection)).rejects.toThrow(unavailable)
+  expect(state.hooks).toEqual([])
+})
+
+test("refusals, diagnostics and invalid author data never become an identity or partial tree", async () => {
   const { member, state } = fixture()
   for (const status of ["missing", "accountMismatch", "authorizationRequired", "refused", "identityUnavailable"]) {
     state.author = state.tree = { status, reason: "private diagnostic" }
@@ -318,5 +329,7 @@ test("missing hooks, refusals, diagnostics and invalid author data never become 
   await expect(member.action(tree, { ...selection, commit: "HEAD" })).rejects.toThrow(unavailable)
   expect(state.hooks.length).toBe(before)
   state.afterHook = () => { throw new Error("private diagnostic") }
-  await expect(member.action(identity, selection)).rejects.toThrow(unavailable)
+  const failed = member.action(identity, selection)
+  await expect(failed).rejects.toThrow(unavailable)
+  await expect(failed).rejects.not.toThrow("private diagnostic")
 })

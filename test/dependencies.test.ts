@@ -47,8 +47,8 @@ const replacedOnce = (text: string, from: string, to: string): string => {
 
 /** The template's GitHub connector, as `installed.ts`, `convex.config.ts` and `package.json` wire it. */
 const TEMPLATE_GITHUB = {
-  identityImport: `import { githubIdentity } from "jive-connector-github"\n`,
-  entry: `  { mount: "github", identity: githubIdentity, requestedResources: true },\n`,
+  identityImport: `import { githubGitHost, githubIdentity } from "jive-connector-github"\n`,
+  entry: `  { mount: "github", identity: githubIdentity, gitHost: githubGitHost, requestedResources: true },\n`,
   componentImport: `import github from "jive-connector-github/convex.config.js"\n`,
   mount: `  github: { component: github, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n`,
   dependency: `,\n    "jive-connector-github": "0.4.1"`,
@@ -266,7 +266,7 @@ describe("an owner adds a connector", () => {
     expect(JSON.parse(host.file("package.json")).dependencies["jive-connector-jira"]).toBe("0.1.1")
     expect(Object.keys(JSON.parse(host.file("package.json")).dependencies)).toEqual([...Object.keys(JSON.parse(MANIFEST).dependencies), "jive-connector-jira"].sort())
     expect(host.file(INSTALLED_FILE)).toContain(`import { jiraIdentity } from "jive-connector-jira"`)
-    expect(host.file(INSTALLED_FILE)).toContain(`  { mount: "github", identity: githubIdentity, requestedResources: true },\n  { mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true },\n]`)
+    expect(host.file(INSTALLED_FILE)).toContain(`${TEMPLATE_GITHUB.entry}  { mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true },\n]`)
     expect(host.file(CONVEX_CONFIG_FILE)).toContain(`import taskBoardJira from "jive-connector-jira/convex.config.js"`)
     expect(host.file(CONVEX_CONFIG_FILE)).toContain(`  github: { component: github, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n  taskBoardJira: { component: taskBoardJira, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n} })`)
     expect(db.rows).toMatchObject([{ package: "jive-connector-jira", kind: "connector", version: "0.1.1", commit: host.head(), addedBy: "account-alex" }])
@@ -859,7 +859,7 @@ describe("the pieces", () => {
   })
 
   test("the names an organization's installed.ts and convex.config.ts bind, as the template writes them", () => {
-    expect(boundNamesOf({ source: INSTALLED, file: INSTALLED_FILE })).toEqual(Result.succeed(["githubIdentity", "InstalledConnector", "workflowNames", "connectors"]))
+    expect(boundNamesOf({ source: INSTALLED, file: INSTALLED_FILE })).toEqual(Result.succeed(["githubGitHost", "githubIdentity", "InstalledConnector", "workflowNames", "connectors"]))
     expect(boundNamesOf({ source: CONFIG, file: CONVEX_CONFIG_FILE })).toEqual(Result.succeed(["defineApp", "workflowPlatform", "github", "connectorAppEnv", "installConnectors", "installWorkflows", "connectors", "workflowNames", "app"]))
   })
 
