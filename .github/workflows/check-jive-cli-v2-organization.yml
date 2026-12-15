@@ -560,20 +560,20 @@ jobs:
           install -m 700 "$(command -v bun)" "$home/bun"
           install -m 700 "$PAIR/home-site-help/jive" "$home/jive"
           cmp "$PAIR/home-site-help/jive" "$home/jive"
-          # Check the cross-package test with the organization's strict settings and the CLI's alias.
+          # This process runs under Bun. Match the CLI's standard library and import alias.
           cat > tsconfig.paired-site.json <<'JSON'
           {
             "extends": "./tsconfig.json",
-            "compilerOptions": { "paths": { "@/*": ["../cli/src/*"] } },
+            "compilerOptions": { "lib": ["ESNext"], "paths": { "@/*": ["../cli/src/*"] } },
             "include": ["test/site-backend.ts", "../cli/src/compiled-cli/installed-site.test.ts"]
           }
           JSON
           log="$home/paired-types.log"
+          types=0
           loopback HOME="$home" TMPDIR="$home/tmp" node_modules/.bin/tsc --noEmit --pretty false \
             --listFiles -p tsconfig.paired-site.json </dev/null > "$log" 2>&1 || {
-            status=$?
+            types=$?
             grep -Eo '^[-@a-zA-Z0-9_./]+\([0-9]+,[0-9]+\): error TS[0-9]+' "$log" | head -40 || true
-            exit "$status"
           }
           grep -Fxq "$PAIR/organization/test/site-backend.ts" "$log"
           grep -Fxq "$PAIR/cli/$client" "$log"
@@ -581,6 +581,7 @@ jobs:
           suite installed-site env CI=true "$home/bun" test --timeout 90000 "./$client"
           grep -Fq 'installed-site.test.ts:' "$PAIR/installed-site.log"
           if grep -Eq '^[[:space:]]*[1-9][0-9]* (skip|fail)' "$PAIR/installed-site.log"; then exit 1; fi
+          exit "$types"
 
       - name: Install a clean default bootstrap from the paired archives
         timeout-minutes: 5
