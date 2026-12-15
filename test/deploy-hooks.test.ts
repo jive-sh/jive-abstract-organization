@@ -209,7 +209,8 @@ const cliRun = async (input: {
   return { calls, exit, organizationId }
 }
 
-const reportUrl = JSON.stringify([{ name: "WORKER_REPORT_URL", value: "https://configured.convex.site/connectors/compute/digitalocean/worker-report" }])
+const workerReport = { name: "WORKER_REPORT_URL", value: "https://configured.convex.site/connectors/compute/digitalocean/worker-report" }
+const reportUrl = JSON.stringify([workerReport])
 
 describe("upgrading a managed organization through its regular deploy", () => {
   const url = "https://configured.convex.cloud"
@@ -325,11 +326,27 @@ describe("upgrading a managed organization through its regular deploy", () => {
     expect(String(exit.cause)).not.toMatch(/must-not-escape|synthetic-env|test-only/)
   })
 
-  test.each([{ name: "JIVE_ORGANIZATION_ID" }, { name: "JIVE_ORGANIZATION_ID=tenant-2" }])("connectors cannot set $name", async ({ name }) => {
-    const serverEnvironment = JSON.stringify([{ name, value: "tenant-2" }])
-    const result = await cliRun({ ...upgrade, serverEnvironment })
-    expect(Exit.isFailure(result.exit)).toBe(true)
-    expect(result.calls.at(-1)?.args).toEqual(["run", "connectors:serverEnvironment", "{}"])
+  test.each([
+    { name: "JIVE_ORGANIZATION_ID" },
+    { name: "JIVE_ORGANIZATION_ID=tenant-2" },
+    { name: "CONNECTION_KEY" },
+    { name: "WORKER_SIGNING_KEY" },
+  ])("rejects $name before writing any connector variables", async ({ name }) => {
+    const serverEnvironment = JSON.stringify([workerReport, { name, value: "must-not-escape" }])
+    const { calls, exit } = await cliRun({ ...upgrade, serverEnvironment })
+    if (Exit.isSuccess(exit)) throw new Error("Expected the connector variables to be refused")
+    expect(String(exit.cause)).toContain("invalid or reserved environment variable")
+    expect(String(exit.cause)).not.toContain("must-not-escape")
+    expect(calls.slice(-2).map(({ args }) => args)).toEqual([
+      ["run", "ssh:ensure", "{}"],
+      ["run", "connectors:serverEnvironment", "{}"],
+    ])
+  })
+
+  test("sets the connector's worker report URL through stdin on upgrade", async () => {
+    const { calls, exit } = await cliRun({ ...upgrade, serverEnvironment: reportUrl })
+    expect(Exit.isSuccess(exit)).toBe(true)
+    expect(calls).toContainEqual({ args: ["env", "set", workerReport.name], stdin: workerReport.value })
   })
 })
 
