@@ -8,7 +8,7 @@ on:
   pull_request:
   push:
     # Branch filters also stop tag pushes unless tags are included explicitly.
-    branches-ignore: [check/jive-cli-v2-organization-20261215, check/jive-cli-v2-org-compat-20261215, check/jive-cli-v2-org-bound-20261215]
+    branches-ignore: [check/jive-cli-v2-organization-20261215, check/jive-cli-v2-org-compat-20261215, check/jive-cli-v2-org-bound-20261215, check/jive-cli-v2-org-session-20261215]
     tags: ['**']
   workflow_dispatch:
 
@@ -26,9 +26,10 @@ jobs:
       github.ref != 'refs/heads/check/jive-cli-v2-organization-20261215' &&
       github.ref != 'refs/heads/check/jive-cli-v2-org-compat-20261215' &&
       github.ref != 'refs/heads/check/jive-cli-v2-org-bound-20261215' &&
+      github.ref != 'refs/heads/check/jive-cli-v2-org-session-20261215' &&
       (github.event.pull_request.head.repo.full_name != github.repository ||
        (github.head_ref != 'check/jive-cli-v2-organization-20261215' && github.head_ref != 'check/jive-cli-v2-org-compat-20261215' &&
-        github.head_ref != 'check/jive-cli-v2-org-bound-20261215'))
+        github.head_ref != 'check/jive-cli-v2-org-bound-20261215' && github.head_ref != 'check/jive-cli-v2-org-session-20261215'))
     name: Pipeline
     uses: jive-sh/jive/.github/workflows/reusable-pipeline.yml@main
     secrets: inherit

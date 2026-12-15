@@ -288,12 +288,28 @@ test("a binding changed during a call invalidates the answer and never retries",
   expect(state.calls).toHaveLength(1)
 })
 
-test("an expired connection or a replaced provider account cannot complete an operation", async () => {
+const update = { operation: "update", input: { changes: {} } }
+const boundUpdate = {
+  operation: update.operation, args: { ...update.input, id, connection: "second", caller: { organization, holder: "account:person" } },
+}
+
+test("the connector can renew the bound account's expired access token during an update", async () => {
+  const { state, invoke } = fixture({ afterCall: () => { state.accounts[1]!.expiresAt = Date.now() + 60_000 } })
+  state.accounts[1]!.expiresAt = 1
+  expect(await invoke(update)).toEqual({ status: "ready", resource: { id } })
+  expect(state.calls).toEqual([boundUpdate])
+})
+
+test("a refused renewal stops the update without retrying or falling back to another account", async () => {
+  const { state, invoke } = fixture()
+  state.accounts[1]!.expiresAt = 1
+  state.result = { status: "refused", reason: "private renewal diagnostic" }
+  expect(await invoke(update)).toEqual(refused)
+  expect(state.calls).toEqual([boundUpdate])
+})
+
+test("replacing the provider account during an update invalidates its result", async () => {
   const { state, invoke } = fixture({ afterCall: () => { state.accounts[1]!.account.id = "replacement" } })
-  state.accounts[1]!.expiresAt = Date.now() - 1
-  expect(await invoke({ operation: "update", input: { changes: {} } })).toEqual(refused)
-  expect(state.calls).toHaveLength(0)
-  state.accounts[1]!.expiresAt = null
-  expect(await invoke({ operation: "update", input: { changes: {} } })).toEqual(refused)
-  expect(state.calls).toHaveLength(1)
+  expect(await invoke(update)).toEqual(refused)
+  expect(state.calls).toEqual([boundUpdate])
 })
