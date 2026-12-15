@@ -374,9 +374,12 @@ test("deploy migrates before grants, binds without creating the proof share and 
     instance: "jive-compute-test/inputs",
   } as const
   const prepare = { identifier: "computeLauncher.js:prepare", functionType: "Mutation", visibility: { kind: "internal" } }
+  const functions = [prepare, ...Object.entries({
+    wake: "Mutation", launch: "Action", worker: "Action", claim: "Mutation", settle: "Mutation", launched: "Query",
+  }).map(([name, functionType]) => ({ ...prepare, identifier: `computeLauncher.js:${name}`, functionType }))]
   const input = {
     names: "CONNECTION_KEY\nWORKER_SIGNING_KEY", serverEnvironment: "[]", source: { name: "acme-gh/app", id: "42" },
-    functionSpec: JSON.stringify({ functions: [prepare] }), namedResources: [entry],
+    functionSpec: JSON.stringify({ functions }), namedResources: [entry],
   }
   const result = await cliRun(input)
   expect(Exit.isSuccess(result.exit)).toBe(true)
@@ -390,6 +393,9 @@ test("deploy migrates before grants, binds without creating the proof share and 
     "connectors:serverEnvironment", "computeLauncher:prepare", "workflows:provisionResource", "workflows:bindResource", "workflows:register", "computeLauncher:prepare",
   ])
   for (const failure of [{ failPreparation: true }, { functionSpec: JSON.stringify({ functions: [] }) },
+    { functionSpec: JSON.stringify({ functions: functions.filter((fn) => fn.identifier !== "computeLauncher.js:wake") }) },
+    { functionSpec: JSON.stringify({ functions: functions.map((fn) =>
+      fn.identifier === "computeLauncher.js:wake" ? { ...fn, visibility: { kind: "public" } } : fn) }) },
     { functionSpec: JSON.stringify({ functions: [{ ...prepare, visibility: { kind: "public" } }] }) }]) {
     const failed = await cliRun({ ...input, ...failure, namedResources: declared })
     expect(Exit.isFailure(failed.exit)).toBe(true)

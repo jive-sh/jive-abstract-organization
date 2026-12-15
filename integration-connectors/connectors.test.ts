@@ -491,6 +491,25 @@ describe("compute", () => {
       await expect(runAdmin("connection:migrateFilesystems", { organization: "other", connection }, "computeDigitalOcean")).rejects.toThrow()
     })
 
+    test("the old and new filesystem routes enforce the member and CI gates before any provider action", async () => {
+      const foreign = "computeDigitalOcean:other"
+      const spec = { pool: "jive-compute-test", name: "cache", sizeGib: 100, region: "nyc3" }
+      const id = "jive-compute-test/cache"
+      const person = await personToken()
+      const job = await jobToken()
+      for (const [name, route] of [["Filesystem", "filesystem"], ["Volume", "volume"]] as const) {
+        for (const [operation, data] of [["create", { spec }], ["remove", { id }]] as const) {
+          const args = { ...data, connection: foreign }
+          const path = `/ci/compute/${operation}-${route}`
+          const refusal = { status: "refused", reason: "That isn't one of the organization's digitalocean connections." }
+          expect(await action(person, `compute:${operation}${name}`, args)).toEqual(refusal)
+          expect(await ci(job, path, args)).toMatchObject({ status: 200, body: refusal })
+          expect((await ci(null, path, args)).status).toBe(401)
+          expect((await ci(job, path, { ...args, caller: { holder: "account:owner" } })).status).toBe(400)
+        }
+      }
+    })
+
     test("only an owner grants it, and the grant names the repository by its GitHub id", async () => {
       const grants = [{ resourceType: "worker", instance: "jive-compute-test", permission: "run" }]
       expect(await action(await personToken({ role: "member" }), "compute:allow", { holder: { repository: "42" }, grants })).toEqual({ status: "refused", reason: "Only an owner of this organization may grant compute." })

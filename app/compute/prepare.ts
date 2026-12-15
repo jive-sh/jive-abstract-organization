@@ -1,6 +1,6 @@
-import { internalMutationGeneric, type FunctionReference, type GenericDatabaseReader, type GenericDataModel } from "convex/server"
-import { MAX_COMPUTE_GRANTS } from "@jive-sh/workflow-platform"
+import { internalMutationGeneric, type FunctionReference, type GenericDatabaseReader, type GenericDataModel, type GenericMutationCtx } from "convex/server"
 import { v } from "convex/values"
+import { activateComputeScheduler } from "@jive-sh/workflow-platform"
 import { validComputeInstance } from "../../src/shared/compute-instance"
 import type { ResourceDataModel } from "../workflows/resources"
 import type { ConnectionApi } from "jive-abstract-connector"
@@ -16,7 +16,7 @@ export async function requireActiveCompute(db: GenericDatabaseReader<GenericData
 }
 
 /** Migrate metadata in one transaction. Sealed credentials never leave the mutation or reach deployment logs. */
-export function prepareCompute(organization: string, mount: string, component: object, workerScopedPool?: string) {
+export function prepareCompute(organization: string, mount: string, component: object, module: string, workerScopedPool?: string) {
   const { connection } = component as { connection: Migration }
   return internalMutationGeneric({
     args: {
@@ -24,7 +24,7 @@ export function prepareCompute(organization: string, mount: string, component: o
       provision: v.optional(v.array(v.object({ connection: v.string(), instance: v.string() }))),
     },
     returns: v.object({ grants: v.number(), resources: v.number() }),
-    handler: async (ctx, args) => {
+    handler: async (ctx: GenericMutationCtx<ResourceDataModel>, args) => {
       if (args.organization !== organization) throw new Error("Compute deployment belongs to another organization")
       // Reject a mismatched provisioning request before deployment can make any paid call.
       for (const entry of args.provision ?? []) {
@@ -39,6 +39,8 @@ export function prepareCompute(organization: string, mount: string, component: o
       if (args.activate) {
         if (!state || state.workerScopedPool !== workerScopedPool) throw new Error("Prepare compute before activation")
         await ctx.db.patch(state._id, { active: true })
+        // Scheduling and enabling starts commit together, including on a repeated deployment.
+        await activateComputeScheduler(ctx, { module })
         return counts
       }
       const attached = mount === "computeDigitalOcean" ? await ctx.runQuery(connection.forOrganization, { organization }) : []
@@ -53,11 +55,9 @@ export function prepareCompute(organization: string, mount: string, component: o
       }
       // Preserve the binding ID as well as the connector's existing share ID.
       const owned = new Set(attached.map((one) => `${mount}:${one.connection}`))
-      const db: GenericDatabaseReader<ResourceDataModel> = ctx.db
-      const legacy = await db.query("resourceBindings").withIndex("by_provider_type", (q) =>
-        q.eq("provider", "compute").eq("type", "volume")).take(MAX_COMPUTE_GRANTS + 1)
-      if (legacy.length > MAX_COMPUTE_GRANTS) throw new Error("Too many legacy bindings for one migration")
-      for (const row of legacy) {
+      const legacy = ctx.db.query("resourceBindings").withIndex("by_provider_type", (q) =>
+        q.eq("provider", "compute").eq("type", "volume"))
+      for await (const row of legacy) {
         if (owned.has(row.connection)) {
           await ctx.db.patch(row._id, { type: "filesystem" })
         }

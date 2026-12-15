@@ -29,7 +29,7 @@ export const workerChecks = (input: { readonly organization: string }) => {
     const who = workerOf(await ctx.auth.getUserIdentity(), { organization: input.organization, purpose, ownIssuer: organizationIssuer() })
     if (who.issuedBy === "organization" && who.device.startsWith("compute:")) {
       const launch = await liveLaunch(ctx.db, who.device, who.workflows)
-      if (!launch) throw new ConvexError({ tag: "WorkerRefused", message: REFUSED })
+      if (!launch || (launch.receipt && launch.receipt.organization !== input.organization)) throw new ConvexError({ tag: "WorkerRefused", message: REFUSED })
     }
     return who
   }

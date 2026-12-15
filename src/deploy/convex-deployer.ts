@@ -73,6 +73,11 @@ const FunctionSpec = Schema.fromJsonString(Schema.Struct({
   ])),
 }))
 
+const computeExports = [
+  ["prepare", "Mutation"], ["wake", "Mutation"], ["launch", "Action"], ["worker", "Action"],
+  ["claim", "Mutation"], ["settle", "Mutation"], ["launched", "Query"],
+] as const
+
 const requiredMoveExports = [
   { identifier: "connectors.js:connectionMovePlan", functionType: "Query" },
   { identifier: "connectors.js:recordConnectionMove", functionType: "Mutation" },
@@ -229,8 +234,14 @@ export class ConvexCliDeployer implements IConvexDeployer {
       )
       const prepare = functions.find((fn) => "identifier" in fn && fn.identifier === "computeLauncher.js:prepare")
       const compute = setup.namedResources?.length || setup.bindings.some((binding) => binding.provider === "compute")
-      if ((prepare && (prepare.functionType !== "Mutation" || !("visibility" in prepare) || prepare.visibility.kind !== "internal")) ||
-          (compute && !prepare)) return yield* Effect.fail(new Error("Export computeLauncher:prepare as an internal mutation before binding compute."))
+      if (prepare || compute) {
+        for (const [name, type] of computeExports) {
+          if (!functions.some((fn) => "identifier" in fn && fn.identifier === `computeLauncher.js:${name}` &&
+              fn.functionType === type && fn.visibility.kind === "internal")) {
+            return yield* Effect.fail(new Error(`Export computeLauncher:${name} as an internal ${type} before binding compute.`))
+          }
+        }
+      }
       if (prepare) {
         const provision = setup.namedResources?.filter((entry) => entry.create).map(({ connection, instance }) => ({ connection, instance }))
         yield* convex(["run", "computeLauncher:prepare", JSON.stringify({

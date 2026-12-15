@@ -29,6 +29,7 @@ import {
   taskFileValidator,
   workforceHooksValidator,
 } from "@jive-sh/workflow-platform"
+import { boundArguments } from "./resource-call"
 import { provisionResource } from "../compute/provision"
 import { requireWorkflowPerson } from "./person"
 import { installedByName, refuseWorkflowListsThatDiffer } from "./install"
@@ -342,6 +343,11 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
           if (args.generation || (resolved.bound.provider === "agentic" && resolved.bound.type === "generative-inference")) {
             return refused("inference requires the run's selected model resource")
           }
+          if (runId === undefined) return refused("resource calls require a running step")
+          const active = await ctx.runQuery(installed(args.workflow).component.worker.runOf, { run: runId })
+          if (active?.status !== "running" || active.workflow !== args.workflow || active.step !== args.step) {
+            return refused("the resource call does not belong to the current run")
+          }
           return resolved
         }
         if (runId === undefined) return refused("this inference resource requires a running step's model selection")
@@ -368,17 +374,25 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       handler: async (ctx, args): Promise<unknown> => {
         const run = await ctx.runQuery(resourceOfRunReference as any, { workflow: args.workflow, step: args.step, resource: args.resource, ...(args.module === "inference" && args.function === "generate" ? { generation: true } : {}), ...(args.run === undefined ? {} : { run: args.run }) }) as Awaited<ReturnType<OrganizationResources["ofRun"]>> & { readonly modelInstance?: string }
         if (run.status === "refused") return run
-        if (args.module === "workers" || args.module === "filesystems" || run.bound.provider === "compute") {
-          if (run.bound.provider !== "compute" || run.bound.type !== "filesystem" || args.module !== "filesystems" ||
-              args.function !== "get" || args.args?.id !== run.bound.instance) {
+        if (run.bound.provider === "compute") {
+          if (run.bound.type !== "filesystem" || args.module !== "filesystems" ||
+              args.function !== "get" || (args.args?.id !== undefined && args.args.id !== run.bound.instance)) {
             return { status: "refused", reason: "A step can read only its bound filesystem." }
           }
         }
         const target = await resourceFunctionOf({ addressOf: async () => inventory.addressOf(run.bound.connection), components: input.components, module: args.module, function: args.function, args: args.args })
         if (target.status === "refused") return target
+        const declared = installed(args.workflow).definition.graph.resources?.[args.resource]
+        if (!declared || declared.provider !== run.bound.provider || declared.type !== run.bound.type) {
+          return { status: "refused", reason: "The resource declaration changed." }
+        }
+        const own = boundArguments({
+          binding: run.bound, permissions: declared.permissions ?? [],
+          module: args.module, operation: args.function, args: target.args, modelInstance: run.modelInstance,
+        })
+        if (!own) return { status: "refused", reason: "The requested operation is outside this resource binding." }
         return await ctx.runAction(target.reference, {
-          ...target.args,
-          ...(run.modelInstance === undefined ? {} : { id: run.modelInstance }),
+          ...own,
           connection: target.address.componentConnection,
           caller: { holder: workflowHolder(args.workflow), organization: input.connectors.organization },
         })

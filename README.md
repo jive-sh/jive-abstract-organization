@@ -41,7 +41,8 @@ server, built from this abstract and deployed from the organization's repository
 - For the app's function modules:
   - `connectorFunctions({ organization, installed, components, signInOf? })`, the functions over the connectors (below).
   - `computeFunctions({ organization, mount, system, components })`: `allow`, `run`, `get`, `remove`, `createFilesystem` and
-    `removeFilesystem` over the organization's compute connector, and `workerReport`, the HTTP action `http.ts` routes at
+    `removeFilesystem` over the organization's compute connector. Existing apps can also export `createVolume` and
+    `removeVolume` as aliases. The HTTP action `workerReport` is routed by `http.ts` at
     `workerReportPath` (`/connectors/compute/digitalocean/worker-report` for DigitalOcean).
   - `pipelineSiteFunctions({ organization, mount, components, module })`: `archiveUploadUrl`, `publish`, `publication`
     and the internal `archiveSize`, over the organization's GitHub Pages connector.
@@ -114,13 +115,15 @@ to call, so no function here stores it.
 
 A resource a workflow declares (`resources: { source: { provider: "git-host", type: "repository", permissions: ["read"] } }`)
 is bound to one connection of the inventory, read from the connectors each time a binding is checked, so a connection
-made or ended since the last deploy counts at once.
+made or ended since the last deploy counts at once. Git organization and repository IDs use the provider's canonical
+spelling. A stored `Jive-SH/Docs` binding still reads `jive-sh/docs`. Reading it leaves the original row intact.
+The next bind writes the canonical ID. Case-sensitive model IDs, library IDs and child paths retain their spelling.
 
 Binding a resource also grants the workflow, as the holder `workflow:<name>`, exactly the permissions it declares on the
 bound instance, at that connection's connector, in the same transaction (0.14.0). The organization's binding is its
 consent to the workflow using the resource, so no owner grants it separately. Binding it elsewhere moves the grant, and
-unbinding takes it away. A permission the connector doesn't have refuses the binding. A compute worker resource grants
-nothing here: on the compute connection, the launcher's grants for the workflow's machines include these.
+unbinding takes it away. A permission the connector doesn't have refuses the binding. A compute worker resource declares
+`permissions: ["run"]` on its bound pool. Moving or removing that binding revokes access on the old pool.
 
 A run of a step that lists a resource reaches it through that connector's API, never with its credential (Resource
 calls, below). A workflow with an unbound resource starts nothing: `createTask` and
@@ -488,7 +491,9 @@ it removes a stored blob only when its server-issued marker identifies exactly o
 
 The same bearer and HTTP statuses apply to `/ci/caller` (`{}` → `{ status: "allowed", kind: "job", holder }`),
 `/ci/connectors/call`, `/ci/connectors/issue`, and `/ci/compute/{run,get,remove,create-filesystem,remove-filesystem}`.
-Connector and compute operations use their existing arguments and response shapes.
+The earlier `/ci/compute/create-volume` and `/ci/compute/remove-volume` routes call the same handlers as
+`/ci/compute/create-filesystem` and `/ci/compute/remove-filesystem`. Both pairs require the same verified
+pipeline token, repository grant and arguments. Neither route grants access to a workflow.
 
 ## Compute
 
@@ -496,11 +501,20 @@ A workflow declares the image, command, CPU, memory, network, timeout and filesy
 The organization chooses the provider account, worker pool and shared filesystems.
 The workflow platform starts and removes workers through those bindings.
 
-This integration requires `@jive-sh/workflow-platform@^2.3.0`. The compute resource contract is
-`jive-abstract-resource-provider-compute@0.2.0`. For DigitalOcean, install `jive-connector-digitalocean@0.2.0`
-and keep the existing `computeDigitalOcean` mount.
+Use `@jive-sh/workflow-platform@^2.3.0` with a connector that implements the bound worker actions below.
+The DigitalOcean 0.2.0 filesystem API alone cannot launch these workers. Keep the existing `computeDigitalOcean` mount.
 
 ### Bind compute resources
+
+Declare the permissions in the workflow. List both local names in the compute step's `access.resources`.
+In `machine.filesystems`, refer to `data` by name and supply the path and optional `readOnly` flag.
+
+```ts
+const resources = {
+  machines: { provider: "compute", type: "worker", permissions: ["run"] },
+  data: { provider: "compute", type: "filesystem", permissions: ["mount"] },
+}
+```
 
 In `package.json`, give each resource a name under `jive.organization.namedResources`. For example, the following
 organization binds the `build` workflow's `machines` and `data` resources to a pool and a shared filesystem.
@@ -538,7 +552,9 @@ size or region, or is still creating the share. Retry once the share is ready. R
 
 ### Connect the platform to the app
 
-Keep the cron target `computeLauncher:launch`. In `computeLauncher.ts`, export the platform functions through the app.
+Keep the module path `computeLauncher.ts` and export the platform's internal functions. Remove the old
+`computeLauncher:launch` entry from the app's cron file. Keep unrelated timers. The platform owns the
+recurring wake and its interval. The app supplies no schedule.
 
 ```ts
 import { componentsGeneric } from "convex/server"
@@ -546,7 +562,7 @@ import { computeLauncherFunctions } from "jive-abstract-organization/app/index.j
 import { connectors, organization } from "./installed"
 import { workflows } from "./installedWorkflows"
 
-export const { prepare, launch, check, worker, claim, settle, launched } = computeLauncherFunctions({
+export const { prepare, wake, launch, worker, claim, settle, launched } = computeLauncherFunctions({
   organization, module: "computeLauncher", mount: "computeDigitalOcean", workerModule: "workers",
   workflows, components: componentsGeneric(), connectors: { organization, installed: connectors },
 })
@@ -558,22 +574,27 @@ requesting a machine, the platform reads the current activation, graph, bindings
 agent steps it uses the same model priority, active claims and connector capacity as a task take. Admission
 does not reserve the model. Only taking a task writes its model claim.
 
-The platform passes Convex handles for `workers.create`,
-`workers.get` and `workers.remove` to scheduled actions. A workflow gets `run` on its pool and its own worker IDs,
-plus its declared grants on that connection. A mount requires `mount` on the bound filesystem. The step chooses
-the path and whether to mount read-only. Only the worker receives its token, scoped to one workflow until its
-deadline. On every take, the app compares the recorded step and launch assignment with the registered graph,
-installed definition and current bindings in the transaction that claims the task. A new image, a different
-share on the same account or a changed grant prevents another take. The worker can still heartbeat and finish
-a run it owns.
+The organization resolves the named resource against the installed step and its current binding. For a declared
+`run` permission, `workerCapability` supplies the organization, the workflow holder and three internal Convex
+action references. The platform calls `workers.createBound({ connection, caller, id, spec })` with the exact
+bound pool as both `id` and `spec.pool`. It records the original connection, caller, pool and handles for
+`workers.getBound({ connection, caller, id, worker })` and `workers.removeBound({ connection, caller, id, worker })`.
+The connector checks the current exact pool grant and the original holder, organization, connection and
+worker on every read or removal. No launch grants access to a new worker ID.
 
-Binding, moving or unbinding a filesystem replaces the workflow's grants in the same transaction, even when
-the worker pool stays on that account. Registration also removes grants for resources the workflow dropped.
-The platform builds the complete grant list from current declarations and its indexed launch records. A pool
-grant is needed only for creation. Moving the last pool leaves exact worker IDs for cleanup. A failed removal
-keeps that access until the connector confirms removal or absence. For a pool that remains bound, the platform keeps
-result access for ten minutes after the deadline. If all required grants cannot fit in one connector request, the
-transaction fails without replacing the previous list.
+Each filesystem needs `mount` on the same connection. A mount is writable unless `readOnly` is true.
+The worker token names one workflow and expires at the machine deadline. In the task take transaction,
+the app compares the recorded assignment with the registered graph, installed step and current bindings.
+A new image, another step, a changed grant or a rebound share blocks the take. The device can still
+heartbeat and finish a run it owns.
+
+Binding changes replace the workflow's declared grants on each affected connection in the same transaction.
+Registration also revokes grants for dropped declarations. Changing a share revokes its old grant even when
+the pool stays bound. Moving or removing the last pool binding immediately revokes workflow access to
+its workers. The platform cannot redirect a receipt or grant itself access. The connector handles cleanup
+on a worker report or at its deadline using the verified original connection. The platform marks the receipt
+`cleanupUnconfirmed` and keeps the reservation until the token expires. An ended reservation alone does not
+confirm provider removal. A legacy row without a receipt must drain under the old installation before cutover.
 
 Keep `resourceTables` and `computeLauncherTables` in the app schema and `machineLaunchUses` in `workflowFunctions`' `otherUses`.
 Before upgrading, suspend the old cron, manual checks, sign-in changes and grant changes. Let existing
@@ -581,7 +602,7 @@ workers and in-flight launcher actions finish. Then verify zero queued and runni
 in `computeLaunches` and zero tracked workers awaiting removal at the provider. Keep the trigger suspended
 through the checks and deployment so an old action cannot race the new launcher. Leave ended rows in place.
 Keep the original mount, table, worker signing key and report route. Complete the connector's metadata
-migration and wait for the launch indexes before resuming the single cron. Older launch rows have no step or
+migration and wait for the launch indexes before activation. Leave the old cron disabled. Older launch rows have no step or
 scheduled job. Their original workflow, deadline and terminal state still govern access and their history remains readable.
 
 Deployment calls the internal `computeLauncher:prepare` mutation before provisioning or binding. On
@@ -593,8 +614,12 @@ aggregate counts of changed `grants` and `resources`. A replay returns zero for 
 and grants with the pre-upgrade inventory and confirm no legacy selections or grants remain. This migration
 never creates a share, copies credentials or changes worker records.
 
-The cron can refresh existing machines during preparation. It cannot start a machine until deployment calls
-`prepare` with `activate: true` after successful registration. A legacy token can still heartbeat and finish the
+The platform can refresh workers with bound receipts during preparation. A live legacy row without a receipt
+blocks new starts for its workflow. Only the original installation can finish its cleanup. Never invent a receipt
+or mark a worker removed to clear the fence. New starts remain disabled until deployment calls
+`prepare` with `activate: true` after binding and registration. That mutation also initializes the platform
+scheduler. Repeated activation keeps one scheduled wake. The platform keeps checking live workers for
+completion and removal even when queues are empty. A legacy token can still heartbeat and finish the
 run that device already took. It cannot take another one. For a scoped connector, pass its trusted pool name
 as `workerScopedPool` to both `computeLauncherFunctions` and `workerFunctions`. Keep the same value in the
 connector's `WORKER_SCOPED_POOL` setting. For the isolated test pool, set
@@ -604,9 +629,10 @@ with `jive-compute-test/`. Confirm exactly one organization-visible connection t
 match its ID to the manifest. Workers outside that pool must finish under their original configuration.
 Scoped cleanup excludes untagged orphans without a matching worker record.
 
-The internal `check({ pool })` starts a short diagnostic under `organization:compute-check`. Use `worker({ worker })`
+Use `worker({ worker })` with the original launch receipt
 to read a worker's status. For people and CI jobs, `computeFunctions` exposes `run`, `get`, `remove`, `createFilesystem`
-and `removeFilesystem` under each caller's grants. Only an owner can call `allow`. Each worker reports once with its
+and `removeFilesystem` under each caller's grants. Member actions `compute:createVolume` and `compute:removeVolume`
+remain aliases for the same filesystem operations. Only an owner can call `allow`. Each worker reports once with its
 own secret through `/connectors/compute/digitalocean/worker-report`.
 
 ## Resource calls (0.14.0)
@@ -621,8 +647,28 @@ function of the connector the resource is bound to, as its run:
    the machines the step runs on are each refused with why.
 3. The function must be one a caller may call: never a connection's or sign-in's own function, and arguments that name
    neither the connection nor the caller (`resourceFunctionOf`, the same rule `call` holds a CI job or a person to).
-4. The connector's function runs on the bound connection with the caller `workflow:<name>`. The connector checks the
-   binding's grant, opens its sealed credential and answers; the credential never leaves it.
+4. The organization checks the run is still active for that workflow and step. It matches the module, operation
+   and required permission to the declared resource's provider definition and supplies the bound instance.
+   A conflicting ID, a sibling resource's operation and an unrestricted list are refused.
+5. The connector checks the grant for `workflow:<name>` on the bound connection and opens its credential internally.
+
+For the operations below, omit the model, bucket or library ID. The server supplies `id` from the binding.
+A child key or path stays in the request. For example, a step listing `inputs` can request
+`{ resource: "inputs", module: "buckets", function: "getObject", args: { key: "source/main.c" } }`.
+
+| Provider and type | Module and function | Step arguments | Permission |
+| --- | --- | --- | --- |
+| `classifier.classifier` | `classifiers:classify` | `state`, `questions` | `classify` |
+| `object-store.bucket` | `buckets:getObject` | `key` | `read` |
+| `object-store.bucket` | `buckets:listObjects` | `prefix`, optional `cursor` | `read` |
+| `skill-files.library` | `libraries:listSkills` | none | `read` |
+| `skill-files.library` | `libraries:listFiles` | optional `cursor` | `read` |
+| `skill-files.library` | `libraries:readFile` | `path` | `read` |
+| `skill-files.library` | `libraries:writeFile` | `path`, `text`, `ifHash` | `write` |
+
+The server reads the module, argument names and permissions from the provider package. It resolves the
+action on the installed component for the bound connection. An operation without a trusted provider
+definition is refused. Model generation separately requires the run's admitted model.
 
 Every refusal before the connector answers `{ status: "refused", reason }`, the same shape a connector refuses with.
 The app exports `resourceCall` from its `workers` module and `resourceOfRun` and `callResource` from its `workflows`

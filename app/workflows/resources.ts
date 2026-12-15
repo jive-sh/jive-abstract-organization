@@ -1,9 +1,13 @@
 import { type DataModelFromSchemaDefinition, defineSchema, defineTable, type GenericMutationCtx, type GenericQueryCtx } from "convex/server"
 import { ConvexError, v, type Infer } from "convex/values"
-import { boundResourceValidator, computeLauncherTables, computeWorker, computeWorkerGrants, MAX_COMPUTE_GRANTS, resourceDeclarationValidator, type BoundResource, type ResourceDeclaration } from "@jive-sh/workflow-platform"
+import { boundResourceValidator, computeLauncherTables, computeWorker, resourceDeclarationValidator, type BoundResource, type ResourceDeclaration } from "@jive-sh/workflow-platform"
 import type { Connection, ConnectorGrant, ConnectorInventory, InventoryReader, InventoryWriter } from "../connectors/inventory"
 import { validComputeInstance } from "../../src/shared/compute-instance"
 import type { InstalledWorkflow } from "./functions"
+import { canonicalBindingId } from "./resource-call"
+
+/** Convex limits a single array, including a complete connector grant replacement, to 8,192 entries. */
+const MAX_CONNECTOR_GRANTS = 8192
 
 export const resourceBindingArgs = {
   workflow: v.string(), resource: v.string(), connection: v.string(), instance: v.string(),
@@ -104,14 +108,15 @@ export class OrganizationResources {
   }
 
   private async bindingOf(ctx: Reads, input: { readonly workflow: string; readonly resource: string }) {
-    return ctx.db
+    const row = await ctx.db
       .query("resourceBindings")
       .withIndex("by_workflow_resource", (q) => q.eq("workflow", input.workflow).eq("resource", input.resource))
       .unique()
+    return row && { ...row, instance: canonicalBindingId(row, row.instance) }
   }
 
   private async computeAvailable(ctx: Reads, connection: string, type: string, instance: string, permissions: readonly string[]) {
-    if (!validComputeInstance(type, instance)) return false
+    if (!validComputeInstance(type, instance) || (type === "worker" && !permissions.includes("run"))) return false
     const installation = await ctx.db.query("computePreparation").unique()
     if (!installation || !connection.startsWith(installation.mount + ":")) return false
     const pool = installation.workerScopedPool
@@ -252,51 +257,49 @@ export class OrganizationResources {
     return declared[1]
   }
 
-  /** A pool is only a possible creation target. Only the platform can turn a launch into a run grant. */
-  private async boundAccess(ctx: Reads, input: { readonly workflow: string; readonly connection: string }) {
-    const grants: ConnectorGrant[] = []
-    const pools = new Set<string>()
-    for (const [resource, declared] of this.declaredBy(input.workflow)) {
-      const binding = await this.bindingOf(ctx, { workflow: input.workflow, resource })
-      if (binding === null || binding.connection !== input.connection || binding.provider !== declared.provider || binding.type !== declared.type) continue
-      if (binding.provider === "compute" && !await this.computeAvailable(ctx, binding.connection, binding.type, binding.instance, declared.permissions ?? [])) continue
-      if (isComputeWorker(declared)) pools.add(binding.instance)
-      else for (const permission of declared.permissions ?? []) grants.push({ resourceType: declared.type, instance: binding.instance, permission })
-    }
-    return { grants, pools }
-  }
-
-  async grantsOn(ctx: Reads, input: { readonly workflow: string; readonly connection: string }): Promise<ReadonlyArray<ConnectorGrant>> {
-    return (await this.boundAccess(ctx, input)).grants
-  }
-
-  /** Rebuild the complete holder grant list in the binding transaction, even when only a mount changed. */
-  async reconcileGrants(ctx: Writes, input: { readonly workflow: string; readonly connection: string }, checked?: Connection): Promise<void> {
+  /** Apply only the declared permissions, on exactly the instances bound to this connection. */
+  private async regrant(ctx: Writes, input: { readonly workflow: string; readonly connection: string }, checked?: Connection): Promise<void> {
     const address = this.inventory.addressOf(input.connection)
     if (!address) return
     const account = checked ?? await this.inventory.connection(ctx, input.connection)
     if (!account) return
     const holder = workflowHolder(input.workflow)
-    const { grants: bound, pools } = await this.boundAccess(ctx, input)
-    let grants = bound
-    if (account.types.some(({ provider, type }) => provider === "compute" && type === "worker")) {
-      const installation = await ctx.db.query("computePreparation").unique()
-      if (!installation || installation.mount !== address.connector.mount) throw new Error("Prepare the installed compute connector before replacing grants")
-      grants = await computeWorkerGrants({
-        db: ctx.db, workflow: input.workflow, holder, mount: installation.mount, connection: address.componentConnection,
-        workerScopedPool: installation.workerScopedPool, pools: [...pools], bound,
-      })
+    const grants: ConnectorGrant[] = []
+    for (const [resource, declared] of this.declaredBy(input.workflow)) {
+      const binding = await this.bindingOf(ctx, { workflow: input.workflow, resource })
+      if (binding === null || binding.connection !== input.connection || binding.provider !== declared.provider || binding.type !== declared.type) continue
+      if (binding.provider === "compute" && !await this.computeAvailable(ctx, binding.connection, binding.type, binding.instance, declared.permissions ?? [])) continue
+      for (const permission of declared.permissions ?? []) grants.push({ resourceType: declared.type, instance: binding.instance, permission })
+    }
+    if (grants.length > MAX_CONNECTOR_GRANTS) throw new Error("Too many connector grants to replace safely")
+    if (account.types.some(isComputeWorker)) {
+      // A legacy worker has no creator receipt. The old installation must finish its cleanup before cutover.
+      let remaining = MAX_CONNECTOR_GRANTS
+      for (const state of ["starting", "running"] as const) {
+        const live = await ctx.db.query("computeLaunches").withIndex("by_workflow_state", (q) =>
+          q.eq("workflow", input.workflow).eq("state", state)).take(remaining + 1)
+        if (live.length > remaining) throw new Error("Too many live machines to replace grants safely")
+        remaining -= live.length
+        for (const row of live) {
+          if (row.holder !== holder || row.connection !== address.componentConnection ||
+              (row.assignment && row.assignment.mount !== address.connector.mount)) continue
+          if (!row.receipt) {
+            throw new ConvexError({ tag: "ComputeDrainRequired", message: "Drain legacy workers before replacing their grants." })
+          }
+        }
+      }
     }
     await this.inventory.allow(ctx, { connection: input.connection, holder, grants })
   }
 
   /** A removed declaration has no bind call at deploy. Revoke its stale grants as part of registration. */
   async reconcileComputeBindings(ctx: Writes, workflow: string) {
-    const stored = await ctx.db.query("resourceBindings").withIndex("by_provider_workflow", (q) =>
-      q.eq("provider", "compute").eq("workflow", workflow)).take(MAX_COMPUTE_GRANTS + 1)
-    if (stored.length > MAX_COMPUTE_GRANTS) throw new Error("Too many compute bindings to reconcile safely")
-    for (const connection of new Set(stored.map((row) => row.connection))) {
-      await this.reconcileGrants(ctx, { workflow, connection })
+    const stored = ctx.db.query("resourceBindings").withIndex("by_provider_workflow", (q) =>
+      q.eq("provider", "compute").eq("workflow", workflow))
+    const connections = new Set<string>()
+    for await (const row of stored) connections.add(row.connection)
+    for (const connection of connections) {
+      await this.regrant(ctx, { workflow, connection })
     }
   }
 
@@ -323,12 +326,12 @@ export class OrganizationResources {
     if (declared.provider === "compute" && !(await this.computeAvailable(ctx, input.connection, declared.type, input.instance, declared.permissions ?? []))) {
       throw new ConvexError({ tag: "ResourceInstanceInvalid", message: "The compute resource is unavailable on this connection." })
     }
-    const row = { workflow: input.workflow, resource: input.resource, connection: input.connection, instance: input.instance, provider: declared.provider, type: declared.type }
+    const row = { workflow: input.workflow, resource: input.resource, connection: input.connection, instance: canonicalBindingId(declared, input.instance), provider: declared.provider, type: declared.type }
     const existing = await this.bindingOf(ctx, input)
     if (existing === null) await ctx.db.insert("resourceBindings", row)
     else await ctx.db.replace(existing._id, row)
-    await this.reconcileGrants(ctx, { workflow: input.workflow, connection: input.connection }, connection)
-    if (existing !== null && existing.connection !== input.connection) await this.reconcileGrants(ctx, { workflow: input.workflow, connection: existing.connection })
+    await this.regrant(ctx, { workflow: input.workflow, connection: input.connection }, connection)
+    if (existing !== null && existing.connection !== input.connection) await this.regrant(ctx, { workflow: input.workflow, connection: existing.connection })
   }
 
   /**
@@ -342,7 +345,7 @@ export class OrganizationResources {
       const declared = this.declaredBy(binding.workflow).find(([name]) => name === binding.resource)?.[1]
       if (declared === undefined || declared.provider !== binding.provider || declared.type !== binding.type) {
         await ctx.db.patch(binding._id, { connection: input.to })
-        if (binding.provider === "compute") await this.reconcileGrants(ctx, { workflow: binding.workflow, connection: input.from })
+        if (binding.provider === "compute") await this.regrant(ctx, { workflow: binding.workflow, connection: input.from })
         continue
       }
       await this.bind(ctx, { workflow: binding.workflow, resource: binding.resource, connection: input.to, instance: binding.instance })
@@ -355,7 +358,7 @@ export class OrganizationResources {
     const existing = await this.bindingOf(ctx, input)
     if (existing === null) return
     await ctx.db.delete(existing._id)
-    await this.reconcileGrants(ctx, { workflow: input.workflow, connection: existing.connection })
+    await this.regrant(ctx, { workflow: input.workflow, connection: existing.connection })
   }
 
   /**

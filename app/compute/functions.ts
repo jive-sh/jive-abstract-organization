@@ -128,14 +128,21 @@ export const computeFunctions = (input: {
   }
   const byId = { connection: ciArguments.optionalString, id: ciArguments.string }
   const bySpec = { connection: ciArguments.optionalString, spec: ciArguments.any }
+  const createShare = ciOperation(createFilesystem, bySpec)
+  const removeShare = ciOperation(removeFilesystem, byId)
   return {
     ...functions,
+    // Preserve the public member and CI routes. Both use the filesystem connector and its current grants.
+    createVolume: functions.createFilesystem,
+    removeVolume: functions.removeFilesystem,
     ci: {
       "/ci/compute/run": ciOperation(run, bySpec),
       "/ci/compute/get": ciOperation(get, byId),
       "/ci/compute/remove": ciOperation(remove, byId),
-      "/ci/compute/create-filesystem": ciOperation(createFilesystem, bySpec),
-      "/ci/compute/remove-filesystem": ciOperation(removeFilesystem, byId),
+      "/ci/compute/create-filesystem": createShare,
+      "/ci/compute/create-volume": createShare,
+      "/ci/compute/remove-filesystem": removeShare,
+      "/ci/compute/remove-volume": removeShare,
     },
   }
 }
