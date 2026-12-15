@@ -87,6 +87,11 @@ if [[ $1 == parity ]]; then
 fi
 
 mode=$1
+if [[ $mode == workflow ]]; then
+  source_at check jive-agentic-workflow-compute-check jive-agentic-workflow-compute-check 0.3.0
+  source "$ci/compose.sh"
+  exit 0
+fi
 [[ $mode == pair || $mode == full ]]
 if [[ $mode == full ]] && grep -Fxq "platform=68a389e5dce4b4bb7cd22544aac829b6091edb83" "$ci/heads"; then
   echo "::error::Full verification requires the reviewed successor to 68a389e."

@@ -89,11 +89,29 @@ audit platform bun run jive:cicd:audit
 passed platform 'resolve mounts'
 passed platform 'cross-connection mount'
 passed platform "rebinding the same filesystem name blocks another take"
-passed platform "a legacy launch counts across cutover"
+passed platform "a receiptless workflow row fences starts"
 passed platform "scope excludes foreign rows"
 pack platform dist/base
 diff -qr "$PAIR/generate/component/_generated" "$PAIR/packs/workflow-platform/component/_generated"
 
+
+build_check() {
+  cd "$PAIR/check"
+  jq -e --arg p "$platform" '.devDependencies[$p]=="2.3.0"' package.json
+  install_archives "$platform"
+  bun run jive:cicd:build
+  verify "$platform"
+  sha256sum -c "$PAIR/check.sha256"
+  mv before.json package.json
+  audit check bun run jive:cicd:audit
+  passed check 'rejects a writable mount'
+  pack check dist/base
+  jq -e '.exports["./workflows"] and .exports["./workflow-names"]' dist/base/package.json
+}
+if [[ $mode == workflow ]]; then
+  build_check
+  return
+fi
 
 # Compare the installed npm artifacts with the registry integrity values pinned at review.
 registry_package() {
@@ -149,17 +167,7 @@ if [[ $mode == pair ]]; then
   exit 0
 fi
 
-cd "$PAIR/check"
-jq -e --arg p "$platform" '.devDependencies[$p]=="2.3.0"' package.json
-install_archives "$platform"
-bun run jive:cicd:build
-verify "$platform"
-sha256sum -c "$PAIR/check.sha256"
-mv before.json package.json
-audit check bun run jive:cicd:audit
-passed check 'rejects a writable mount'
-pack check dist/base
-jq -e '.exports["./workflows"] and .exports["./workflow-names"]' dist/base/package.json
+build_check
 
 cd "$PAIR/consumer"
 jq -e --arg p "$platform" --arg a "$abstract" --arg w "$workflow" --arg d "$ocean" '
