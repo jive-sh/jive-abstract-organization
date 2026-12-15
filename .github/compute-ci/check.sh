@@ -104,7 +104,7 @@ source_at organization jive-abstract-organization jive-abstract-organization 0.2
 if [[ $mode == full || $mode == fixture ]]; then
   source_at check jive-agentic-workflow-compute-check jive-agentic-workflow-compute-check 0.3.0
 fi
-if [[ $mode == full ]]; then
+if [[ $mode == full || $mode == fixture ]]; then
   source_at consumer organization jive-sh-organization 0.14.0
 fi
 source "$ci/compose.sh"

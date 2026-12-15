@@ -129,6 +129,9 @@ if [[ $mode == fixture ]]; then
   cp -R "$ci/fixtures" ci/
   audit shared bun test ./ci/fixtures/record.test.ts
   isolated bun ci/fixtures/check-shared-inputs.ts trace.json
+  cd "$PAIR/consumer"
+  echo "Verify proof ownership and cleanup with the consumer's synthetic shell cases"
+  isolated bash ci/compute-proof.test.sh
   return
 fi
 
