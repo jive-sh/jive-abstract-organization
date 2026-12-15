@@ -795,6 +795,35 @@ connection. Neither installing a connector nor binding a workflow resource regis
 Registration grants no access. The CLI proposal covers listing keys and sizes only. It excludes
 `getObject`, signed downloads, mutations and provisioning.
 
+## Binding a GitHub Pages site for the CLI (unreleased preview)
+
+To register `static-site-host.docs` for `team/handbook`, add this entry to `registrations` in
+the organization's [resources.ts](src/template/src/convex/resources.ts). Replace `second` with the
+ID of a GitHub connection that has Sites enabled.
+
+```ts
+{
+  provider: "static-site-host", name: "docs", type: "site",
+  instance: "team/handbook", connection: "github:second"
+}
+```
+
+```sh
+jive org acme resource static-site-host.docs provision
+```
+
+Registration grants no access. The signed-in member must already have `administer` permission for the
+site named `team/handbook` through that connection. A grant tied to the repository's numeric ID does
+not qualify.
+
+The command requires matching preview versions of the CLI, daemon, organization server, static site
+provider and GitHub connector. The template pins `jive-abstract-resource-provider-static-site-host@0.1.0`
+and `jive-connector-github@0.4.1`. Those versions lack `site.provision`.
+
+The command creates a missing site with GitHub Actions as its publishing source. It leaves existing sites
+unchanged. It publishes no files. The [deployment job](#publishing-a-repositorys-site) still requires
+GitHub Pages to serve the root of the `gh-pages` branch.
+
 ## Declaring Git repositories
 
 In the proposed Git setup interface, an organization lists its repositories in `jive.organization.repositories`
