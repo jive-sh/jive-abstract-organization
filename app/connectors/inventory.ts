@@ -164,6 +164,7 @@ export class ConnectorInventory {
     const types = await ctx.runQuery(component.connection.types, {}) as Array<{ provider: string; type: string; permissions: string[] }>
     const offered = types.filter((one) => one.type === type)
     if (offered.length !== 1 || offered[0]?.provider !== "compute" || !Array.isArray(offered[0].permissions)) return null
+    if (type === "worker" && !offered[0].permissions.includes("run")) return null
     const attached = await ctx.runQuery(component.connection.forOrganization, { organization: this.input.organization })
     const account = enabledAccount(attached, address.componentConnection, "compute", type)
     return account ? { mount, providerAccountId: account.account.id, permissions: offered[0].permissions } : null

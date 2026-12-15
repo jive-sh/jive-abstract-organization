@@ -276,6 +276,7 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       returns: v.null(),
       handler: async (ctx, { workflow, hooks }) => {
         const { component, definition } = installed(workflow)
+        await resources.reconcileComputeBindings(ctx, workflow)
         const source = definition.package === undefined ? undefined : Option.getOrUndefined(definition.package)
         return ctx.runMutation(component.workflows.register, {
           graph: definition.graph, hooks, paused: await workflowsPaused(ctx),

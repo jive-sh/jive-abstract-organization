@@ -496,6 +496,10 @@ A workflow declares the image, command, CPU, memory, network, timeout and filesy
 The organization chooses the provider account, worker pool and shared filesystems.
 The workflow platform starts and removes workers through those bindings.
 
+This integration requires `@jive-sh/workflow-platform@^2.3.0`. The compute resource contract is
+`jive-abstract-resource-provider-compute@0.2.0`. For DigitalOcean, install `jive-connector-digitalocean@0.2.0`
+and keep the existing `computeDigitalOcean` mount.
+
 ### Bind compute resources
 
 In `package.json`, give each resource a name under `jive.organization.namedResources`. For example, the following
@@ -549,21 +553,34 @@ export const { prepare, launch, check, worker, claim, settle, launched } = compu
 ```
 
 The workflow step's `machine.most` caps concurrent workers within the workflow's budgets. The app supplies
-the organization's live bindings and signing key. The platform passes Convex handles for `workers.create`,
+the organization's live bindings and signing key. Before reserving a worker and again immediately before
+requesting a machine, the platform reads the current activation, graph, bindings and spending limit. For
+agent steps it uses the same model priority, active claims and connector capacity as a task take. Admission
+does not reserve the model. Only taking a task writes its model claim.
+
+The platform passes Convex handles for `workers.create`,
 `workers.get` and `workers.remove` to scheduled actions. A workflow gets `run` on its pool and its own worker IDs,
 plus its declared grants on that connection. A mount requires `mount` on the bound filesystem. The step chooses
 the path and whether to mount read-only. Only the worker receives its token, scoped to one workflow until its
 deadline. On every take, the app compares the recorded step and launch assignment with the registered graph,
 installed definition and current bindings in the transaction that claims the task. A new image, a different
 share on the same account or a changed grant prevents another take. The worker can still heartbeat and finish
-a run it owns. If a workflow moves its last worker binding, the old connection keeps `run` only on the exact
-live worker IDs until removal succeeds or the connector confirms absence. Failed removals retain cleanup access.
+a run it owns.
+
+Binding, moving or unbinding a filesystem replaces the workflow's grants in the same transaction, even when
+the worker pool stays on that account. Registration also removes grants for resources the workflow dropped.
+The platform builds the complete grant list from current declarations and its indexed launch records. A pool
+grant is needed only for creation. Moving the last pool leaves exact worker IDs for cleanup. A failed removal
+keeps that access until the connector confirms removal or absence. For a pool that remains bound, the platform keeps
+result access for ten minutes after the deadline. If all required grants cannot fit in one connector request, the
+transaction fails without replacing the previous list.
 
 Keep `resourceTables` and `computeLauncherTables` in the app schema and `machineLaunchUses` in `workflowFunctions`' `otherUses`.
-Before upgrading, suspend the old cron and manual checks, wait for in-flight launcher actions to finish, and
-verify zero queued and running compute tasks in the component counts, zero `starting` and `running` rows
+Before upgrading, suspend the old cron, manual checks, sign-in changes and grant changes. Let existing
+workers and in-flight launcher actions finish. Then verify zero queued and running compute tasks in the component counts, zero `starting` and `running` rows
 in `computeLaunches` and zero tracked workers awaiting removal at the provider. Keep the trigger suspended
-through the checks and deployment so an old action cannot race the new launcher. Leave ended rows in place. Keep the original mount, table, worker signing key and report route. Complete the connector's metadata
+through the checks and deployment so an old action cannot race the new launcher. Leave ended rows in place.
+Keep the original mount, table, worker signing key and report route. Complete the connector's metadata
 migration and wait for the launch indexes before resuming the single cron. Older launch rows have no step or
 scheduled job. Their original workflow, deadline and terminal state still govern access and their history remains readable.
 
@@ -571,14 +588,21 @@ Deployment calls the internal `computeLauncher:prepare` mutation before provisio
 `computeDigitalOcean`, it reads connections accessible to the organization and calls
 `connection.migrateFilesystems` with each stored owner, including `account:<owner>` for shared sign-ins.
 The connector converts legacy grants and explicit resource selections in place. The app updates the corresponding
-binding types in the same transaction. A mix of old and new grants aborts preparation. Replay leaves converted
-records alone. This migration never creates a share, copies credentials or changes worker records.
+binding types in the same transaction. A mix of old and new grants aborts preparation. The mutation returns
+aggregate counts of changed `grants` and `resources`. A replay returns zero for each. Compare the selected types
+and grants with the pre-upgrade inventory and confirm no legacy selections or grants remain. This migration
+never creates a share, copies credentials or changes worker records.
 
 The cron can refresh existing machines during preparation. It cannot start a machine until deployment calls
 `prepare` with `activate: true` after successful registration. A legacy token can still heartbeat and finish the
 run that device already took. It cannot take another one. For a scoped connector, pass its trusted pool name
 as `workerScopedPool` to both `computeLauncherFunctions` and `workerFunctions`. Keep the same value in the
-connector's `WORKER_SCOPED_POOL` setting. Workers outside that pool must finish under their original configuration.
+connector's `WORKER_SCOPED_POOL` setting. For the isolated test pool, set
+`env: { ...existingEnv, WORKER_SCOPED_POOL: "jive-compute-test" }` on the `computeDigitalOcean` component and
+pass `workerScopedPool: "jive-compute-test"` to both factories. Use only that pool and filesystem IDs beginning
+with `jive-compute-test/`. Confirm exactly one organization-visible connection to the selected team and
+match its ID to the manifest. Workers outside that pool must finish under their original configuration.
+Scoped cleanup excludes untagged orphans without a matching worker record.
 
 The internal `check({ pool })` starts a short diagnostic under `organization:compute-check`. Use `worker({ worker })`
 to read a worker's status. For people and CI jobs, `computeFunctions` exposes `run`, `get`, `remove`, `createFilesystem`

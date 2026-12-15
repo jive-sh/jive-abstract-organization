@@ -7,9 +7,3 @@ export function validComputeInstance(type: string, instance: string): boolean {
   const parsed = id?.parse(instance)
   return !!parsed && parsed.id === instance && isSafeId(parsed)
 }
-
-/** Only a complete provider worker ID can authorize status lookup and removal. */
-export function validWorkerId(instance: string): boolean {
-  const parsed = compute.resourceTypes.worker.id.parse(instance)
-  return !!parsed && parsed.id === instance && isSafeId(parsed)
-}

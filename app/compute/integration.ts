@@ -24,6 +24,7 @@ export function computeLauncherFunctions(input: ComputeInstallation) {
         await requireActiveCompute(ctx.db, organization, mount, input.workerScopedPool)
         return resources.requirementsFor(ctx, workflow)
       },
+      firstAvailableModel: (ctx, workflow, names, bound) => resources.firstAvailableModel(ctx, workflow, names, bound),
       reconcileGrants: (ctx, args) => resources.reconcileGrants(ctx, args),
       grantsOn: (ctx, args) => resources.grantsOn(ctx, args),
     },

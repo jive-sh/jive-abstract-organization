@@ -468,17 +468,31 @@ describe("the organization's connectors", () => {
 
 describe("compute", () => {
   test("refuses while the organization has no compute connection", async () => {
-    expect(await action(await jobToken(), "compute:get", { id: "decomp/build" })).toEqual({ status: "refused", reason: "The organization has no digitalocean connection." })
+    expect(await action(await jobToken(), "compute:get", { id: "jive-compute-test/build" })).toEqual({ status: "refused", reason: "The organization has no digitalocean connection." })
   })
 
   describe("with a connection", () => {
     let connection = ""
     beforeAll(async () => {
-      connection = await storeConnection({ mount: "computeDigitalOcean", system: "digitalocean", organization: ORGANIZATION, reach: ["*"], account: "team-1", resources: DIGITALOCEAN_RESOURCES, blob: JSON.stringify({ accessToken: "do_fixture", refreshToken: null }) })
+      connection = await storeConnection({ mount: "computeDigitalOcean", system: "digitalocean", organization: ORGANIZATION, reach: ["jive-compute-test"], account: "team-1", resources: DIGITALOCEAN_RESOURCES, blob: JSON.stringify({ accessToken: "do_fixture", refreshToken: null }) })
+    })
+
+    test("the installed connector exposes the selected team once and replays its migration without changing metadata", async () => {
+      const read = async () => (await runAdmin("connection:forOrganization", { organization: ORGANIZATION }, "computeDigitalOcean"))
+        .filter((one: { account: { id: string } }) => one.account.id === "team-1")
+      const selected = await read()
+      expect(selected).toHaveLength(1)
+      expect(selected[0].connection).toBe(connection)
+      for (let replay = 0; replay < 2; replay++) {
+        expect(await runAdmin("connection:migrateFilesystems", { organization: ORGANIZATION, connection }, "computeDigitalOcean"))
+          .toEqual({ grants: 0, resources: 0 })
+      }
+      expect(await read()).toEqual(selected)
+      await expect(runAdmin("connection:migrateFilesystems", { organization: "other", connection }, "computeDigitalOcean")).rejects.toThrow()
     })
 
     test("only an owner grants it, and the grant names the repository by its GitHub id", async () => {
-      const grants = [{ resourceType: "worker", instance: "decomp", permission: "run" }]
+      const grants = [{ resourceType: "worker", instance: "jive-compute-test", permission: "run" }]
       expect(await action(await personToken({ role: "member" }), "compute:allow", { holder: { repository: "42" }, grants })).toEqual({ status: "refused", reason: "Only an owner of this organization may grant compute." })
       // A job reaches compute only through the CI gate's routes, and `allow` has none. Called directly, its token's issue
       // time is one Convex doesn't hand the function, so the gate refuses the job before any role is read.
@@ -488,7 +502,7 @@ describe("compute", () => {
     })
 
     test("a job reads only a worker it holds a grant on, and DigitalOcean is asked nothing else", async () => {
-      const refused = await action(await jobToken(), "compute:get", { id: "decomp/build" })
+      const refused = await action(await jobToken(), "compute:get", { id: "jive-compute-test/build" })
       expect(refused.status).toBe("refused")
       expect(refused.reason).toContain("has no grant")
     })
@@ -501,7 +515,7 @@ describe("compute", () => {
   test("the worker report route answers only whether the connector took the report", async () => {
     const post = (body: string) => fetch(`${site}/connectors/compute/digitalocean/worker-report`, { method: "POST", body })
     expect((await post("not json")).status).toBe(400)
-    expect((await post(JSON.stringify({ worker: "w1", secret: "nope", exitCode: 0, timedOut: false, outputBase64: "" }))).status).toBe(403)
+    expect((await post(JSON.stringify({ worker: "jive-compute-test/w1", secret: "nope", exitCode: 0, timedOut: false, outputBase64: "" }))).status).toBe(403)
   })
 })
 

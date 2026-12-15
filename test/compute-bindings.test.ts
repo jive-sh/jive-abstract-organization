@@ -3,7 +3,7 @@ import { workerFunctions, workerTables, type WorkflowReferences } from "../app/w
 import { newWorkerSigningKey } from "../app/worker-access/organization-tokens"
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
 import { expect, test } from "bun:test"
-import { computeLauncherTables, TaskSchema, Workflow } from "@jive-sh/workflow-platform"
+import { AgentRunner, computeLauncherTables, TaskSchema, Workflow } from "@jive-sh/workflow-platform"
 import { convexTest } from "convex-test"
 import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server"
 import { v } from "convex/values"
@@ -11,6 +11,8 @@ import { Effect, Exit, Schema } from "effect"
 import { computeLauncherFunctions } from "../app/compute/integration"
 import { liveLaunch, machineLaunchUses } from "../app/compute/launcher-tables"
 import { workflowFunctions } from "../app/workflows/functions"
+import { spendingLimitTables } from "../app/workflows/spending-limit"
+import { workflowAdmissionTables } from "../app/workflows/admission"
 import { resourceTables } from "../app/workflows/resources"
 import { decodeOrganizationManifest } from "../src/deploy/manifest"
 import { resolveBindings } from "../src/deploy/named-resources"
@@ -71,17 +73,28 @@ const installation = {
   workflows: [workflow],
 }
 
-function fixture(connectorMount = mount) {
+function fixture(connectorMount = mount, withModel = false) {
   const definition = { ...workflow, graph: structuredClone(workflow.graph) }
+  const capacity = { available: true }
+  const model = { provider: "agentic", type: "generative-inference", permissions: ["generate"] }
+  if (withModel) {
+    definition.graph = {
+      ...definition.graph, resources: { ...definition.graph.resources, model },
+      steps: definition.graph.steps.map((step) => !step.machine ? step : {
+        ...step, kind: "agent" as const, access: { services: [AgentRunner.AgentRunner.key], resources: ["machines", "data", "model"] },
+      }),
+    }
+  }
   const input = {
     ...installation, workflows: [definition], mount: connectorMount,
     connectors: { organization, installed: installation.connectors.installed.map((one) => ({ ...one, mount: connectorMount })) },
   }
+  if (withModel) input.connectors.installed.push({ mount: "generator", identity: { system: "generator", name: "Generator", connect: null } })
   const launcher = computeLauncherFunctions(input)
   const workflows = workflowFunctions({ ...input, workflowNames: ["build"] })
   const workers = workerFunctions({ organization, module: "workers", workerScopedPool: input.workerScopedPool,
     workflows: new Proxy({} as WorkflowReferences, { get: (_, name) => makeFunctionReference<"mutation">("workflows:" + String(name)) }) })
-  const app = convexTest(defineSchema({ ...computeLauncherTables, ...resourceTables, ...workerTables }), {
+  const app = convexTest(defineSchema({ ...computeLauncherTables, ...resourceTables, ...workerTables, ...spendingLimitTables, ...workflowAdmissionTables }), {
     "./convex/workers.ts": async () => workers,
     "./convex/_generated/api.ts": async () => ({}),
     "./convex/computeLauncher.ts": async () => launcher,
@@ -90,11 +103,26 @@ function fixture(connectorMount = mount) {
   const account = { connection: "owned", account: { id: "account", name: "Team" }, expiresAt: null as number | null,
     resources: ["worker", "filesystem"].map((resourceType) => ({ provider: "compute", resourceType })) }
   app.registerComponent("build", platformSchema, modules)
+  if (withModel) app.registerComponent("generator", defineSchema({}), {
+    "./connector/_generated/api.ts": async () => ({}),
+    "./connector/connection.ts": async () => ({
+      types: queryGeneric({ args: {}, handler: () => [model] }),
+      forOrganization: queryGeneric({ args: { organization: v.string() }, handler: (_, args) =>
+        args.organization === organization ? [{ connection: "team" }] : [] }),
+      allow: mutationGeneric({ args: { organization: v.string(), holder: v.string(), connection: v.string(), grants: v.any() }, handler: () => null }),
+    }),
+    "./connector/inference.ts": async () => ({
+      capacity: queryGeneric({ args: { connection: v.string(), caller: v.any(), id: v.string() }, handler: (_, args) => ({
+        available: capacity.available && args.id === "primary" && args.connection === "team" &&
+          args.caller.organization === organization && args.caller.holder === "workflow:build",
+      }) }),
+    }),
+  })
   const migration = { owner: organization, conflict: false, count: 0, owners: [] as string[] }
   const calls: string[] = []
   const grants: Array<{ connection: string; holder: string; grants: Array<{ resourceType: string; instance: string; permission: string }> }> = []
   const accounts = [account]
-  const permissions = { filesystem: ["mount", "administer"] }
+  const permissions = { worker: ["run"], filesystem: ["mount", "administer"] }
   const cleanup = { enforce: false, refuseRemoval: false }
   const requireGrant = (args: { connection: string; caller: { holder: string; organization: string }; id: string }) => {
     if (!cleanup.enforce) return
@@ -107,7 +135,7 @@ function fixture(connectorMount = mount) {
   app.registerComponent(connectorMount, defineSchema({}), {
     "./connector/_generated/api.ts": async () => ({}),
     "./connector/connection.ts": async () => ({
-      types: queryGeneric({ args: {}, handler: () => ["worker", "filesystem"].map((type) => ({ provider: "compute", type, permissions: type === "worker" ? ["run"] : permissions.filesystem })) }),
+      types: queryGeneric({ args: {}, handler: () => ["worker", "filesystem"].map((type) => ({ provider: "compute", type, permissions: type === "worker" ? permissions.worker : permissions.filesystem })) }),
       forOrganization: queryGeneric({ args: { organization: v.string() }, handler: (_, args) => args.organization === organization ? accounts : [] }),
       exportSealed: queryGeneric({
         args: { connection: v.string(), organization: v.string() },
@@ -153,7 +181,7 @@ function fixture(connectorMount = mount) {
     }),
   })
   const prepare = (activate = false) => app.mutation(makeFunctionReference<"mutation">("computeLauncher:prepare"), { organization, activate })
-  return { app, account, accounts, calls, grants, migration, prepare, cleanup, definition, permissions }
+  return { app, account, accounts, calls, grants, migration, prepare, cleanup, definition, permissions, capacity }
 }
 
 test("a wrong organization, disabled type, expired connection or wildcard cannot bind a pool", async () => {
@@ -164,6 +192,9 @@ test("a wrong organization, disabled type, expired connection or wildcard cannot
   for (const change of [{ connection: mount + ":foreign" }, { instance: "*" }, { instance: "foreign" }, { provider: "compute", type: "filesystem" }]) {
     await expect(app.mutation(bind, { ...direct, ...change })).rejects.toThrow()
   }
+  permissions.worker = []
+  await expect(app.mutation(bind, direct)).rejects.toThrow()
+  permissions.worker = ["run"]
   permissions.filesystem = ["administer"]
   await expect(app.mutation(bind, { ...project, connection, instance: share.instance })).rejects.toThrow()
   account.expiresAt = 1
@@ -357,7 +388,7 @@ for (const source of ["direct", "named"] as const) {
   test(`moving the last ${source} binding retains only the live worker grant until original-connection cleanup succeeds`, async () => {
     const { app, calls, prepare, account, accounts, cleanup, grants } = fixture()
     await prepare()
-    accounts.push({ ...account, connection: "replacement" })
+    accounts.push({ ...account, connection: "replacement", account: { id: "team-two", name: "Second team" } })
     const bind = makeFunctionReference<"mutation">("workflows:bindResource")
     await app.mutation(bind, direct)
     await app.mutation(bind, { ...project, connection, instance: share.instance })
@@ -365,15 +396,18 @@ for (const source of ["direct", "named"] as const) {
     const worker = "jive-compute-test/old"
     const row = {
       workflow: "build", holder, connection: "owned", resource: "machines", state: "running" as const,
-      startedAt: Date.now() - 2000, deadline: Date.now() - 1000,
+      startedAt: Date.now() - 902_000, deadline: Date.now() - 901_000,
     }
     await app.run(async (ctx) => {
       await ctx.db.insert("computeLaunches", { ...row, worker })
       await ctx.db.insert("computeLaunches", { ...row, worker: "jive-compute-test/ended", state: "ended", result: "removed" })
       await ctx.db.insert("computeLaunches", { ...row, worker: "jive-compute-test/other", workflow: "other", holder: "workflow:other" })
     })
+    const old = () => grants.findLast((one) => one.connection === "owned" && one.holder === holder)?.grants
+    const exact = [{ resourceType: "worker", instance: worker, permission: "run" }]
     const next = mount + ":replacement"
     await app.mutation(bind, { ...project, connection: next, instance: share.instance })
+    expect(old()).toEqual(exact)
     if (source === "direct") await app.mutation(bind, { ...direct, connection: next })
     else {
       const target = { provider: "compute", type: "worker", name: "builders" }
@@ -382,8 +416,6 @@ for (const source of ["direct", "named"] as const) {
       ]))
       await app.mutation(bind, resolveBindings(manifest.jive.organization)[0]!)
     }
-    const old = () => grants.findLast((one) => one.connection === "owned" && one.holder === holder)?.grants
-    const exact = [{ resourceType: "worker", instance: worker, permission: "run" }]
     expect(old()).toEqual(exact)
     cleanup.enforce = true
     const refresh = async () => {
@@ -402,3 +434,105 @@ for (const source of ["direct", "named"] as const) {
     expect(old()).toEqual([])
   })
 }
+
+test("a worker binding never keeps a revoked filesystem grant alive on the same connection", async () => {
+  const { app, grants, prepare, definition } = fixture()
+  const bind = makeFunctionReference<"mutation">("workflows:bindResource")
+  await prepare()
+  await app.mutation(bind, direct)
+  await app.mutation(bind, { ...project, connection, instance: share.instance })
+  const worker = "jive-compute-test/active"
+  const exact = { resourceType: "worker", instance: worker, permission: "run" }
+  const recent = { ...exact, instance: "jive-compute-test/recent" }
+  await app.run(async (ctx) => {
+    const row = {
+      worker, workflow: "build", resource: "machines", holder: "workflow:build", connection: "owned",
+      startedAt: Date.now() - 10_000, deadline: Date.now() + 60_000,
+    }
+    await ctx.db.insert("computeLaunches", { ...row, state: "running", draining: true })
+    await ctx.db.insert("computeLaunches", { ...row, worker: recent.instance, state: "ended", result: "succeeded" })
+  })
+  const current = () => grants.findLast((one) => one.connection === "owned" && one.holder === "workflow:build")?.grants
+  const instance = "jive-compute-test/rebound"
+  await app.mutation(bind, { ...project, connection, instance, provider: "compute", type: "filesystem" })
+  expect(current()).toEqual([exact, recent, { resourceType: "filesystem", instance, permission: "mount" }])
+  await app.mutation(makeFunctionReference<"mutation">("workflows:unbindResource"), project)
+  expect(current()).toEqual([exact, recent])
+  await app.mutation(bind, { ...project, connection, instance: share.instance })
+  definition.graph = {
+    ...definition.graph, resources: { machines: { provider: "compute", type: "worker" } },
+    steps: definition.graph.steps.map((step) => !step.machine ? step : {
+      ...step, access: { services: [], resources: ["machines"] }, machine: { ...step.machine, filesystems: [] },
+    }),
+  }
+  await app.action(makeFunctionReference<"action">("workflows:register"), {})
+  expect(current()).toEqual([exact, recent])
+})
+
+for (const change of ["activation", "model", "filesystem"] as const) {
+  test(`the scheduled action checks current ${change} before provider create without acquiring a model`, async () => {
+    const { app, calls, prepare, definition, capacity, grants } = fixture(mount, true)
+    const component = components["build"] as ComponentApi
+    const bind = makeFunctionReference<"mutation">("workflows:bindResource")
+    const claim = makeFunctionReference<"mutation">("computeLauncher:claim")
+    const previous = { ...process.env }
+    const environment = {
+      CONVEX_SITE_URL: "https://fixture.convex.site", CONVEX_CLOUD_URL: "https://fixture.convex.cloud",
+      WORKER_SIGNING_KEY: await newWorkerSigningKey(),
+    }
+    Object.assign(process.env, environment)
+    try {
+      await prepare()
+      await app.mutation(bind, direct)
+      await app.mutation(bind, { ...project, connection, instance: share.instance })
+      await app.mutation(bind, { workflow: "build", resource: "model", connection: "generator:team", instance: "primary" })
+      await app.mutation(component.workflows.register, { graph: definition.graph })
+      await app.mutation(component.tasks.create, { workflow: "build", event: "arrive", fields: { item: "input" } })
+      await prepare(true)
+      capacity.available = false
+      const reserve = { workflow: "build", startsAfter: 0 }
+      expect(await app.mutation(claim, reserve)).toMatchObject({ started: [] })
+      capacity.available = true
+      // Commit the change with the reservation so the scheduled action can never race the fixture.
+      const worker = await app.run(async (ctx) => {
+        const { started } = await ctx.runMutation(claim, reserve)
+        expect(started).toHaveLength(1)
+        if (change === "model") capacity.available = false
+        if (change === "activation") await ctx.runMutation(makeFunctionReference<"mutation">("computeLauncher:prepare"), { organization })
+        if (change === "filesystem") await ctx.runMutation(bind, { ...project, connection, instance: "jive-compute-test/new" })
+        return started[0]
+      })
+      await app.finishAllScheduledFunctions(() => {})
+      expect(calls).toEqual([])
+      expect(await app.query(makeFunctionReference<"query">("computeLauncher:launched"), { worker }))
+        .toMatchObject({ state: "ended", result: "not started: assignment unavailable" })
+      expect(await app.run((ctx) => ctx.db.query("modelRunClaims").first())).toBeNull()
+      expect(grants.at(-1)?.grants).toEqual([{
+        resourceType: "filesystem", instance: change === "filesystem" ? "jive-compute-test/new" : share.instance, permission: "mount",
+      }])
+    } finally {
+      for (const key of Object.keys(environment)) {
+        if (previous[key] === undefined) delete process.env[key]
+        else process.env[key] = previous[key]
+      }
+    }
+  })
+}
+
+test("a foreign active worker blocks replacement instead of losing its cleanup grant or gaining a local grant", async () => {
+  const { app, grants, prepare } = fixture()
+  const bind = makeFunctionReference<"mutation">("workflows:bindResource")
+  await prepare()
+  await app.mutation(bind, direct)
+  await app.mutation(bind, { ...project, connection, instance: share.instance })
+  const before = [...grants]
+  await app.run((ctx) => ctx.db.insert("computeLaunches", {
+    worker: "foreign/retained", workflow: "build", holder: "workflow:build", resource: "machines", connection: "owned",
+    state: "running", startedAt: Date.now(), deadline: Date.now() + 60_000,
+  }))
+  await expect(app.mutation(bind, { ...project, connection, instance: "jive-compute-test/new" })).rejects.toThrow()
+  expect(grants).toEqual(before)
+  const binding = await app.run((ctx) => ctx.db.query("resourceBindings").withIndex("by_workflow_resource", (q) =>
+    q.eq("workflow", project.workflow).eq("resource", project.resource)).unique())
+  expect(binding?.instance).toBe(share.instance)
+})
