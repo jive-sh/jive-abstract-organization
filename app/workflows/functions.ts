@@ -19,6 +19,7 @@ import {
   budgetsValidator,
   entryStepOfEvent,
   generativeResourceNames,
+  outsideFailureValidator,
   parentRefValidator,
   SpendingLimit,
   placeRefValidator,
@@ -681,7 +682,7 @@ export const workflowFunctions = (input: {
       handler: (ctx, args) => ctx.runQuery(installed(args.workflow).component.steps.stepRuns, args),
     }),
     fail: internalMutationGeneric({
-      args: { workflow: v.string(), run: v.string(), error: v.string(), measurements: v.optional(stepMeasurementsValidator) },
+      args: { workflow: v.string(), run: v.string(), error: v.string(), measurements: v.optional(stepMeasurementsValidator), outside: v.optional(outsideFailureValidator) },
       returns: v.null(),
       handler: (ctx, args) => {
         const { workflow, ...failure } = args

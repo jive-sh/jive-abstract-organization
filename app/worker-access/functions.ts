@@ -9,6 +9,7 @@ import {
   queryGeneric,
 } from "convex/server"
 import { ConvexError, v } from "convex/values"
+import { outsideFailureValidator } from "@jive-sh/workflow-platform"
 import { refuseWorkflow, workerOf } from "./claims"
 import { workerChecks } from "./checks"
 import { organizationIssuer } from "./organization-tokens"
@@ -138,12 +139,13 @@ export const workerFunctions = (input: WorkerAccessInput) => {
       },
     }),
     fail: mutationGeneric({
-      args: { workflow: v.string(), run: v.string(), error: v.string(), measurements: v.optional(v.any()) },
+      args: { workflow: v.string(), run: v.string(), error: v.string(), measurements: v.optional(v.any()), outside: v.optional(outsideFailureValidator) },
       handler: async (ctx: any, args) => {
         const who = await worker(ctx, "work")
         const run = await ownRun(ctx, who, args.run)
         if (run.workflow !== args.workflow) throw tag("RunNotYours", "that run isn't of this workflow")
         refuseOver("the error", args.error, MAX_ERROR_BYTES)
+        refuseOver("the outside failure", args.outside ?? null, MAX_ERROR_BYTES)
         refuseOver("the measurements", args.measurements ?? null, MAX_FIELDS_BYTES)
         await ctx.runMutation(workflows.fail, args)
         return null

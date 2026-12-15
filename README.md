@@ -563,7 +563,9 @@ permits take, complete, fail, heartbeat, findTasks, budgets, resourceCall and fi
 feedback. No worker helper exposes registration, budgets, resource binding or arbitrary task creation; a worker's token
 names no role, so it is no caller of the connector functions, and reaches a connector only through `resourceCall`, as
 one of its runs, for a resource that run's step lists (Resource calls, above). Taking a run records its device in the same transaction,
-and completion, failure, heartbeats, task reads and file reads require that binding. Files travel through
+and completion, failure, heartbeats, task reads and file reads require that binding. `fail` passes on a run's
+optional `outside` (`@jive-sh/workflow-platform` 2.5.0, an outside service failed it), so its task keeps its queue
+place, waits for the service's `retryAt` and counts no try. Files travel through
 authenticated HTTP routes, never public storage URLs. Feedback deduplicates by device and item id, refuses changed text
 and rate-limits each device. Tokens last ten minutes; issuing them and managing their keys belong to Jive's server.
 `feedback` is optional: without it, no feedback item is taken. The worker functions of the workflow comments (above)
