@@ -963,3 +963,16 @@ describe("model account priority for an agent step", () => {
     expect(resourceCalls).toEqual([])
   })
 })
+
+test("registerOne forwards the installed review settings only to the selected component", async () => {
+  const settings = { step: "work", revision: "again", approval: "accepted", rejection: "declined", failure: "failed" }
+  const selected = functionsOf([{ ...review, review: settings }, plain])
+  const hooks = { startSubWorkflowTasks: "start", subWorkflowTaskEnded: "end" }
+  for (const workflow of ["review", "plain"]) {
+    await (selected.registerOne as any)._handler({ db, runQuery: run, runMutation: run }, { workflow, hooks })
+  }
+  expect(calls.filter(call => call.function.endsWith(".workflows.register"))).toEqual([
+    { function: "review.workflows.register", args: { graph: review.graph, hooks, paused: false, review: settings } },
+    { function: "plain.workflows.register", args: { graph: plain.graph, hooks, paused: false } },
+  ])
+})

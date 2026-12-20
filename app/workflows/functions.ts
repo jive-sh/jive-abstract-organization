@@ -282,6 +282,7 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
         const source = definition.package === undefined ? undefined : Option.getOrUndefined(definition.package)
         return ctx.runMutation(component.workflows.register, {
           graph: definition.graph, hooks, paused: await workflowsPaused(ctx),
+          ...(definition.review === undefined ? {} : { review: definition.review }),
           ...(source === undefined ? {} : { package: source }),
         })
       },

@@ -55,6 +55,9 @@ server, built from this abstract and deployed from the organization's repository
     The app exports them from its `workflows` module, whose `register` the deploy runs. Registration stores the source package
     from the workflow definition, when present, and `workflowView:list` returns the recorded package. `otherUses` adds records of uses of
     the resources beside the workflows' own step runs: `[machineLaunchUses]` with the compute launcher.
+    To migrate one review, set `review` on that definition in `installedWorkflows.ts`. Supply the step ID and its four
+    BPMN outcome names (`revision`, `approval`, `rejection`, `failure`). Registration passes the settings only to that
+    workflow. Remove the property and register again to return existing tasks to ordinary graph routing.
   - `workflowViewFunctions({ organization, workflows, components })`: what a member sees of the workflows (Workflow
     views, below). The app exports them from its `workflowView` module.
   - `proposalFunctions({ organization })`: proposed versions of its workflows (Proposals, below). The app exports them
