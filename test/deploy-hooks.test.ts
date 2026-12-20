@@ -170,7 +170,7 @@ describe("the Convex CLI deploy", () => {
     const log = spyOn(console, "log").mockImplementation(() => {})
     // Assigned, not spied on: once any convex-test handler has run in this process, `fetch` is its accessor, which `spyOn` can't wrap.
     const realFetch = globalThis.fetch
-    const fetcher = mock(realFetch)
+    const fetcher = mock((...args: Parameters<typeof fetch>) => realFetch(...args))
     globalThis.fetch = Object.assign(fetcher, { preconnect: realFetch.preconnect })
     const connect = [{ mount: "packageRegistryNpm", reach: ["*"], value: Redacted.make(credential) }]
     try {
