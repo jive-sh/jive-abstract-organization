@@ -52,13 +52,13 @@ async function fixture(requirePackageVersionFor = [review.workflow]) {
     }),
   })
   const component = app.registerComponent<ComponentApi>(review.workflow, platformSchema, modules)
-  app.registerComponent(tally.workflow, platformSchema, modules)
+  const comments = app.registerComponent<ComponentApi>(tally.workflow, platformSchema, modules)
   await app.action(makeFunctionReference<"action">("workflows:register"), {})
   await app.finishAllScheduledFunctions(() => {})
   const task = await app.mutation(create, { workflow: review.workflow, fields: { name: "queued" } })
   const worker = app.withIdentity(identity)
   const runs = () => app.run((ctx) => ctx.db.query("workerRuns").collect())
-  return { app, component, worker, task, reads, runs }
+  return { app, component, comments, worker, task, reads, runs }
 }
 
 test("only the exact registered package version can start a run, and a refusal leaves the task queued", async () => {
@@ -98,6 +98,16 @@ test("mixed offers keep unrestricted work for old and new workers and read each 
   }
   expect(reads).toEqual([review.workflow])
   expect(await worker.mutation(take, { ...offer, packageVersions: exact })).toMatchObject({ task: { id: task } })
+})
+
+test("two version checks in one request admit only the workflow with a matching package", async () => {
+  const { app, comments, worker, task, reads } = await fixture(identity.workflows)
+  await app.mutation(comments.workflows.register, { graph: commentAnswering.graph, package: { name: "comment-package", version: "2.0.0" } })
+  const request = { ...offer, steps: [review, tally], packageVersions: { reviewing: "2.0.0", commentAnswering: "2.0.0" } }
+  const id = await app.mutation(create, { workflow: tally.workflow, fields: { source: "workflow-diagram", comment: "two", event: "comment" } })
+  expect(await worker.mutation(take, request)).toMatchObject({ ...tally, task: { id } })
+  expect(reads).toEqual([review.workflow, tally.workflow])
+  expect(await worker.mutation(take, { ...request, packageVersions: exact })).toMatchObject({ ...review, task: { id: task } })
 })
 
 test("a request checks every authorization and lease before looking up even an allowed workflow", async () => {

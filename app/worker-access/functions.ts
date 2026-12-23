@@ -54,6 +54,8 @@ export interface WorkerAccessInput {
   /** The app module that exports these functions, so its own references can be made. */
   readonly module: string
   readonly workflows: WorkflowReferences
+  /** Workflow names for which a worker must report the exact registered package version on every take. */
+  readonly requirePackageVersionFor?: ReadonlyArray<string>
   /** The workflow a feedback item becomes a task of, and the fields and file that task starts with; absent, no item is taken. */
   readonly feedback?: {
     readonly workflow: string
@@ -83,13 +85,20 @@ const sha256 = async (text: string): Promise<string> => {
  */
 export const workerFunctions = (input: WorkerAccessInput) => {
   const { organization, workflows } = input
+  const requirePackageVersionFor = new Set(input.requirePackageVersionFor)
   const internal = (name: string) => makeFunctionReference<any>(`${input.module}:${name}`) as any
   const { worker, ownRun } = workerChecks({ organization })
 
   return {
     /** Takes the oldest task this worker may run, under its device's own name: the `worker` argument of the platform's call is not taken. */
     take: mutationGeneric({
-      args: { worker: v.optional(v.string()), modelPriority: v.optional(v.boolean()), steps: v.array(v.object({ workflow: v.string(), step: v.string() })), leaseMs: v.number() },
+      args: {
+        worker: v.optional(v.string()),
+        modelPriority: v.optional(v.boolean()),
+        steps: v.array(v.object({ workflow: v.string(), step: v.string() })),
+        leaseMs: v.number(),
+        packageVersions: v.optional(v.record(v.string(), v.string())),
+      },
       handler: async (ctx: any, args) => {
         const who = await worker(ctx, "work")
         refuseMoreThan("the list of steps", args.steps.length, 200)
@@ -99,7 +108,20 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         if (who.device.startsWith("compute:") && (who.issuedBy !== "organization" ||
             (input.workerScopedPool !== undefined && !who.device.startsWith(`compute:${input.workerScopedPool}/`)))) return null
         if (!Number.isFinite(args.leaseMs) || args.leaseMs < 1000 || args.leaseMs > 30 * 60_000) throw tag("WorkerRefused", "a lease is from one second to 30 minutes")
-        const taken = await ctx.runMutation(workflows.take, { worker: who.device, steps: args.steps, leaseMs: args.leaseMs, ...(args.modelPriority === true ? { modelPriority: true } : {}) })
+        // Read only authorized offers, once per workflow, in the transaction that claims the task.
+        let steps = args.steps
+        if (requirePackageVersionFor.size > 0) {
+          const eligible = new Set(steps.map(({ workflow }) => workflow))
+          for (const workflow of eligible) {
+            if (!requirePackageVersionFor.has(workflow)) continue
+            const version = args.packageVersions?.[workflow]
+            if (typeof version !== "string" || version.length === 0 ||
+                (await ctx.runQuery(workflows.workflow, { workflow }))?.package?.version !== version) eligible.delete(workflow)
+          }
+          if (eligible.size === 0) return null
+          steps = steps.filter(({ workflow }) => eligible.has(workflow))
+        }
+        const taken = await ctx.runMutation(workflows.take, { worker: who.device, steps, leaseMs: args.leaseMs, ...(args.modelPriority === true ? { modelPriority: true } : {}) })
         if (taken === null) return null
         refuseWorkflow(who, taken.workflow)
         // The row is written in this same transaction, so a run is never without the device it belongs to.

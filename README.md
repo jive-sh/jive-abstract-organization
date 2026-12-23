@@ -702,6 +702,17 @@ and rate-limits each device. Tokens last ten minutes; issuing them and managing 
 let a worker in by the same token and run checks (`workerChecks`), and only for runs of the workflow that answers
 comments.
 
+To keep older workers from taking incompatible steps during an upgrade, pass the workflow names to
+`workerFunctions` in `requirePackageVersionFor`. For example, with `requirePackageVersionFor: ["reviewing"]`,
+a worker running version `1.0.0` of the package that defines `reviewing` sends
+`packageVersions: { reviewing: "1.0.0" }` to `workers:take`. Deploy the updated organization before workers send
+this optional field.
+
+After checking access to every requested workflow, `take` compares each listed workflow's reported version with
+its registered `package.version` in the same transaction that claims the task. If either version is missing or
+the strings differ, `take` skips that workflow's steps. Other eligible steps in the request can still run.
+If none remain, `take` returns `null`. Workflows outside the list keep accepting workers that omit the field.
+
 A compute worker the launcher starts is no machine of a person, so the organization's server signs its token itself:
 
 - issuer: the server's own HTTP address, `CONVEX_SITE_URL` (`https://<deployment>.convex.site`);
