@@ -72,6 +72,18 @@ test("registration records the workflow package and the member list reads the re
   expect(await list()).toContainEqual(expect.objectContaining({ name: "answerQuestion", registered: expect.objectContaining({ package: { ...source, version: "1.0.1" } }) }))
 })
 
+test("a member sees the same task move from the queue into a running step", async () => {
+  const member = t.withIdentity({ issuer: WORKER_ISSUER, subject: "account", organization: "acme", role: "member" })
+  const activity = () => member.query(makeFunctionReference<"query">("workflowView:activityRuntime"), {
+    workflow: "answerQuestion", asOf: Date.now(),
+  })
+  const id = await createTask("answerQuestion", { name: "Where?" })
+  expect(await activity()).toMatchObject({ workflow: { queued: [{ id }], running: [] } })
+  const taken = await takeChild()
+  expect(taken?.task.id).toBe(id)
+  expect(await activity()).toMatchObject({ workflow: { queued: [], running: [{ id }] }, steps: { work: { running: [{ id }] } } })
+})
+
 test("the organization admits a timer turn only when its resource bindings and first step allow it", async () => {
   const timer = async (workflow: "timed" | "timedWithResource") => {
     const component = componentsGeneric()[workflow]!

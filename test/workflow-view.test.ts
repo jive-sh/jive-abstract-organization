@@ -99,15 +99,27 @@ describe("the member reads", () => {
     expect(listed[0].registered.runLimit).toEqual(runLimit)
   })
 
+  test("read activity at the requested instant from the installed component without changing its measurements", async () => {
+    const args = { workflow: "review", asOf: 1798000000000 }
+    const runtime = { asOf: args.asOf, steps: {}, edges: {} }
+    const ctx = { ...as(member), runQuery: async (reference: string, received: unknown) => {
+      expect(reference).toBe("review.steps.activityRuntime")
+      expect(received).toEqual(args)
+      return runtime
+    } }
+    expect(await handlerOf(view.activityRuntime)(ctx, args)).toBe(runtime)
+  })
+
   test.each(callers)("refuse $name", async ({ identity }) => {
     const before = calls.length
-    for (const name of ["list", "workflow", "counts", "tasksAt", "stepStats", "stepRuns", "task"] as const)
+    for (const name of ["list", "workflow", "activityRuntime", "counts", "tasksAt", "stepStats", "stepRuns", "task"] as const)
       expect(await refusal(handlerOf(view[name])(as(identity), { workflow: "review", step: "work", task: "t1", since: 0, place: { step: "work" }, paginationOpts: { numItems: 1, cursor: null } }))).toBe("WorkflowAccessRefused")
     expect(calls.length).toBe(before)
   })
 
   test("refuse a workflow the organization doesn't install", async () => {
     expect(await refusal(handlerOf(view.counts)(as(member), { workflow: "other" }))).toBe("WorkflowNotRegistered")
+    expect(await refusal(handlerOf(view.activityRuntime)(as(member), { workflow: "other", asOf: 1 }))).toBe("WorkflowNotRegistered")
   })
 })
 

@@ -13,7 +13,7 @@ import { workflowsPaused, writeWorkflowPause } from "./admission"
 
 /**
  * WHAT A MEMBER SEES of the organization's workflows: the reads `@jive-sh/workflow-platform`'s dashboard makes
- * (`WorkforceQueries`: `workflow`, `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`), each under the same name and
+ * (`workflow`, `activityRuntime`, `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`), each under the same name and
  * arguments, and `list`, every installed workflow with its counts. The app exports them from its `workflowView` module
  * and hands that module's references to `mountWorkflowView` as they are. Each answers only a person of this
  * organization, by the token Jive's server signed for them; a worker's or a CI job's token reads nothing. They change
@@ -79,6 +79,13 @@ export const workflowViewFunctions = (input: {
       handler: async (ctx, args) => {
         await member(ctx)
         return ctx.runQuery(componentOf(args.workflow).workflows.get, args)
+      },
+    }),
+    activityRuntime: queryGeneric({
+      args: { workflow: v.string(), asOf: v.number() },
+      handler: async (ctx, args) => {
+        await member(ctx)
+        return ctx.runQuery(componentOf(args.workflow).steps.activityRuntime, args)
       },
     }),
     /** The tasks on each line, in each step and at each end state of a workflow. */

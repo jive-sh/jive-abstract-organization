@@ -242,13 +242,16 @@ the same bundle: `package.json` and each file the package's kind edits, which fo
 
 A member of the organization reads its workflows directly from its server, with the token Jive's server signs for
 them (`jive-organization-access:<organization>`, through the app's organization client). `workflowViewFunctions`
-makes public queries under the names and arguments `@jive-sh/workflow-platform`'s dashboard reads (`WorkforceQueries`),
-so the app passes the `workflowView` module's references to `mountWorkflowView` as they are:
+provides the queries and controls in the template’s `workflowView` module. To add activity diagrams to an existing
+organization, export `activityRuntime` alongside `workflow` in that module and install `@jive-sh/workflow-platform`
+2.7.0 or later. Pass the graph from `workflow` to `activityOfGraph`. Use the result and the separate measurements
+from `activityRuntime` with `mountActivity`.
 
 | Function | What it answers |
 | --- | --- |
 | `list` | Every installed workflow, in install order: whether it has agent and code steps, and once registered its version, its tasks queued on lines, in steps and at each end state, and its budgets |
 | `workflow` | `{ workflow }`: the graph it runs and its version |
+| `activityRuntime` | `{ workflow, asOf }` returns the current queue, running tasks and measurements for the last hour, day and week. Supply `asOf` in Unix milliseconds. Missing measurements stay null. |
 | `counts` | `{ workflow }`: its tasks on each line, in each step and at each end state |
 | `tasksAt` | `{ workflow, place, paginationOpts }`: the tasks at a line, a step, the queue in front of a step or an end state, oldest first |
 | `stepStats` | `{ workflow, step, since, until? }`: a step's runs, spend, end states and time per task |
@@ -504,7 +507,7 @@ A workflow declares the image, command, CPU, memory, network, timeout and filesy
 The organization chooses the provider account, worker pool and shared filesystems.
 The workflow platform starts and removes workers through those bindings.
 
-Use `@jive-sh/workflow-platform@^2.6.0` with a connector that implements the bound worker actions below.
+Use `@jive-sh/workflow-platform@^2.7.0` with a connector that implements the bound worker actions below.
 The DigitalOcean 0.2.0 filesystem API alone cannot launch these workers. Keep the existing `computeDigitalOcean` mount.
 
 ### Bind compute resources
