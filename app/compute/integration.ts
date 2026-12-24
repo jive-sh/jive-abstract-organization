@@ -27,6 +27,7 @@ export function computeLauncherFunctions(input: ComputeInstallation) {
         return resources.requirementsFor(ctx, workflow)
       },
       firstAvailableModel: (ctx, workflow, names, bound) => resources.firstAvailableModel(ctx, workflow, names, bound),
+      modelChoiceAvailable: async (ctx, workflow, group, bound) => (await resources.selectModel(ctx, workflow, group, bound)) !== null,
       async workerCapability(ctx, request) {
         await requireActiveCompute(ctx.db, organization, mount, input.workerScopedPool)
         const { workflow, step, resource, binding, permission } = request

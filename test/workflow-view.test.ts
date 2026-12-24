@@ -69,6 +69,7 @@ const runMutation = async (reference: string, args: unknown) => {
 const runQuery = async (reference: string, args: unknown) => {
   calls.push({ reference, args })
   return reference === "review.workflows.get" ? { graph: review.graph, version: "v1" }
+    : reference === "review.tasks.get" ? { stepRuns: [] }
     : reference === "review.workflows.counts" ? { lines: [], steps: [], ends: [], budgets: [], runLimit }
     : { page: [], isDone: true, continueCursor: "" }
 }

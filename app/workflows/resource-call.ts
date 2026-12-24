@@ -23,14 +23,18 @@ export function boundArguments(input: {
   readonly operation: string
   readonly args: Readonly<Record<string, unknown>>
   readonly modelInstance?: string | undefined
+  readonly model?: string | undefined
 }) {
   const { binding, permissions, operation, args } = input
   const instance = binding.instance
   if (!instance || instance === "*" || Object.hasOwn(Object.prototype, operation)) return null
   if (input.modelInstance !== undefined) {
+    if (input.model !== undefined && (args.model !== input.model || Object.hasOwn(args, "id"))) return null
     return binding.provider === "agentic" && binding.type === "generative-inference" && input.modelInstance === instance &&
       input.module === "inference" && operation === "generate" && permissions.includes("generate") ? { ...args, id: instance } : null
   }
+  if (input.model !== undefined && (binding.provider !== "classifier" || binding.type !== "classifier" ||
+      instance !== input.model || input.module !== "classifiers" || operation !== "classify")) return null
   const provider = providers.find((candidate) => candidate.kind === binding.provider)
   const catalog = provider?.resourceTypes
   if (!catalog || !Object.hasOwn(catalog, binding.type)) return null

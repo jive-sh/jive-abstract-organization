@@ -33,6 +33,7 @@ export const {
   setTaskFields,
   task,
   counts,
+  modelGroups,
   installedWorkflows,
   tasksAt,
   stepStats,

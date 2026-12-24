@@ -11,7 +11,7 @@ import {
   type GenericDataModel,
   type GenericQueryCtx,
 } from "convex/server"
-import { ConvexError, v } from "convex/values"
+import { compareValues, ConvexError, v } from "convex/values"
 import { Option, Result } from "effect"
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
 import type { Workflow } from "@jive-sh/workflow-platform"
@@ -26,11 +26,14 @@ import {
   placeRefValidator,
   resumableEndsOf,
   type StepAccessGraph,
+  type SelectedModel,
+  type WorkflowGraph,
   stepMeasurementsValidator,
   taskFileValidator,
   workforceHooksValidator,
 } from "@jive-sh/workflow-platform"
 import { boundArguments } from "./resource-call"
+import { modelReport, permittedOffers, type ModelReport, type WorkerModelResources } from "./model-offers"
 import { provisionResource } from "../compute/provision"
 import { requireWorkflowPerson } from "./person"
 import { installedByName, refuseWorkflowListsThatDiffer } from "./install"
@@ -50,6 +53,9 @@ export interface InstalledWorkflow {
 }
 
 const stepsValidator = v.array(v.object({ workflow: v.string(), step: v.string() }))
+
+/** A device reading lasts at most one device access token lifetime. */
+const MODEL_REPORT_TTL_MS = 3 * 60_000
 
 /** How many sub-workflow tasks one transaction makes: each costs two component calls, about 50 ms each on a loaded machine. */
 const SUB_WORKFLOW_TASKS_PER_TRANSACTION = 5
@@ -109,6 +115,7 @@ const subWorkflowsNotInstalled = (workflows: ReadonlyArray<Workflow.WorkflowDefi
 }
 
 export interface WorkflowInstallation {
+  readonly workerModelResources?: WorkerModelResources
   readonly workflowNames: ReadonlyArray<string>
   readonly workflows: ReadonlyArray<Workflow.WorkflowDefinition<any, any>>
   readonly components: Readonly<Record<string, object>>
@@ -134,7 +141,7 @@ export const workflowInstallation = (input: WorkflowInstallation) => {
     return workflow
   }
   const inventory = new ConnectorInventory({ ...input.connectors, components: input.components })
-  const resources = new OrganizationResources(byName, inventory, input.otherUses)
+  const resources = new OrganizationResources(byName, inventory, input.otherUses, input.workerModelResources)
   return { list, installed, inventory, resources }
 }
 
@@ -172,7 +179,10 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
     if (run === null || run.status !== "running") {
       throw new ConvexError({ tag: "StepRunNotRunning", message: `run ${input.run} of ${input.workflow} is ${run === null ? "missing" : run.status}, not running` })
     }
-    const step = installed(input.workflow).definition.graph.steps.find((candidate) => candidate.id === run.step)
+    const { component, definition } = installed(input.workflow)
+    const graph = resources.workerResources(input.workflow).length
+      ? (await ctx.runQuery(component.workflows.get, { workflow: input.workflow }))?.graph : definition.graph
+    const step = graph?.steps.find((candidate) => candidate.id === run.step)
     return { workflow: input.workflow, step: run.step, task: run.task, access: step?.access ?? { services: [] } }
   }
   /** Refuses a read or write of `workflow`'s tasks that the run's step does not declare, saying which step and which workflow. */
@@ -190,10 +200,6 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       message: `step ${input.run.step} of ${input.run.workflow} may not ${verb} tasks of ${input.workflow}: its access ${lists}`,
     })
   }
-
-  /** Whether a worker's step is an agent step of its workflow, by the workflow's definition. */
-  const isAgentStep = (step: { readonly workflow: string; readonly step: string }): boolean =>
-    installed(step.workflow).definition.graph.steps.some((candidate) => candidate.id === step.step && candidate.kind === "agent")
 
   const installedOverview = (ctx: GenericQueryCtx<GenericDataModel>) => readInstalledOverview(ctx, list)
 
@@ -337,29 +343,39 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
         if (resolved.status === "refused") return resolved
         const graph = installed(args.workflow).definition.graph
         const step = graph.steps.find((candidate) => candidate.id === args.step)
+        const group = step?.modelGroup === undefined ? undefined : graph.modelGroups?.[step.modelGroup]
         const candidates = step === undefined ? [] : generativeResourceNames(graph, step)
         const runId = args.run
         const claim = runId === undefined ? null : await resources.modelOfRun(ctx, args.workflow, runId)
         const refused = (reason: string) => ({ status: "refused" as const, reason })
-        if (!candidates.includes(args.resource) && claim?.resource !== args.resource) {
+        const classifier = resolved.bound.provider === "classifier" && resolved.bound.type === "classifier"
+        if (!candidates.includes(args.resource) && claim?.resource !== args.resource && !(classifier && step?.modelGroup !== undefined)) {
           if (args.generation || (resolved.bound.provider === "agentic" && resolved.bound.type === "generative-inference")) {
             return refused("inference requires the run's selected model resource")
           }
           if (runId === undefined) return refused("resource calls require a running step")
           const active = await ctx.runQuery(installed(args.workflow).component.worker.runOf, { run: runId })
-          if (active?.status !== "running" || active.workflow !== args.workflow || active.step !== args.step) {
+          if (active?.status !== "running" || active.workflow !== args.workflow || active.step !== args.step || (classifier && active.modelChoice)) {
             return refused("the resource call does not belong to the current run")
           }
           return resolved
         }
         if (runId === undefined) return refused("this inference resource requires a running step's model selection")
-        const run = await runOfStep(ctx, { workflow: args.workflow, run: runId })
-        if (run.step !== args.step) return refused("the inference resource belongs to a different step")
+        const run = await ctx.runQuery(installed(args.workflow).component.worker.runOf, { run: runId })
+        if (run?.status !== "running" || run.step !== args.step) return refused("the inference resource requires a live run of this step")
         if (claim?.resource !== args.resource) return refused("the run did not take this inference resource")
         const binding = resolved.bound
         if (binding.connection !== claim.binding.connection || binding.instance !== claim.binding.instance ||
-            binding.provider !== claim.binding.provider || binding.type !== claim.binding.type) {
+            binding.provider !== claim.binding.provider || binding.type !== claim.binding.type || binding.immutableId !== claim.binding.immutableId) {
           return refused("the inference resource binding changed after the run took it")
+        }
+        if (step?.modelGroup !== undefined || claim.model !== undefined || run.modelChoice) {
+          const choice = run.modelChoice
+          if (!group || !choice || run.workflow !== args.workflow || choice.resource !== claim.resource || choice.model !== claim.model ||
+              !await resources.stillAvailable(ctx, args.workflow, group, choice, binding)) {
+            return refused("the claimed model is no longer authorized or available")
+          }
+          return { ...resolved, model: choice.model, ...(classifier ? {} : { modelInstance: binding.instance }) }
         }
         return { ...resolved, modelInstance: binding.instance }
       },
@@ -374,7 +390,7 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
     callResource: internalActionGeneric({
       args: { workflow: v.string(), step: v.string(), run: v.optional(v.string()), resource: v.string(), module: v.string(), function: v.string(), args: v.optional(v.any()) },
       handler: async (ctx, args): Promise<unknown> => {
-        const run = await ctx.runQuery(resourceOfRunReference as any, { workflow: args.workflow, step: args.step, resource: args.resource, ...(args.module === "inference" && args.function === "generate" ? { generation: true } : {}), ...(args.run === undefined ? {} : { run: args.run }) }) as Awaited<ReturnType<OrganizationResources["ofRun"]>> & { readonly modelInstance?: string }
+        const run = await ctx.runQuery(resourceOfRunReference as any, { workflow: args.workflow, step: args.step, resource: args.resource, ...(args.module === "inference" && args.function === "generate" ? { generation: true } : {}), ...(args.run === undefined ? {} : { run: args.run }) }) as Awaited<ReturnType<OrganizationResources["ofRun"]>> & { readonly modelInstance?: string; readonly model?: string }
         if (run.status === "refused") return run
         if (run.bound.provider === "compute") {
           if (run.bound.type !== "filesystem" || args.module !== "filesystems" ||
@@ -390,7 +406,7 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
         }
         const own = boundArguments({
           binding: run.bound, permissions: declared.permissions ?? [],
-          module: args.module, operation: args.function, args: target.args, modelInstance: run.modelInstance,
+          module: args.module, operation: args.function, args: target.args, modelInstance: run.modelInstance, model: run.model,
         })
         if (!own) return { status: "refused", reason: "The requested operation is outside this resource binding." }
         return await ctx.runAction(target.reference, {
@@ -475,23 +491,50 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       args: { workflow: v.string(), task: v.string() },
       handler: (ctx, args) => ctx.runQuery(installed(args.workflow).component.tasks.get, { task: args.task }),
     }),
+    /** Activity reads never reserve a slot. Only the reporting account can see its latest device snapshot. */
+    modelGroups: internalQueryGeneric({
+      args: { workflow: v.string() },
+      handler: async (ctx, { workflow }) => {
+        const { component, definition } = installed(workflow)
+        const identity = await ctx.auth.getUserIdentity()
+        let report: ModelReport | undefined
+        if (resources.workerResources(workflow).length) {
+          await requirePerson(ctx)
+          const registered = await ctx.runQuery(component.workflows.get, { workflow })
+          const source = Option.getOrUndefined(definition.package)
+          if (!registered?.package || !source || compareValues(registered.package, source) !== 0 ||
+              compareValues(registered.graph, definition.graph) !== 0) return null
+          const saved = identity && await resources.reportOf(ctx, workflow, identity.subject)
+          if (saved && saved.expiresAt > Date.now() && source.version === saved.version) {
+            report = { ...saved, offers: permittedOffers(definition.graph, resources.workerResources(workflow), saved.offers) }
+          }
+        }
+        return resources.modelGroups(ctx, workflow, report)
+      },
+    }),
     counts: internalQueryGeneric({
       args: { workflow: v.string() },
       handler: async (ctx, args) => {
         const { component, definition: { graph } } = installed(args.workflow)
         const counts = await ctx.runQuery(component.workflows.counts, args)
-        const priorities = new Map(graph.steps.map((step) => [step.id, generativeResourceNames(graph, step)]))
-        if (![...priorities.values()].some((names) => names.length > 0)) return counts
+        const priorities = new Map(graph.steps.map((step) => [step.id, step.modelGroup === undefined ? generativeResourceNames(graph, step) : []]))
+        if (!graph.modelGroups && ![...priorities.values()].some((names) => names.length > 0)) return counts
         const requirements = await resources.requirementsFor(ctx, args.workflow)
         const bound = Object.fromEntries(requirements.flatMap((one) => one.status === "bound" ? [[one.name, one.binding] as const] : []))
-        const allBound = requirements.every((one) => one.status === "bound")
+        const allBound = requirements.every((one) => one.status === "bound" || resources.workerResources(args.workflow).includes(one.name))
         const waiting = new Set(counts.lines.filter((line) => line.tasks > 0).map((line) => line.line))
         const held = (await readSpendingLimit(ctx)).holds
         const steps = await Promise.all(counts.steps.map(async (row) => {
+          const step = graph.steps.find(one => one.id === row.step)
+          const group = step?.modelGroup === undefined ? undefined : graph.modelGroups?.[step.modelGroup]
+          const queued = graph.lines.some((line) => "step" in line.to && line.to.step === row.step && waiting.has(line.id))
+          if (group) {
+            if (!queued || (held && group.kind === "agent") || group.choices.some(choice => resources.workerResources(args.workflow).includes(choice.resource))) return row
+            return await resources.selectModel(ctx, args.workflow, group, bound) ? row : { ...row, blockedReason: "Waiting for model account capacity" }
+          }
           const names = priorities.get(row.step) ?? []
           if (names.length === 0 || !names.every((name) => Object.hasOwn(bound, name))) return row
           const modelPriority = names.map((name) => bound[name]!.instance)
-          const queued = graph.lines.some((line) => "step" in line.to && line.to.step === row.step && waiting.has(line.id))
           if (queued && allBound && !held && !await resources.firstAvailableModel(ctx, args.workflow, names, bound)) {
             return { ...row, modelPriority, blockedReason: "Waiting for model account capacity" }
           }
@@ -565,7 +608,10 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
      * spending limit holds, no agent step is given out, so only code steps are taken; a step already running goes on.
      */
     take: internalMutationGeneric({
-      args: { worker: v.string(), steps: stepsValidator, leaseMs: v.number(), modelPriority: v.optional(v.boolean()) },
+      args: {
+        worker: v.string(), steps: stepsValidator, leaseMs: v.number(), modelPriority: v.optional(v.boolean()),
+        modelGroups: v.optional(v.boolean()), modelReports: v.optional(v.array(modelReport)), managed: v.optional(v.boolean()),
+      },
       handler: async (ctx, args) => {
         if (args.worker.startsWith("compute:")) {
           const name = args.steps[0]?.workflow
@@ -580,22 +626,73 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
             requirements: await resources.requirementsFor(ctx, name),
           }))) return null
         }
+        const reports = new Map<string, ModelReport>()
+        const draining = new Map<string, WorkflowGraph>()
+        for (const report of args.modelReports ?? []) {
+          const { workflow, account, device, version } = report
+          if (device !== args.worker || device.startsWith("compute:") ||
+              !args.steps.some(one => one.workflow === workflow)) continue
+          const { component, definition } = installed(workflow)
+          const grants = resources.workerResources(workflow)
+          const source = Option.getOrUndefined(definition.package)
+          const registered = await ctx.runQuery(component.workflows.get, { workflow })
+          if (!grants.length || !source || registered?.package?.version !== version ||
+              registered.package.name !== source.name || registered.package.repository !== source.repository) continue
+          // While registration is held, a matching old worker can finish its resource-free graph.
+          // It receives none of the incoming package's model grants, even when step names coincide.
+          if (source.version !== version) {
+            if (!registered.graph.modelGroups && !Object.keys(registered.graph.resources ?? {}).length &&
+                Object.keys(definition.graph.resources ?? {}).every(name => grants.includes(name))) {
+              draining.set(workflow, registered.graph)
+            }
+            continue
+          }
+          if (compareValues(registered.graph, definition.graph) !== 0) continue
+          const offers = args.managed && args.modelGroups ? permittedOffers(definition.graph, grants, report.offers) : []
+          const current = { workflow, account, device, version, offers }
+          reports.set(workflow, current)
+          if (!args.modelGroups || !args.managed) continue
+          const previous = await resources.reportOf(ctx, workflow, account)
+          const snapshot = { ...current, expiresAt: Date.now() + MODEL_REPORT_TTL_MS }
+          if (previous) await ctx.db.replace(previous._id, snapshot)
+          else await ctx.db.insert("workerModelReports", snapshot)
+        }
         // Only a take that asks for agent steps reads the limit, so recording a reading never makes a code step's take retry.
-        const held = args.steps.some(isAgentStep) && (await readSpendingLimit(ctx)).holds
-        const steps = held ? args.steps.filter((step) => !isAgentStep(step)) : args.steps
-        type Model = NonNullable<Awaited<ReturnType<typeof resources.firstAvailableModel>>>
-        type Candidate = { workflow: InstalledWorkflow; enteredAt: number; steps: typeof steps; models: Map<string, Model> }
+        const agent = ({ workflow, step }: typeof args.steps[number]) =>
+          (draining.get(workflow) ?? installed(workflow).definition.graph).steps.some(one => one.id === step && one.kind === "agent")
+        const held = args.steps.some(agent) && (await readSpendingLimit(ctx)).holds
+        const steps = held ? args.steps.filter((step) => !agent(step)) : args.steps
+        type Model = NonNullable<Awaited<ReturnType<typeof resources.firstAvailableModel>>> & { modelChoice?: SelectedModel }
+        type EligibleStep = typeof steps[number] & { drainOnly?: true }
+        type Candidate = { workflow: InstalledWorkflow; enteredAt: number; steps: EligibleStep[]; models: Map<string, Model> }
         let oldest: Candidate | null = null
         for (const name of new Set(steps.map((step) => step.workflow))) {
           const workflow = installed(name)
+          if (resources.workerResources(name).length && !reports.has(name) && !draining.has(name)) continue
           if ((await resources.unboundFor(ctx, name)).length > 0) continue
-          const eligible: typeof steps = []
+          const eligible: EligibleStep[] = []
           const models = new Map<string, Model>()
           for (const offered of steps.filter((step) => step.workflow === name)) {
-            const graph = workflow.definition.graph
+            const graph = draining.get(name) ?? workflow.definition.graph
             const step = graph.steps.find((one) => one.id === offered.step)
-            const names = step && generativeResourceNames(graph, step)
-            if (names?.length) {
+            if (draining.has(name)) {
+              if (step && !step.machine && !step.access?.resources?.length) eligible.push({ ...offered, drainOnly: true })
+              continue
+            }
+            const report = reports.get(name)
+            if (!step || !resources.additionalModels(name, offered.step, report)) continue
+            if (step.modelGroup !== undefined) {
+              const group = graph.modelGroups?.[step.modelGroup]
+              if (!args.modelGroups || !group || await ctx.runMutation(workflow.component.worker.oldestTakeable, { steps: [offered] }) === null) continue
+              const bound = await resources.boundFor(ctx, offered)
+              const selected = await resources.selectModel(ctx, name, group, bound ?? {}, report)
+              if (!selected) continue
+              models.set(offered.step, selected)
+              eligible.push(offered)
+              continue
+            }
+            const names = generativeResourceNames(graph, step)
+            if (names.length) {
               if (!args.modelPriority || await ctx.runMutation(workflow.component.worker.oldestTakeable, { steps: [offered] }) === null) continue
               const bound = await resources.boundFor(ctx, offered)
               const model = await resources.firstAvailableModel(ctx, name, names, bound ?? {})
@@ -610,18 +707,30 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
         }
         if (oldest === null) return null
         const taken = await ctx.runMutation(oldest.workflow.component.worker.take, {
-          worker: args.worker, leaseMs: args.leaseMs, steps: oldest.steps,
+          worker: args.worker, leaseMs: args.leaseMs, steps: oldest.steps.map(offered => {
+            const modelChoice = oldest.models.get(offered.step)?.modelChoice
+            return modelChoice ? { ...offered, modelChoice } : offered
+          }),
         })
-        if (taken === null) return null
+        if (taken === null || draining.has(taken.workflow)) return taken
         const bound = await resources.boundFor(ctx, { workflow: taken.workflow, step: taken.step })
+        const additional = resources.additionalModels(taken.workflow, taken.step, reports.get(taken.workflow))
         const selected = oldest.models.get(taken.step)
+        const choice = selected?.modelChoice
+        if (!additional || choice?.resource !== taken.modelChoice?.resource || choice?.model !== taken.modelChoice?.model ||
+            choice?.connector !== taken.modelChoice?.connector) throw new Error("The claimed model differs from the authorized choice.")
         if (selected) {
-          const { resource, binding, previous } = selected
-          const claim = { workflow: taken.workflow, run: taken.run, resource, binding, connection: binding.connection, instance: binding.instance }
+          const { resource, binding, previous, connection, instance } = selected
+          const claim = { workflow: taken.workflow, run: taken.run, resource, binding, connection, instance, ...(choice && { model: choice.model }) }
           if (previous) await ctx.db.replace(previous, claim)
           else await ctx.db.insert("modelRunClaims", claim)
         }
-        return { ...taken, ...(bound !== undefined ? { resources: bound } : {}), ...(selected ? { modelResource: selected.resource } : {}) }
+        const graph = oldest.workflow.definition.graph
+        const group = graph.steps.find(step => step.id === taken.step)?.modelGroup
+        const alternatives = group === undefined ? [] : graph.modelGroups?.[group]?.choices ?? []
+        const ordinary = Object.entries(bound ?? {}).filter(([name]) => !alternatives.some(one => one.resource === name))
+        const bindings = choice && selected ? { ...Object.fromEntries(ordinary), ...additional, [choice.resource]: selected.binding } : bound
+        return { ...taken, ...(bindings !== undefined ? { resources: bindings } : {}), ...(selected ? { modelResource: selected.resource } : {}) }
       },
     }),
     complete: internalMutationGeneric({

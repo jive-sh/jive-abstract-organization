@@ -129,10 +129,13 @@ unbinding takes it away. A permission the connector doesn't have refuses the bin
 `permissions: ["run"]` on its bound pool. Moving or removing that binding revokes access on the old pool.
 
 A run of a step that lists a resource reaches it through that connector's API, never with its credential (Resource
-calls, below). A workflow with an unbound resource starts nothing: `createTask` and
+calls, below). A workflow with an unbound required resource starts nothing. `createTask` and
 `requeueTask` refuse it (`ResourceUnbound`), timer turns skip it, `take` passes over its steps, and `unboundResources` and
 `resourceRequirements` say why. A binding whose connection is gone keeps its connection id and counts again once that
 connection is back; it never moves to another connection of the same connector.
+
+An unbound [model alternative](#model-groups-0310) only removes that choice from consideration. A resource used
+outside its group remains required unless the organization explicitly assigns it to a managed worker.
 
 When upgrading an existing organization to 0.16.0, export `timerTurnDue` from its Convex `workflows` module and run
 `register` again after deploying. The hook checks resource bindings and the organization's agent spending hold before
@@ -244,7 +247,7 @@ A member of the organization reads its workflows directly from its server, with 
 them (`jive-organization-access:<organization>`, through the app's organization client). `workflowViewFunctions`
 provides the queries and controls in the template’s `workflowView` module. To add activity diagrams to an existing
 organization, export `activityRuntime` alongside `workflow` in that module and install `@jive-sh/workflow-platform`
-2.7.0 or later. Pass the graph from `workflow` to `activityOfGraph`. Use the result and the separate measurements
+4.x with this release. Pass the graph from `workflow` to `activityOfGraph`. Use the result and the separate measurements
 from `activityRuntime` with `mountActivity`.
 
 | Function | What it answers |
@@ -278,7 +281,7 @@ already running runs to its end. Each reading is recorded through the internal `
 which still decides. Nothing records readings yet: what a reading measures is open (`@jive-sh/workflow-platform`'s
 MIGRATION.md, P14). An organization made before 0.15.0 adds `...spendingLimitTables` to its `schema.ts`.
 
-For an agent step with a generative resource priority, `take` checks all workflow bindings and the spending limit
+For a legacy agent step with a generative resource priority, `take` checks all workflow bindings and the spending limit
 before selecting a model. The connector must expose a transactional `inference.capacity` query accepting
 `{ connection, caller, id }`. It checks the workflow grant on that installed ID and returns `{ available: boolean }`
 from its capacity records. The organization allows one active step run per bound connection and instance, including
@@ -286,6 +289,58 @@ when different workflows bind the same account. The claim is made with the take 
 run ends or its lease expires. A worker using this protocol advertises `modelPriority: true`.
 The worker passes the selected declaration to its connector-backed runner. A generative resource call uses the
 selected instance as the connector operation's `id`.
+
+### Model groups (0.31.0)
+
+Use `@jive-sh/workflow-platform` 4.x in the organization and its worker. Keep `...resourceTables` in the
+organization schema and export the new internal `modelGroups` query from `workflowFunctions` in
+`src/convex/workflows.ts`. The public member query remains `workflowView:activityRuntime`. Existing workflows
+without groups keep their original worker protocol.
+
+Each agent or decision step names an ordered group of exact resource and model pairs. Two resources can offer
+the same model. A worker sends `modelGroups: true`. The organization selects the first authorized, available
+pair in declaration order, reserves it in the claim transaction and returns `modelChoice` with the resource,
+model and connector display name. `modelResource` names the same resource. The worker receives the selected
+binding and the step's other required bindings. If no choice qualifies, that step stays queued. Other steps
+can run, and a later claim can use a recovered account.
+
+**Connector resources.** Set `modelGroups: true` on each installed connector that supports exact model checks.
+Bind each resource to an organization connection and one instance. The connector must expose the following
+read-only Convex query and check the caller's grant and model support without performing inference.
+
+| Resource | Query | Grant | Instance |
+| --- | --- | --- | --- |
+| `agentic/generative-inference` | `inference.capacity` | `generate` | Installed account ID |
+| `classifier/classifier` | `classifiers.capacity` | `classify` | Exact model ID |
+
+Both queries accept `{ connection, caller, id, model }`. Return `null` for an unauthorized or unsupported pair.
+Otherwise return `{ available, windows }`. Each window has a public `window` label and a `remainingPercent`
+between 0 and 100 or `null` for an unknown reading. Zero is measured. Use `windows: []` for unsupported
+reporting and `null` or omission for unavailable readings. The connector determines availability separately.
+
+The server checks the live lease, selected pair, binding, grant and capacity again on each model call.
+`inference.generate` requires the selected `model`. `classifiers.classify` takes only `state` and `questions`.
+Omit `id` on both calls. The server supplies the pinned instance and refuses a changed binding or model.
+
+**Managed workers.** For device-provided models, supply the same `workerModelResources` map to both
+`workerFunctions` and `workflowFunctions`. For example, `{ editing: ["primary", "backup", "judge"] }`
+allows only those declarations of the `editing` workflow. No connector binding is needed for those resources.
+The organization-issued managed work token identifies the account, device and authorized workflows.
+Send the exact registered `packageVersions` by workflow name and a top-level `modelOffers` array on
+`workers:take`. Each entry has `workflow`, `resource`, `model`, a public `connector` label, `available` and
+optional `windows` as above. Never send account identifiers, paths or credentials. Include unavailable choices
+for reporting. If an agent also lists a worker-provided classifier, it needs an available offer for that
+classifier as well. Bindings with `connection: "worker"` authorize local execution only. They grant no remote
+connector calls. A timer or feedback item can enter the queue before any device offers a model.
+
+During an upgrade, a worker matching the registered resource-free package can finish non-entry work and
+resume interrupted steps while registration waits. It receives no new grants. New entries wait for registration.
+
+**Member reads.** Each runtime group reports ordered choices and the zero-based `active` index for new work,
+or `null` when none is available. A missing group means no report. Reading activity reserves no capacity.
+Members see connector readings and their own account's latest managed device report for the registered
+version. Device readings expire after three minutes and never authorize a take. The task and step history
+show the model and connector label recorded at claim time, even after routing changes.
 
 ## Proposals (0.9.0)
 
@@ -507,7 +562,7 @@ A workflow declares the image, command, CPU, memory, network, timeout and filesy
 The organization chooses the provider account, worker pool and shared filesystems.
 The workflow platform starts and removes workers through those bindings.
 
-Use `@jive-sh/workflow-platform@^2.7.0` with a connector that implements the bound worker actions below.
+Use `@jive-sh/workflow-platform@^4.0.0` with a connector that implements the bound worker actions below.
 The DigitalOcean 0.2.0 filesystem API alone cannot launch these workers. Keep the existing `computeDigitalOcean` mount.
 
 ### Bind compute resources

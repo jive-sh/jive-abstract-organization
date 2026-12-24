@@ -9,19 +9,20 @@ import { workflowAdmissionTables } from "../app/workflows/admission"
 import { workflowFunctions } from "../app/workflows/functions"
 import { resourceTables } from "../app/workflows/resources"
 import { spendingLimitTables } from "../app/workflows/spending-limit"
+import { legacyAgent } from "./legacy-agent"
 
 const model = { provider: "agentic", type: "generative-inference", permissions: ["generate"] }
-const thinking = Workflow.make({
+const thinking = legacyAgent(Workflow.make({
   name: "thinking", task: TaskSchema.make({ fields: Schema.Struct({}) }),
   budgets: { agents: 3, cpu: 0 }, endStates: ["done"],
   events: { arrive: { kind: "task" } },
   resources: { primary: model, backup: model },
-  steps: (step) => ({ think: step.agent({
+  steps: (step) => ({ think: step.code({
     endStates: ["done"], access: { services: [AgentRunner.AgentRunner], resources: ["primary", "backup"] },
     run: function* () { return { endState: "done" as const } },
   }) }),
   lines: [{ from: { event: "arrive" }, to: { step: "think" } }, { from: { step: "think", endState: "done" }, to: { end: "done" } }],
-})
+}))
 
 test("competing takes of three queued tasks use two installed models and resume the waiting task on release", async () => {
   const path = fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url))

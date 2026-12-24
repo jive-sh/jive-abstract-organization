@@ -12,6 +12,7 @@ import { ConvexError, v } from "convex/values"
 import { outsideFailureValidator } from "@jive-sh/workflow-platform"
 import { refuseWorkflow, workerOf } from "./claims"
 import { workerChecks } from "./checks"
+import { deviceResources, modelOffer, type ModelReport, type WorkerModelResources } from "../workflows/model-offers"
 import { organizationIssuer } from "./organization-tokens"
 import {
   MAX_ERROR_BYTES,
@@ -56,6 +57,8 @@ export interface WorkerAccessInput {
   readonly workflows: WorkflowReferences
   /** Workflow names for which a worker must report the exact registered package version on every take. */
   readonly requirePackageVersionFor?: ReadonlyArray<string>
+  /** Managed worker resources allowed on each package-version-gated workflow. */
+  readonly workerModelResources?: WorkerModelResources
   /** The workflow a feedback item becomes a task of, and the fields and file that task starts with; absent, no item is taken. */
   readonly feedback?: {
     readonly workflow: string
@@ -95,6 +98,8 @@ export const workerFunctions = (input: WorkerAccessInput) => {
       args: {
         worker: v.optional(v.string()),
         modelPriority: v.optional(v.boolean()),
+        modelGroups: v.optional(v.boolean()),
+        modelOffers: v.optional(v.array(modelOffer)),
         steps: v.array(v.object({ workflow: v.string(), step: v.string() })),
         leaseMs: v.number(),
         packageVersions: v.optional(v.record(v.string(), v.string())),
@@ -110,18 +115,38 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         if (!Number.isFinite(args.leaseMs) || args.leaseMs < 1000 || args.leaseMs > 30 * 60_000) throw tag("WorkerRefused", "a lease is from one second to 30 minutes")
         // Read only authorized offers, once per workflow, in the transaction that claims the task.
         let steps = args.steps
-        if (requirePackageVersionFor.size > 0) {
+        const reports: ModelReport[] = []
+        const managed = who.issuedBy === "organization" && !who.device.startsWith("compute:")
+        if (args.modelOffers) refuseMoreThan("the list of model offers", args.modelOffers.length, 200)
+        if (requirePackageVersionFor.size > 0 || input.workerModelResources) {
           const eligible = new Set(steps.map(({ workflow }) => workflow))
           for (const workflow of eligible) {
-            if (!requirePackageVersionFor.has(workflow)) continue
+            const grants = deviceResources(input.workerModelResources, workflow)
+            if (!requirePackageVersionFor.has(workflow) && !grants.length) continue
             const version = args.packageVersions?.[workflow]
             if (typeof version !== "string" || version.length === 0 ||
-                (await ctx.runQuery(workflows.workflow, { workflow }))?.package?.version !== version) eligible.delete(workflow)
+                (await ctx.runQuery(workflows.workflow, { workflow }))?.package?.version !== version) {
+              eligible.delete(workflow)
+              continue
+            }
+            if (grants.length && !who.device.startsWith("compute:")) {
+              const account = (await ctx.auth.getUserIdentity())?.subject
+              if (typeof account === "string" && account) reports.push({
+                workflow, version, account, device: who.device,
+                offers: managed && args.modelGroups ? (args.modelOffers ?? []).filter(one => one.workflow === workflow && grants.includes(one.resource)) : [],
+              })
+            }
           }
           if (eligible.size === 0) return null
           steps = steps.filter(({ workflow }) => eligible.has(workflow))
         }
-        const taken = await ctx.runMutation(workflows.take, { worker: who.device, steps, leaseMs: args.leaseMs, ...(args.modelPriority === true ? { modelPriority: true } : {}) })
+        const taken = await ctx.runMutation(workflows.take, {
+          worker: who.device, steps, leaseMs: args.leaseMs,
+          ...(args.modelPriority === true ? { modelPriority: true } : {}),
+          ...(args.modelGroups === true ? { modelGroups: true } : {}),
+          ...(reports.length ? { modelReports: reports } : {}),
+          ...(managed && reports.length ? { managed: true } : {}),
+        })
         if (taken === null) return null
         refuseWorkflow(who, taken.workflow)
         // The row is written in this same transaction, so a run is never without the device it belongs to.

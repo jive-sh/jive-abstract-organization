@@ -11,6 +11,12 @@ import { requireWorkflowPerson } from "./person"
 import { readSpendingLimit, setSpendingLimit } from "./spending-limit"
 import { workflowsPaused, writeWorkflowPause } from "./admission"
 
+/** Historical labels come from the claim. Keep the private resource reference inside the component. */
+function memberRun<T extends { modelChoice?: { model: string; connector: string } }>(run: T) {
+  const { modelChoice, ...rest } = run
+  return { ...rest, ...(modelChoice && { modelChoice: { model: modelChoice.model, connector: modelChoice.connector } }) }
+}
+
 /**
  * WHAT A MEMBER SEES of the organization's workflows: the reads `@jive-sh/workflow-platform`'s dashboard makes
  * (`workflow`, `activityRuntime`, `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`), each under the same name and
@@ -85,7 +91,10 @@ export const workflowViewFunctions = (input: {
       args: { workflow: v.string(), asOf: v.number() },
       handler: async (ctx, args) => {
         await member(ctx)
-        return ctx.runQuery(componentOf(args.workflow).steps.activityRuntime, args)
+        const runtime = await ctx.runQuery(componentOf(args.workflow).steps.activityRuntime, args)
+        if (!runtime || !byName.get(args.workflow)!.definition.graph.modelGroups) return runtime
+        const modelGroups = await ctx.runQuery(makeFunctionReference<"query">(`${WORKFLOW_FUNCTIONS_MODULE}:modelGroups`), { workflow: args.workflow })
+        return modelGroups === null ? runtime : { ...runtime, modelGroups }
       },
     }),
     /** The tasks on each line, in each step and at each end state of a workflow. */
@@ -95,7 +104,7 @@ export const workflowViewFunctions = (input: {
         await member(ctx)
         const component = componentOf(args.workflow)
         const graph = byName.get(args.workflow)!.definition.graph
-        if (graph.steps.some((step) => generativeResourceNames(graph, step).length > 0)) {
+        if (graph.steps.some((step) => step.modelGroup !== undefined || generativeResourceNames(graph, step).length > 0)) {
           return ctx.runQuery(makeFunctionReference<"query">(`${WORKFLOW_FUNCTIONS_MODULE}:counts`), args)
         }
         return ctx.runQuery(component.workflows.counts, args)
@@ -122,7 +131,8 @@ export const workflowViewFunctions = (input: {
       args: { workflow: v.string(), step: v.string(), since: v.optional(v.number()), paginationOpts: paginationOptsValidator },
       handler: async (ctx, args) => {
         await member(ctx)
-        return ctx.runQuery(componentOf(args.workflow).steps.stepRuns, args)
+        const runs = await ctx.runQuery(componentOf(args.workflow).steps.stepRuns, args)
+        return { ...runs, page: runs.page.map(memberRun) }
       },
     }),
     /** Controls how many tasks can be admitted to one workflow at once; an owner's call only. */
@@ -174,7 +184,8 @@ export const workflowViewFunctions = (input: {
       args: { workflow: v.string(), task: v.string() },
       handler: async (ctx, args) => {
         await member(ctx)
-        return ctx.runQuery(componentOf(args.workflow).tasks.get, { task: args.task })
+        const task = await ctx.runQuery(componentOf(args.workflow).tasks.get, { task: args.task })
+        return task && { ...task, stepRuns: task.stepRuns.map(memberRun) }
       },
     }),
   }

@@ -1,5 +1,6 @@
 import { enabledAccount } from "../named-resources/account"
 import type { FunctionReference } from "convex/server"
+import type { ActivityModelBinding, BoundResource } from "@jive-sh/workflow-platform"
 import { v, type Infer } from "convex/values"
 import type { ConnectorIdentity } from "jive-abstract-connector"
 import type { GitHostPipelineIdentity } from "jive-abstract-resource-provider-git-host"
@@ -14,6 +15,8 @@ export interface InstalledConnector {
   readonly identity: ConnectorIdentity & { readonly pipelineIdentity?: GitHostPipelineIdentity }
   /** The mounted component implements the requested-resource sign-in and offers APIs. */
   readonly requestedResources?: true
+  /** The mounted component checks the workflow grant and exact model in its capacity query. */
+  readonly modelGroups?: true
   /**
    * The connectors this one replaces, which the organization still installs until their connections have moved here:
    * each one's mount, and the resource types (this connector's own names) its sign-in already covers. The deploy moves
@@ -154,6 +157,28 @@ export class ConnectorInventory {
       connection: address.componentConnection, caller: { organization: this.input.organization, holder }, id: bound.instance,
     })
     return capacity?.available === true
+  }
+
+  /** Only an authorized reading can name a connector. Never forward the connector's raw response. */
+  async modelCapacity(ctx: InventoryReader, binding: BoundResource, holder: string, model: string): Promise<ActivityModelBinding | undefined> {
+    const address = this.addressOf(binding.connection)
+    if (!address?.connector.modelGroups || !binding.instance || binding.instance === "*") return
+    const { mount, identity } = address.connector
+    if (this.input.installed.filter((one) => one.mount === mount).length !== 1) return
+    const module = binding.provider === "classifier" ? "classifiers" : "inference"
+    const component = this.input.components[mount] as Record<string, {
+      capacity: FunctionReference<"query", "public", {
+        connection: string; caller: { organization: string; holder: string }; id: string; model: string
+      }, Pick<ActivityModelBinding, "available" | "windows"> | null>
+    }>
+    const reading: Pick<ActivityModelBinding, "available" | "windows"> | null = await ctx.runQuery(component[module]!.capacity, {
+      connection: address.componentConnection, caller: { organization: this.input.organization, holder }, id: binding.instance, model,
+    })
+    if (!reading || typeof reading.available !== "boolean") return
+    const windows = reading.windows?.map(({ window, remainingPercent }) => ({
+      window, remainingPercent: typeof remainingPercent === "number" && remainingPercent >= 0 && remainingPercent <= 100 ? remainingPercent : null,
+    })) ?? null
+    return { icon: identity.system, connector: identity.name, available: reading.available, windows }
   }
 
   /** Check the enabled account as well as the component's catalog before handing out compute capabilities. */

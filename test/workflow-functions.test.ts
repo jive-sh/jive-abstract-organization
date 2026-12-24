@@ -7,6 +7,7 @@ import { machineLaunchUses } from "../app/compute/launcher-tables"
 import { workflowFunctions } from "../app/workflows/functions"
 import { installWorkflows } from "../app/workflows/install"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
+import { legacyAgent } from "./legacy-agent"
 
 /**
  * The organization's workflow functions as Convex runs them, over a database in memory that counts what is read of it, and workflow
@@ -707,16 +708,16 @@ test("connector operations use only the current step's named binding and preserv
 })
 
 describe("the organization's spending limit", () => {
-  const thinking = Workflow.make({
+  const thinking = legacyAgent(Workflow.make({
     name: "thinking", task: TaskSchema.make({ fields: Schema.Struct({}) }), endStates: ["done"], budgets: { agents: 1, cpu: 1 },
     events: { arrive: { kind: "task" }, tick: { kind: "timer", everyMs: 60_000 } },
-    steps: (step) => ({ work: step.agent({ endStates: ["done"], run: done }) }),
+    steps: (step) => ({ work: step.code({ endStates: ["done"], run: done }) }),
     lines: [
       { from: { event: "arrive" }, to: { step: "work" } },
       { from: { event: "tick" }, to: { step: "work" } },
       { from: { step: "work", endState: "done" }, to: { end: "done" } },
     ],
-  })
+  }))
   const withAgents = functionsOf([plain, thinking], { ...components, thinking: componentOf("thinking") })
   const callWith = (name: keyof typeof withAgents, args: unknown = {}): Promise<any> => (withAgents[name] as any)._handler({ db, runQuery: run, runMutation: run }, args)
   const takeFrom = (...workflows: ReadonlyArray<string>) => callWith("take", { worker: "w", leaseMs: 1, steps: workflows.map((workflow) => ({ workflow, step: "work" })) })
@@ -780,13 +781,13 @@ describe("the organization's spending limit", () => {
 describe("model account priority for an agent step", () => {
   const generate = { provider: "agentic", type: "generative-inference", permissions: ["generate"] }
   const classify = { provider: "classifier", type: "classifier", permissions: ["classify"] }
-  const agentWorkflow = (name: string) => Workflow.make({
+  const agentWorkflow = (name: string) => legacyAgent(Workflow.make({
     name, task, endStates: ["done"], budgets: { agents: 3, cpu: 0 },
     // Neither declaration order nor a classification grant decides the generative fallback order.
     resources: { backup: generate, classifier: classify, primary: generate },
     events: { arrive: { kind: "task" } },
     steps: (step) => ({
-      work: step.agent({
+      work: step.code({
         endStates: ["done"],
         access: { services: [AgentRunner.AgentRunner], resources: ["primary", "classifier", "backup"] },
         run: done,
@@ -796,7 +797,7 @@ describe("model account priority for an agent step", () => {
       { from: { event: "arrive" }, to: { step: "work" } },
       { from: { step: "work", endState: "done" }, to: { end: "done" } },
     ],
-  })
+  }))
   const workflow = agentWorkflow("thinking")
   const other = agentWorkflow("other")
   const installed = ["generator", "jev"].map((mount) => ({ mount, identity: { system: mount, name: mount, connect: null } }))

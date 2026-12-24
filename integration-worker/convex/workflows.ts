@@ -7,7 +7,7 @@ const record = async (ctx: any, name: string, args: unknown) => { await ctx.db.i
 
 /** A take gives a task of the first step asked for, and says which step it is. */
 export const take = internalMutationGeneric({
-  args: { worker: v.string(), modelPriority: v.optional(v.boolean()), steps: v.any(), leaseMs: v.number() },
+  args: { worker: v.string(), modelPriority: v.optional(v.boolean()), modelGroups: v.optional(v.boolean()), steps: v.any(), leaseMs: v.number() },
   handler: async (ctx: any, args) => {
     await record(ctx, "take", args)
     const step = args.steps[0]

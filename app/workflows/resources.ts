@@ -1,6 +1,11 @@
 import { type DataModelFromSchemaDefinition, defineSchema, defineTable, type GenericMutationCtx, type GenericQueryCtx } from "convex/server"
 import { ConvexError, v, type Infer } from "convex/values"
-import { boundResourceValidator, computeLauncherTables, computeWorker, resourceDeclarationValidator, type BoundResource, type ResourceDeclaration } from "@jive-sh/workflow-platform"
+import {
+  activityModelGroups, boundResourceValidator, computeLauncherTables, computeWorker, firstAvailableModel,
+  isModelAlternative, resourceDeclarationValidator, type ActivityModelBinding, type BoundResource,
+  type ModelChoice, type ResourceDeclaration, type SelectedModel,
+} from "@jive-sh/workflow-platform"
+import { deviceResources, modelReport, type Group, type ModelReport, type WorkerModelResources } from "./model-offers"
 import type { Connection, ConnectorGrant, ConnectorInventory, InventoryReader, InventoryWriter } from "../connectors/inventory"
 import { validComputeInstance, validDigitalOceanShareId } from "../../src/shared/compute-instance"
 import type { InstalledWorkflow } from "./functions"
@@ -25,8 +30,11 @@ export const resourceTables = {
   /** A run's selected account. An ended run's slot is reused on the next take for this binding. */
   modelRunClaims: defineTable({
     workflow: v.string(), run: v.string(), resource: v.string(), binding: boundResourceValidator,
+    model: v.optional(v.string()),
     connection: v.string(), instance: v.string(),
   }).index("by_workflow_run", ["workflow", "run"]).index("by_account", ["connection", "instance"]),
+  workerModelReports: defineTable({ ...modelReport.fields, expiresAt: v.number() })
+    .index("by_workflow_account", ["workflow", "account"]),
   resourceBindings: defineTable({
     workflow: v.string(),
     resource: v.string(),
@@ -82,6 +90,8 @@ const resourceSchema = defineSchema({ ...resourceTables, ...computeLauncherTable
 export type ResourceDataModel = DataModelFromSchemaDefinition<typeof resourceSchema>
 type Reads = Pick<GenericQueryCtx<ResourceDataModel>, "db" | "runQuery"> & InventoryReader
 type Writes = Pick<GenericMutationCtx<ResourceDataModel>, "db" | "runQuery"> & InventoryReader & InventoryWriter
+type Bindings = Readonly<Record<string, BoundResource>>
+type Reservation = { connection: string; instance: string }
 
 const inWords = (resource: ResourceDeclaration) => `${resource.provider} ${resource.type}`
 
@@ -103,7 +113,15 @@ export class OrganizationResources {
     private readonly inventory: ConnectorInventory,
     /** Where uses of the resources are recorded beside the workflows' own step runs, such as the compute launcher's machines. */
     private readonly otherUses: ReadonlyArray<ResourceUseRecords> = [],
+    private readonly workerModelResources?: WorkerModelResources,
   ) {}
+
+  workerResources(workflow: string) {
+    const graph = this.byName.get(workflow)?.definition.graph
+    const groups = Object.values(graph?.modelGroups ?? {})
+    return deviceResources(this.workerModelResources, workflow).filter(resource =>
+      groups.some(group => group.choices.some(choice => choice.resource === resource)))
+  }
 
   private declaredBy(workflow: string): ReadonlyArray<readonly [string, ResourceDeclaration]> {
     return Object.entries(this.byName.get(workflow)?.definition.graph.resources ?? {})
@@ -155,7 +173,10 @@ export class OrganizationResources {
     const unbound: Array<UnboundResource> = []
     for (const workflow of workflows) {
       for (const state of await this.requirementsFor(ctx, workflow)) {
-        if (state.status === "unbound") unbound.push({ workflow, resource: state.name, reason: state.reason })
+        if (state.status === "unbound" && !this.workerResources(workflow).includes(state.name) &&
+            !isModelAlternative(this.byName.get(workflow)!.definition.graph, state.name)) {
+          unbound.push({ workflow, resource: state.name, reason: state.reason })
+        }
       }
     }
     return unbound
@@ -224,7 +245,7 @@ export class OrganizationResources {
     if (names.length === 0) return undefined
     const bound: Record<string, BoundResource> = {}
     for (const [resource, declared] of this.declaredBy(input.workflow)) {
-      if (!names.includes(resource)) continue
+      if (!names.includes(resource) || this.workerResources(input.workflow).includes(resource)) continue
       const state = await this.stateOf(ctx, { workflow: input.workflow, resource, declared })
       if ("bound" in state) bound[resource] = state.bound
     }
@@ -235,25 +256,141 @@ export class OrganizationResources {
     return ctx.db.query("modelRunClaims").withIndex("by_workflow_run", (q) => q.eq("workflow", workflow).eq("run", run)).unique()
   }
 
-  /** Select under the same transaction that takes the task. The account index serializes competing takes. */
-  async firstAvailableModel(ctx: Reads, workflow: string, names: ReadonlyArray<string>, bound: Readonly<Record<string, BoundResource>>) {
+  /** The account index serializes competing claims across workflows. Only a live lease holds its slot. */
+  private async slot(ctx: Reads, account: Reservation) {
+    const claim = await ctx.db.query("modelRunClaims").withIndex("by_account", (q) =>
+      q.eq("connection", account.connection).eq("instance", account.instance)).unique()
+    const owner = claim && this.byName.get(claim.workflow)
+    if (claim && owner && (await ctx.runQuery(owner.component.worker.runOf, { run: claim.run }))?.status === "running") return null
+    return { previous: claim?._id, connection: account.connection, instance: account.instance }
+  }
+
+  /** Legacy generation steps select an installed instance without an exact model declaration. */
+  async firstAvailableModel(ctx: Reads, workflow: string, names: ReadonlyArray<string>, bound: Bindings) {
     for (const resource of names) {
       const binding = bound[resource]
-      if (binding === undefined) continue
-      const claim = await ctx.db.query("modelRunClaims").withIndex("by_account", (q) =>
-        q.eq("connection", binding.connection).eq("instance", binding.instance)).unique()
-      if (claim !== null) {
-        const owner = this.byName.get(claim.workflow)
-        if (owner !== undefined) {
-          const run = await ctx.runQuery(owner.component.worker.runOf, { run: claim.run })
-          if (run?.status === "running") continue
-        }
-      }
-      if (await this.inventory.inferenceAvailable(ctx, binding, workflowHolder(workflow))) {
-        return { resource, binding, previous: claim?._id }
+      if (!binding) continue
+      const slot = await this.slot(ctx, binding)
+      if (slot && await this.inventory.inferenceAvailable(ctx, binding, workflowHolder(workflow))) {
+        return { resource, binding, ...slot }
       }
     }
     return null
+  }
+
+  private permits(workflow: string, group: Group, choice: ModelChoice, binding: BoundResource) {
+    const declared = this.byName.get(workflow)?.definition.graph.resources?.[choice.resource]
+    if (!declared || declared.provider !== binding.provider || declared.type !== binding.type) return false
+    return group.kind === "agent"
+      ? binding.provider === "agentic" && binding.type === "generative-inference" && declared.permissions?.includes("generate")
+      : binding.provider === "classifier" && binding.type === "classifier" && declared.permissions?.includes("classify") && binding.instance === choice.model
+  }
+
+  /** An existing run checks its own model without competing against its own reservation. */
+  async stillAvailable(ctx: Reads, workflow: string, group: Group, choice: SelectedModel, binding: BoundResource) {
+    if (!group.choices.some(one => one.resource === choice.resource && one.model === choice.model) ||
+        !this.permits(workflow, group, choice, binding) || binding.connection === "worker") return false
+    const reading = await this.inventory.modelCapacity(ctx, binding, workflowHolder(workflow), choice.model)
+    return reading?.available === true && reading.connector === choice.connector
+  }
+
+  /** Keep one device snapshot per member. A prior snapshot never authorizes a claim. */
+  reportOf(ctx: Reads, workflow: string, account: string) {
+    return ctx.db.query("workerModelReports").withIndex("by_workflow_account", q =>
+      q.eq("workflow", workflow).eq("account", account)).unique()
+  }
+
+  /** Each group checks exact pairs. The same installed account shares its windows and busy state across groups. */
+  private async modelReadings(ctx: Reads, workflow: string, groups: readonly Group[], bound: Bindings, report?: ModelReport) {
+    const graph = this.byName.get(workflow)!.definition.graph
+    const local = this.workerResources(workflow)
+    const readings = new Map<string, ActivityModelBinding | undefined>()
+    const windows = new Map<string, ActivityModelBinding["windows"]>()
+    const key = (choice: ModelChoice) => JSON.stringify([choice.resource, choice.model])
+    const choices = new Map<string, { reading: ActivityModelBinding; binding: BoundResource; slot: Awaited<ReturnType<OrganizationResources["slot"]>> }>()
+    for (const group of groups) {
+      for (const choice of group.choices) {
+        const { resource, model } = choice
+        if (choices.has(key(choice))) continue
+        const declared = graph.resources?.[resource]
+        if (!declared) continue
+        const provided = local.includes(resource)
+        const binding = provided
+          ? { provider: declared.provider, type: declared.type, connection: "worker", instance: model }
+          : bound[resource]
+        if (!binding || !this.permits(workflow, group, choice, binding)) continue
+        const account = provided && report
+          ? { connection: JSON.stringify(["worker", report.account, report.device]), instance: resource }
+          : binding
+        const id = JSON.stringify([account.connection, account.instance, binding.provider, binding.type, model])
+        if (!readings.has(id)) {
+          const offer = report?.offers.find(one => one.resource === resource && one.model === model)
+          const reading = provided
+            ? offer && { icon: "", connector: offer.connector, available: offer.available, windows: offer.windows ?? null }
+            : await this.inventory.modelCapacity(ctx, binding, workflowHolder(workflow), model)
+          readings.set(id, reading)
+        }
+        const reading = readings.get(id)
+        if (!reading) continue
+        const allowance = provided ? resource : binding.connection
+        if (!windows.has(allowance)) windows.set(allowance, reading.windows)
+        const slot = await this.slot(ctx, account)
+        choices.set(key(choice), { binding, slot, reading: {
+          ...reading, windows: windows.get(allowance) ?? null, available: reading.available && slot !== null,
+        } })
+      }
+    }
+    return {
+      resolve: (choice: ModelChoice) => choices.get(key(choice))?.reading,
+      details: (choice: ModelChoice) => choices.get(key(choice)),
+    }
+  }
+
+  async selectModel(ctx: Reads, workflow: string, group: Group, bound: Bindings, report?: ModelReport) {
+    const { resolve, details } = await this.modelReadings(ctx, workflow, [group], bound, report)
+    const selected = firstAvailableModel({ group, resolve })
+    if (!selected) return null
+    const { resource, model, connector } = selected
+    const found = details(selected)
+    return found?.slot ? { resource, binding: found.binding, ...found.slot, modelChoice: { resource, model, connector } } : null
+  }
+
+  /** A step may require a local classifier in addition to its generation choice. */
+  additionalModels(workflow: string, step: string, report?: ModelReport) {
+    const graph = this.byName.get(workflow)!.definition.graph
+    const definition = graph.steps.find(one => one.id === step)
+    const group = definition?.modelGroup && graph.modelGroups?.[definition.modelGroup]
+    const bindings: Record<string, BoundResource> = {}
+    const local = this.workerResources(workflow)
+    const localWriter = group && group.kind === "agent" && group.choices.some(choice => local.includes(choice.resource))
+    for (const resource of definition?.access?.resources ?? []) {
+      if (group && group.choices.some(one => one.resource === resource)) continue
+      const declared = graph.resources?.[resource]
+      if (!local.includes(resource)) {
+        if (localWriter && declared?.provider === "classifier" && declared.type === "classifier") return null
+        continue
+      }
+      const offers = report?.offers.filter(one => one.resource === resource && one.available)
+      if (!declared || declared.provider !== "classifier" || declared.type !== "classifier" ||
+          !declared.permissions?.includes("classify") || offers?.length !== 1) return null
+      bindings[resource] = { provider: declared.provider, type: declared.type, connection: "worker", instance: offers[0]!.model }
+    }
+    return bindings
+  }
+
+  async modelGroups(ctx: Reads, workflow: string, report?: ModelReport) {
+    const graph = this.byName.get(workflow)!.definition.graph
+    const groups = Object.values(graph.modelGroups ?? {})
+    const local = this.workerResources(workflow)
+    const bound: Record<string, BoundResource> = {}
+    for (const resource of new Set(groups.flatMap(group => group.choices.map(choice => choice.resource)))) {
+      const declared = graph.resources?.[resource]
+      if (!declared || local.includes(resource)) continue
+      const state = await this.stateOf(ctx, { workflow, resource, declared })
+      if ("bound" in state) bound[resource] = state.bound
+    }
+    const { resolve } = await this.modelReadings(ctx, workflow, groups, bound, report)
+    return activityModelGroups({ graph, resolve })
   }
 
   private declared(input: { readonly workflow: string; readonly resource: string }): ResourceDeclaration {
@@ -273,6 +410,7 @@ export class OrganizationResources {
     const grants: ConnectorGrant[] = []
     const mountPins = new Map<string, string | undefined>()
     for (const [resource, declared] of this.declaredBy(input.workflow)) {
+      if (this.workerResources(input.workflow).includes(resource)) continue
       const binding = await this.bindingOf(ctx, { workflow: input.workflow, resource })
       if (binding === null || binding.connection !== input.connection || binding.provider !== declared.provider || binding.type !== declared.type) continue
       const permissions = declared.permissions ?? []
@@ -334,6 +472,9 @@ export class OrganizationResources {
    */
   async bind(ctx: Writes, input: ResourceBinding): Promise<void> {
     const declared = this.declared(input)
+    if (this.workerResources(input.workflow).includes(input.resource)) {
+      throw new ConvexError({ tag: "ResourceTypeMismatch", message: "Worker-provided models cannot be bound to a connector." })
+    }
     const what = `resource ${input.resource} of ${input.workflow}`
     const connection = await this.inventory.connection(ctx, input.connection)
     if (connection === null) {
@@ -399,6 +540,7 @@ export class OrganizationResources {
    * organization bound it. Answers why otherwise, in words a step's record can keep.
    */
   async ofRun(ctx: Reads, input: { readonly workflow: string; readonly step: string; readonly resource: string }): Promise<{ readonly status: "bound"; readonly bound: BoundResource } | { readonly status: "refused"; readonly reason: string }> {
+    if (this.workerResources(input.workflow).includes(input.resource)) return { status: "refused", reason: "A worker-provided model has no connector operations." }
     const step = this.byName.get(input.workflow)?.definition.graph.steps.find((candidate) => candidate.id === input.step)
     if (step === undefined) return { status: "refused", reason: `${input.workflow} has no step ${input.step} on this organization's server` }
     if (!(step.access?.resources ?? []).includes(input.resource)) return { status: "refused", reason: `step ${input.step} of ${input.workflow} does not list the resource ${input.resource} in its access` }
@@ -423,9 +565,13 @@ class StepRunUses implements ResourceUseRecords {
     let latest: EndedResourceUse | null = null
     for (const step of installed.definition.graph.steps) {
       if (!(step.access?.resources ?? []).includes(input.resource)) continue
-      const runs: { readonly page: ReadonlyArray<{ readonly status: string; readonly endedAt?: number; readonly endState?: string; readonly error?: string }> } =
-        await ctx.runQuery(installed.component.steps.stepRuns as any, { workflow: input.workflow, step: step.id, paginationOpts: { numItems: STEP_RUNS_READ, cursor: null } })
-      const ended = runs.page.find((run) => run.endedAt !== undefined && run.status !== "running")
+      const group = step.modelGroup === undefined ? undefined : installed.definition.graph.modelGroups?.[step.modelGroup]
+      const alternative = group?.choices.some(choice => choice.resource === input.resource)
+      const runs = await ctx.runQuery(installed.component.steps.stepRuns, {
+        workflow: input.workflow, step: step.id, paginationOpts: { numItems: STEP_RUNS_READ, cursor: null },
+      })
+      const ended = runs.page.find((run) => run.endedAt !== undefined && run.status !== "running" &&
+        (!alternative || run.modelChoice?.resource === input.resource))
       if (ended === undefined || ended.endedAt === undefined || (latest !== null && ended.endedAt <= latest.at)) continue
       latest = ended.status === "ended"
         ? { status: "worked", at: ended.endedAt, step: step.id, endState: ended.endState ?? "unknown" }
