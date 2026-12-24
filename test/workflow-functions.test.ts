@@ -90,7 +90,7 @@ const github = "github:1"
 const jira = "jira:1"
 
 let db: Database
-/** The newest runs of each step, newest first, as its component answers `stepRuns`: keyed `<workflow>.<step>`. */
+/** Runs of each step, newest first, keyed by `<workflow>.<step>`. */
 let stepRuns: Record<string, Array<{ status: string; startedAt: number; endedAt?: number; endState?: string; error?: string }>>
 let calls: Array<{ readonly function: string; readonly args: any }>
 /** A component whose functions are named by `<component>.<module>.<function>`, so a call says which it reached. */
@@ -120,7 +120,7 @@ const run = async (reference: string, args: any) => {
   if (module === "worker" && name === "take") return { run: `run-${component}`, workflow: component, step: "work", task: { id: "task-1", fields: { name: "x" }, files: [], notes: [] } }
   if (module === "tasks" && name === "get") return { fields: { name: "x" } }
   if (module === "workflows" && name === "get") return null
-  if (module === "steps" && name === "stepRuns") return { page: stepRuns[`${component}.${args.step}`] ?? [], isDone: true, continueCursor: "" }
+  if (module === "steps" && name === "recentRuns") return (stepRuns[`${component}.${args.step}`] ?? []).slice(0, args.limit)
   return "made"
 }
 /** The app's generated `components`: one recording component per workflow and per connector mount. */
@@ -345,11 +345,22 @@ describe("a bound resource's latest use", () => {
     expect(await useOf("board")).toBeUndefined()
   })
 
+  test("reads only the ten newest attempts, including running ones", async () => {
+    stepRuns["review.work"] = [
+      ...Array.from({ length: 10 }, (_, index) => ({ status: "running", startedAt: 12 - index })),
+      { status: "ended", startedAt: 1, endedAt: 2, endState: "done" },
+    ]
+    expect(await useOf()).toEqual({ status: "unused" })
+    expect(calls.filter(one => one.function === "review.steps.recentRuns")).toEqual([
+      { function: "review.steps.recentRuns", args: { workflow: "review", step: "work", limit: 10 } },
+    ])
+  })
+
   test("is read only for a member's read, never when work starts", async () => {
     await bind("board", jira, "JIVE")
     await create("review")
     expect(calls.some(({ function: name }) => name.endsWith(".tasks.create"))).toBe(true)
-    expect(calls.some(({ function: name }) => name.endsWith(".stepRuns"))).toBe(false)
+    expect(calls.some(({ function: name }) => name.endsWith(".recentRuns"))).toBe(false)
   })
 })
 

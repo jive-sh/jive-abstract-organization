@@ -151,9 +151,11 @@ binding works without guessing:
 - `{ status: "failed", at, by: "machine", name, reason }`: a machine the compute launcher started for the resource
   ended after that run without working: never started, failed, timed out, passed its deadline or vanished at the
   connector (`machineLaunchUses`; a machine removed or exited cleanly says nothing about the resource);
-- `{ status: "unused" }`: no such use has ended yet.
+- `{ status: "unused" }` means no ended use was found in the recent history.
 
-Whichever of those ended last wins. Only this read pays for it: starting work reads bindings without uses.
+The organization reads the ten newest attempts per step once, including running attempts. For a model group,
+only the selected resource counts as used. The latest matching ended use across steps and machines wins.
+Starting work reads bindings without this history.
 
 ## Add connector and Add workflow
 
@@ -246,8 +248,8 @@ the same bundle: `package.json` and each file the package's kind edits, which fo
 A member of the organization reads its workflows directly from its server, with the token Jive's server signs for
 them (`jive-organization-access:<organization>`, through the app's organization client). `workflowViewFunctions`
 provides the queries and controls in the template’s `workflowView` module. To add activity diagrams to an existing
-organization, export `activityRuntime` alongside `workflow` in that module and install `@jive-sh/workflow-platform`
-4.x with this release. Pass the graph from `workflow` to `activityOfGraph`. Use the result and the separate measurements
+organization, export `activityRuntime` alongside `workflow` in that module and install
+`@jive-sh/workflow-platform@^4.0.2`. Pass the graph from `workflow` to `activityOfGraph`. Use the result and the separate measurements
 from `activityRuntime` with `mountActivity`.
 
 | Function | What it answers |
@@ -292,7 +294,7 @@ selected instance as the connector operation's `id`.
 
 ### Model groups (0.31.0)
 
-Use `@jive-sh/workflow-platform` 4.x in the organization and its worker. Include `ES2024` in the TypeScript
+Use `@jive-sh/workflow-platform@^4.0.2` in the organization and its worker. Include `ES2024` in the TypeScript
 `lib` settings for the organization and its Convex functions so `Map.groupBy` is available. Keep `...resourceTables` in the
 organization schema and export the new internal `modelGroups` query from `workflowFunctions` in
 `src/convex/workflows.ts`. The public member query remains `workflowView:activityRuntime`. Existing workflows
@@ -563,7 +565,7 @@ A workflow declares the image, command, CPU, memory, network, timeout and filesy
 The organization chooses the provider account, worker pool and shared filesystems.
 The workflow platform starts and removes workers through those bindings.
 
-Use `@jive-sh/workflow-platform@^4.0.0` with a connector that implements the bound worker actions below.
+Use `@jive-sh/workflow-platform@^4.0.2` with a connector that implements the bound worker actions below.
 The DigitalOcean 0.2.0 filesystem API alone cannot launch these workers. Keep the existing `computeDigitalOcean` mount.
 
 ### Bind compute resources

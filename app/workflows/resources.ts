@@ -558,7 +558,7 @@ const STEP_RUNS_READ = 10
 /** The workflows' own record of uses: the newest ended run of each step whose access names the resource. */
 class StepRunUses implements ResourceUseRecords {
   /** One requirements read shares each step's bounded history across all of its resources. */
-  private readonly recent = new Map<string, FunctionReturnType<InstalledWorkflow["component"]["steps"]["stepRuns"]>["page"]>()
+  private readonly recent = new Map<string, FunctionReturnType<InstalledWorkflow["component"]["steps"]["recentRuns"]>>()
 
   constructor(private readonly byName: ReadonlyMap<string, InstalledWorkflow>) {}
 
@@ -572,10 +572,9 @@ class StepRunUses implements ResourceUseRecords {
       const alternative = group?.choices.some(choice => choice.resource === input.resource)
       let runs = this.recent.get(step.id)
       if (!runs) {
-        const result = await ctx.runQuery(installed.component.steps.stepRuns, {
-          workflow: input.workflow, step: step.id, paginationOpts: { numItems: STEP_RUNS_READ, cursor: null },
+        runs = await ctx.runQuery(installed.component.steps.recentRuns, {
+          workflow: input.workflow, step: step.id, limit: STEP_RUNS_READ,
         })
-        runs = result.page
         this.recent.set(step.id, runs)
       }
       const ended = runs.find((run) => run.endedAt !== undefined && run.status !== "running" &&
