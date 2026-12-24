@@ -292,7 +292,8 @@ selected instance as the connector operation's `id`.
 
 ### Model groups (0.31.0)
 
-Use `@jive-sh/workflow-platform` 4.x in the organization and its worker. Keep `...resourceTables` in the
+Use `@jive-sh/workflow-platform` 4.x in the organization and its worker. Include `ES2024` in the TypeScript
+`lib` settings for the organization and its Convex functions so `Map.groupBy` is available. Keep `...resourceTables` in the
 organization schema and export the new internal `modelGroups` query from `workflowFunctions` in
 `src/convex/workflows.ts`. The public member query remains `workflowView:activityRuntime`. Existing workflows
 without groups keep their original worker protocol.
