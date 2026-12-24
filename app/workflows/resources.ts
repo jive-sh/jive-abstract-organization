@@ -1,4 +1,4 @@
-import { type DataModelFromSchemaDefinition, defineSchema, defineTable, type GenericMutationCtx, type GenericQueryCtx } from "convex/server"
+import { type DataModelFromSchemaDefinition, defineSchema, defineTable, type FunctionReturnType, type GenericMutationCtx, type GenericQueryCtx } from "convex/server"
 import { ConvexError, v, type Infer } from "convex/values"
 import {
   activityModelGroups, boundResourceValidator, computeLauncherTables, computeWorker, firstAvailableModel,
@@ -557,6 +557,9 @@ const STEP_RUNS_READ = 10
 
 /** The workflows' own record of uses: the newest ended run of each step whose access names the resource. */
 class StepRunUses implements ResourceUseRecords {
+  /** One requirements read shares each step's bounded history across all of its resources. */
+  private readonly recent = new Map<string, FunctionReturnType<InstalledWorkflow["component"]["steps"]["stepRuns"]>["page"]>()
+
   constructor(private readonly byName: ReadonlyMap<string, InstalledWorkflow>) {}
 
   async latest(ctx: Reads, input: { readonly workflow: string; readonly resource: string }): Promise<EndedResourceUse | null> {
@@ -567,10 +570,15 @@ class StepRunUses implements ResourceUseRecords {
       if (!(step.access?.resources ?? []).includes(input.resource)) continue
       const group = step.modelGroup === undefined ? undefined : installed.definition.graph.modelGroups?.[step.modelGroup]
       const alternative = group?.choices.some(choice => choice.resource === input.resource)
-      const runs = await ctx.runQuery(installed.component.steps.stepRuns, {
-        workflow: input.workflow, step: step.id, paginationOpts: { numItems: STEP_RUNS_READ, cursor: null },
-      })
-      const ended = runs.page.find((run) => run.endedAt !== undefined && run.status !== "running" &&
+      let runs = this.recent.get(step.id)
+      if (!runs) {
+        const result = await ctx.runQuery(installed.component.steps.stepRuns, {
+          workflow: input.workflow, step: step.id, paginationOpts: { numItems: STEP_RUNS_READ, cursor: null },
+        })
+        runs = result.page
+        this.recent.set(step.id, runs)
+      }
+      const ended = runs.find((run) => run.endedAt !== undefined && run.status !== "running" &&
         (!alternative || run.modelChoice?.resource === input.resource))
       if (ended === undefined || ended.endedAt === undefined || (latest !== null && ended.endedAt <= latest.at)) continue
       latest = ended.status === "ended"
