@@ -169,6 +169,25 @@ test("member readings and claims agree on fallback, recovery, busy accounts and 
   expect(requirements).toContainEqual(expect.objectContaining({ name: "backup", use: expect.objectContaining({ status: "worked" }) }))
 })
 
+test("one member query attributes use across steps to the selected writer and classifier", async () => {
+  const f = await fixture()
+  await f.bind("primary", "one")
+  await f.bind("backup", "two")
+  await f.bind("judge", "three", judge.model)
+  const requirements = makeFunctionReference<"query">("workflows:requirements")
+  await expect(f.worker.query(requirements, { workflow })).rejects.toThrow("WorkflowAccessRefused")
+  for (const [event, step] of [["arrive", "write"], ["check", "check"]] as const) {
+    await f.create(event)
+    const taken = await f.take(step)
+    await f.app.mutation(mutation("complete"), { workflow, run: taken.run, endState: "done" })
+  }
+  const rows = await f.member().query(requirements, { workflow })
+  expect(rows).toContainEqual(expect.objectContaining({ name: "primary", use: expect.objectContaining({ status: "worked", step: "write" }) }))
+  expect(rows).toContainEqual(expect.objectContaining({ name: "backup", use: { status: "unused" } }))
+  expect(rows).toContainEqual(expect.objectContaining({ name: "judge", use: expect.objectContaining({ status: "worked", step: "check" }) }))
+  expect(JSON.stringify(rows)).not.toContain("modelChoice")
+})
+
 test("an expired grouped lease releases its account and cannot invoke the model before scheduler cleanup", async () => {
   const f = await fixture()
   await f.bind("primary", "one")
