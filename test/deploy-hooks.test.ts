@@ -134,6 +134,8 @@ const cliRun = async (input: {
   readonly source?: DeploySetup["source"]
   readonly namedResources?: DeploySetup["namedResources"]
   readonly failPreparation?: boolean
+  /** A `convex run` target that exits non-zero, as a refused or failing server function does. */
+  readonly failRun?: string
 }) => {
   const calls: Array<{ readonly args: ReadonlyArray<unknown>; readonly stdin: string | null }> = []
   const exit = await Effect.runPromiseExit(pipe(Effect.gen(function* () {
@@ -143,7 +145,8 @@ const cliRun = async (input: {
       const given = command.options.stdin
       const stdin = typeof given === "object" && given !== null && "pipe" in given ? yield* pipe(given as Stream.Stream<Uint8Array>, Stream.decodeText(), Stream.mkString) : null
       calls.push({ args: command.args, stdin })
-      if ((input.failPreparation && command.args[1] === "computeLauncher:prepare") || (command.args[0] === "env" && command.args[1] === input.failEnv)) {
+      if ((input.failPreparation && command.args[1] === "computeLauncher:prepare") || (command.args[0] === "env" && command.args[1] === input.failEnv) ||
+          (command.args[0] === "run" && command.args[1] === input.failRun)) {
         return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e",
           `console.log("synthetic-env-stdout"); console.error("synthetic-env-stderr", ${JSON.stringify(stdin)}); process.exitCode = 1`,
         ]))
@@ -450,4 +453,34 @@ test("deploy migrates before grants, binds without creating the proof share and 
     expect(Exit.isFailure(failed.exit)).toBe(true)
     expect(failed.calls.some(({ args }) => args[0] === "run" && String(args[1]).startsWith("workflows:"))).toBe(false)
   }
+})
+
+test("a deploy that fails after holding compute starts switches them back on, and still fails", async () => {
+  const prepare = { identifier: "computeLauncher.js:prepare", functionType: "Mutation", visibility: { kind: "internal" } }
+  const functions = [prepare, ...Object.entries({
+    wake: "Mutation", launch: "Action", worker: "Action", claim: "Mutation", settle: "Mutation", launched: "Query",
+  }).map(([name, functionType]) => ({ ...prepare, identifier: `computeLauncher.js:${name}`, functionType }))]
+  const declared = [{
+    provider: "compute", name: "inputs", type: "filesystem", connection: "computeDigitalOcean:owned",
+    instance: "jive-compute-test/inputs", create: { sizeGib: 100, region: "nyc3" },
+  } as const]
+  const input = {
+    names: "CONNECTION_KEY\nWORKER_SIGNING_KEY", serverEnvironment: "[]", source: { name: "acme-gh/app", id: "42" },
+    functionSpec: JSON.stringify({ functions }), namedResources: declared,
+  }
+  const activation = JSON.stringify({ organization: "acme", activate: true })
+  const runs = (calls: ReadonlyArray<{ readonly args: ReadonlyArray<unknown> }>) => calls.filter(({ args }) => args[0] === "run")
+  for (const failRun of ["workflows:provisionResource", "workflows:bindResource", "workflows:register"]) {
+    const failed = await cliRun({ ...input, failRun })
+    expect(Exit.isFailure(failed.exit)).toBe(true)
+    const names = runs(failed.calls).map(({ args }) => args[1])
+    expect(names.slice(names.indexOf(failRun))).toEqual([failRun, "computeLauncher:prepare"])
+    expect(runs(failed.calls).at(-1)?.args[2]).toBe(activation)
+  }
+  // A hold that never committed is not lifted: nothing switches starts on after a failed migration.
+  const holdFailed = await cliRun({ ...input, failPreparation: true })
+  expect(Exit.isFailure(holdFailed.exit)).toBe(true)
+  expect(runs(holdFailed.calls).filter(({ args }) => args[1] === "computeLauncher:prepare").map(({ args }) => args[2])).toEqual([
+    JSON.stringify({ organization: "acme", provision: [{ connection: "computeDigitalOcean:owned", instance: "jive-compute-test/inputs" }] }),
+  ])
 })

@@ -759,7 +759,10 @@ never creates a share, copies credentials or changes worker records.
 The platform can refresh workers with bound receipts during preparation. A live legacy row without a receipt
 blocks new starts for its workflow. Only the original installation can finish its cleanup. Never invent a receipt
 or mark a worker removed to clear the fence. New starts remain disabled until deployment calls
-`prepare` with `activate: true` after binding and registration. That mutation also initializes the platform
+`prepare` with `activate: true` after binding and registration. When provisioning, binding, a connection move or
+registration fails after that hold, the deploy still calls `prepare` with `activate: true` and then fails with the
+original error, so a refused registration never leaves starts off. A workflow whose registration did not match its code
+still gets no machine. When the hold itself fails, nothing is activated. That mutation also initializes the platform
 scheduler. Repeated activation keeps one scheduled wake. The platform keeps checking live workers for
 completion and removal even when queues are empty. A legacy token can still heartbeat and finish the
 run that device already took. It cannot take another one. For a scoped connector, pass its trusted pool name
@@ -928,7 +931,8 @@ An organization package names its Jive organization in `jive.organization.name`,
      variable (`NPM_TOKEN`, which Jive's server hands the deploy job when `jive.cicd.requiredSecrets` lists it), over
      HTTP with the server's key, never on a command line;
   7. it prepares compute if installed, provisions only explicit creation requests, applies the direct and named
-     bindings, moves any replaced connections, registers the workflows and activates compute;
+     bindings, moves any replaced connections, registers the workflows and activates compute, activating it as well
+     when any of those steps fails;
   8. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
      unless the gate lets it in.
 - `get-config` prints the package's `jive` block, `audit` type-checks it, and `build` and `upload-artifacts` have

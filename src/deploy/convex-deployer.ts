@@ -256,22 +256,30 @@ export class ConvexCliDeployer implements IConvexDeployer {
           organization: setup.organization, ...(provision?.length ? { provision } : {}),
         })])
       }
-      for (const entry of setup.namedResources ?? []) {
-        if (!entry.create) continue
-        if (!setup.source) return yield* Effect.fail(new Error("Provisioning requires the deploy repository."))
-        yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:provisionResource`, JSON.stringify({
-          organization: setup.organization, repository: setup.source.id, connection: entry.connection, instance: entry.instance, ...entry.create,
-        })])
-      }
-      for (const binding of setup.bindings) yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:bindResource`, JSON.stringify(binding)])
-      // Organizations opt in by exporting the complete migration API. Older organizations still register normally.
-      const supportsMoves = requiredMoveExports.every((required) => functions.some(
-        (fn) => "identifier" in fn && fn.identifier === required.identifier && fn.functionType === required.functionType && fn.visibility.kind === "internal",
-      ))
-      // Apply the manifest's bindings first so the migration can move bindings that still name a replaced connector.
-      if (supportsMoves) yield* moveConnections({ organization: setup.organization, access: deploymentAccess })
-      yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:register`, "{}"])
-      if (prepare) yield* convex(["run", "computeLauncher:prepare", JSON.stringify({ organization: setup.organization, activate: true })])
+      const heldSteps = Effect.gen(function* () {
+        for (const entry of setup.namedResources ?? []) {
+          if (!entry.create) continue
+          if (!setup.source) return yield* Effect.fail(new Error("Provisioning requires the deploy repository."))
+          yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:provisionResource`, JSON.stringify({
+            organization: setup.organization, repository: setup.source.id, connection: entry.connection, instance: entry.instance, ...entry.create,
+          })])
+        }
+        for (const binding of setup.bindings) yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:bindResource`, JSON.stringify(binding)])
+        // Organizations opt in by exporting the complete migration API. Older organizations still register normally.
+        const supportsMoves = requiredMoveExports.every((required) => functions.some(
+          (fn) => "identifier" in fn && fn.identifier === required.identifier && fn.functionType === required.functionType && fn.visibility.kind === "internal",
+        ))
+        // Apply the manifest's bindings first so the migration can move bindings that still name a replaced connector.
+        if (supportsMoves) yield* moveConnections({ organization: setup.organization, access: deploymentAccess })
+        yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:register`, "{}"])
+      })
+      if (!prepare) return yield* heldSteps
+      const activate = convex(["run", "computeLauncher:prepare", JSON.stringify({ organization: setup.organization, activate: true })])
+      // The hold covers only this deploy: the migration commits whole, each binding grants in its own transaction, and the
+      // platform starts no machine for a workflow whose registration differs from its code, so a failure reopens starts.
+      yield* pipe(heldSteps, Effect.onError(() => pipe(activate, Effect.catch(() =>
+        Effect.logError("This deploy failed after holding compute starts, and switching them back on failed too; the next deploy that completes switches them on")))))
+      yield* activate
     })
     yield* pipe(deploy, Effect.mapError((cause) => new DeployFailed({ url: target.url, cause })))
   }
