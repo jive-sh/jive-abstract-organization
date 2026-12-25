@@ -10,6 +10,7 @@ import { connectionMoveFunctions } from "./connection-moves"
 import { connectionValidator, ConnectorInventory, type ConnectionAddress, type InstalledConnector } from "./inventory"
 import { pipelineIdentitiesOf } from "../ci-gate/claims"
 import { CI_NPM_PROVISION_PATH, npmProvision } from "./npm-provision"
+import { passkeyConnectorFunctions } from "./passkey"
 import { resourceFunctionOf } from "./resource-function"
 import { signInFunctions } from "./sign-in"
 
@@ -36,6 +37,7 @@ export const connectorFunctions = (input: {
   readonly installBlocked?: string
   readonly signInDiagnosticMounts?: readonly string[]
   readonly signInOf?: Readonly<Record<string, (value: string) => string>>
+  readonly keysModule?: string
 }) => {
   const { organization } = input
   const pipelineIdentities = pipelineIdentitiesOf(input.installed)
@@ -78,6 +80,7 @@ export const connectorFunctions = (input: {
   const functions = {
     ...signInFunctions({ organization, installed: input.installed, components: input.components, repositoryAccounts: input.repositoryAccounts, installBlocked: input.installBlocked }),
     ...connectionMoveFunctions({ installed: input.installed, components: input.components, repositoryAccounts: input.repositoryAccounts }),
+    ...passkeyConnectorFunctions({ organization, installed: input.installed, components: input.components, keysModule: input.keysModule }),
     /**
      * Every connection of the organization's installed connectors, with the provider and type pairs its connector
      * provides: what a workflow's resource may be bound to. Internal: the deploy and the organization's own functions

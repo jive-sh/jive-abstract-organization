@@ -5,12 +5,27 @@ import { connectors, organization } from "./installed"
 
 /**
  * The functions over the organization's connectors. `connections` (the organization's own inventory),
- * `serverEnvironment`, `connectFromVariable` and `sealForImport` are internal. `call`, `issue` and `allow` are public,
- * for a job the CI gate lets in (`auth.config.ts`) or a person Jive signed a token for, and each connector checks the
- * caller's grant before it acts; `caller` says who the server takes the caller for, which the deploy checks with its
- * own job's token. `groups`, `startSignIn` and `pollSignIn` are the app's Connectors flow, for the organization's people.
+ * `serverEnvironment`, `configurePasskeySigners`, `connectFromVariable` and `sealForImport` are internal. `call`,
+ * `issue` and `allow` are public, for a job the CI gate lets in (`auth.config.ts`) or a person Jive signed a token
+ * for, and each connector checks the caller's grant before it acts; `caller` says who the server takes the caller for,
+ * which the deploy checks with its own job's token. `groups`, `startSignIn`, `pollSignIn` and `markPasskeyVerified`
+ * are the app's Connectors flow, for the organization's people.
  */
-export const { connections, serverEnvironment, call, issue, allow, caller, connectFromVariable, sealForImport, groups, startSignIn, pollSignIn } = connectorFunctions({ organization, installed: connectors, components: componentsGeneric() })
+export const {
+  connections,
+  serverEnvironment,
+  configurePasskeySigners,
+  call,
+  issue,
+  allow,
+  caller,
+  connectFromVariable,
+  sealForImport,
+  groups,
+  startSignIn,
+  pollSignIn,
+  markPasskeyVerified,
+} = connectorFunctions({ organization, installed: connectors, components: componentsGeneric() })
 
 /** Repository choices for an owner setting up the organization's infrastructure repository. */
 export const { repositoryChoices, verifyRepositoryChoice } = requiredRepositoryFunctions({ organization, installed: connectors, components: componentsGeneric() })

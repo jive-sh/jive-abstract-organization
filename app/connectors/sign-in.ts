@@ -3,6 +3,7 @@ import { v, type Infer } from "convex/values"
 import { GITHUB_OWNER_LOGIN_VARIABLE, pipelineIdentitiesOf } from "../ci-gate/claims"
 import { callerOfCall } from "./caller"
 import type { InstalledConnector } from "./inventory"
+import { passkeySetupValidator, readNpmPasskeySetupStatuses } from "./passkey"
 import type { RepositoryAccounts } from "./repository-accounts"
 
 /**
@@ -31,6 +32,7 @@ const linkedConnector = v.object({
   /** The connection's resources, or null while nothing lists them: no connector's listing runs here yet, so the app shows them as unknown. */
   resources: v.union(v.array(v.object({ type: v.string(), id: v.string(), name: v.string(), url: v.optional(v.string()) })), v.null()),
   enabled: v.array(requestedResource),
+  passkeySetup: v.optional(passkeySetupValidator),
 })
 const groupedConnector = v.object({
   mount: v.string(),
@@ -169,6 +171,9 @@ export const signInFunctions = (input: {
             ? await ctx.runQuery(component(connector.mount).connection.offers, {}) as Array<Infer<typeof offer>>
             : []
           const repositories = await input.repositoryAccounts?.list(ctx, connector.mount)
+          const passkeySetupByConnection = attached.length > 0
+            ? await readNpmPasskeySetupStatuses(ctx, { organization, connector, component: input.components[connector.mount] })
+            : undefined
           const declaration = declarationOf(connector)
           const connect = signsInHere(declaration) ? declaration : null
           for (const kind of new Set(types.map(({ provider }) => provider))) {
@@ -180,9 +185,16 @@ export const signInFunctions = (input: {
               connectHosts: connect === null ? [] : ["app"], connect,
               resourceTypes: [...new Set(types.filter(({ provider }) => provider === kind).map(({ type }) => type))].sort(),
               offers,
-              connections: attached.map(({ connection, account, resources }) => ({
-                connectionId: `${connector.mount}:${connection}`, accountName: account.name, resources: null, enabled: resources ?? [],
-              })),
+              connections: attached.map(({ connection, account, resources }) => {
+                const passkeySetup = passkeySetupByConnection?.get(connection)
+                return {
+                  connectionId: `${connector.mount}:${connection}`,
+                  accountName: account.name,
+                  resources: null,
+                  enabled: resources ?? [],
+                  ...(passkeySetup === undefined ? {} : { passkeySetup }),
+                }
+              }),
             })
           }
         }

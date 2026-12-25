@@ -9,6 +9,7 @@ type CreateReply =
   | { readonly status: "ready"; readonly resource: unknown }
   | { readonly status: "inProgress"; readonly retryAfterSeconds: number }
   | { readonly status: "personNeeded"; readonly reason: string; readonly url: string }
+  | { readonly status: "passkeyApproval"; readonly reason: string; readonly url: string; readonly rpId: string; readonly passkeyId?: string }
   | { readonly status: "refused"; readonly reason: string }
 
 interface NpmComponent {
@@ -72,6 +73,7 @@ export const npmProvision = (input: {
     },
   })
   if (result.status === "personNeeded") return refused("npm requires interactive confirmation before provisioning can continue.")
+  if (result.status === "passkeyApproval") return refused("npm requires passkey approval before provisioning can continue.")
   if (result.status !== "ready") return result
   const instanceId = await ctx.runQuery(component.resource.instanceId, { packageName })
   return instanceId === null
