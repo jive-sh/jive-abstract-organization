@@ -26,6 +26,10 @@ export { PREPARATION_CALLBACK } from "./dependencies/lock-preparation"
 export { connectorFunctions } from "./connectors/functions"
 export { connectionMoveTables } from "./connectors/connection-moves"
 export { connectorGroupsValidator, signInResultValidator } from "./connectors/sign-in"
+export {
+  configurePasskeySignersResultValidator, markPasskeyVerifiedResultValidator, NPM_PASSKEY_RP_ID, passkeySetupValidator,
+  type ConfigurePasskeySignersResult, type MarkPasskeyVerifiedResult, type PasskeySetup,
+} from "./connectors/passkey"
 export { pipelineArchiveTables, PAGES_UPLOAD_PATH } from "./pipeline-sites/archives"
 export { pipelinePublicationTables } from "./pipeline-sites/publications"
 export { LARGEST_ARCHIVE_BYTES, pipelineSiteFunctions } from "./pipeline-sites/functions"

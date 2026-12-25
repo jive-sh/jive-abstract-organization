@@ -237,6 +237,10 @@ export class ConvexCliDeployer implements IConvexDeployer {
         "identifier" in fn && fn.identifier === "keys.js:initialize" && fn.functionType === "Action" && fn.visibility.kind === "internal",
       )
       if (initializesKeys) yield* convex(["run", "keys:initialize", "{}"])
+      const configuresPasskeySigners = functions.some((fn) =>
+        "identifier" in fn && fn.identifier === "connectors.js:configurePasskeySigners" && fn.functionType === "Action" && fn.visibility.kind === "internal",
+      )
+      if (configuresPasskeySigners) yield* convex(["run", "connectors:configurePasskeySigners", "{}"])
       const compute = setup.namedResources?.length || setup.bindings.some((binding) => binding.provider === "compute" || binding.immutableId !== undefined)
       if (prepare || compute) {
         for (const [name, type] of computeExports) {

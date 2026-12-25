@@ -7,7 +7,7 @@ import { CI_NPM_PROVISION_PATH } from "./npm-provision"
  * (connecting, granting, disconnecting, opening) and the sign-in's. Every other public function of a connector is a
  * resource type's, which takes the `caller` this server names and checks that caller's grant before it opens anything.
  */
-const CONNECTION_MODULES = ["connection", "deviceSignIn"]
+const CONNECTION_MODULES = ["connection", "deviceSignIn", "passkeyReference"]
 
 const NAME = /^[A-Za-z][A-Za-z0-9]{0,60}$/
 

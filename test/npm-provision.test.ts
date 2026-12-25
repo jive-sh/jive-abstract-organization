@@ -101,6 +101,14 @@ test("the npm CI route uses only the signed repository, its pinned account and t
     expect(await (await request(signed)).json()).toEqual(provisioned)
     provisioned = { status: "personNeeded", reason: "Confirm", url: "https://example.test/approval" }
     expect(await (await request(signed)).json()).toEqual({ status: "refused", reason: "npm requires interactive confirmation before provisioning can continue." })
+    provisioned = {
+      status: "passkeyApproval",
+      reason: "npm asks for its security key",
+      url: "https://www.npmjs.com/login/cli/secret-session",
+      rpId: "www.npmjs.com",
+      passkeyId: "cred-123",
+    }
+    expect(await (await request(signed)).json()).toEqual({ status: "refused", reason: "npm requires passkey approval before provisioning can continue." })
     expect(reads).toBe(1)
 
     const unprotected = await token({ ref_protected: false })

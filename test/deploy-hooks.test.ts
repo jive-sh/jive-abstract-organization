@@ -355,28 +355,53 @@ describe("the Convex CLI deploy", () => {
     expect(calls).toEqual([])
   })
 
-  test("runs keys:initialize after push only when exported as an internal Action", async () => {
+  test("runs keys:initialize then connectors:configurePasskeySigners after push only when exported as internal Actions", async () => {
     const internalInit = { identifier: "keys.js:initialize", functionType: "Action", visibility: { kind: "internal" } }
-    const withInit = await cliRun({
+    const internalConfigure = {
+      identifier: "connectors.js:configurePasskeySigners",
+      functionType: "Action",
+      visibility: { kind: "internal" },
+    }
+    const withBoth = await cliRun({
+      names: "CONNECTION_KEY\nWORKER_SIGNING_KEY",
+      serverEnvironment: "[]",
+      functionSpec: JSON.stringify({ functions: [internalConfigure, internalInit] }),
+    })
+    expect(Exit.isSuccess(withBoth.exit)).toBe(true)
+    expect(withBoth.calls.filter(({ args }) => args[0] === "run").map(({ args }) => args[1])).toEqual([
+      "connectors:serverEnvironment",
+      "keys:initialize",
+      "connectors:configurePasskeySigners",
+      "workflows:bindResource",
+      "workflows:register",
+    ])
+
+    const withInitOnly = await cliRun({
       names: "CONNECTION_KEY\nWORKER_SIGNING_KEY",
       serverEnvironment: "[]",
       functionSpec: JSON.stringify({ functions: [internalInit] }),
     })
-    expect(Exit.isSuccess(withInit.exit)).toBe(true)
-    expect(withInit.calls.filter(({ args }) => args[0] === "run").map(({ args }) => args[1])).toEqual([
+    expect(Exit.isSuccess(withInitOnly.exit)).toBe(true)
+    expect(withInitOnly.calls.filter(({ args }) => args[0] === "run").map(({ args }) => args[1])).toEqual([
       "connectors:serverEnvironment",
       "keys:initialize",
       "workflows:bindResource",
       "workflows:register",
     ])
 
-    const publicInit = await cliRun({
+    const publicExports = await cliRun({
       names: "CONNECTION_KEY\nWORKER_SIGNING_KEY",
       serverEnvironment: "[]",
-      functionSpec: JSON.stringify({ functions: [{ ...internalInit, visibility: { kind: "public" } }] }),
+      functionSpec: JSON.stringify({
+        functions: [
+          { ...internalInit, visibility: { kind: "public" } },
+          { ...internalConfigure, visibility: { kind: "public" } },
+        ],
+      }),
     })
-    expect(Exit.isSuccess(publicInit.exit)).toBe(true)
-    expect(publicInit.calls.some(({ args }) => args[1] === "keys:initialize")).toBe(false)
+    expect(Exit.isSuccess(publicExports.exit)).toBe(true)
+    expect(publicExports.calls.some(({ args }) => args[1] === "keys:initialize")).toBe(false)
+    expect(publicExports.calls.some(({ args }) => args[1] === "connectors:configurePasskeySigners")).toBe(false)
   })
 })
 

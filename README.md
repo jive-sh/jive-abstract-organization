@@ -143,7 +143,11 @@ Every public function reuses `organizationAuthConfig` and `callerOf` / `workerOf
   another `rpId` are refused (`PasskeyNotFound`).
 - **In-process connector signing:** org-server actions can call `signOrganizationPasskey(ctx, { rpId, credentialId?, signedBytes })`
   or `signOrganizationSsh(ctx, { data })`, or hand a Convex function handle to `keys:signPasskeyInternal` to a mounted
-  connector component (such as `jive-connector-npm`), removing any need for an HTTP loopback endpoint.
+  connector component (such as `jive-connector-npm`), removing any need for an HTTP loopback endpoint. When an
+  organization exports `connectors:configurePasskeySigners` as an internal Action (as `src/template/src/convex/connectors.ts`
+  does), `jive-organization cicd deploy` runs it automatically right after `keys:initialize` to register the
+  `keys:signPasskeyInternal` function handle on every installed `npm` connector (`passkeyReference:configureSigner`),
+  failing soft on older pinned `jive-connector-npm` deployments that do not expose it yet.
 
 ## Connectors
 
@@ -159,13 +163,15 @@ no function here.
 | --- | --- | --- |
 | `connections` | internal query, `{}` | The inventory: `[{ connection: "<mount>:<id>", system, types: [{ provider, type }] }]`, every connection of every installed connector, with no credential |
 | `serverEnvironment` | internal action, `{}` | `[{ name, value }]`: the variables the connectors need from this server's own address (a compute connector's `WORKER_REPORT_URL`), which the deploy sets. An action, so on a server that has just started, each connector's first query runs under its own one-second limit |
-| `call` | public action, `{ connection, module, function, args? }` | One resource function of one of the organization's connections (`repositories.get`, `workers.create`), for a CI-gate job or a person, as the caller's holder; never the connection's or the sign-in's own functions, and the caller never names the connection or the caller in `args` |
+| `configurePasskeySigners` | internal action, `{}` | Registers a Convex function handle for `keys:signPasskeyInternal` (`passkeyReference:configureSigner`) on every installed `npm` connector, failing soft on older connector versions (`{ configured, skipped }`); run automatically during deploy right after `keys:initialize` |
+| `call` | public action, `{ connection, module, function, args? }` | One resource function of one of the organization's connections (`repositories.get`, `workers.create`), for a CI-gate job or a person, as the caller's holder; never the connection's, sign-in's or `passkeyReference`'s own functions, and the caller never names the connection or the caller in `args` |
 | `issue` | public action, `{ connection, grant, idToken? }` | A connector's credential for one grant, made for a CI-gate job (never a person), with the job's repository, environment and token |
 | `allow` | public action, `{ connection, holder, grants }` | An owner replaces a holder's grants on a connection: `{ repository: "<GitHub repository id>" }` or `{ account: "self" }` |
 | `caller` | public query, `{}` | Who the server takes the caller for (`{ status: "allowed", kind, holder }` or `{ status: "refused", reason }`); the deploy checks it with its own job's token |
 | `connectFromVariable` | internal action, `{ mount, reach, value }` | Connects a connector from a pipeline variable's value, as the app's `signInOf[mount]` makes its sign-in; the deploy calls it over HTTP with its key |
 | `sealForImport` | internal action, `{ mount, credential }` | Seals a credential moved from another server under this server's key, bound as the connector binds it: `{ status: "sealed", sealed, keyVersion, organization, system }` |
-| `groups` | public query, `{}` | A member's view of the connectors, grouped by the provider each implements, with each connection's account. Each connection's `resources` is null: no connector's listing runs here yet, so the app shows them as unknown, never as none |
+| `groups` | public query, `{}` | A member's view of the connectors, grouped by the provider each implements, with each connection's account. Each connection's `resources` is null: no connector's listing runs here yet, so the app shows them as unknown, never as none. Connected `npm` entries also carry optional `passkeySetup` (`{ rpId, tfaSetupUrl, instructions, signerConfigured, verified, verifiedAt }`) from `passkeyReference:setupStatuses` when supported |
+| `markPasskeyVerified` | public mutation, `{ connectionId }` | Owner-only: reads `keys:lookupPasskeyInternal({ rpId: "www.npmjs.com" })` and calls `passkeyReference:markVerified` on the named npm connection, refusing non-owners, non-npm connections, missing org passkeys, or older connectors lacking `markVerified` |
 
 An owner connects a connector from the Jive app's Connectors page through `startSignIn` and `pollSignIn`, which run the
 connector's own device sign-in inside its component. The sign-in serves this organization, with a reach in the

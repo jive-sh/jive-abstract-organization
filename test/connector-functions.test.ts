@@ -163,6 +163,8 @@ describe("calling a connector through the CI gate", () => {
     { module: "connection", function: "connect" },
     { module: "connection", function: "issue" },
     { module: "deviceSignIn", function: "start" },
+    { module: "passkeyReference", function: "configureSigner" },
+    { module: "passkeyReference", function: "markVerified" },
     { module: "repositories/../connection", function: "allow" },
     { module: "repositories", function: "get.extra" },
   ])("never reaches $module.$function, which a caller could grant or connect with", async (target) => {
