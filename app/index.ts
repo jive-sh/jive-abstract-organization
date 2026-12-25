@@ -50,3 +50,7 @@ export { repositoryAccountFunctions, repositoryAccountTables } from "./connector
 export { ORGANIZATION_REQUIRED_RESOURCES, type OrganizationRequiredResource } from "./required-resources"
 export { proposalFunctions, proposalTables } from "./workflows/proposals"
 export { workflowViewFunctions } from "./workflows/view"
+export {
+  DEFAULT_KEYS_MODULE, keyFunctions, keyTables, publicPasskeyValidator, signOrganizationPasskey, signOrganizationSsh,
+  SSH_KEY_COMMENT, sshPublicKeyValidator, withKeyComment, type KeyFunctionsInput, type PublicPasskey,
+} from "./keys/index"
