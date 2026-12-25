@@ -54,6 +54,8 @@ const offer = (step = "write", version = source.version) => ({
 const identity = { issuer: WORKER_ISSUER, subject: "owner", device: "device", deviceName: "machine", organization, purpose: "work", workflows: [workflow] }
 const runtime = makeFunctionReference<"query">("workflowView:activityRuntime")
 
+const resetsAt = Date.UTC(2100, 0, 1)
+
 async function fixture(local = false) {
   const installed = local ? [] : [{ mount: "provider", identity: { system: "fixture", name: "Fixture", connect: null }, modelGroups: true as const }]
   const workflows = [definition(local)]
@@ -83,7 +85,8 @@ async function fixture(local = false) {
           (connection === "three" ? id !== judge.model || model !== id : model !== "opus" || id !== "account")) return null
       return {
         available: capacity.get(connection), secret: "never return me",
-        windows: connection === "one" ? [{ window: "Weekly", remainingPercent: 0, private: "never return me" }]
+        ...(connection === "one" ? { plan: "Claude Max" } : {}),
+        windows: connection === "one" ? [{ window: "Weekly", remainingPercent: 0, resetsAt, private: "never return me" }]
           : connection === "two" ? null : [],
       }
     },
@@ -137,8 +140,8 @@ test("member readings and claims agree on fallback, recovery, busy accounts and 
   const { modelGroups } = await f.activity()
   expect(modelGroups.writing).toEqual(modelGroups.rewriting)
   expect(modelGroups.writing).toMatchObject({ active: 1, choices: [
-    { name: "opus", connector: "Fixture", windows: [{ window: "Weekly", remainingPercent: 0 }] },
-    { name: "opus", connector: "Fixture", windows: null },
+    { name: "opus", connector: "Fixture", subscription: { id: 0, plan: "Claude Max" }, windows: [{ window: "Weekly", remainingPercent: 0, resetsAt }] },
+    { name: "opus", connector: "Fixture", subscription: { id: 1 }, windows: null },
   ] })
   expect(f.probes.sort()).toEqual(["one", "two"])
   expect(JSON.stringify(modelGroups)).not.toMatch(/provider:|never return me|primary|backup|account/)
@@ -224,9 +227,19 @@ test("a classifier requires the declared ID and a fresh grant, and callers canno
   expect(f.calls).toEqual(["three"])
 })
 
+test("two resources bound to one account report one subscription", async () => {
+  const f = await fixture()
+  await f.bind("primary", "one")
+  await f.bind("backup", "one")
+  const { modelGroups } = await f.activity()
+  expect(modelGroups.writing.choices.map((choice: { subscription: object }) => choice.subscription))
+    .toEqual([{ id: 0, plan: "Claude Max" }, { id: 0, plan: "Claude Max" }])
+  expect(JSON.stringify(modelGroups)).not.toMatch(/provider:|connection|account/)
+})
+
 const localOffers = [
   { workflow, ...choices[1], connector: "Writer B", available: true, windows: null },
-  { workflow, ...choices[0], connector: "Writer A", available: true, windows: [{ window: "Weekly", remainingPercent: 65 }] },
+  { workflow, ...choices[0], connector: "Writer A", available: true, plan: "Claude Max", windows: [{ window: "Weekly", remainingPercent: 65, resetsAt }, { window: "5-hour", remainingPercent: 10 }] },
   { workflow, ...judge, connector: "Judge", available: true, windows: [] },
 ]
 
@@ -250,6 +263,7 @@ test("only current managed offers grant the local writer and its required classi
       localOffers.map(one => ({ ...one, available: one.resource !== "judge" })),
       localOffers.map(one => ({ ...one, model: "unlisted" })),
       localOffers.map(one => ({ ...one, connector: "/private/account" })),
+      localOffers.map(one => ({ ...one, plan: "person@example.org" })),
     ]) expect(await managed.mutation(workerTake, { ...request, modelOffers })).toBeNull()
     const taken = await managed.mutation(workerTake, request)
     expect(taken.modelChoice).toEqual({ ...choices[0], connector: "Writer A" })
@@ -261,7 +275,8 @@ test("only current managed offers grant the local writer and its required classi
       run: taken.run, resource: "primary", module: "inference", function: "generate", args: { model: "opus" },
     })).toMatchObject({ status: "refused" })
     expect((await f.activity()).modelGroups.writing).toMatchObject({ active: 1, choices: [
-      { connector: "Writer A", windows: localOffers[1]!.windows }, { connector: "Writer B", windows: null },
+      { connector: "Writer A", subscription: { id: 0, plan: "Claude Max" }, windows: localOffers[1]!.windows },
+      { connector: "Writer B", subscription: { id: 1 }, windows: null },
     ] })
     expect(JSON.stringify(await f.activity("another"))).not.toContain("Writer A")
     await f.app.run(async ctx => {

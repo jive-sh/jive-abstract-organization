@@ -249,7 +249,7 @@ A member of the organization reads its workflows directly from its server, with 
 them (`jive-organization-access:<organization>`, through the app's organization client). `workflowViewFunctions`
 provides the queries and controls in the template’s `workflowView` module. To add activity diagrams to an existing
 organization, export `activityRuntime` alongside `workflow` in that module and install
-`@jive-sh/workflow-platform@^4.0.2`. Pass the graph from `workflow` to `activityOfGraph`. Use the result and the separate measurements
+`@jive-sh/workflow-platform@^4.3.0`. Pass the graph from `workflow` to `activityOfGraph`. Use the result and the separate measurements
 from `activityRuntime` with `mountActivity`.
 
 | Function | What it answers |
@@ -294,7 +294,7 @@ selected instance as the connector operation's `id`.
 
 ### Model groups (0.31.0)
 
-Use `@jive-sh/workflow-platform@^4.0.2` in the organization and its worker. Include `ES2024` in the TypeScript
+Use `@jive-sh/workflow-platform@^4.3.0` in the organization and its worker. Include `ES2024` in the TypeScript
 `lib` settings for the organization and its Convex functions so `Map.groupBy` is available. Keep `...resourceTables` in the
 organization schema and export the new internal `modelGroups` query from `workflowFunctions` in
 `src/convex/workflows.ts`. The public member query remains `workflowView:activityRuntime`. Existing workflows
@@ -320,6 +320,8 @@ Both queries accept `{ connection, caller, id, model }`. Return `null` for an un
 Otherwise return `{ available, windows }`. Each window has a public `window` label and a `remainingPercent`
 between 0 and 100 or `null` for an unknown reading. Zero is measured. Use `windows: []` for unsupported
 reporting and `null` or omission for unavailable readings. The connector determines availability separately.
+A window can also carry `resetsAt`, when it starts over in Unix milliseconds. Return the public plan name as `plan`,
+such as `Claude Max`, beside `windows`. Omit either one when the provider does not supply it.
 
 The server checks the live lease, selected pair, binding, grant and capacity again on each model call.
 `inference.generate` requires the selected `model`. `classifiers.classify` takes only `state` and `questions`.
@@ -331,7 +333,8 @@ allows only those declarations of the `editing` workflow. No connector binding i
 The organization-issued managed work token identifies the account, device and authorized workflows.
 Send the exact registered `packageVersions` by workflow name and a top-level `modelOffers` array on
 `workers:take`. Each entry has `workflow`, `resource`, `model`, a public `connector` label, `available` and
-optional `windows` as above. Never send account identifiers, paths or credentials. Include unavailable choices
+optional `windows` and `plan` as above. Deploy the organization before a worker sends `plan` or `resetsAt`, because
+earlier versions refuse fields they do not know. Never send account identifiers, paths or credentials. Include unavailable choices
 for reporting. If an agent also lists a worker-provided classifier, it needs an available offer for that
 classifier as well. Bindings with `connection: "worker"` authorize local execution only. They grant no remote
 connector calls. A timer or feedback item can enter the queue before any device offers a model.
@@ -565,7 +568,7 @@ A workflow declares the image, command, CPU, memory, network, timeout and filesy
 The organization chooses the provider account, worker pool and shared filesystems.
 The workflow platform starts and removes workers through those bindings.
 
-Use `@jive-sh/workflow-platform@^4.0.2` with a connector that implements the bound worker actions below.
+Use `@jive-sh/workflow-platform@^4.3.0` with a connector that implements the bound worker actions below.
 The DigitalOcean 0.2.0 filesystem API alone cannot launch these workers. Keep the existing `computeDigitalOcean` mount.
 
 ### Bind compute resources

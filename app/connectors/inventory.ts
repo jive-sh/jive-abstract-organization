@@ -169,16 +169,17 @@ export class ConnectorInventory {
     const component = this.input.components[mount] as Record<string, {
       capacity: FunctionReference<"query", "public", {
         connection: string; caller: { organization: string; holder: string }; id: string; model: string
-      }, Pick<ActivityModelBinding, "available" | "windows"> | null>
+      }, Pick<ActivityModelBinding, "available" | "windows" | "plan"> | null>
     }>
-    const reading: Pick<ActivityModelBinding, "available" | "windows"> | null = await ctx.runQuery(component[module]!.capacity, {
+    const reading: Pick<ActivityModelBinding, "available" | "windows" | "plan"> | null = await ctx.runQuery(component[module]!.capacity, {
       connection: address.componentConnection, caller: { organization: this.input.organization, holder }, id: binding.instance, model,
     })
     if (!reading || typeof reading.available !== "boolean") return
-    const windows = reading.windows?.map(({ window, remainingPercent }) => ({
+    const windows = reading.windows?.map(({ window, remainingPercent, resetsAt }) => ({
       window, remainingPercent: typeof remainingPercent === "number" && remainingPercent >= 0 && remainingPercent <= 100 ? remainingPercent : null,
+      ...(typeof resetsAt === "number" ? { resetsAt } : {}),
     })) ?? null
-    return { icon: identity.system, connector: identity.name, available: reading.available, windows }
+    return { icon: identity.system, connector: identity.name, available: reading.available, windows, ...(typeof reading.plan === "string" ? { plan: reading.plan } : {}) }
   }
 
   /** Check the enabled account as well as the component's catalog before handing out compute capabilities. */

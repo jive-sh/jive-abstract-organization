@@ -326,7 +326,10 @@ export class OrganizationResources {
         if (!readings.has(id)) {
           const offer = report?.offers.find(one => one.resource === resource && one.model === model)
           const reading = provided
-            ? offer && { icon: "", connector: offer.connector, available: offer.available, windows: offer.windows ?? null }
+            ? offer && {
+              icon: "", connector: offer.connector, available: offer.available, windows: offer.windows ?? null,
+              ...(offer.plan === undefined ? {} : { plan: offer.plan }),
+            }
             : await this.inventory.modelCapacity(ctx, binding, workflowHolder(workflow), model)
           readings.set(id, reading)
         }
@@ -337,6 +340,8 @@ export class OrganizationResources {
         const slot = await this.slot(ctx, account)
         choices.set(key(choice), { binding, slot, reading: {
           ...reading, windows: windows.get(allowance) ?? null, available: reading.available && slot !== null,
+          // Only tells the platform which choices share a subscription. It publishes a number in its place.
+          account: JSON.stringify([provided ? "worker" : "connection", allowance]),
         } })
       }
     }
