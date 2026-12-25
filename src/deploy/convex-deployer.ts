@@ -17,6 +17,13 @@ export class DeployFailed extends Data.TaggedError("DeployFailed")<{ readonly ur
   }
 }
 
+/** A deploy that failed while applying two or more bindings, which leaves compute starts off. */
+export class ComputeStartsHeld extends Data.TaggedError("ComputeStartsHeld")<{ readonly cause: unknown }> {
+  override get message() {
+    return `Compute launches stay off because this deploy failed while applying its resource bindings: some may be applied and others not, and a machine started now could hold a mix of old and new ones. The next deploy that completes switches launches back on. ${String(this.cause)}`
+  }
+}
+
 /** The organization's Convex server, and the key the push proves it may with. */
 export type DeploymentTarget =
   | { readonly hosting: "managed"; readonly url: string; readonly deployKey: Redacted.Redacted<string> }
@@ -256,6 +263,9 @@ export class ConvexCliDeployer implements IConvexDeployer {
           organization: setup.organization, ...(provision?.length ? { provision } : {}),
         })])
       }
+      // A bind call that failed may still have committed, so while two or more are being applied the deploy cannot know
+      // which applied: a machine started then could hold a mix of old and new bindings.
+      let bindingsMayBeMixed = false
       const heldSteps = Effect.gen(function* () {
         for (const entry of setup.namedResources ?? []) {
           if (!entry.create) continue
@@ -264,7 +274,9 @@ export class ConvexCliDeployer implements IConvexDeployer {
             organization: setup.organization, repository: setup.source.id, connection: entry.connection, instance: entry.instance, ...entry.create,
           })])
         }
+        bindingsMayBeMixed = setup.bindings.length > 1
         for (const binding of setup.bindings) yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:bindResource`, JSON.stringify(binding)])
+        bindingsMayBeMixed = false
         // Organizations opt in by exporting the complete migration API. Older organizations still register normally.
         const supportsMoves = requiredMoveExports.every((required) => functions.some(
           (fn) => "identifier" in fn && fn.identifier === required.identifier && fn.functionType === required.functionType && fn.visibility.kind === "internal",
@@ -275,10 +287,16 @@ export class ConvexCliDeployer implements IConvexDeployer {
       })
       if (!prepare) return yield* heldSteps
       const activate = convex(["run", "computeLauncher:prepare", JSON.stringify({ organization: setup.organization, activate: true })])
-      // The hold covers only this deploy: the migration commits whole, each binding grants in its own transaction, and the
-      // platform starts no machine for a workflow whose registration differs from its code, so a failure reopens starts.
-      yield* pipe(heldSteps, Effect.onError(() => pipe(activate, Effect.catch(() =>
-        Effect.logError("This deploy failed after holding compute starts, and switching them back on failed too; the next deploy that completes switches them on")))))
+      // A failure reopens starts unless the bindings may be mixed. Before the first bind and after the last one returns,
+      // a machine can reach only what it could before this deploy or after it succeeds: the migration commits whole, each
+      // bind grants in its own transaction, and the platform starts no machine for a workflow whose registration
+      // differs from its code.
+      yield* pipe(
+        heldSteps,
+        Effect.onError(() => bindingsMayBeMixed ? Effect.void : pipe(activate, Effect.catch(() =>
+          Effect.logError("This deploy failed after holding compute starts, and switching them back on failed too; the next deploy that completes switches them on")))),
+        Effect.mapError((cause) => bindingsMayBeMixed ? new ComputeStartsHeld({ cause }) : cause),
+      )
       yield* activate
     })
     yield* pipe(deploy, Effect.mapError((cause) => new DeployFailed({ url: target.url, cause })))

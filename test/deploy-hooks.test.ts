@@ -1,6 +1,6 @@
 import { describe, expect, mock, spyOn, test } from "bun:test"
 import { BunServices } from "@effect/platform-bun"
-import { Effect, Exit, Layer, pipe, Redacted, Stream } from "effect"
+import { Cause, Effect, Exit, Layer, pipe, Redacted, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { ConvexCliDeployer, ConvexDeployer, type DeploySetup, type DeploymentTarget, type IConvexDeployer } from "../src/deploy/convex-deployer"
 import { DeploymentProvisioner, type IDeploymentProvisioner, ProvisionFailed } from "../src/deploy/deployment-provisioner"
@@ -134,10 +134,17 @@ const cliRun = async (input: {
   readonly source?: DeploySetup["source"]
   readonly namedResources?: DeploySetup["namedResources"]
   readonly failPreparation?: boolean
-  /** A `convex run` target that exits non-zero, as a refused or failing server function does. */
-  readonly failRun?: string
+  /** A `convex run` target that exits non-zero, as a refused or failing server function does: every call, or only its `call`th (from 1). */
+  readonly failRun?: { readonly name: string; readonly call?: number }
+  readonly bindings?: DeploySetup["bindings"]
 }) => {
   const calls: Array<{ readonly args: ReadonlyArray<unknown>; readonly stdin: string | null }> = []
+  let failRunCalls = 0
+  const failsThisRun = (args: ReadonlyArray<unknown>) => {
+    if (input.failRun === undefined || args[0] !== "run" || args[1] !== input.failRun.name) return false
+    failRunCalls += 1
+    return input.failRun.call === undefined || input.failRun.call === failRunCalls
+  }
   const exit = await Effect.runPromiseExit(pipe(Effect.gen(function* () {
     const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner
     const spawner = ChildProcessSpawner.make((command) => Effect.gen(function* () {
@@ -146,7 +153,7 @@ const cliRun = async (input: {
       const stdin = typeof given === "object" && given !== null && "pipe" in given ? yield* pipe(given as Stream.Stream<Uint8Array>, Stream.decodeText(), Stream.mkString) : null
       calls.push({ args: command.args, stdin })
       if ((input.failPreparation && command.args[1] === "computeLauncher:prepare") || (command.args[0] === "env" && command.args[1] === input.failEnv) ||
-          (command.args[0] === "run" && command.args[1] === input.failRun)) {
+          failsThisRun(command.args)) {
         return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e",
           `console.log("synthetic-env-stdout"); console.error("synthetic-env-stderr", ${JSON.stringify(stdin)}); process.exitCode = 1`,
         ]))
@@ -159,7 +166,7 @@ const cliRun = async (input: {
       return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]))
     }))
     const deployer = new ConvexCliDeployer({ spawner, convex: "convex", cwd: process.cwd(), base: { PATH: "", HOME: "" } })
-    yield* Effect.gen(() => deployer.deploy({ hosting: "managed", url: "https://configured.convex.cloud", deployKey: Redacted.make("test-only") }, { organization: "acme", githubOwner: { id: input.githubOwnerId ?? "1001", login: "acme-gh" }, bindings, connect: input.connect, source: input.source, namedResources: input.namedResources }))
+    yield* Effect.gen(() => deployer.deploy({ hosting: "managed", url: "https://configured.convex.cloud", deployKey: Redacted.make("test-only") }, { organization: "acme", githubOwner: { id: input.githubOwnerId ?? "1001", login: "acme-gh" }, bindings: input.bindings ?? bindings, connect: input.connect, source: input.source, namedResources: input.namedResources }))
   }), Effect.provide(BunServices.layer)))
   return { calls, exit }
 }
@@ -455,7 +462,7 @@ test("deploy migrates before grants, binds without creating the proof share and 
   }
 })
 
-test("a deploy that fails after holding compute starts switches them back on, and still fails", async () => {
+test("a failed deploy switches compute starts back on unless it failed while applying two or more bindings, and still fails", async () => {
   const prepare = { identifier: "computeLauncher.js:prepare", functionType: "Mutation", visibility: { kind: "internal" } }
   const functions = [prepare, ...Object.entries({
     wake: "Mutation", launch: "Action", worker: "Action", claim: "Mutation", settle: "Mutation", launched: "Query",
@@ -470,12 +477,33 @@ test("a deploy that fails after holding compute starts switches them back on, an
   }
   const activation = JSON.stringify({ organization: "acme", activate: true })
   const runs = (calls: ReadonlyArray<{ readonly args: ReadonlyArray<unknown> }>) => calls.filter(({ args }) => args[0] === "run")
-  for (const failRun of ["workflows:provisionResource", "workflows:bindResource", "workflows:register"]) {
-    const failed = await cliRun({ ...input, failRun })
+  const activated = (calls: ReadonlyArray<{ readonly args: ReadonlyArray<unknown> }>) => runs(calls).some(({ args }) => args[2] === activation)
+  const two = [
+    { workflow: "review", resource: "source", connection: "gitHostGithub:second", instance: "acme/repo" },
+    { workflow: "review", resource: "target", connection: "gitHostGithub:second", instance: "acme/site" },
+  ]
+  const one = [two[0]!]
+  const reopening = [
+    { name: "provisioning fails before any binding", bindings: two, failRun: { name: "workflows:provisionResource" } },
+    { name: "the only binding fails", bindings: one, failRun: { name: "workflows:bindResource" } },
+    { name: "registration fails after every binding returned", bindings: two, failRun: { name: "workflows:register" } },
+  ]
+  for (const failure of reopening) {
+    const failed = await cliRun({ ...input, bindings: failure.bindings, failRun: failure.failRun })
     expect(Exit.isFailure(failed.exit)).toBe(true)
     const names = runs(failed.calls).map(({ args }) => args[1])
-    expect(names.slice(names.indexOf(failRun))).toEqual([failRun, "computeLauncher:prepare"])
+    expect(names.slice(names.indexOf(failure.failRun.name))).toEqual([failure.failRun.name, "computeLauncher:prepare"])
     expect(runs(failed.calls).at(-1)?.args[2]).toBe(activation)
+  }
+  // A failed bind may still have committed, so with two or more bindings any failure among them may leave a mix.
+  for (const call of [1, 2]) {
+    const failed = await cliRun({ ...input, bindings: two, failRun: { name: "workflows:bindResource", call } })
+    expect(Exit.isFailure(failed.exit)).toBe(true)
+    expect(activated(failed.calls)).toBe(false)
+    expect(runs(failed.calls).at(-1)?.args[1]).toBe("workflows:bindResource")
+    if (Exit.isFailure(failed.exit)) {
+      expect(String(Cause.squash(failed.exit.cause))).toContain("Compute launches stay off because this deploy failed while applying its resource bindings")
+    }
   }
   // A hold that never committed is not lifted: nothing switches starts on after a failed migration.
   const holdFailed = await cliRun({ ...input, failPreparation: true })

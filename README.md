@@ -759,10 +759,13 @@ never creates a share, copies credentials or changes worker records.
 The platform can refresh workers with bound receipts during preparation. A live legacy row without a receipt
 blocks new starts for its workflow. Only the original installation can finish its cleanup. Never invent a receipt
 or mark a worker removed to clear the fence. New starts remain disabled until deployment calls
-`prepare` with `activate: true` after binding and registration. When provisioning, binding, a connection move or
-registration fails after that hold, the deploy still calls `prepare` with `activate: true` and then fails with the
-original error, so a refused registration never leaves starts off. A workflow whose registration did not match its code
-still gets no machine. When the hold itself fails, nothing is activated. That mutation also initializes the platform
+`prepare` with `activate: true` after binding and registration. When a step after that hold fails, the deploy still
+calls `prepare` with `activate: true` and then fails with the original error: after a failed provisioning, a failed
+single binding, or a failure once every binding has returned (a connection move, a refused registration). It leaves
+starts off only when it fails while applying two or more bindings, from the first bind call until the last returns,
+because a bind call that failed may still have committed and a machine could then hold a mix of old and new bindings;
+its error says so, and the next deploy that completes switches starts on. A workflow whose registration did not match
+its code still gets no machine. When the hold itself fails, nothing is activated. That mutation also initializes the platform
 scheduler. Repeated activation keeps one scheduled wake. The platform keeps checking live workers for
 completion and removal even when queues are empty. A legacy token can still heartbeat and finish the
 run that device already took. It cannot take another one. For a scoped connector, pass its trusted pool name
@@ -932,7 +935,7 @@ An organization package names its Jive organization in `jive.organization.name`,
      HTTP with the server's key, never on a command line;
   7. it prepares compute if installed, provisions only explicit creation requests, applies the direct and named
      bindings, moves any replaced connections, registers the workflows and activates compute, activating it as well
-     when any of those steps fails;
+     when any of those steps fails, except while two or more bindings are being applied;
   8. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
      unless the gate lets it in.
 - `get-config` prints the package's `jive` block, `audit` type-checks it, and `build` and `upload-artifacts` have
