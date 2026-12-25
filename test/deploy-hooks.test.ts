@@ -354,6 +354,30 @@ describe("the Convex CLI deploy", () => {
     expect(Exit.isFailure(exit)).toBe(true)
     expect(calls).toEqual([])
   })
+
+  test("runs keys:initialize after push only when exported as an internal Action", async () => {
+    const internalInit = { identifier: "keys.js:initialize", functionType: "Action", visibility: { kind: "internal" } }
+    const withInit = await cliRun({
+      names: "CONNECTION_KEY\nWORKER_SIGNING_KEY",
+      serverEnvironment: "[]",
+      functionSpec: JSON.stringify({ functions: [internalInit] }),
+    })
+    expect(Exit.isSuccess(withInit.exit)).toBe(true)
+    expect(withInit.calls.filter(({ args }) => args[0] === "run").map(({ args }) => args[1])).toEqual([
+      "connectors:serverEnvironment",
+      "keys:initialize",
+      "workflows:bindResource",
+      "workflows:register",
+    ])
+
+    const publicInit = await cliRun({
+      names: "CONNECTION_KEY\nWORKER_SIGNING_KEY",
+      serverEnvironment: "[]",
+      functionSpec: JSON.stringify({ functions: [{ ...internalInit, visibility: { kind: "public" } }] }),
+    })
+    expect(Exit.isSuccess(publicInit.exit)).toBe(true)
+    expect(publicInit.calls.some(({ args }) => args[1] === "keys:initialize")).toBe(false)
+  })
 })
 
 describe("organization manifest", () => {

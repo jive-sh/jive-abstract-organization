@@ -1,0 +1,131 @@
+import { ConvexError } from "convex/values"
+import { callerOf, type Caller } from "../callers"
+import { liveLaunch } from "../compute/launcher-tables"
+import { workerOf, type Worker } from "../worker-access/claims"
+import { organizationIssuer } from "../worker-access/organization-tokens"
+
+/**
+ * Authorization for organization passkey and SSH key APIs. Reuses the organization's existing `callerOf` and
+ * `workerOf` JWT verification (from `organizationAuthConfig`) with zero new auth schemes:
+ * - Signed-in people (`organizations:accessToken`, `jive-organization-access:<org>`):
+ *   - `owner`: may create passkeys, list/look up passkeys, sign passkey assertions, read the SSH public key, and sign
+ *     with the SSH key.
+ *   - `member`: may read public key metadata (`listPasskeys`, `lookupPasskey`, `sshPublicKey`), never create passkeys
+ *     or sign with either key.
+ * - Automated workers (`jive-organization:<org>` or `jive-organization-worker:<org>`, purpose `work`):
+ *   - Never allowed to create passkeys, list all passkeys, read the SSH key, or sign SSH.
+ *   - Allowed to call `lookupPasskey` and `signPasskeyAssertion` ONLY for an `rpId` explicitly granted to one of the
+ *     worker's workflows via `workerPasskeyRpIds`. Compute workers (`compute:<worker>`) must also have a live launch
+ *     row in `computeLaunches` for this organization.
+ * - Unauthenticated callers, wrong-org tokens, CI jobs and `intake` workers are refused on every public API.
+ */
+
+export type AuthCtx = { readonly auth: { getUserIdentity(): Promise<Record<string, unknown> | null> } }
+
+export type KeyPersonCaller = Extract<Caller, { readonly kind: "person" }>
+
+export type PasskeyCaller =
+  | { readonly kind: "person"; readonly caller: KeyPersonCaller }
+  | { readonly kind: "worker"; readonly worker: Worker; readonly isCompute: boolean }
+
+const refuseAccess = (message: string): never => {
+  throw new ConvexError({ tag: "KeyAccessRefused", message })
+}
+
+/**
+ * Requires a signed-in person of `organization` via `callerOf`. Refuses unauthenticated callers, wrong-org tokens,
+ * CI jobs, workers, and (when `ownerOnly` is true) non-owner members.
+ */
+export const requireKeyPerson = async (
+  ctx: AuthCtx,
+  input: { readonly organization: string; readonly ownerOnly: boolean },
+): Promise<KeyPersonCaller> => {
+  const answer = callerOf(await ctx.auth.getUserIdentity(), {
+    organization: input.organization,
+    githubOwnerId: undefined,
+    now: Date.now(),
+    pipelineIdentities: [],
+  })
+  if (answer.status !== "allowed" || answer.caller.kind !== "person") {
+    return refuseAccess(
+      input.ownerOnly
+        ? "Only an owner of this organization may use this key operation."
+        : "Only a member of this organization may read its keys.",
+    )
+  }
+  if (input.ownerOnly && answer.caller.role !== "owner") {
+    return refuseAccess("Only an owner of this organization may use this key operation.")
+  }
+  return answer.caller
+}
+
+/**
+ * Requires either a signed-in person of `organization` (owner only when `allowMember` is false, owner or member when
+ * true) via `callerOf`, or a `work` worker authorized for `rpId` via `workerPasskeyRpIds` and `workerOf`.
+ */
+export const requirePasskeyCaller = async (
+  ctx: AuthCtx,
+  input: {
+    readonly organization: string
+    readonly rpId: string
+    readonly allowMember: boolean
+    readonly workerPasskeyRpIds?: Readonly<Record<string, ReadonlyArray<string>>>
+  },
+): Promise<PasskeyCaller> => {
+  const identity = await ctx.auth.getUserIdentity()
+  const answer = callerOf(identity, {
+    organization: input.organization,
+    githubOwnerId: undefined,
+    now: Date.now(),
+    pipelineIdentities: [],
+  })
+  if (answer.status === "allowed") {
+    if (answer.caller.kind !== "person") return refuseAccess("This caller may not use organization passkeys.")
+    if (!input.allowMember && answer.caller.role !== "owner") {
+      return refuseAccess("Only an owner of this organization may sign with its passkeys.")
+    }
+    return { kind: "person", caller: answer.caller }
+  }
+
+  const allowedByWorkflow = input.workerPasskeyRpIds
+  if (allowedByWorkflow === undefined) {
+    return refuseAccess(
+      input.allowMember
+        ? "Only a member of this organization may read its passkeys."
+        : "Only an owner of this organization may sign with its passkeys.",
+    )
+  }
+
+  let worker: Worker
+  try {
+    worker = workerOf(identity, { organization: input.organization, purpose: "work", ownIssuer: organizationIssuer() })
+  } catch {
+    return refuseAccess("This caller may not use organization passkeys.")
+  }
+
+  const authorized = worker.workflows.some((workflow) => allowedByWorkflow[workflow]?.includes(input.rpId) === true)
+  if (!authorized) return refuseAccess("This worker is not authorized to use passkeys for that relying party.")
+  return {
+    kind: "worker",
+    worker,
+    isCompute: worker.issuedBy === "organization" && worker.device.startsWith("compute:"),
+  }
+}
+
+/**
+ * Checks whether an organization-signed `compute:` worker still has a live launch row for `organization`. Fails closed
+ * when the organization does not install `computeLauncherTables` or when the launch is missing, ended or expired.
+ */
+export const isLiveComputeLaunch = async (
+  db: any,
+  organization: string,
+  device: string,
+  workflows: ReadonlyArray<string>,
+): Promise<boolean> => {
+  try {
+    const launch = await liveLaunch(db, device, workflows)
+    return launch !== null && (!launch.receipt || launch.receipt.organization === organization)
+  } catch {
+    return false
+  }
+}

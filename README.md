@@ -70,16 +70,80 @@ server, built from this abstract and deployed from the organization's repository
     workflow, which commit a package an owner adds to the organization's own repository (below).
   - `workflowCommentFunctions({ organization, workflows, answeredBy?, linkOf })`: comments on the elements of a
     workflow's diagram, which members add and a workflow answers (Workflow comments, below).
+  - `keyFunctions({ organization, module?, workerPasskeyRpIds? })`: the organization's passkey (P-256) and SSH
+    (Ed25519) key storage and signing APIs, plus `signOrganizationPasskey` and `signOrganizationSsh` for in-process
+    org-server signing without an HTTP loopback (Organization keys, below). The app exports them from its `keys`
+    module, whose internal `initialize` runs idempotently on deploy.
 - For `schema.ts`: `resourceTables` (what each declared resource is bound to), `workerTables`,
   `computeLauncherTables` (the platform's launch records), `proposalTables` (proposed versions), `commentTables`
   (workflow comments and their reactions), `spendingLimitTables` (the organization's spending limit, 0.15.0),
-  and `workflowAdmissionTables` (the organization's workflow pause, 0.18.0).
+  `workflowAdmissionTables` (the organization's workflow pause, 0.18.0), and `keyTables` (sealed organization P-256
+  passkey root key, per-`rpId` passkey credentials, and sealed Ed25519 SSH key).
 
 `bun test ./test` checks these over fakes in memory, and sub-workflows and workflow comments over the workflow
 platform's real component under `convex-test`; `bun run test:integration` runs three fixtures on local Convex
 backends: two workflows' tasks (`integration`), workers' tokens (`integration-worker`), and two real connectors,
 `jive-connector-github` and `jive-connector-digitalocean`, with the CI gate and the real deployer
 (`integration-connectors`, ports 3274 and 3275).
+
+## Organization keys (passkeys and SSH)
+
+Each organization owns its signing keys on its own Convex server. Private keys are sealed at rest under the server's
+`CONNECTION_KEY` using `jive-abstract-connector`'s AES-256-GCM `seal`/`open` with explicit 3-tuple context bindings
+(`["jive-organization-key", "passkey", <organization>]` and `["jive-organization-key", "ssh", <organization>]`) and
+never leave the server.
+
+- **Tables (`keyTables`):** spread into `src/convex/schema.ts`:
+  - `organizationPasskeyKeys`: one P-256 ECDSA root signing key per organization, reused for every passkey the
+    organization registers.
+  - `organizationPasskeys`: per-relying-party (`rpId`) passkey credentials referencing the organization's single P-256
+    root key, storing public metadata only (`credentialId` as 16 random bytes base64url, `publicKeySpki` as base64
+    SPKI, `rpId`, optional `origin`).
+  - `organizationSshKeys`: one Ed25519 SSH key per organization whose OpenSSH public key line uses the `jive.sh`
+    comment (`SSH_KEY_COMMENT = "jive.sh"`).
+- **Initialization (`keys:initialize`):** internal action, idempotent and safe to run on every deploy. Creates the
+  organization's P-256 root key and Ed25519 SSH key when missing without rotating existing keys. When an organization
+  exports `keys:initialize` as an internal Action (as `src/template/src/convex/keys.ts` does), `jive-organization cicd deploy`
+  runs it automatically after pushing the app.
+
+### Functions (`keyFunctions`)
+
+`keyFunctions({ organization, module?, workerPasskeyRpIds? })` exports these functions (and `references` to its
+internal functions on `module`, `"keys"` by default):
+
+| Function | Kind | Who may call | What it does |
+| --- | --- | --- | --- |
+| `initialize` | internal action, `{}` | Deployment admin key (deploy) | Idempotently creates the org's P-256 root key and Ed25519 SSH key if missing |
+| `createPasskey` | public action, `{ rpId, origin?, challenge? }` | Organization `owner` | Site-agnostic passkey registration (`fmt: "none"`, no signing). Idempotent per `rpId`; returns `{ credentialId, publicKeySpki, rpId }` backed by the org's single P-256 root key |
+| `lookupPasskey` | public query, `{ rpId }` | Organization `owner` or `member`, or `work` worker scoped to `rpId` | Returns `{ credentialId, publicKeySpki, rpId }` or `null` so the daemon/extension can match `allowCredentials` on `credentials.get` |
+| `listPasskeys` | public query, `{}` | Organization `owner` or `member` | Lists every registered passkey for the organization (public metadata only, sorted by `rpId`) |
+| `signPasskeyAssertion` | public action, `{ rpId, credentialId, signedBytes }` | Organization `owner`, or `work` worker scoped to `rpId` | Verifies `credentialId` belongs to this organization and `rpId`, signs `signedBytes` (`v.bytes()`) with the sealed P-256 root key, and returns `{ signature }` (`v.bytes()`, 64-byte raw ECDSA `r\|\|s`) |
+| `sshPublicKey` | public query, `{}` | Organization `owner` or `member` | Returns `{ publicKey }` (`ssh-ed25519 <blob> jive.sh`) or `null` before initialization |
+| `signWithSshKey` | public action, `{ data }` | Organization `owner` | Signs `data` (`v.bytes()`) with the sealed Ed25519 key and returns `{ signature }` (`v.bytes()`, RFC 8709 wire signature `string "ssh-ed25519" \|\| string <64 bytes>`) |
+| `lookupPasskeyInternal` | internal query, `{ rpId }` | Org Convex server / mounted connectors | Reads `{ credentialId, publicKeySpki, rpId } \| null` internally |
+| `signPasskeyInternal` | internal action, `{ rpId, credentialId?, signedBytes }` | Org Convex server / mounted connectors | Signs a passkey assertion in-process with no HTTP loopback; verifies `credentialId` matches `rpId` when provided and returns `{ credentialId, publicKeySpki, signature }` |
+| `signSshInternal` | internal action, `{ data }` | Org Convex server | Signs SSH bytes in-process with no HTTP loopback and returns `{ publicKey, signature }` |
+
+### Authentication and security guarantees
+
+Every public function reuses `organizationAuthConfig` and `callerOf` / `workerOf` with no new token scheme:
+
+- **Signed-in people (`jive-organization-access:<organization>`):** `owner` may create passkeys, read public metadata,
+  sign passkey assertions and sign SSH payloads. `member` may read public metadata (`lookupPasskey`, `listPasskeys`,
+  `sshPublicKey`) and is refused passkey creation and all signing operations (`KeyAccessRefused`).
+- **Automated workers (`jive-organization:<organization>` and `jive-organization-worker:<organization>`, purpose `work`):**
+  denied by default when `workerPasskeyRpIds` is omitted. When `workerPasskeyRpIds` maps a workflow name to allowed
+  `rpId`s (for example `{ publishing: ["www.npmjs.com"] }`), a `work` worker whose token names that workflow may call
+  `lookupPasskey` and `signPasskeyAssertion` only for those `rpId`s. Organization-signed `compute:` workers must also
+  have a live launch row in `computeLaunches` for this organization (failing closed if absent, ended or expired).
+  Workers are never allowed to call `createPasskey`, `listPasskeys`, `sshPublicKey` or `signWithSshKey`.
+- **Refused callers and inputs:** unauthenticated calls, wrong-organization tokens, GitHub Actions CI jobs, `intake`
+  workers and unknown roles are refused (`KeyAccessRefused`). Invalid `rpId`s, mismatched `origin`s, malformed
+  `challenge` / `credentialId` values, and empty or oversized payloads are refused (`KeyInputRefused`). Credentials from
+  another `rpId` are refused (`PasskeyNotFound`).
+- **In-process connector signing:** org-server actions can call `signOrganizationPasskey(ctx, { rpId, credentialId?, signedBytes })`
+  or `signOrganizationSsh(ctx, { data })`, or hand a Convex function handle to `keys:signPasskeyInternal` to a mounted
+  connector component (such as `jive-connector-npm`), removing any need for an HTTP loopback endpoint.
 
 ## Connectors
 
@@ -852,12 +916,14 @@ An organization package names its Jive organization in `jive.organization.name`,
   2. it sets `ORGANIZATION_GITHUB_OWNER_ID` from the job's own repository's owner (`GITHUB_REPOSITORY_OWNER_ID`);
   3. it pushes the app;
   4. it sets each variable `connectors:serverEnvironment` names (`WORKER_REPORT_URL`);
-  5. it connects each connector `jive.organization.connect` lists (`[{ mount, variable, reach }]`) from the job's own
+  5. it runs `keys:initialize` if the deployed app exports it as an internal Action, idempotently initializing the
+     organization's sealed P-256 passkey root key and Ed25519 SSH key;
+  6. it connects each connector `jive.organization.connect` lists (`[{ mount, variable, reach }]`) from the job's own
      variable (`NPM_TOKEN`, which Jive's server hands the deploy job when `jive.cicd.requiredSecrets` lists it), over
      HTTP with the server's key, never on a command line;
-  6. it prepares compute if installed, provisions only explicit creation requests, applies the direct and named
+  7. it prepares compute if installed, provisions only explicit creation requests, applies the direct and named
      bindings, moves any replaced connections, registers the workflows and activates compute;
-  7. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
+  8. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
      unless the gate lets it in.
 - `get-config` prints the package's `jive` block, `audit` type-checks it, and `build` and `upload-artifacts` have
   nothing to do, since the deploy pushes source.
