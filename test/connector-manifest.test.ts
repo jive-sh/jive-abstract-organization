@@ -18,18 +18,49 @@ describe("how a connector of the redesign is installed, read from its version do
   ] as const)("$name", ({ name, manifest }) => {
     expect(connectorManifestOf(publishedConnector(name))).toEqual(Result.succeed(manifest))
   })
+
+  test("accepts a connector depending on a jive-resource-provider-<kind> package", () => {
+    const manifest = { identity: "sentryIdentity", component: "observabilitySentry", environment: ["CONNECTION_KEY"] }
+    const published: PublishedPackage = {
+      name: "jive-connector-sentry",
+      version: "0.1.0",
+      dependencies: { "jive-abstract-connector": "0.11.0", "jive-resource-provider-observability": "0.1.0" },
+      jive: { connector: manifest },
+      exports: undefined,
+    }
+    expect(connectorManifestOf(published)).toEqual(Result.succeed(manifest))
+  })
+
+  test("accepts a connector mixing jive-resource-provider-<kind> and legacy jive-abstract-resource-provider-<kind> packages", () => {
+    const manifest = { identity: "hybridIdentity", component: "hybrid", environment: ["CONNECTION_KEY"] }
+    const published: PublishedPackage = {
+      name: "jive-connector-hybrid",
+      version: "0.1.0",
+      dependencies: {
+        "jive-abstract-connector": "0.11.0",
+        "jive-resource-provider-observability": "0.1.0",
+        "jive-abstract-resource-provider-git-host": "0.3.0",
+      },
+      jive: { connector: manifest },
+      exports: undefined,
+    }
+    expect(connectorManifestOf(published)).toEqual(Result.succeed(manifest))
+  })
 })
 
 describe("what is refused", () => {
   const jira = publishedConnector("jive-connector-jira")
   const withConnector = (connector: unknown): PublishedPackage => ({ ...jira, jive: { connector } })
-  const NOT_REDESIGNED = "jive-connector-jira@0.1.1 isn't a connector of the connector redesign: one depends on jive-abstract-connector and on at least one jive-abstract-resource-provider-<kind> package"
+  const NOT_REDESIGNED = "jive-connector-jira@0.1.1 isn't a connector of the connector redesign: one depends on jive-abstract-connector and on at least one jive-resource-provider-<kind> (or legacy jive-abstract-resource-provider-<kind>) package"
   const UNDECLARED = "jive-connector-jira@0.1.1's manifest declares no jive.connector, which says how to install it: rebuild it with jive-abstract-connector 0.10.2 or later and publish it again"
   const UNREADABLE = "jive-connector-jira@0.1.1's manifest declares a jive.connector this server can't read: it needs the identity's export name, the component's name and its environment variables"
 
   const refusals: ReadonlyArray<{ readonly name: string; readonly published: PublishedPackage; readonly reason: string }> = [
     { name: "a retired connector, which depends on a jive-abstract-connector-<kind>", published: { ...jira, dependencies: { "jive-abstract-connector": "0.8.1", "jive-abstract-connector-task-board": "0.1.3" } }, reason: NOT_REDESIGNED },
     { name: "a provider with no connector abstract", published: { ...jira, dependencies: { "jive-abstract-resource-provider-task-board": "0.1.0" } }, reason: NOT_REDESIGNED },
+    { name: "a jive-resource-provider-<kind> with no connector abstract", published: { ...jira, dependencies: { "jive-resource-provider-observability": "0.1.0" } }, reason: NOT_REDESIGNED },
+    { name: "a bare jive-resource-provider- prefix with no kind", published: { ...jira, dependencies: { "jive-abstract-connector": "0.11.0", "jive-resource-provider-": "0.1.0" } }, reason: NOT_REDESIGNED },
+    { name: "a bare jive-abstract-resource-provider- prefix with no kind", published: { ...jira, dependencies: { "jive-abstract-connector": "0.11.0", "jive-abstract-resource-provider-": "0.1.0" } }, reason: NOT_REDESIGNED },
     { name: "a manifest with no jive block", published: { ...jira, jive: undefined }, reason: UNDECLARED },
     { name: "a jive block with no connector", published: { ...jira, jive: { cicd: {} } }, reason: UNDECLARED },
     { name: "an identity that isn't an export name", published: withConnector({ identity: "jira-identity", component: "taskBoardJira", environment: [] }), reason: UNREADABLE },

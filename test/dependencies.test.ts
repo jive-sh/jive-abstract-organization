@@ -272,6 +272,22 @@ describe("an owner adds a connector", () => {
     expect(db.rows).toMatchObject([{ package: "jive-connector-jira", kind: "connector", version: "0.1.1", commit: host.head(), addedBy: "account-alex" }])
   })
 
+  test("accepts a connector depending on jive-resource-provider-observability", async () => {
+    catalog.index.push({ name: "jive-connector-sentry", kind: "connector" })
+    catalog.registry["jive-connector-sentry"] = {
+      name: "jive-connector-sentry",
+      version: "0.1.0",
+      dependencies: { "jive-abstract-connector": "0.11.0", "jive-resource-provider-observability": "0.1.0" },
+      jive: { connector: { identity: "sentryIdentity", component: "observabilitySentry", environment: ["CONNECTION_KEY"] } },
+      exports: undefined,
+    }
+    const answer = await add("jive-connector-sentry")
+    expect(answer).toEqual({ status: "committed", package: "jive-connector-sentry", version: "0.1.0", commit: host.head(), repository: REPOSITORY.id })
+    expect(JSON.parse(host.file("package.json")).dependencies["jive-connector-sentry"]).toBe("0.1.0")
+    expect(host.file(INSTALLED_FILE)).toContain(`import { sentryIdentity } from "jive-connector-sentry"`)
+    expect(host.file(CONVEX_CONFIG_FILE)).toContain(`import observabilitySentry from "jive-connector-sentry/convex.config.js"`)
+  })
+
   test("the commit touches only package.json and the template's two install lists", async () => {
     await add("jive-connector-jira")
     expect([...host.changedInHead()].sort()).toEqual([CONVEX_CONFIG_FILE, INSTALLED_FILE, "package.json"].sort())
@@ -453,7 +469,7 @@ describe("what is refused, with nothing committed", () => {
     const before = host.head()
     expect(await add("jive-connector-task-board-jira")).toEqual({
       status: "refused",
-      reason: "jive-connector-task-board-jira@0.2.1 isn't a connector of the connector redesign: one depends on jive-abstract-connector and on at least one jive-abstract-resource-provider-<kind> package",
+      reason: "jive-connector-task-board-jira@0.2.1 isn't a connector of the connector redesign: one depends on jive-abstract-connector and on at least one jive-resource-provider-<kind> (or legacy jive-abstract-resource-provider-<kind>) package",
     })
     nothingCommitted(before)
   })

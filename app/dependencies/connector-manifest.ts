@@ -6,8 +6,13 @@ export const CONNECTOR_MANIFEST_SINCE = "jive-abstract-connector 0.10.2"
 
 /** What every connector of the connector redesign extends: sign-in, refresh, sealed credentials and grants. */
 const CONNECTOR_ABSTRACT = "jive-abstract-connector"
-/** The provider abstracts a connector implements, one per kind of resource it provides (`git-host`, `domain-host`). */
-const PROVIDER_ABSTRACT_PREFIX = "jive-abstract-resource-provider-"
+/** The resource provider packages a connector implements (`jive-resource-provider-<kind>`, plus legacy `jive-abstract-resource-provider-<kind>` during transition). */
+const RESOURCE_PROVIDER_PREFIX = "jive-resource-provider-"
+const LEGACY_PROVIDER_ABSTRACT_PREFIX = "jive-abstract-resource-provider-"
+const PROVIDER_PREFIXES = [RESOURCE_PROVIDER_PREFIX, LEGACY_PROVIDER_ABSTRACT_PREFIX] as const
+
+const isResourceProviderPackage = (name: string): boolean =>
+  PROVIDER_PREFIXES.some((prefix) => name.startsWith(prefix) && name.length > prefix.length)
 
 const Identifier = Schema.String.check(Schema.isPattern(/^[A-Za-z_$][\w$]*$/))
 const VariableName = Schema.String.check(Schema.isPattern(/^[A-Za-z_][A-Za-z0-9_]*$/))
@@ -28,15 +33,16 @@ const decodeJive = Schema.decodeUnknownResult(Schema.Struct({ connector: Connect
 
 /**
  * How to install a published connector of the redesign, from its version document: it depends on
- * `jive-abstract-connector` and on at least one `jive-abstract-resource-provider-<kind>`, and its manifest declares
- * `jive.connector`. A retired `jive-connector-<kind>-<system>`, which depends on a `jive-abstract-connector-<kind>`
- * instead, is refused, and so is a connector published before its build declared the block.
+ * `jive-abstract-connector` and on at least one `jive-resource-provider-<kind>` (or legacy
+ * `jive-abstract-resource-provider-<kind>`) package, and its manifest declares `jive.connector`. A retired
+ * `jive-connector-<kind>-<system>`, which depends on a `jive-abstract-connector-<kind>` instead, is refused, and so is
+ * a connector published before its build declared the block.
  */
 export const connectorManifestOf = (published: PublishedPackage): Result.Result<ConnectorManifest, string> => {
   const named = `${published.name}@${published.version}`
-  const providers = Object.keys(published.dependencies).filter((name) => name.startsWith(PROVIDER_ABSTRACT_PREFIX) && name.length > PROVIDER_ABSTRACT_PREFIX.length)
+  const providers = Object.keys(published.dependencies).filter(isResourceProviderPackage)
   if (!Object.hasOwn(published.dependencies, CONNECTOR_ABSTRACT) || providers.length === 0) {
-    return Result.fail(`${named} isn't a connector of the connector redesign: one depends on ${CONNECTOR_ABSTRACT} and on at least one ${PROVIDER_ABSTRACT_PREFIX}<kind> package`)
+    return Result.fail(`${named} isn't a connector of the connector redesign: one depends on ${CONNECTOR_ABSTRACT} and on at least one ${RESOURCE_PROVIDER_PREFIX}<kind> (or legacy ${LEGACY_PROVIDER_ABSTRACT_PREFIX}<kind>) package`)
   }
   const declared = typeof published.jive === "object" && published.jive !== null && Object.hasOwn(published.jive, "connector")
   if (!declared) return Result.fail(`${named}'s manifest declares no jive.connector, which says how to install it: rebuild it with ${CONNECTOR_MANIFEST_SINCE} or later and publish it again`)

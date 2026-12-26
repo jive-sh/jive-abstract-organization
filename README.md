@@ -240,7 +240,8 @@ each marked deploying until the running server was built with its version.
 ### What Add connector accepts and writes
 
 Add connector accepts a connector of the connector redesign: a `jive-connector-<system>` package that depends on
-`jive-abstract-connector` and on at least one `jive-abstract-resource-provider-<kind>` package. The connector's
+`jive-abstract-connector` and on at least one `jive-resource-provider-<kind>` (or legacy
+`jive-abstract-resource-provider-<kind>`) package. The connector's
 published manifest says how to install it, under `jive.connector`, which jive-abstract-connector's build writes from
 0.10.2:
 
