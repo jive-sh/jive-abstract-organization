@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { connect } from "node:net"
 import { resolve } from "node:path"
 import { BunServices } from "@effect/platform-bun"
 import { ConvexHttpClient } from "convex/browser"
@@ -7,18 +8,18 @@ import { makeFunctionReference } from "convex/server"
 import { Effect, Option, pipe, Redacted } from "effect"
 import { ChildProcessSpawner } from "effect/process"
 import { sealCredential } from "jive-abstract-connector"
-import { ConvexCliDeployer } from "../src/deploy/convex-deployer"
+import { adminClient, ConvexCliDeployer } from "../src/deploy/convex-deployer"
 
 /**
  * An organization's connectors and its CI gate on a real Convex backend, local and anonymous, on ports of its own
  * (3274 and 3275): two real connector components (GitHub's, which also hosts Pages sites, and DigitalOcean's) installed with `installConnectors`,
  * pushed by the real deployer, with GitHub and Jive replaced by key pairs this run makes, so nothing but this test can
  * sign a token the backend trusts, and GitHub's API replaced by a server on this machine that records every call.
- * Run by hand with `bun run test:integration`: this package's pipeline runs no backend.
+ * The pipeline's audit runs it, with `bun run test:integration`.
  */
 setDefaultTimeout(240_000)
 const directory = import.meta.dir
-const home = resolve(directory, "../.home-connectors")
+const home = resolve(directory, "../.home")
 const url = "http://127.0.0.1:3274"
 const site = "http://127.0.0.1:3275"
 const environment = {
@@ -93,8 +94,9 @@ const cli = async (args: ReadonlyArray<string>, stdin?: string): Promise<string>
   if (exitCode !== 0) throw new Error(`convex ${args[0]} ${args[1] ?? ""} failed: ${stderr}`)
   return stdout
 }
-const runAdmin = async (fn: string, args: unknown, component?: string) =>
-  JSON.parse((await cli(["run", ...(component === undefined ? [] : ["--component", component]), fn, JSON.stringify(args)])).trim() || "null")
+/** Runs any function as the backend's admin, a component's internal ones included, over HTTP: a CLI process per call takes longer than the call. */
+const runAdmin = (fn: string, args: Record<string, unknown>, component?: string): Promise<any> =>
+  adminClient({ url, key: Redacted.make(adminKey) }).function(fn, component, args)
 
 const deploy = () => Effect.runPromise(pipe(Effect.gen(function* () {
   const deployer = new ConvexCliDeployer({ spawner: yield* ChildProcessSpawner.ChildProcessSpawner, convex: convexCli, cwd: directory, base: { PATH: environment.PATH, HOME: home } })
@@ -111,7 +113,7 @@ beforeAll(async () => {
   const setup = Bun.spawn([convexCli, "dev", "--once", "--skip-push", "--local-cloud-port", "3274", "--local-site-port", "3275"], {
     cwd: directory, env: environment, stdout: log, stderr: log,
   })
-  if (await setup.exited !== 0) throw new Error(`Local Convex setup failed. See ${logPath}`)
+  if (await setup.exited !== 0) throw new Error(`Local Convex setup failed: ${await log.text()}`)
   const state = resolve(directory, ".convex/local/default")
   const config = await Bun.file(resolve(state, "config.json")).json() as {
     adminKey: string; backendVersion: string; deploymentName: string; instanceSecret: string
@@ -121,7 +123,13 @@ beforeAll(async () => {
     binary, "--interface", "127.0.0.1", "--port", "3274", "--site-proxy-port", "3275",
     "--instance-name", config.deploymentName, "--instance-secret", config.instanceSecret, "--disable-beacon",
     "--local-storage", resolve(state, "convex_local_storage"), resolve(state, "convex_local_backend.sqlite3"),
-  ], { cwd: directory, env: environment, stdout: "ignore", stderr: log })
+  ], {
+    cwd: directory,
+    // Convex gives each query and mutation one second to run its own code, loading every connector's code included. That
+    // takes half a second on a free machine and two on a busy one, and nothing here tests speed.
+    env: { ...environment, DATABASE_UDF_USER_TIMEOUT_SECONDS: "10" },
+    stdout: "ignore", stderr: log,
+  })
   writeFileSync(resolve(home, "backend.pid"), String(backend.pid))
   const deadline = Date.now() + 30_000
   while (backend.exitCode === null && Date.now() < deadline) {
@@ -132,7 +140,7 @@ beforeAll(async () => {
     }
     await Bun.sleep(500)
   }
-  if (!adminKey) throw new Error(`Local Convex backend did not start at ${url}. See ${logPath}`)
+  if (!adminKey) throw new Error(`Local Convex backend did not start at ${url}: ${await log.text()}`)
   await cli(["env", "set", "GITHUB_ACTIONS_JWKS"], dataUri(githubJwks))
   await cli(["env", "set", "JIVE_JWKS"], dataUri(jiveJwks))
   await cli(["env", "set", "JIVE_ACCESS_JWKS"], dataUri(accessJwks))
@@ -238,8 +246,8 @@ describe("a connector that declares one passkey site", () => {
   const SITE = "sign.example"
   const UNDECLARED = "bank.example"
   const sha256 = async (value: string) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)))
-  /** A WebAuthn assertion for a site, in the JSON form Convex's CLI takes bytes in. */
-  const assertionFor = async (rpId: string) => ({ $bytes: Buffer.from([...await sha256(rpId), 5, 0, 0, 0, 0, ...await sha256("challenge")]).toString("base64") })
+  /** A WebAuthn assertion for a site. */
+  const assertionFor = async (rpId: string) => new Uint8Array([...await sha256(rpId), 5, 0, 0, 0, 0, ...await sha256("challenge")]).buffer
   const ask = async (rpId: string, signedFor = rpId) =>
     await runAdmin("ask:sign", { organization: ORGANIZATION, rpId, signedBytes: await assertionFor(signedFor) }, "signer").then(() => "signed", () => "refused")
 
@@ -390,11 +398,30 @@ describe("pipeline sites", () => {
       }
     })
 
+    /**
+     * What the server answers an upload that declares `bytes`, before any of them are sent. It refuses by the declared
+     * length and reads no body, and the local backend's site proxy answers 500 when that closes a connection it is
+     * still sending a body on.
+     */
+    const answerToDeclaredUpload = ({ uploadUrl, bytes }: { readonly uploadUrl: string; readonly bytes: number }) =>
+      new Promise<string>((answered, failed) => {
+        const { hostname, port, pathname, search, host } = new URL(uploadUrl)
+        const socket = connect({ host: hostname, port: Number(port) }, () => {
+          socket.write(`POST ${pathname}${search} HTTP/1.1\r\nHost: ${host}\r\nContent-Type: application/gzip\r\nContent-Length: ${bytes}\r\n\r\n`)
+        })
+        socket.setTimeout(30_000, () => socket.destroy(new Error("the server waited for the body of an upload")))
+        socket.once("error", failed)
+        socket.once("close", () => failed(new Error("the server closed the connection without an answer")))
+        socket.once("data", (data) => {
+          answered(data.toString())
+          socket.destroy()
+        })
+      })
+
     test("an archive over 20 MiB is refused before the connector is asked", async () => {
       const before = githubCalls.length
-      const ready = (await ci(await jobToken(), "/ci/pages/archive-upload-url")).body
-      const stored = await fetch(ready.uploadUrl, { method: "POST", headers: { "content-type": "application/gzip" }, body: new Uint8Array(20 * 1024 * 1024 + 1) })
-      expect({ status: stored.status, body: (await stored.text()).slice(0, 250) }).toMatchObject({ status: 413 })
+      const { uploadUrl } = (await ci(await jobToken(), "/ci/pages/archive-upload-url")).body
+      expect(await answerToDeclaredUpload({ uploadUrl, bytes: 20 * 1024 * 1024 + 1 })).toStartWith("HTTP/1.1 413 ")
       expect(githubCalls.length).toBe(before)
     })
 

@@ -6,12 +6,12 @@ import { makeFunctionReference } from "convex/server"
 
 /**
  * What a worker's token opens, on a real Convex backend, local and anonymous, on ports of its own. The tokens are made
- * here with a key pair of this run's own, so nothing but this test can make one the backend trusts. Run by hand with
- * `bun test ./integration-worker`: this package's pipeline runs no backend.
+ * here with a key pair of this run's own, so nothing but this test can make one the backend trusts. The pipeline's audit
+ * runs it, with `bun run test:integration`.
  */
 setDefaultTimeout(180_000)
 const directory = import.meta.dir
-const home = resolve(directory, "../.home-worker")
+const home = resolve(directory, "../.home")
 const url = "http://127.0.0.1:3262"
 const site = "http://127.0.0.1:3263"
 const environment = {

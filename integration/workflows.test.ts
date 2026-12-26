@@ -7,7 +7,7 @@ import { makeFunctionReference } from "convex/server"
 /**
  * An organization's workflows on a real Convex backend, local and anonymous, on ports of its own: `installWorkflows`
  * installs each listed workflow's component in `convex.config.ts`, and `workflowFunctions` makes the internal functions
- * over them. Run by hand with `bun run test:integration`: this package's pipeline only publishes it, and runs no backend.
+ * over them. The pipeline's audit runs it, with `bun run test:integration`.
  */
 setDefaultTimeout(180_000)
 const directory = import.meta.dir

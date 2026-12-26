@@ -3,7 +3,7 @@
   "license": "MIT",
   "name": "jive-abstract-organization",
   "description": "The Jive abstract an organization extends: an organization is a Convex server, managed by Jive or self-hosted, that installs the workflows it runs, binds their resources and gives their steps to its workers.",
-  "version": "0.36.0",
+  "version": "0.36.1",
   "type": "module",
   "peerDependencies": {
     "@jive-sh/workflow-platform": "^4.3.0",
@@ -37,7 +37,7 @@
   "scripts": {
     "jive:cicd:get-config": "jive-abstraction cicd get-config",
     "jive:cicd:build": "jive-abstraction cicd build",
-    "jive:cicd:audit": "tsc --noEmit -p tsconfig.check.json && bun test ./test",
+    "jive:cicd:audit": "tsc --noEmit -p tsconfig.check.json && bun test ./test && bun run test:integration",
     "jive:cicd:deploy:plan": "jive-abstraction cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-abstraction cicd upload-artifacts",
     "jive:cicd:deploy": "jive-abstraction cicd deploy",
