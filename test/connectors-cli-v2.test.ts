@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { defineSchema, getFunctionName, httpRouter } from "convex/server"
-import { convexTest } from "convex-test"
+import { getFunctionName, httpRouter } from "convex/server"
 import { Option } from "effect"
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE, JOB_TOKEN_MAX_AGE_MS, pipelineCiJobOf } from "../app/ci-gate/claims"
 import { installCiHttp } from "../app/ci-gate/http"
-import { CI_DISCOVER_PATH, CI_ON_PATH, connectorCliTables, type ConnectorProviderSchema } from "../app/connectors/cli-tables"
+import { CI_DISCOVER_PATH, CI_ON_PATH, type ConnectorProviderSchema } from "../app/connectors/cli-tables"
 import { connectorFunctions } from "../app/connectors/functions"
 import type { InstalledConnector } from "../app/connectors/inventory"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
@@ -412,148 +411,6 @@ beforeEach(() => {
 afterEach(() => {
   delete process.env[GITHUB_OWNER_ID_VARIABLE]
   delete process.env[GITHUB_OWNER_LOGIN_VARIABLE]
-})
-
-describe("connectorCliTables schema validation in convex-test", () => {
-  test("all CLI v2 tables and indexes work on a real convex-test database", async () => {
-    const schema = defineSchema(connectorCliTables)
-    const t = convexTest(schema, { "./convex/_generated/api.ts": async () => ({}) })
-    await t.run(async (ctx) => {
-      await ctx.db.insert("connectorConnectionAliases", {
-        organization: ORGANIZATION,
-        connector: "maple",
-        mount: "observabilityMaple",
-        alias: "prod",
-        connectionId: "observabilityMaple:m1",
-        createdAt: Date.now(),
-      })
-      await ctx.db.insert("connectorProviderDefaults", {
-        organization: ORGANIZATION,
-        provider: "observability",
-        connectionId: "observabilityMaple:m1",
-        updatedAt: Date.now(),
-      })
-      await ctx.db.insert("connectorRepositoryBindings", {
-        organization: ORGANIZATION,
-        scopeKind: "repository",
-        scopeId: "42",
-        provider: "observability",
-        resource: "metric",
-        connectionId: "observabilityMaple:m1",
-        updatedAt: Date.now(),
-      })
-      const alias = await ctx.db
-        .query("connectorConnectionAliases")
-        .withIndex("by_org_connector_alias", (q) => q.eq("organization", ORGANIZATION).eq("connector", "maple").eq("alias", "prod"))
-        .unique()
-      expect(alias?.connectionId).toBe("observabilityMaple:m1")
-    })
-  })
-})
-
-describe("dynamic schema & connection discovery", () => {
-  test("reads live connection.schema, active <connector>.<id> connections, and computes provider defaults", async () => {
-    const f = createFixture({
-      initialConnections: {
-        github: [{ connection: "gh-1", account: { id: "1001", name: "jive-sh" }, expiresAt: null, resources: [{ provider: "git-host", resourceType: "repository" }] }],
-        observabilityMaple: [{ connection: "m-1", account: { id: "u1", name: "maple-prod" }, expiresAt: null }],
-        observabilityDatadog: [{ connection: "dd-1", account: { id: "u2", name: "dd-staging" }, expiresAt: null }],
-      },
-    })
-    await f.db.insert("connectorConnectionAliases", {
-      organization: ORGANIZATION, connector: "maple", mount: "observabilityMaple", alias: "prod", connectionId: "observabilityMaple:m-1", createdAt: 1,
-    })
-    await f.db.insert("connectorConnectionAliases", {
-      organization: ORGANIZATION, connector: "datadog", mount: "observabilityDatadog", alias: "staging", connectionId: "observabilityDatadog:dd-1", createdAt: 2,
-    })
-
-    const discovered = await f.invoke(f.api.discover, owner)
-    expect(discovered.status).toBe("discovered")
-    expect(discovered.canManage).toBe(true)
-    const maple = discovered.connectors.find((c: any) => c.connector === "maple")
-    expect(maple.schemaAvailable).toBe(true)
-    expect(maple.providers).toEqual(OBSERVABILITY_SCHEMA)
-    expect(maple.connections).toEqual([{
-      ref: "maple.prod",
-      connector: "maple",
-      id: "prod",
-      mount: "observabilityMaple",
-      connectionId: "observabilityMaple:m-1",
-      account: { id: "u1", name: "maple-prod" },
-      expiresAt: null,
-      enabled: [],
-    }])
-
-    // First connected connector implementing observability is maple.prod by default.
-    expect(discovered.defaults["observability"]).toEqual({
-      provider: "observability",
-      ref: "maple.prod",
-      connector: "maple",
-      id: "prod",
-      mount: "observabilityMaple",
-      connectionId: "observabilityMaple:m-1",
-      source: "first-connected",
-    })
-
-    // Configuring an org default overrides first-connected.
-    const updated = await f.invoke(f.api.setProviderDefault, owner, { provider: "observability", connection: "datadog.staging" })
-    expect(updated).toEqual({
-      status: "updated",
-      provider: "observability",
-      ref: "datadog.staging",
-      connectionId: "observabilityDatadog:dd-1",
-    })
-    const afterDefault = await f.invoke(f.api.discover, member)
-    expect(afterDefault.canManage).toBe(false)
-    expect(afterDefault.defaults["observability"]).toEqual({
-      provider: "observability",
-      ref: "datadog.staging",
-      connector: "datadog",
-      id: "staging",
-      mount: "observabilityDatadog",
-      connectionId: "observabilityDatadog:dd-1",
-      source: "configured",
-    })
-
-    // Clearing the default reverts to first-connected.
-    expect(await f.invoke(f.api.clearProviderDefault, owner, { provider: "observability" })).toEqual({ status: "cleared", provider: "observability" })
-    const afterClear = await f.invoke(f.api.discover, owner)
-    expect(afterClear.defaults["observability"].ref).toBe("maple.prod")
-    expect(afterClear.defaults["observability"].source).toBe("first-connected")
-  })
-
-  test("fails soft to connection.types when a legacy connector lacks connection.schema", async () => {
-    const f = createFixture({
-      schemaByMount: { observabilityMaple: null },
-      initialConnections: {
-        observabilityMaple: [{ connection: "m-1", account: { id: "u1", name: "legacy" }, expiresAt: null }],
-      },
-    })
-    const discovered = await f.invoke(f.api.discover, owner)
-    expect(discovered.status).toBe("discovered")
-    const maple = discovered.connectors.find((c: any) => c.connector === "maple")
-    expect(maple.schemaAvailable).toBe(false)
-    expect(maple.providers[0].provider).toBe("observability")
-    expect(maple.providers[0].resourceTypes.map((rt: any) => rt.name)).toEqual(["monitor", "metric"])
-  })
-
-  test("CI jobs only see bindings scoped to their own repository in discover", async () => {
-    const f = createFixture({
-      initialConnections: {
-        observabilityMaple: [{ connection: "m-1", account: { id: "u1", name: "m1" }, expiresAt: null }],
-        observabilityDatadog: [{ connection: "dd-1", account: { id: "u2", name: "dd1" }, expiresAt: null }],
-      },
-    })
-    await f.invoke(f.api.setBinding, owner, { scopeKind: "repository", scopeId: "42", provider: "observability", connection: "observabilityMaple:m-1" })
-    await f.invoke(f.api.setBinding, owner, { scopeKind: "repository", scopeId: "99", provider: "observability", connection: "observabilityDatadog:dd-1" })
-    await f.invoke(f.api.setBinding, owner, { scopeKind: "workflow", scopeId: "reviewing", provider: "observability", connection: "observabilityDatadog:dd-1" })
-
-    const asJob = await f.invoke(f.api.discover, buildJob({ repository_id: "42" }))
-    expect(asJob.status).toBe("discovered")
-    expect(asJob.canManage).toBe(false)
-    expect(asJob.bindings).toHaveLength(1)
-    expect(asJob.bindings[0].scopeId).toBe("42")
-  })
 })
 
 describe("connect with auto-install, multiple accounts, and disconnect", () => {

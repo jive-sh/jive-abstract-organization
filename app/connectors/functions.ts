@@ -3,7 +3,7 @@ import type { GenericActionCtx, GenericDataModel } from "convex/server"
 import { actionGeneric, internalActionGeneric, internalQueryGeneric, queryGeneric } from "convex/server"
 import { v } from "convex/values"
 import { ciArguments, ciOperation, ciPipelineOperation, objectOf } from "../ci-gate/http"
-import { Option } from "effect"
+import { Option, Record } from "effect"
 import { sealCredential } from "jive-abstract-connector"
 import { COMPUTE_PROVIDER, workerReportPath } from "../compute/worker-report"
 import { callerArgument, callerOfCall } from "./caller"
@@ -158,11 +158,11 @@ export const connectorFunctions = (input: {
         if (who.caller.kind !== "person" || who.caller.role !== "owner") return refused("Only an owner can disconnect an account.")
         const targetSpecifier = args.connection ?? args.connectionId
         if (targetSpecifier === undefined || targetSpecifier.trim() === "") return refused("That account is not connected.")
-        const resolved = await cli.resolveDisconnectTarget(ctx, targetSpecifier)
-        const maybeAddress = resolved ? Option.some(resolved.address) : await findOwnConnection(ctx, targetSpecifier)
+        const maybeActive = await cli.findActive(ctx, targetSpecifier)
+        const maybeAddress = Option.isSome(maybeActive) ? maybeActive : await findOwnConnection(ctx, targetSpecifier)
         if (Option.isNone(maybeAddress)) return refused("That account is not connected.")
         const address = maybeAddress.value
-        const canonicalId = resolved?.connectionId ?? `${address.connector.mount}:${address.componentConnection}`
+        const canonicalId = `${address.connector.mount}:${address.componentConnection}`
         const result = await ctx.runAction(connectionModule(address.connector.mount).disconnect, {
           connection: address.componentConnection,
           organization,
@@ -173,7 +173,7 @@ export const connectorFunctions = (input: {
         return {
           status: "disconnected" as const,
           connectionId: canonicalId,
-          ...(resolved === null ? {} : { ref: resolved.ref }),
+          ...Record.getSomes({ ref: Option.map(maybeActive, ({ ref }) => ref) }),
         }
       },
     }),
@@ -217,7 +217,7 @@ export const connectorFunctions = (input: {
         if ("repository" in args.holder && !/^[0-9]{1,20}$/.test(args.holder.repository)) return refused("A repository is named by its GitHub repository id.")
         if ("ciRepository" in args.holder && !/^[0-9]{1,20}$/.test(args.holder.ciRepository)) return refused("A repository is named by its GitHub repository id.")
         const maybeDirect = await findOwnConnection(ctx, args.connection)
-        const maybeAddress = Option.isSome(maybeDirect) ? maybeDirect : Option.fromNullishOr((await cli.resolveDisconnectTarget(ctx, args.connection))?.address)
+        const maybeAddress = Option.isSome(maybeDirect) ? maybeDirect : await cli.findActive(ctx, args.connection)
         if (Option.isNone(maybeAddress)) return refused("that is no connection of this organization's")
         const address = maybeAddress.value
         const holder = "repository" in args.holder

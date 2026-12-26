@@ -1,15 +1,15 @@
 import {
   internalActionGeneric,
-  makeFunctionReference,
   type ActionBuilder,
-  type DefaultFunctionArgs,
   type GenericActionCtx,
   type GenericDataModel,
 } from "convex/server"
 import { v, type Infer } from "convex/values"
 import { Array, Option, pipe, Predicate, Record, Result, Schema } from "effect"
-import { isValidProviderName, parseConnectionSpecifier } from "./cli-tables"
+import { findNamed, nameConnections, readCliState, type NamedConnection } from "./cli-state"
+import { isValidProviderName } from "./cli-tables"
 import { findComponentFunction, type ComponentFunction } from "./component-function"
+import { ProvidedTypes } from "./connection-answers"
 import type { InstalledConnector } from "./inventory"
 
 /** Connector component modules reserved for connection/auth management, never callable as resource `setup`. */
@@ -127,16 +127,6 @@ export type DeploySetupReport = Infer<typeof deploySetupReportValidator>
 
 const internalAction: ActionBuilder<GenericDataModel, "internal"> = internalActionGeneric
 
-/** What `_cliState` answers that setup reads: each connection's alias, and each provider's default connection. */
-const CliState = Schema.Struct({
-  aliases: Schema.Array(Schema.Struct({ connectionId: Schema.String, alias: Schema.String })),
-  defaults: Schema.Array(Schema.Struct({ provider: Schema.String, connectionId: Schema.String })),
-})
-type CliState = typeof CliState.Type
-const NO_CLI_STATE: CliState = { aliases: [], defaults: [] }
-
-/** What a connector's `connection.types` answers. */
-const ProvidedTypes = Schema.Array(Schema.Struct({ provider: Schema.String, type: Schema.String }))
 /** What a connector's `connection.forOrganization` answers that setup reads. */
 const AttachedConnections = Schema.Array(Schema.Struct({ connection: Schema.String }))
 
@@ -177,12 +167,7 @@ const FoundLinkedResource = Schema.Struct({
   resource: Schema.Record(Schema.String, Schema.Unknown),
 })
 
-interface ActiveConnection {
-  readonly connector: InstalledConnector
-  readonly componentConnection: string
-  readonly connectionId: string
-  readonly id: string
-  readonly ref: string
+interface ActiveConnection extends NamedConnection {
   readonly types: typeof ProvidedTypes.Type
   /** None for a connector whose `connection.schema` is missing, fails, or isn't one this server can read. */
   readonly maybeProviders: Option.Option<ProviderSchemas>
@@ -243,13 +228,6 @@ const fitsSerializedValidator = (validator: unknown, value: unknown): boolean =>
 const provides = (connection: ActiveConnection, provider: string, resourceType: string): boolean =>
   connection.types.some((offered) => offered.provider === provider && offered.type === resourceType)
 
-const findBySpecifier = (connections: ReadonlyArray<ActiveConnection>, specifier: string): Option.Option<ActiveConnection> =>
-  Option.flatMap(parseConnectionSpecifier(specifier), (named) => Array.findFirst(connections, ({ connector, componentConnection, id }) =>
-    named.kind === "mount"
-      ? connector.mount === named.mount && componentConnection === named.componentConnection
-      : (connector.identity.system.toLowerCase() === named.connector.toLowerCase() || connector.mount === named.connector) &&
-        (id === named.id || componentConnection === named.id)))
-
 interface ResolvedConnection {
   readonly connection: ActiveConnection
   readonly source: DeploySetupConnection["source"]
@@ -269,7 +247,7 @@ const resolveConnection = (
   if (Option.isSome(maybeConnector)) {
     const connector = maybeConnector.value
     return pipe(
-      findBySpecifier(connections.active, connector),
+      findNamed(connections.active, connector),
       Result.fromOption(() => `Connection ${connector} is not an active connection of this organization.`),
       Result.filterOrFail((connection) => provides(connection, provider, resourceType), () => `Connection ${connector} does not provide ${provider}.${resourceType}.`),
       Result.map((connection) => ({ connection, source: "explicit" })),
@@ -563,17 +541,6 @@ export const deploySetupFunctions = (input: {
   readonly module: string
 }) => {
   const { organization, installed, components, module } = input
-  const cliStateReference = makeFunctionReference<"query", DefaultFunctionArgs, unknown>(`${module}:_cliState`)
-
-  /** An organization without the CLI's tables has no aliases and no defaults. */
-  const readCliState = async (ctx: GenericActionCtx<GenericDataModel>): Promise<CliState> => {
-    try {
-      return Option.getOrElse(Schema.decodeUnknownOption(CliState)(await ctx.runQuery(cliStateReference, {})), () => NO_CLI_STATE)
-    } catch {
-      return NO_CLI_STATE
-    }
-  }
-
   const readProviders = async (ctx: GenericActionCtx<GenericDataModel>, mount: string): Promise<Option.Option<ProviderSchemas>> => {
     const maybeSchema = findComponentFunction<"query">(components, { mount, module: "connection", name: "schema" })
     if (Option.isNone(maybeSchema)) return Option.none()
@@ -585,8 +552,8 @@ export const deploySetupFunctions = (input: {
   }
 
   const readConnections = async (ctx: GenericActionCtx<GenericDataModel>): Promise<Connections> => {
-    const state = await readCliState(ctx)
-    const aliases = new Map(state.aliases.map(({ connectionId, alias }) => [connectionId, alias]))
+    const state = await readCliState(ctx, module)
+    const nameConnection = nameConnections(state)
     const active: Array<ActiveConnection> = []
     for (const connector of installed) {
       const { mount } = connector
@@ -598,11 +565,7 @@ export const deploySetupFunctions = (input: {
       const types = Schema.decodeUnknownSync(ProvidedTypes)(await ctx.runQuery(maybeReads.value.types, {}))
       const attached = Schema.decodeUnknownSync(AttachedConnections)(await ctx.runQuery(maybeReads.value.forOrganization, { organization }))
       const maybeProviders = await readProviders(ctx, mount)
-      for (const { connection } of attached) {
-        const connectionId = `${mount}:${connection}`
-        const id = Option.getOrElse(Option.fromUndefinedOr(aliases.get(connectionId)), () => connection)
-        active.push({ connector, componentConnection: connection, connectionId, id, ref: `${connector.identity.system}.${id}`, types, maybeProviders })
-      }
+      active.push(...attached.map(({ connection }) => ({ ...nameConnection(connector, connection), types, maybeProviders })))
     }
     return { active, defaults: new Map(state.defaults.map(({ provider, connectionId }) => [provider, connectionId])) }
   }

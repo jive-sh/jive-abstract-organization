@@ -1,0 +1,183 @@
+import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric, type GenericSchema } from "convex/server"
+import { convexTest } from "convex-test"
+import { Array, Option, Predicate, Struct } from "effect"
+import type { ConnectorConnectDeclaration } from "jive-abstract-connector"
+import { githubIdentity } from "jive-connector-github"
+import { JOB_TOKEN_MAX_AGE_MS } from "../app/ci-gate/claims"
+import { connectorCliTables } from "../app/connectors/cli-tables"
+import { connectorFunctions } from "../app/connectors/functions"
+import type { InstalledConnector } from "../app/connectors/inventory"
+import { resourceTables } from "../app/workflows/resources"
+import { GITHUB_ACTIONS_ISSUER, PLAIN } from "./github-pipeline"
+
+/**
+ * An organization's server as the command line and CI jobs reach it: the organization's own functions over its tables,
+ * and connectors that are components made here, which answer what a test says and record what they are asked to change.
+ */
+export const ORGANIZATION = "jive-sh"
+export const GITHUB_OWNER_ID = "1001"
+export const NULL = Option.getOrNull(Option.none())
+
+export const owner = { issuer: "https://api.jive.sh", subject: "account-owner", organization: ORGANIZATION, role: "owner" }
+export const otherOwner = { ...owner, subject: "account-owner-2" }
+export const member = { ...owner, subject: "account-member", role: "member" }
+const worker = { issuer: owner.issuer, subject: "device-1", organization: ORGANIZATION, purpose: "work", device: "device-1", deviceName: "laptop", workflows: ["reviewing"] }
+
+const nowInSeconds = () => Math.floor(Date.now() / 1000)
+export const deployJob = {
+  issuer: GITHUB_ACTIONS_ISSUER, subject: "repo:jive-sh/jive:environment:Production", repository_id: "42", repository_owner_id: GITHUB_OWNER_ID, repository: "jive-sh/jive",
+  workflow_ref: "jive-sh/jive/.github/workflows/pipeline.yml@refs/heads/main", job_workflow_ref: "jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/main",
+  ref: "refs/heads/main", event_name: "push", runner_environment: "github-hosted", environment: "Production", iat: nowInSeconds() - 30,
+}
+/** A job of the shared pipeline that deploys nothing. */
+export const buildJob = Struct.omit(deployJob, ["environment"])
+export const pullRequestJob = {
+  ...buildJob, event_name: "pull_request", ref: "refs/pull/12/merge", workflow_ref: "jive-sh/jive/.github/workflows/pipeline.yml@refs/pull/12/merge",
+}
+/** Every caller that is neither a person of the organization nor a job of its shared pipeline, and the call with no token at all. */
+export const STRANGERS: ReadonlyArray<{ readonly name: string; readonly maybeIdentity: Option.Option<object> }> = [
+  { name: "a call with no token", maybeIdentity: Option.none() },
+  ...[
+    { name: "an owner of another organization", identity: { ...owner, organization: "other-org" } },
+    { name: "a worker", identity: worker },
+    { name: "a job of another owner's repository", identity: { ...buildJob, repository_owner_id: "9999", repository: "evil/repo" } },
+    { name: "a pull_request_target job", identity: { ...buildJob, event_name: "pull_request_target" } },
+    { name: "a scheduled job", identity: { ...buildJob, event_name: "schedule" } },
+    { name: "a job on a runner of its own", identity: { ...buildJob, runner_environment: "self-hosted" } },
+    { name: "a job of another shared workflow", identity: { ...buildJob, job_workflow_ref: "jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/evil" } },
+    { name: "a job of another workflow file", identity: { ...buildJob, workflow_ref: "jive-sh/jive/.github/workflows/other.yml@refs/heads/main" } },
+    { name: "a job whose token is over an hour old", identity: { ...buildJob, iat: nowInSeconds() - JOB_TOKEN_MAX_AGE_MS / 1000 - 10 } },
+    { name: "a pull request's job on a branch", identity: { ...pullRequestJob, ref: "refs/heads/main" } },
+  ].map(({ name, identity }) => ({ name, maybeIdentity: Option.some(identity) })),
+]
+
+export const DEVICE_CODE: ConnectorConnectDeclaration = { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] }
+export const CREDENTIAL: ConnectorConnectDeclaration = { inputs: [], steps: [{ kind: "done" }] }
+export const REDIRECT: ConnectorConnectDeclaration = { inputs: [], steps: [{ kind: "oauth-pkce" }, { kind: "done" }] }
+const accountConnector = (mount: string, system: string, name: string, declaration: ConnectorConnectDeclaration): InstalledConnector => ({
+  ...PLAIN, mount, identity: { system, name, reach: "account", passkeySites: [], signIn: { _tag: "Offered", declaration } },
+})
+export const GITHUB: InstalledConnector = { ...PLAIN, mount: "github", identity: githubIdentity, requestedResources: true }
+export const MAPLE: InstalledConnector = { ...accountConnector("observabilityMaple", "maple", "Maple", DEVICE_CODE), requestedResources: true }
+export const DATADOG = accountConnector("observabilityDatadog", "datadog", "Datadog", CREDENTIAL)
+export const JIRA = accountConnector("taskBoardJira", "jira", "Jira", REDIRECT)
+
+export const resourceType = (name: string, module: string, operations: ReadonlyArray<object> = []) => ({
+  name, module, label: `${name}s`, description: `Every ${name}`, permissions: ["read", "write"],
+  requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+  spec: { type: "object", value: {} }, resource: { type: "object", value: {} }, changes: { type: "object", value: {} }, parent: { type: "object", value: {} },
+  operations: [...operations],
+})
+const INGEST = {
+  name: "ingestBatch", requires: "write", authorizeAt: "createdIn", idArguments: [],
+  args: { id: { fieldType: { type: "string" }, optional: false } }, returns: { type: "object", value: {} },
+}
+const offered = (provider: string, resourceTypes: ReadonlyArray<ReturnType<typeof resourceType>>): Connector => ({
+  types: resourceTypes.map(({ name }) => ({ provider, type: name })),
+  maybeOffers: Option.some(() => resourceTypes.map(({ name, label, description, permissions }) => ({ provider, resourceType: name, label, description, permissions }))),
+  maybeSchema: Option.some(() => [{ provider, resourceTypes }]),
+  accounts: [],
+})
+
+export interface Connector {
+  readonly types: ReadonlyArray<{ readonly provider: string; readonly type: string }>
+  /** What it answers to `connection.offers` and `connection.schema`: none for a connector that has no such function. */
+  readonly maybeOffers: Option.Option<() => unknown>
+  readonly maybeSchema: Option.Option<() => unknown>
+  /** The organization's accounts, as `connection.forOrganization` lists them. */
+  readonly accounts: ReadonlyArray<object>
+}
+const OBSERVABILITY = offered("observability", [resourceType("monitor", "monitors"), resourceType("metric", "metrics", [INGEST])])
+export const account = (connection: string) => ({ connection, account: { id: `id-${connection}`, name: `name-${connection}` }, expiresAt: NULL })
+
+type Settings = Omit<Parameters<typeof connectorFunctions>[0], "organization" | "installed" | "components">
+export interface Server {
+  readonly installed: ReadonlyArray<InstalledConnector>
+  readonly settings: Settings
+  readonly connectors: Readonly<Record<"github" | "observabilityMaple" | "observabilityDatadog" | "taskBoardJira", Connector>>
+  /** The rows the organization's tables hold to begin with, or none for a schema without those tables. */
+  readonly maybeRows: Option.Option<Rows>
+}
+interface Rows {
+  readonly connectorConnectionAliases: ReadonlyArray<object>
+  readonly connectorProviderDefaults: ReadonlyArray<object>
+  readonly connectorRepositoryBindings: ReadonlyArray<object>
+}
+export const NO_ROWS: Rows = { connectorConnectionAliases: [], connectorProviderDefaults: [], connectorRepositoryBindings: [] }
+export const SERVER: Server = {
+  installed: [GITHUB, MAPLE, DATADOG],
+  settings: {},
+  connectors: {
+    github: { ...offered("git-host", [resourceType("repository", "repositories")]), accounts: [account("gh-1")] },
+    observabilityMaple: { ...OBSERVABILITY, accounts: [account("m-1"), account("m-2")] },
+    observabilityDatadog: { ...OBSERVABILITY, accounts: [account("dd-1")] },
+    taskBoardJira: offered("task-board", [resourceType("board", "boards")]),
+  },
+  maybeRows: Option.some(NO_ROWS),
+}
+/** The name the organization gave a connection when it was connected. */
+export const alias = (connector: InstalledConnector, name: string, connection: string) => ({
+  organization: ORGANIZATION, connector: connector.identity.system, mount: connector.mount, alias: name, connectionId: `${connector.mount}:${connection}`, createdAt: 0,
+})
+export const chosenDefault = (provider: string, connectionId: string) => ({ organization: ORGANIZATION, provider, connectionId, updatedAt: 0 })
+
+export interface Call {
+  readonly mount: string
+  readonly name: string
+  readonly args: unknown
+}
+const isTable = (name: string): name is keyof Rows => Predicate.hasProperty(NO_ROWS, name)
+
+export const start = async (server: Server) => {
+  const calls: Array<Call> = []
+  const functions = connectorFunctions({ ...server.settings, organization: ORGANIZATION, installed: server.installed, components: componentsGeneric() })
+  const tables: GenericSchema = Option.isSome(server.maybeRows) ? { ...connectorCliTables, ...resourceTables } : {}
+  const app = convexTest(defineSchema(tables), {
+    "./convex/_generated/api.ts": () => Promise.resolve({}),
+    "./convex/connectors.ts": () => Promise.resolve(functions),
+  })
+  for (const [mount, connector] of Object.entries(server.connectors)) {
+    if (!server.installed.some((one) => one.mount === mount)) continue
+    const ended = new Set<unknown>()
+    const recording = (name: string, answer: (args: Readonly<Record<string, unknown>>) => unknown) => (_ctx: unknown, args: Readonly<Record<string, unknown>>) => {
+      calls.push({ mount, name, args })
+      return answer(args)
+    }
+    const answering = (name: string, maybeAnswer: Option.Option<() => unknown>) =>
+      Object.fromEntries(Array.fromOption(maybeAnswer).map((handler) => [name, queryGeneric({ args: {}, handler })]))
+    app.registerComponent(mount, defineSchema({}), {
+      [`./${mount}/_generated/api.ts`]: () => Promise.resolve({}),
+      [`./${mount}/connection.ts`]: () => Promise.resolve({
+        types: queryGeneric({ args: {}, handler: () => [...connector.types] }),
+        ...answering("offers", connector.maybeOffers),
+        ...answering("schema", connector.maybeSchema),
+        forOrganization: queryGeneric((_ctx, { organization }: { readonly organization: string }) =>
+          organization === ORGANIZATION ? connector.accounts.filter((one) => Predicate.hasProperty(one, "connection") && !ended.has(one.connection)) : []),
+        allow: mutationGeneric(recording("allow", () => NULL)),
+        disconnect: actionGeneric(recording("disconnect", ({ connection }) => {
+          ended.add(connection)
+          return { status: "disconnected" }
+        })),
+      }),
+    })
+  }
+  if (Option.isSome(server.maybeRows)) {
+    const rows = server.maybeRows.value
+    await app.run(async ({ db }) => {
+      for (const table of Object.keys(rows).filter(isTable)) for (const row of rows[table]) await db.insert(table, { ...row })
+    })
+  }
+  /** The functions as one caller reaches them: with their token, or with none. */
+  const as = (maybeIdentity: Option.Option<object>) => {
+    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) })
+    return {
+      discover: (): Promise<unknown> => caller.query(makeFunctionReference<"query">("connectors:discover"), {}),
+      change: (name: "setProviderDefault" | "clearProviderDefault" | "setBinding" | "removeBinding", args: object): Promise<unknown> =>
+        caller.mutation(makeFunctionReference<"mutation">(`connectors:${name}`), { ...args }),
+      act: (name: "connect" | "pollConnect" | "disconnect" | "allow" | "on", args: object): Promise<unknown> =>
+        caller.action(makeFunctionReference<"action">(`connectors:${name}`), { ...args }),
+    }
+  }
+  return { functions, app, calls, as, owner: as(Option.some(owner)), member: as(Option.some(member)) }
+}
+export const refusal = (reason: string) => ({ status: "refused", reason })

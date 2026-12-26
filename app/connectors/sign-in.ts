@@ -8,10 +8,11 @@ import { Array, Option, Record, Result, Schema } from "effect"
 import { pipelineIdentitiesOf } from "../ci-gate/claims"
 import { callerOfCall } from "./caller"
 import { componentFunction, findComponentFunction } from "./component-function"
-import { ProvidedTypes, Refused } from "./connection-answers"
+import { connectDeclarationValidator, declarationOf, validInputs, type ConnectDeclaration } from "./connect-declaration"
+import { Offers, ProvidedTypes, Refused, ResourceType } from "./connection-answers"
 import type { InstalledConnector } from "./inventory"
 import { passkeySetupOf, passkeySetupValidator, SetupStep } from "./passkey"
-import { declaredSignInOf, signInReachOf } from "./reach"
+import { signInReachOf } from "./reach"
 import type { RepositoryAccounts } from "./repository-accounts"
 
 /**
@@ -27,11 +28,6 @@ import type { RepositoryAccounts } from "./repository-accounts"
 const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric
 const query: QueryBuilder<GenericDataModel, "public"> = queryGeneric
 
-const input = v.object({ name: v.string(), input: v.union(v.object({ _tag: v.literal("FreeText") }), v.object({ _tag: v.literal("Choice"), options: v.array(v.string()) })) })
-const connectDeclaration = v.object({
-  inputs: v.array(input),
-  steps: v.array(v.object({ kind: v.union(v.literal("device-code"), v.literal("oauth-pkce"), v.literal("done")) })),
-})
 const requestedResource = v.object({ provider: v.string(), resourceType: v.string() })
 const offer = v.object({
   ...requestedResource.fields, label: v.string(), description: v.string(), permissions: v.array(v.string()),
@@ -53,7 +49,7 @@ const groupedConnector = v.object({
   system: v.string(),
   name: v.string(),
   connectHosts: v.array(v.union(v.literal("app"), v.literal("extension"))),
-  connect: v.union(connectDeclaration, v.null()),
+  connect: v.union(connectDeclarationValidator, v.null()),
   resourceTypes: v.array(v.string()),
   offers: v.array(offer),
   connections: v.array(linkedConnector),
@@ -67,11 +63,6 @@ export const connectorGroupsValidator = v.object({
 type GroupedConnector = Infer<typeof groupedConnector>
 type Category = Infer<typeof connectorGroupsValidator>["categories"][number]
 type LinkedConnector = Infer<typeof linkedConnector>
-const ResourceType = Schema.Struct({ provider: Schema.String, resourceType: Schema.String })
-/** What a connector's `connection.offers` answers: each resource type a person can enable. */
-const Offers = Schema.mutable(Schema.Array(Schema.Struct({
-  ...ResourceType.fields, label: Schema.String, description: Schema.String, permissions: Schema.mutable(Schema.Array(Schema.String)),
-})))
 /** One account as its connector lists it (`connection.forOrganization`). One older than jive-abstract-connector 0.14.0 says no status and no setup. */
 const AttachedAccount = Schema.Struct({
   connection: Schema.String,
@@ -104,8 +95,6 @@ const linkedConnectorOf = (mount: string, { connection, account, resources, stat
     ...Record.getSomes({ passkeySetup: Option.flatMap(maybeSetup, passkeySetupOf) }),
   }
 }
-type ConnectDeclaration = Infer<typeof connectDeclaration>
-
 const deviceStep = v.object({
   kind: v.literal("device-code"), verificationUrl: v.string(), verificationUrlComplete: v.optional(v.string()),
   userCode: v.string(), expiresAt: v.number(), pollAfterMs: v.number(),
@@ -153,19 +142,8 @@ const showDevice = (
   step: { kind: "device-code", verificationUrl, userCode, expiresAt, pollAfterMs, ...Record.getSomes({ verificationUrlComplete }) },
 })
 
-/** The connector's sign-in as the app draws it, with only the fields the wire contract names. */
-const declarationOf = (connector: InstalledConnector): Option.Option<ConnectDeclaration> =>
-  Option.map(declaredSignInOf(connector), ({ inputs, steps }) => ({
-    inputs: inputs.map(({ name, input: field }) => ({ name, input: field._tag === "Choice" ? { _tag: "Choice" as const, options: [...field.options] } : { _tag: "FreeText" as const } })),
-    steps: steps.map(({ kind }) => ({ kind })),
-  }))
-
 /** Whether the person can sign in to the connector here: a device-code sign-in can; one needing a redirect back can't yet. */
 const signsInHere = ({ steps }: ConnectDeclaration): boolean => Option.exists(Array.head(steps), ({ kind }) => kind === "device-code")
-
-const validInputs = (declaration: ConnectDeclaration, values: Readonly<Record<string, string>>): boolean =>
-  Object.keys(values).length === declaration.inputs.length && declaration.inputs.every(({ name, input: field }) =>
-    Option.exists(Record.get(values, name), (value) => value.length <= 2048 && (field._tag === "FreeText" || field.options.includes(value))))
 
 const kindName = (kind: string) => kind.charAt(0).toUpperCase() + kind.slice(1).replaceAll("-", " ")
 

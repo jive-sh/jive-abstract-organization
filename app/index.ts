@@ -39,10 +39,12 @@ export {
   type DeploySetupLinkedResourceInput, type DeploySetupReport, type DeploySetupResourceInput,
 } from "./connectors/setup"
 export {
-  connectResultValidator, discoveredBindingValidator, discoveredConnectionValidator, discoveredConnectorValidator,
-  discoverResultValidator, onResultValidator, providerDefaultValidator, resolvedConnectionValidator,
-  type ConnectResult, type DiscoveredBinding, type DiscoveredConnection, type DiscoveredConnector,
-  type DiscoverResult, type InstallConnectorOutcome, type OnResult, type ProviderDefault, type ResolvedConnection,
+  discoveredConnectionValidator, discoveredConnectorValidator, providerDefaultValidator,
+  type DiscoveredConnection, type DiscoveredConnector, type ProviderDefault,
+} from "./connectors/catalog"
+export {
+  connectResultValidator, discoveredBindingValidator, discoverResultValidator, onResultValidator, resolvedConnectionValidator,
+  type ConnectResult, type DiscoveredBinding, type DiscoverResult, type InstallConnectorOutcome, type OnResult, type ResolvedConnection,
 } from "./connectors/cli"
 export { connectionMoveTables } from "./connectors/connection-moves"
 export { connectorGroupsValidator, signInResultValidator } from "./connectors/sign-in"

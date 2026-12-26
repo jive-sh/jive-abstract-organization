@@ -1134,5 +1134,12 @@ check names each line to change, and what is installed stays the same.
 Upgrading to 0.47.0: `ConnectorInventory` answers an Effect `Option` where it answered null, under new names:
 `findAddress`, `findConnection`, `findComputeConnection` and `findModelCapacity`. A grant it gives holds `maybeImmutableId`.
 
+Upgrading to 0.48.0: the `/ci/pages/*` routes and what served them are gone. In this order:
+1. Every repository that publishes to GitHub Pages moves to `jive-abstract-app-github-pages` 0.5.0 or later, and the
+   organization to `jive-connector-github` 0.9.0 or later. An older one stops deploying once the server has moved.
+2. The organization deletes `pipelineSites.ts` (`pipelineSiteFunctions`), takes `PAGES_UPLOAD_PATH` and the pages' `ci` routes
+   out of `http.ts`, and `pipelineArchiveTables` and `pipelinePublicationTables` out of `schema.ts`. The rows of those tables
+   stay in the database until someone deletes them.
+
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

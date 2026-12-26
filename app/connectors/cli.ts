@@ -5,13 +5,14 @@ import {
   makeFunctionReference,
   mutationGeneric,
   queryGeneric,
+  type Auth,
   type GenericActionCtx,
   type GenericDataModel,
   type GenericMutationCtx,
-  type GenericQueryCtx,
+  type QueryBuilder,
 } from "convex/server"
 import { v, type Infer } from "convex/values"
-import { Option } from "effect"
+import { Array, Option, Record, Schema } from "effect"
 import { callerOf, type Caller } from "../callers"
 import {
   ciJobHolder,
@@ -22,6 +23,10 @@ import {
   type PipelineIdentity,
 } from "../ci-gate/claims"
 import {
+  discoveredConnectorValidator, providerDefaultValidator, readCatalog, requestedResourceValidator, type ActiveConnection,
+} from "./catalog"
+import { CliState, findNamed, readCliState, readStoredCliState, type CliModel } from "./cli-state"
+import {
   CI_DISCOVER_PATH,
   CI_ON_PATH,
   DEFAULT_CONNECTORS_MODULE,
@@ -31,74 +36,18 @@ import {
   isValidConnectorSlug,
   isValidProviderName,
   isValidResourceName,
-  parseConnectionSpecifier,
-  providerSchemaValidator,
-  type ConnectorProviderSchema,
 } from "./cli-tables"
-import type { ConnectionAddress, InstalledConnector } from "./inventory"
+import { declarationOf, validInputs } from "./connect-declaration"
+import type { ConnectionAddress, InstalledConnector, InventoryReader } from "./inventory"
 import type { RepositoryAccounts } from "./repository-accounts"
-import { declaredSignInOf, signInReachOf } from "./reach"
+import { signInReachOf } from "./reach"
 import { resourceFunctionOf } from "./resource-function"
+
+const query: QueryBuilder<CliModel, "public"> = queryGeneric
+const internalQuery: QueryBuilder<CliModel, "internal"> = internalQueryGeneric
 
 const STANDARD_CRUD_ACTIONS: ReadonlySet<string> = new Set(["create", "get", "list", "update", "remove"])
 const CONNECTOR_PACKAGE_PREFIX = "jive-connector-"
-
-const requestedResourceValidator = v.object({ provider: v.string(), resourceType: v.string() })
-type RequestedResource = Infer<typeof requestedResourceValidator>
-
-const connectInputValidator = v.object({
-  name: v.string(),
-  input: v.union(v.object({ _tag: v.literal("FreeText") }), v.object({ _tag: v.literal("Choice"), options: v.array(v.string()) })),
-})
-const connectDeclarationValidator = v.object({
-  inputs: v.array(connectInputValidator),
-  steps: v.array(v.object({ kind: v.union(v.literal("device-code"), v.literal("oauth-pkce"), v.literal("done")) })),
-})
-type ConnectDeclaration = Infer<typeof connectDeclarationValidator>
-
-const offerValidator = v.object({
-  provider: v.string(),
-  resourceType: v.string(),
-  label: v.string(),
-  description: v.string(),
-  permissions: v.array(v.string()),
-})
-type ConnectorOffer = Infer<typeof offerValidator>
-
-export const discoveredConnectionValidator = v.object({
-  ref: v.string(),
-  connector: v.string(),
-  id: v.string(),
-  mount: v.string(),
-  connectionId: v.string(),
-  account: v.object({ id: v.string(), name: v.string() }),
-  expiresAt: v.union(v.number(), v.null()),
-  enabled: v.array(requestedResourceValidator),
-})
-export type DiscoveredConnection = Infer<typeof discoveredConnectionValidator>
-
-export const discoveredConnectorValidator = v.object({
-  connector: v.string(),
-  mount: v.string(),
-  name: v.string(),
-  connect: v.union(connectDeclarationValidator, v.null()),
-  schemaAvailable: v.boolean(),
-  providers: v.array(providerSchemaValidator),
-  offers: v.array(offerValidator),
-  connections: v.array(discoveredConnectionValidator),
-})
-export type DiscoveredConnector = Infer<typeof discoveredConnectorValidator>
-
-export const providerDefaultValidator = v.object({
-  provider: v.string(),
-  ref: v.string(),
-  connector: v.string(),
-  id: v.string(),
-  mount: v.string(),
-  connectionId: v.string(),
-  source: v.union(v.literal("configured"), v.literal("first-connected")),
-})
-export type ProviderDefault = Infer<typeof providerDefaultValidator>
 
 export const discoveredBindingValidator = v.object({
   scopeKind: v.union(v.literal("repository"), v.literal("workflow")),
@@ -195,68 +144,6 @@ export type InstallConnectorOutcome =
   | { readonly status: "needsGitHost"; readonly reason: string }
   | { readonly status: "refused"; readonly reason: string }
 
-interface StoredAlias {
-  readonly connector: string
-  readonly mount: string
-  readonly alias: string
-  readonly connectionId: string
-}
-
-interface StoredDefault {
-  readonly provider: string
-  readonly connectionId: string
-}
-
-interface StoredBinding {
-  readonly scopeKind: "repository" | "workflow"
-  readonly scopeId: string
-  readonly provider: string
-  readonly resource?: string
-  readonly connectionId: string
-}
-
-interface StoredWorkflowResourceBinding {
-  readonly workflow: string
-  readonly provider: string
-  readonly type: string
-  readonly connection: string
-}
-
-export interface CliState {
-  readonly aliases: ReadonlyArray<StoredAlias>
-  readonly defaults: ReadonlyArray<StoredDefault>
-  readonly bindings: ReadonlyArray<StoredBinding>
-  readonly workflowResourceBindings: ReadonlyArray<StoredWorkflowResourceBinding>
-}
-
-const EMPTY_CLI_STATE: CliState = {
-  aliases: [],
-  defaults: [],
-  bindings: [],
-  workflowResourceBindings: [],
-}
-
-interface ActiveConnectionEntry {
-  readonly connector: InstalledConnector
-  readonly componentConnection: string
-  readonly connectionId: string
-  readonly id: string
-  readonly ref: string
-  readonly account: { readonly id: string; readonly name: string }
-  readonly expiresAt: number | null
-  readonly enabled: Array<RequestedResource>
-  readonly types: ReadonlyArray<{ readonly provider: string; readonly type: string }>
-  readonly schemaAvailable: boolean
-  readonly providers: ReadonlyArray<ConnectorProviderSchema>
-}
-
-interface CatalogSnapshot {
-  readonly connectors: Array<DiscoveredConnector>
-  readonly activeConnections: Array<ActiveConnectionEntry>
-  readonly defaults: Record<string, ProviderDefault>
-  readonly state: CliState
-}
-
 type CliCaller =
   | Caller
   | { readonly kind: "ci-job"; readonly holder: string; readonly job: PipelineCiJob }
@@ -308,147 +195,26 @@ const AWAITS_REDIRECT = "This connector signs in through a redirect back to Jive
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
-const isCliState = (value: unknown): value is CliState =>
-  isRecord(value) &&
-  Array.isArray(value["aliases"]) &&
-  Array.isArray(value["defaults"]) &&
-  Array.isArray(value["bindings"]) &&
-  Array.isArray(value["workflowResourceBindings"])
-
-const isProviderSchemaList = (value: unknown): value is Array<ConnectorProviderSchema> =>
-  Array.isArray(value) &&
-  value.every((entry) =>
-    isRecord(entry) &&
-    typeof entry["provider"] === "string" &&
-    Array.isArray(entry["resourceTypes"]) &&
-    entry["resourceTypes"].every((rt) =>
-      isRecord(rt) &&
-      typeof rt["name"] === "string" &&
-      typeof rt["module"] === "string" &&
-      Array.isArray(rt["operations"]),
-    ),
-  )
-
-const declarationOf = (connector: InstalledConnector): ConnectDeclaration | null => {
-  const maybeSignIn = declaredSignInOf(connector)
-  if (Option.isNone(maybeSignIn)) return null
-  const connect = maybeSignIn.value
-  return {
-    inputs: connect.inputs.map(({ name, input: field }) => ({
-      name,
-      input: field._tag === "Choice"
-        ? { _tag: "Choice" as const, options: [...field.options] }
-        : { _tag: "FreeText" as const },
-    })),
-    steps: connect.steps.map(({ kind }) => ({ kind })),
-  }
-}
-
-const validInputs = (declaration: ConnectDeclaration, values: Readonly<Record<string, string>>): boolean =>
-  Object.keys(values).length === declaration.inputs.length &&
-  declaration.inputs.every(({ name, input: field }) => {
-    if (!Object.hasOwn(values, name)) return false
-    const value = values[name]
-    return typeof value === "string" && value.length <= 2048 && (field._tag === "FreeText" || field.options.includes(value))
-  })
-
-const fallbackProvidersFromTypes = (types: ReadonlyArray<{ readonly provider: string; readonly type: string }>): Array<ConnectorProviderSchema> => {
-  const byProvider = new Map<string, Array<ConnectorProviderSchema["resourceTypes"][number]>>()
-  for (const { provider, type } of types) {
-    const list = byProvider.get(provider) ?? []
-    byProvider.set(provider, list)
-    if (list.some((existing) => existing.name === type)) continue
-    list.push({
-      name: type,
-      module: "",
-      label: type,
-      description: "",
-      permissions: [],
-      requires: { create: "", get: "", list: "", update: "", remove: "" },
-      spec: null,
-      resource: null,
-      changes: null,
-      parent: null,
-      operations: [],
-    })
-  }
-  return [...byProvider.entries()].map(([provider, resourceTypes]) => ({ provider, resourceTypes }))
-}
-
-/** Reads CLI v2 tables directly from `ctx.db` inside a query/mutation, failing soft if optional tables are absent. */
-const readCliStateFromDb = async (db: any, organization: string): Promise<CliState> => {
-  if (db === undefined) return EMPTY_CLI_STATE
-  const safeCollect = async <T>(run: () => Promise<ReadonlyArray<T>>): Promise<ReadonlyArray<T>> => {
-    try {
-      return await run()
-    } catch {
-      return []
-    }
-  }
-  const [aliases, defaults, bindings, workflowResourceBindings] = await Promise.all([
-    safeCollect<any>(() =>
-      db.query("connectorConnectionAliases").withIndex("by_org", (q: any) => q.eq("organization", organization)).collect(),
-    ),
-    safeCollect<any>(() =>
-      db.query("connectorProviderDefaults").withIndex("by_org", (q: any) => q.eq("organization", organization)).collect(),
-    ),
-    safeCollect<any>(() =>
-      db.query("connectorRepositoryBindings").withIndex("by_org", (q: any) => q.eq("organization", organization)).collect(),
-    ),
-    safeCollect<any>(() => db.query("resourceBindings").collect()),
-  ])
-  return {
-    aliases: aliases.map((row) => ({
-      connector: row.connector,
-      mount: row.mount,
-      alias: row.alias,
-      connectionId: row.connectionId,
-    })),
-    defaults: defaults.map((row) => ({
-      provider: row.provider,
-      connectionId: row.connectionId,
-    })),
-    bindings: bindings.map((row) => ({
-      scopeKind: row.scopeKind,
-      scopeId: row.scopeId,
-      provider: row.provider,
-      ...(row.resource === undefined ? {} : { resource: row.resource }),
-      connectionId: row.connectionId,
-    })),
-    workflowResourceBindings: workflowResourceBindings
-      .filter((row) => typeof row.workflow === "string" && typeof row.provider === "string" && typeof row.type === "string" && typeof row.connection === "string")
-      .map((row) => ({
-        workflow: row.workflow,
-        provider: row.provider,
-        type: row.type,
-        connection: row.connection,
-      })),
-  }
-}
-
 export const cliCallerOf = async (
-  ctx: { readonly auth: { getUserIdentity(): Promise<Record<string, unknown> | null> } },
+  ctx: { readonly auth: Auth },
   input: {
     readonly organization: string
     readonly pipelineIdentities: ReadonlyArray<PipelineIdentity>
     readonly allowNarrowCiJob: boolean
   },
 ): Promise<CliCallerAnswer> => {
-  const identity = await ctx.auth.getUserIdentity()
+  const maybeIdentity = Option.fromNullOr(await ctx.auth.getUserIdentity())
   const expected = {
     organization: input.organization,
     maybeGithubOwnerId: githubOwnerIdOfServer(),
     now: Date.now(),
     pipelineIdentities: input.pipelineIdentities,
   }
-  const primary = callerOf(Option.fromNullOr(identity), expected)
-  if (primary.status === "allowed") return primary
-  if (!input.allowNarrowCiJob || identity === null) return primary
-  const narrow = pipelineCiJobOf(Option.some(identity), expected)
-  if (narrow.status === "allowed") {
-    return { status: "allowed", caller: { kind: "ci-job", holder: ciJobHolder(narrow.job), job: narrow.job } }
-  }
-  return narrow
+  const primary = callerOf(maybeIdentity, expected)
+  if (primary.status === "allowed" || !input.allowNarrowCiJob || Option.isNone(maybeIdentity)) return primary
+  const narrow = pipelineCiJobOf(maybeIdentity, expected)
+  if (narrow.status !== "allowed") return narrow
+  return { status: "allowed", caller: { kind: "ci-job", holder: ciJobHolder(narrow.job), job: narrow.job } }
 }
 
 export const cliFunctions = (input: {
@@ -472,225 +238,32 @@ export const cliFunctions = (input: {
   const componentOf = (mount: string): ConnectorComponentShape | undefined =>
     input.components[mount] as ConnectorComponentShape | undefined
 
-  const findInstalledConnector = (nameOrMount: string): InstalledConnector | undefined => {
-    const trimmed = nameOrMount.trim()
+  /** The installed connector a person names: by its system, its package, or its mount. */
+  const findConnector = (name: string): Option.Option<InstalledConnector> => {
+    const trimmed = name.trim()
     const lower = trimmed.toLowerCase()
-    const stripped = lower.startsWith(CONNECTOR_PACKAGE_PREFIX) ? lower.slice(CONNECTOR_PACKAGE_PREFIX.length) : lower
-    return input.installed.find(
-      (one) =>
-        one.identity.system.toLowerCase() === stripped ||
-        one.mount === trimmed ||
-        `${CONNECTOR_PACKAGE_PREFIX}${one.identity.system.toLowerCase()}` === lower,
-    )
+    const system = lower.startsWith(CONNECTOR_PACKAGE_PREFIX) ? lower.slice(CONNECTOR_PACKAGE_PREFIX.length) : lower
+    return Array.findFirst(input.installed, ({ mount, identity }) => identity.system.toLowerCase() === system || mount === trimmed)
   }
 
-  const readCliStateInAction = async (ctx: { readonly runQuery: (ref: any, args: any) => Promise<any> }): Promise<CliState> => {
-    try {
-      const result = await ctx.runQuery(internalRef("_cliState"), {})
-      return isCliState(result) ? result : EMPTY_CLI_STATE
-    } catch {
-      return EMPTY_CLI_STATE
-    }
-  }
-
-  const readCatalogSnapshot = async (
-    ctx: { readonly runQuery: (ref: any, args: any) => Promise<any> },
-    state: CliState,
-  ): Promise<CatalogSnapshot> => {
-    const aliasByConnectionId = new Map(state.aliases.map((row) => [row.connectionId, row]))
-    const connectors: Array<DiscoveredConnector> = []
-    const activeConnections: Array<ActiveConnectionEntry> = []
-
-    for (const connector of input.installed) {
-      const component = componentOf(connector.mount)
-      if (component?.connection === undefined) continue
-      const types: ReadonlyArray<{ readonly provider: string; readonly type: string }> =
-        await ctx.runQuery(component.connection.types, {})
-      const attached: ReadonlyArray<{
-        readonly connection: string
-        readonly account: { readonly id: string; readonly name: string }
-        readonly expiresAt?: number | null
-        readonly resources?: Array<RequestedResource>
-      }> = await ctx.runQuery(component.connection.forOrganization, { organization })
-
-      let offers: Array<ConnectorOffer> = []
-      if (component.connection.offers !== undefined) {
-        try {
-          const rawOffers = await ctx.runQuery(component.connection.offers, {})
-          if (Array.isArray(rawOffers)) offers = rawOffers as Array<ConnectorOffer>
-        } catch {
-          offers = []
-        }
-      }
-
-      let schemaAvailable = false
-      let providers: Array<ConnectorProviderSchema> = []
-      if (component.connection.schema !== undefined) {
-        try {
-          const rawSchema = await ctx.runQuery(component.connection.schema, {})
-          if (isProviderSchemaList(rawSchema)) {
-            schemaAvailable = true
-            providers = rawSchema
-          }
-        } catch {
-          schemaAvailable = false
-        }
-      }
-      if (!schemaAvailable) {
-        providers = fallbackProvidersFromTypes(types)
-      }
-
-      const discoveredConnections: Array<DiscoveredConnection> = attached.map((entry) => {
-        const connectionId = `${connector.mount}:${entry.connection}`
-        const aliasRow = aliasByConnectionId.get(connectionId)
-        const id = aliasRow?.alias ?? entry.connection
-        const ref = `${connector.identity.system}.${id}`
-        const enabled = entry.resources ?? []
-        const expiresAt = entry.expiresAt ?? null
-        activeConnections.push({
-          connector,
-          componentConnection: entry.connection,
-          connectionId,
-          id,
-          ref,
-          account: entry.account,
-          expiresAt,
-          enabled,
-          types,
-          schemaAvailable,
-          providers,
-        })
-        return {
-          ref,
-          connector: connector.identity.system,
-          id,
-          mount: connector.mount,
-          connectionId,
-          account: entry.account,
-          expiresAt,
-          enabled,
-        }
-      })
-
-      connectors.push({
-        connector: connector.identity.system,
-        mount: connector.mount,
-        name: connector.identity.name,
-        connect: declarationOf(connector),
-        schemaAvailable,
-        providers,
-        offers,
-        connections: discoveredConnections,
-      })
-    }
-
-    const defaults: Record<string, ProviderDefault> = {}
-    const allProviders = new Set<string>()
-    for (const conn of connectors) {
-      for (const provider of conn.providers) allProviders.add(provider.provider)
-    }
-    const configuredByProvider = new Map(state.defaults.map((row) => [row.provider, row.connectionId]))
-    for (const provider of allProviders) {
-      const configuredConnectionId = configuredByProvider.get(provider)
-      const configuredMatch = configuredConnectionId === undefined
-        ? undefined
-        : activeConnections.find(
-            (entry) =>
-              entry.connectionId === configuredConnectionId &&
-              entry.types.some((t) => t.provider === provider),
-          )
-      if (configuredMatch !== undefined) {
-        defaults[provider] = {
-          provider,
-          ref: configuredMatch.ref,
-          connector: configuredMatch.connector.identity.system,
-          id: configuredMatch.id,
-          mount: configuredMatch.connector.mount,
-          connectionId: configuredMatch.connectionId,
-          source: "configured",
-        }
-        continue
-      }
-      const firstConnected = activeConnections.find((entry) => entry.types.some((t) => t.provider === provider))
-      if (firstConnected !== undefined) {
-        defaults[provider] = {
-          provider,
-          ref: firstConnected.ref,
-          connector: firstConnected.connector.identity.system,
-          id: firstConnected.id,
-          mount: firstConnected.connector.mount,
-          connectionId: firstConnected.connectionId,
-          source: "first-connected",
-        }
-      }
-    }
-
-    return { connectors, activeConnections, defaults, state }
-  }
-
-  /** Resolves `<connector>.<id>`, `<mount>.<id>`, `<connector>.<componentConnection>`, or `<mount>:<componentConnection>`. */
-  const resolveActiveConnection = (
-    snapshot: CatalogSnapshot,
-    specifier: string,
-  ): ActiveConnectionEntry | null => {
-    const maybeParsed = parseConnectionSpecifier(specifier)
-    if (Option.isNone(maybeParsed)) return null
-    const parsed = maybeParsed.value
-    if (parsed.kind === "mount") {
-      return (
-        snapshot.activeConnections.find(
-          (entry) =>
-            entry.connector.mount === parsed.mount && entry.componentConnection === parsed.componentConnection,
-        ) ?? null
-      )
-    }
-    const lowerConnector = parsed.connector.toLowerCase()
-    return (
-      snapshot.activeConnections.find(
-        (entry) =>
-          (entry.connector.identity.system.toLowerCase() === lowerConnector ||
-            entry.connector.mount === parsed.connector) &&
-          (entry.id === parsed.id || entry.componentConnection === parsed.id),
-      ) ?? null
-    )
-  }
-
-  const discoverWithCaller = async (
-    ctx: { readonly runQuery: (ref: any, args: any) => Promise<any> },
-    caller: CliCaller,
-    state: CliState,
-  ): Promise<DiscoverResult> => {
-    const snapshot = await readCatalogSnapshot(ctx, state)
-    const activeById = new Map(snapshot.activeConnections.map((entry) => [entry.connectionId, entry]))
-    const visibleBindings: Array<DiscoveredBinding> = []
-    for (const binding of state.bindings) {
-      if (caller.kind !== "person") {
-        const repoName = `${caller.job.repository.owner}/${caller.job.repository.name}`.toLowerCase()
-        if (
-          binding.scopeKind !== "repository" ||
-          (binding.scopeId !== caller.job.repository.id && binding.scopeId.toLowerCase() !== repoName)
-        ) {
-          continue
-        }
-      }
-      const active = activeById.get(binding.connectionId)
-      if (active === undefined) continue
-      visibleBindings.push({
-        scopeKind: binding.scopeKind,
-        scopeId: binding.scopeId,
-        provider: binding.provider,
-        ...(binding.resource === undefined ? {} : { resource: binding.resource }),
-        ref: active.ref,
-        connectionId: binding.connectionId,
-      })
+  const discoverFor = async (ctx: InventoryReader, caller: CliCaller, state: CliState): Promise<DiscoverResult> => {
+    const { connectors, active, defaults } = await readCatalog(ctx, input, state)
+    /** A CI job is told only what its own repository is bound to. */
+    const mayRead = ({ scopeKind, scopeId }: CliState["bindings"][number]): boolean => {
+      if (caller.kind === "person") return true
+      const { id, owner, name } = caller.job.repository
+      return scopeKind === "repository" && (scopeId === id || scopeId.toLowerCase() === `${owner}/${name}`.toLowerCase())
     }
     return {
       status: "discovered",
       organization,
       canManage: caller.kind === "person" && caller.role === "owner",
-      connectors: snapshot.connectors,
-      defaults: snapshot.defaults,
-      bindings: visibleBindings,
+      connectors,
+      defaults,
+      bindings: state.bindings.filter(mayRead).flatMap(({ scopeKind, scopeId, provider, maybeResource, connectionId }) =>
+        Array.fromOption(Array.findFirst(active, (one) => one.connectionId === connectionId)).map(({ ref }) => ({
+          scopeKind, scopeId, provider, ...Record.getSomes({ resource: maybeResource }), ref, connectionId,
+        }))),
     }
   }
 
@@ -818,22 +391,22 @@ export const cliFunctions = (input: {
       return refused("Expected a valid workflow name.")
     }
 
-    const state = await readCliStateInAction(ctx)
-    const snapshot = await readCatalogSnapshot(ctx, state)
-    const providesTarget = (entry: ActiveConnectionEntry) =>
+    const state = await readCliState(ctx, moduleName)
+    const catalog = await readCatalog(ctx, input, state)
+    const providesTarget = (entry: ActiveConnection) =>
       entry.types.some((t) => t.provider === args.provider && t.type === args.resource)
 
-    let selected: ActiveConnectionEntry | null = null
+    let selected: ActiveConnection | null = null
     let source: "explicit" | "binding" | "default" = "default"
 
     // Precedence 1: Explicit `<connector>.<id>` override when passed.
     if (args.connector !== undefined) {
-      const explicit = resolveActiveConnection(snapshot, args.connector)
-      if (explicit === null) return refused(`Connection ${args.connector} is not an active connection of this organization.`)
-      if (!providesTarget(explicit)) {
+      const maybeExplicit = findNamed(catalog.active, args.connector)
+      if (Option.isNone(maybeExplicit)) return refused(`Connection ${args.connector} is not an active connection of this organization.`)
+      if (!providesTarget(maybeExplicit.value)) {
         return refused(`Connection ${args.connector} does not provide ${args.provider}.${args.resource}.`)
       }
-      selected = explicit
+      selected = maybeExplicit.value
       source = "explicit"
     }
 
@@ -846,19 +419,19 @@ export const cliFunctions = (input: {
           row.scopeKind === "repository" &&
           (row.scopeId === repo.id || row.scopeId.toLowerCase() === repoName) &&
           row.provider === args.provider &&
-          (row.resource === undefined || row.resource === args.resource),
+          (Option.isNone(row.maybeResource) || row.maybeResource.value === args.resource),
       )
       if (matches.length > 0) {
         matches.sort((a, b) => {
           const aId = a.scopeId === repo.id ? 0 : 1
           const bId = b.scopeId === repo.id ? 0 : 1
           if (aId !== bId) return aId - bId
-          const aExact = a.resource === args.resource ? 0 : 1
-          const bExact = b.resource === args.resource ? 0 : 1
+          const aExact = Option.contains(a.maybeResource, args.resource) ? 0 : 1
+          const bExact = Option.contains(b.maybeResource, args.resource) ? 0 : 1
           return aExact - bExact
         })
         const chosenBinding = matches[0]!
-        const bound = snapshot.activeConnections.find((entry) => entry.connectionId === chosenBinding.connectionId)
+        const bound = catalog.active.find((entry) => entry.connectionId === chosenBinding.connectionId)
         if (bound === undefined) {
           return refused(`The bound connection ${chosenBinding.connectionId} for repository ${repo.owner}/${repo.name} is no longer connected.`)
         }
@@ -869,16 +442,16 @@ export const cliFunctions = (input: {
         source = "binding"
       } else if (input.repositoryAccounts !== undefined) {
         const candidateMounts = new Set(
-          snapshot.activeConnections.filter(providesTarget).map((entry) => entry.connector.mount),
+          catalog.active.filter(providesTarget).map((entry) => entry.connector.mount),
         )
-        const pinned: Array<ActiveConnectionEntry> = []
+        const pinned: Array<ActiveConnection> = []
         for (const mount of candidateMounts) {
           const resolvedComponentConnection = await input.repositoryAccounts.resolve(ctx, mount, {
             id: repo.id,
             name: `${repo.owner}/${repo.name}`,
           })
           if (resolvedComponentConnection === null) continue
-          const match = snapshot.activeConnections.find(
+          const match = catalog.active.find(
             (entry) => entry.connector.mount === mount && entry.componentConnection === resolvedComponentConnection,
           )
           if (match !== undefined && providesTarget(match)) pinned.push(match)
@@ -895,12 +468,12 @@ export const cliFunctions = (input: {
           row.scopeKind === "workflow" &&
           row.scopeId === workflowName &&
           row.provider === args.provider &&
-          (row.resource === undefined || row.resource === args.resource),
+          (Option.isNone(row.maybeResource) || row.maybeResource.value === args.resource),
       )
       if (matches.length > 0) {
-        matches.sort((a, b) => (a.resource === args.resource ? 0 : 1) - (b.resource === args.resource ? 0 : 1))
+        matches.sort((a, b) => (Option.contains(a.maybeResource, args.resource) ? 0 : 1) - (Option.contains(b.maybeResource, args.resource) ? 0 : 1))
         const chosenBinding = matches[0]!
-        const bound = snapshot.activeConnections.find((entry) => entry.connectionId === chosenBinding.connectionId)
+        const bound = catalog.active.find((entry) => entry.connectionId === chosenBinding.connectionId)
         if (bound === undefined) {
           return refused(`The bound connection ${chosenBinding.connectionId} for workflow ${workflowName} is no longer connected.`)
         }
@@ -919,7 +492,7 @@ export const cliFunctions = (input: {
         }
         if (uniqueConnections.length === 1) {
           const connectionId = uniqueConnections[0]!
-          const bound = snapshot.activeConnections.find((entry) => entry.connectionId === connectionId)
+          const bound = catalog.active.find((entry) => entry.connectionId === connectionId)
           if (bound === undefined) {
             return refused(`The bound connection ${connectionId} for workflow ${workflowName} is no longer connected.`)
           }
@@ -934,13 +507,13 @@ export const cliFunctions = (input: {
 
     // Precedence 3: Organization's default connector for `<resource-provider>`.
     if (selected === null) {
-      const providerDefault = snapshot.defaults[args.provider]
+      const providerDefault = catalog.defaults[args.provider]
       const defaultMatch = providerDefault === undefined
         ? undefined
-        : snapshot.activeConnections.find(
+        : catalog.active.find(
             (entry) => entry.connectionId === providerDefault.connectionId && providesTarget(entry),
           )
-      const fallback = defaultMatch ?? snapshot.activeConnections.find(providesTarget)
+      const fallback = defaultMatch ?? catalog.active.find(providesTarget)
       if (fallback === undefined) {
         return refused(`No connected connector provides ${args.provider}.${args.resource} for this organization.`)
       }
@@ -957,7 +530,7 @@ export const cliFunctions = (input: {
       source,
     }
 
-    if (!selected.schemaAvailable) {
+    if (Option.isNone(selected.maybeProviders)) {
       return {
         status: "refused",
         reason: `Connector ${selected.connector.identity.system} does not expose connection.schema; upgrade it to jive-abstract-connector 0.12.0 or later.`,
@@ -965,7 +538,7 @@ export const cliFunctions = (input: {
       }
     }
 
-    const providerSchema = selected.providers.find((entry) => entry.provider === args.provider)
+    const providerSchema = selected.maybeProviders.value.find((entry) => entry.provider === args.provider)
     const resourceType = providerSchema?.resourceTypes.find((rt) => rt.name === args.resource)
     if (resourceType === undefined) {
       return {
@@ -1014,25 +587,12 @@ export const cliFunctions = (input: {
   const discoverAction = async (ctx: GenericActionCtx<GenericDataModel>): Promise<DiscoverResult> => {
     const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true })
     if (who.status !== "allowed") return refused(who.reason)
-    const state = await readCliStateInAction(ctx)
-    return await discoverWithCaller(ctx, who.caller, state)
+    return await discoverFor(ctx, who.caller, await readCliState(ctx, moduleName))
   }
 
-  /** Resolves a disconnect target (`<connector>.<id>` or `<mount>:<componentConnection>`) in an action. */
-  const resolveDisconnectTarget = async (
-    ctx: { readonly runQuery: (ref: any, args: any) => Promise<any> },
-    specifier: string,
-  ): Promise<{ readonly address: ConnectionAddress; readonly connectionId: string; readonly ref: string } | null> => {
-    const state = await readCliStateInAction(ctx)
-    const snapshot = await readCatalogSnapshot(ctx, state)
-    const match = resolveActiveConnection(snapshot, specifier)
-    if (match === null) return null
-    return {
-      address: { connector: match.connector, componentConnection: match.componentConnection },
-      connectionId: match.connectionId,
-      ref: match.ref,
-    }
-  }
+  /** The connection a person names, as one of the organization's that is attached now. */
+  const findActive = async (ctx: GenericActionCtx<GenericDataModel>, specifier: string): Promise<Option.Option<ActiveConnection>> =>
+    findNamed((await readCatalog(ctx, input, await readCliState(ctx, moduleName))).active, specifier)
 
   /** Cleans up stored alias and default rows when a connection is disconnected. */
   const forgetConnectionMetadata = async (
@@ -1059,14 +619,13 @@ export const cliFunctions = (input: {
      * to `connection.types` on pre-0.12.0 connectors), active connections (`<connector>.<id>`), effective default per
      * `<resource-provider>`, and visible bindings. Readable by organization members/owners and verified CI jobs.
      */
-    discover: queryGeneric({
+    discover: query({
       args: {},
       returns: discoverResultValidator,
-      handler: async (ctx: GenericQueryCtx<GenericDataModel>): Promise<DiscoverResult> => {
+      handler: async (ctx): Promise<DiscoverResult> => {
         const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true })
         if (who.status !== "allowed") return refused(who.reason)
-        const state = await readCliStateFromDb(ctx.db, organization)
-        return await discoverWithCaller(ctx, who.caller, state)
+        return await discoverFor(ctx, who.caller, await readStoredCliState(ctx.db, organization))
       },
     }),
 
@@ -1096,8 +655,8 @@ export const cliFunctions = (input: {
           return refused("Connection id must start with a letter or digit and use only letters, digits, hyphens, and underscores.")
         }
 
-        const connector = findInstalledConnector(args.connector)
-        if (connector === undefined) {
+        const maybeConnector = findConnector(args.connector)
+        if (Option.isNone(maybeConnector)) {
           const trimmed = args.connector.trim().toLowerCase()
           const slug = trimmed.startsWith(CONNECTOR_PACKAGE_PREFIX)
             ? trimmed.slice(CONNECTOR_PACKAGE_PREFIX.length)
@@ -1106,12 +665,13 @@ export const cliFunctions = (input: {
           return await installMissingConnector(ctx, slug)
         }
 
+        const connector = maybeConnector.value
         const component = componentOf(connector.mount)
         if (component?.connection === undefined) return refused(UNAVAILABLE)
         const signInReach = signInReachOf(connector)
         if (signInReach.status === "refused") return refused(signInReach.reason)
 
-        const state = await readCliStateInAction(ctx)
+        const state = await readCliState(ctx, moduleName)
         const attached: ReadonlyArray<{ readonly connection: string }> =
           await ctx.runQuery(component.connection.forOrganization, { organization })
         const activeIds = new Set(attached.map(({ connection }) => `${connector.mount}:${connection}`))
@@ -1138,11 +698,11 @@ export const cliFunctions = (input: {
           }
         }
 
-        const declaration = declarationOf(connector)
+        const maybeDeclaration = declarationOf(connector)
 
         // Direct credential connect path (for connectors without an interactive device-code / OAuth flow).
         if (args.blob !== undefined) {
-          if (declaration !== null && declaration.steps[0]?.kind !== "done") {
+          if (Option.exists(maybeDeclaration, ({ steps }) => steps[0]?.kind !== "done")) {
             return refused("This connector uses interactive sign-in rather than a direct credential blob.")
           }
           if (component.connection.connect === undefined) return refused(UNAVAILABLE)
@@ -1188,7 +748,8 @@ export const cliFunctions = (input: {
         }
 
         // Interactive device-code sign-in path.
-        if (declaration === null || component.deviceSignIn === undefined) return refused(UNAVAILABLE)
+        if (Option.isNone(maybeDeclaration) || component.deviceSignIn === undefined) return refused(UNAVAILABLE)
+        const declaration = maybeDeclaration.value
         if (declaration.steps[0]?.kind === "oauth-pkce") return refused(AWAITS_REDIRECT)
         if (declaration.steps[0]?.kind !== "device-code") {
           return refused("This connector requires credentials to connect.")
@@ -1263,11 +824,13 @@ export const cliFunctions = (input: {
         if (who.status !== "allowed") return refused(who.reason)
         if (who.caller.kind !== "person" || who.caller.role !== "owner") return refused(NOT_AN_OWNER)
 
-        const connector = findInstalledConnector(args.connector)
-        if (connector === undefined) return refused(UNAVAILABLE)
+        const maybeConnector = findConnector(args.connector)
+        if (Option.isNone(maybeConnector)) return refused(UNAVAILABLE)
+        const connector = maybeConnector.value
         const component = componentOf(connector.mount)
-        const declaration = declarationOf(connector)
-        if (component?.deviceSignIn === undefined || declaration === null) return refused(UNAVAILABLE)
+        const maybeDeclaration = declarationOf(connector)
+        if (component?.deviceSignIn === undefined || Option.isNone(maybeDeclaration)) return refused(UNAVAILABLE)
+        const declaration = maybeDeclaration.value
         if (declaration.steps[0]?.kind === "oauth-pkce") return refused(AWAITS_REDIRECT)
         if (declaration.steps[0]?.kind !== "device-code") return refused(UNAVAILABLE)
         const signInReach = signInReachOf(connector)
@@ -1386,10 +949,9 @@ export const cliFunctions = (input: {
         const auth = await ownerMutationContext(ctx)
         if ("status" in auth) return auth
         if (!isValidProviderName(args.provider)) return refused("Expected a valid resource provider name.")
-        const state = await readCliStateFromDb(ctx.db, organization)
-        const snapshot = await readCatalogSnapshot(ctx, state)
-        const target = resolveActiveConnection(snapshot, args.connection)
-        if (target === null) return refused(`Connection ${args.connection} is not an active connection of this organization.`)
+        const maybeTarget = findNamed((await readCatalog(ctx, input, await readStoredCliState(ctx.db, organization))).active, args.connection)
+        if (Option.isNone(maybeTarget)) return refused(`Connection ${args.connection} is not an active connection of this organization.`)
+        const target = maybeTarget.value
         if (!target.types.some((t) => t.provider === args.provider)) {
           return refused(`Connection ${args.connection} does not implement provider ${args.provider}.`)
         }
@@ -1451,10 +1013,9 @@ export const cliFunctions = (input: {
         if (args.scopeId.trim().length === 0 || args.scopeId.length > 200) return refused("Expected a valid repository or workflow identifier.")
         if (!isValidProviderName(args.provider)) return refused("Expected a valid resource provider name.")
         if (args.resource !== undefined && !isValidResourceName(args.resource)) return refused("Expected a valid resource name.")
-        const state = await readCliStateFromDb(ctx.db, organization)
-        const snapshot = await readCatalogSnapshot(ctx, state)
-        const target = resolveActiveConnection(snapshot, args.connection)
-        if (target === null) return refused(`Connection ${args.connection} is not an active connection of this organization.`)
+        const maybeTarget = findNamed((await readCatalog(ctx, input, await readStoredCliState(ctx.db, organization))).active, args.connection)
+        if (Option.isNone(maybeTarget)) return refused(`Connection ${args.connection} is not an active connection of this organization.`)
+        const target = maybeTarget.value
         const matches = args.resource === undefined
           ? target.types.some((t) => t.provider === args.provider)
           : target.types.some((t) => t.provider === args.provider && t.type === args.resource)
@@ -1524,9 +1085,9 @@ export const cliFunctions = (input: {
 
     // Internal storage helpers called only by actions in this module. Never public.
 
-    _cliState: internalQueryGeneric({
+    _cliState: internalQuery({
       args: {},
-      handler: async (ctx) => await readCliStateFromDb(ctx.db, organization),
+      handler: async (ctx) => Schema.encodeSync(CliState)(await readStoredCliState(ctx.db, organization)),
     }),
 
     _recordConnectionAlias: internalMutationGeneric({
@@ -1646,7 +1207,7 @@ export const cliFunctions = (input: {
     functions,
     discoverAction,
     dispatchOn,
-    resolveDisconnectTarget,
+    findActive,
     forgetConnectionMetadata,
     ciPaths: {
       discover: CI_DISCOVER_PATH,

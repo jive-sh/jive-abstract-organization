@@ -1,0 +1,219 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { makeFunctionReference } from "convex/server"
+import { Option } from "effect"
+import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims"
+import {
+  account, alias, buildJob, chosenDefault, DATADOG, deployJob, GITHUB, GITHUB_OWNER_ID, JIRA, MAPLE, NO_ROWS, NULL, ORGANIZATION, owner,
+  pullRequestJob, refusal, resourceType, SERVER, start, STRANGERS, type Connector, type Server,
+} from "./connector-server"
+
+/** What the organization says of its connectors and connections (`discover`), and which connection a name means. */
+beforeEach(() => {
+  process.env[GITHUB_OWNER_ID_VARIABLE] = GITHUB_OWNER_ID
+  process.env[GITHUB_OWNER_LOGIN_VARIABLE] = "jive-sh"
+})
+afterEach(() => {
+  delete process.env[GITHUB_OWNER_ID_VARIABLE]
+  delete process.env[GITHUB_OWNER_LOGIN_VARIABLE]
+})
+
+const named = [alias(MAPLE, "prod", "m-1"), alias(DATADOG, "main", "dd-1")]
+const withRows = (rows: typeof NO_ROWS): Server => ({ ...SERVER, maybeRows: Option.some(rows) })
+const maple = SERVER.connectors.observabilityMaple
+const withMaple = (observabilityMaple: Connector): Server => ({ ...SERVER, connectors: { ...SERVER.connectors, observabilityMaple } })
+const repository = { provider: "git-host", resourceType: "repository" }
+
+describe("what a person is told", () => {
+  test("is each connector with how it signs in, what it offers and what it can do, and the accounts attached to it", async () => {
+    const attached = { ...account("gh-1"), expiresAt: 1_900_000_000_000, resources: [{ ...repository, since: "private" }], reach: ["private"] }
+    const only = { ...SERVER, installed: [GITHUB], connectors: { ...SERVER.connectors, github: { ...SERVER.connectors.github, accounts: [attached] } } }
+    const connection = { ref: "github.gh-1", connector: "github", mount: "github", connectionId: "github:gh-1" }
+    expect(await (await start(only)).owner.discover()).toEqual({
+      status: "discovered", organization: ORGANIZATION, canManage: true, bindings: [],
+      connectors: [{
+        connector: "github", mount: "github", name: "GitHub", connect: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+        schemaAvailable: true, providers: [{ provider: "git-host", resourceTypes: [resourceType("repository", "repositories")] }],
+        offers: [{ ...repository, label: "repositorys", description: "Every repository", permissions: ["read", "write"] }],
+        connections: [{ ...connection, id: "gh-1", account: { id: "id-gh-1", name: "name-gh-1" }, expiresAt: 1_900_000_000_000, enabled: [repository] }],
+      }],
+      defaults: { "git-host": { ...connection, provider: "git-host", id: "gh-1", source: "first-connected" } },
+    })
+  })
+
+  test("is that a member may read it and not manage it", async () => {
+    expect(await (await start(SERVER)).member.discover()).toMatchObject({ status: "discovered", canManage: false })
+  })
+
+  test("is no expiry and nothing enabled for an account whose connector doesn't say", async () => {
+    const { expiresAt: _unsaid, ...older } = account("m-1")
+    expect(await (await start(withMaple({ ...maple, accounts: [older, account("m-2")] }))).owner.discover()).toMatchObject({
+      connectors: [{}, { connections: [{ id: "m-1", expiresAt: NULL, enabled: [] }, { id: "m-2", expiresAt: NULL, enabled: [] }] }, {}],
+    })
+  })
+
+  test("is no sign-in for a connector that offers none", async () => {
+    const without = { ...MAPLE, identity: { ...MAPLE.identity, signIn: { _tag: "NotOffered" as const } } }
+    expect(await (await start({ ...SERVER, installed: [without] })).owner.discover()).toMatchObject({ connectors: [{ connector: "maple", connect: NULL }] })
+  })
+
+  const unread = (): never => { throw new Error("unavailable") }
+  test.each([
+    { name: "has no schema or offers", maybeSchema: Option.none(), maybeOffers: Option.none() },
+    { name: "fails to say them", maybeSchema: Option.some(unread), maybeOffers: Option.some(unread) },
+    { name: "says them in no form this server knows", maybeSchema: Option.some(() => [{ provider: "observability" }]), maybeOffers: Option.some(() => "monitors") },
+  ])("is only the names of what a connector provides that $name", async ({ maybeSchema, maybeOffers }) => {
+    const types = [{ provider: "observability", type: "monitor" }, { provider: "alerting", type: "rule" }, { provider: "observability", type: "metric" }, { provider: "observability", type: "monitor" }]
+    const undescribed = (name: string) => ({
+      name, module: "", label: name, description: "", permissions: [], requires: { create: "", get: "", list: "", update: "", remove: "" },
+      spec: NULL, resource: NULL, changes: NULL, parent: NULL, operations: [],
+    })
+    const server = await start({ ...withMaple({ ...maple, types, maybeSchema, maybeOffers }), installed: [MAPLE] })
+    expect(await server.owner.discover()).toMatchObject({
+      connectors: [{
+        schemaAvailable: false, offers: [],
+        providers: [{ provider: "observability", resourceTypes: [undescribed("monitor"), undescribed("metric")] }, { provider: "alerting", resourceTypes: [undescribed("rule")] }],
+      }],
+      defaults: { observability: { ref: "maple.m-1" }, alerting: { ref: "maple.m-1" } },
+    })
+  })
+})
+
+describe("a connection's name", () => {
+  const refs = async (server: Server) => {
+    const { app, functions } = await start(server)
+    expect(functions).toHaveProperty("_cliState")
+    return await app.withIdentity(owner).query(makeFunctionReference<"query">("connectors:discover"), {})
+  }
+
+  test("is the one the organization gave it, or its connector's own id", async () => {
+    const foreign = { ...alias(DATADOG, "theirs", "dd-1"), organization: "other-org" }
+    expect(await refs(withRows({ ...NO_ROWS, connectorConnectionAliases: [alias(MAPLE, "prod", "m-1"), foreign] }))).toMatchObject({ connectors: [
+      { connections: [{ ref: "github.gh-1", id: "gh-1" }] },
+      { connections: [{ ref: "maple.prod", id: "prod", connectionId: "observabilityMaple:m-1" }, { ref: "maple.m-2", id: "m-2", connectionId: "observabilityMaple:m-2" }] },
+      { connections: [{ ref: "datadog.dd-1", id: "dd-1" }] },
+    ] })
+  })
+
+  test("is its connector's own id on a server without the tables that name it", async () => {
+    expect(await refs({ ...SERVER, maybeRows: Option.none() })).toMatchObject({
+      connectors: [{}, { connections: [{ ref: "maple.m-1" }, { ref: "maple.m-2" }] }, {}], defaults: { observability: { ref: "maple.m-1", source: "first-connected" } }, bindings: [],
+    })
+  })
+
+  const chosen = (ref: string, connectionId: string) => ({ status: "updated", provider: "observability", ref, connectionId })
+  test.each([
+    { connection: "maple.prod" }, { connection: "Maple.prod" }, { connection: "observabilityMaple.prod" },
+    { connection: "maple.m-1" }, { connection: "observabilityMaple.m-1" }, { connection: "observabilityMaple:m-1" },
+  ])("$connection means the first of Maple's accounts", async ({ connection }) => {
+    const { owner: person } = await start(withRows({ ...NO_ROWS, connectorConnectionAliases: named }))
+    expect(await person.change("setProviderDefault", { provider: "observability", connection })).toEqual(chosen("maple.prod", "observabilityMaple:m-1"))
+  })
+
+  test.each([
+    { connection: "maple.staging" }, { connection: "datadog.prod" }, { connection: "observabilitymaple.prod" }, { connection: "observabilityMaple:prod" },
+    { connection: "maple:m-1" }, { connection: "ObservabilityMaple:m-1" }, { connection: "maple.Prod" }, { connection: "maple" }, { connection: "maple.prod " }, { connection: "" },
+  ])("\"$connection\" means none", async ({ connection }) => {
+    const { app, owner: person } = await start(withRows({ ...NO_ROWS, connectorConnectionAliases: named }))
+    expect(await person.change("setProviderDefault", { provider: "observability", connection })).toEqual(refusal(`Connection ${connection} is not an active connection of this organization.`))
+    expect(await app.run(({ db }) => db.query("connectorProviderDefaults").collect())).toEqual([])
+  })
+
+  test("is what an owner disconnects it by, and grants a holder on it by", async () => {
+    const { owner: person, calls } = await start(withRows({ ...NO_ROWS, connectorConnectionAliases: named }))
+    const grants = [{ resourceType: "metric", instance: "prod", permission: "write" }]
+    expect(await person.act("allow", { connection: "maple.prod", holder: { ciRepository: "42" }, grants })).toEqual({ status: "allowed", holder: "ci-job:42" })
+    expect(await person.act("disconnect", { connection: "maple.prod" })).toEqual({ status: "disconnected", connectionId: "observabilityMaple:m-1", ref: "maple.prod" })
+    expect(await person.act("disconnect", { connection: "maple.prod" })).toEqual(refusal("That account is not connected."))
+    expect(calls).toEqual([
+      { mount: "observabilityMaple", name: "allow", args: { organization: ORGANIZATION, connection: "m-1", holder: "ci-job:42", grants } },
+      { mount: "observabilityMaple", name: "disconnect", args: { organization: ORGANIZATION, connection: "m-1" } },
+    ])
+  })
+})
+
+describe("a provider's default connection", () => {
+  const first = { provider: "observability", connector: "maple", mount: "observabilityMaple", connectionId: "observabilityMaple:m-1", ref: "maple.prod", id: "prod" }
+  const datadog = { provider: "observability", connector: "datadog", mount: "observabilityDatadog", connectionId: "observabilityDatadog:dd-1", ref: "datadog.main", id: "main" }
+  const defaultOf = async (server: Server) => await (await start(server)).owner.discover()
+
+  test("is the one the organization chose", async () => {
+    expect(await defaultOf(withRows({ ...NO_ROWS, connectorConnectionAliases: named, connectorProviderDefaults: [chosenDefault("observability", "observabilityDatadog:dd-1")] })))
+      .toMatchObject({ defaults: { observability: { ...datadog, source: "configured" } } })
+  })
+
+  test.each([
+    { name: "none is chosen", rows: [] },
+    { name: "the chosen one is no longer attached", rows: [chosenDefault("observability", "observabilityDatadog:dd-9")] },
+    { name: "the chosen one doesn't provide it", rows: [chosenDefault("observability", "github:gh-1")] },
+    { name: "one is chosen for another provider", rows: [chosenDefault("git-host", "observabilityDatadog:dd-1")] },
+    { name: "another organization chose one", rows: [{ ...chosenDefault("observability", "observabilityDatadog:dd-1"), organization: "other-org" }] },
+  ])("is the first attached one that provides it when $name", async ({ rows }) => {
+    expect(await defaultOf(withRows({ ...NO_ROWS, connectorConnectionAliases: named, connectorProviderDefaults: rows }))).toMatchObject({ defaults: { observability: { ...first, source: "first-connected" } } })
+  })
+
+  test("is none for a provider no attached account provides", async () => {
+    const { owner: person } = await start({ ...SERVER, installed: [GITHUB, JIRA] })
+    const discovered = await person.discover()
+    expect(discovered).toMatchObject({ connectors: [{}, { connector: "jira", connections: [] }] })
+    expect(discovered).toHaveProperty("defaults", { "git-host": expect.anything() })
+  })
+})
+
+describe("the bindings a caller is told", () => {
+  const binding = (scopeKind: string, scopeId: string, more: object = {}) => ({
+    organization: ORGANIZATION, scopeKind, scopeId, provider: "observability", connectionId: "observabilityMaple:m-1", updatedAt: 0, ...more,
+  })
+  const server = withRows({
+    ...NO_ROWS,
+    connectorConnectionAliases: named,
+    connectorRepositoryBindings: [
+      binding("repository", "42"), binding("repository", "Jive-sh/Jive", { resource: "metric" }), binding("repository", "99"), binding("repository", "jive-sh/other"),
+      binding("workflow", "reviewing"), binding("workflow", "42"),
+      binding("repository", "42", { connectionId: "observabilityMaple:m-9" }), binding("repository", "42", { organization: "other-org" }),
+    ],
+  })
+  const told = (scopeKind: string, scopeId: string, more: object = {}) => ({ scopeKind, scopeId, provider: "observability", ref: "maple.prod", connectionId: "observabilityMaple:m-1", ...more })
+
+  test("are all of the organization's for a person, without those whose connection has ended", async () => {
+    expect(await (await start(server)).member.discover()).toHaveProperty("bindings", [
+      told("repository", "42"), told("repository", "Jive-sh/Jive", { resource: "metric" }), told("repository", "99"), told("repository", "jive-sh/other"),
+      told("workflow", "reviewing"), told("workflow", "42"),
+    ])
+  })
+
+  test.each([{ name: "a deploy job", identity: deployJob }, { name: "a build job", identity: buildJob }, { name: "a pull request's job", identity: pullRequestJob }])(
+    "are its own repository's alone for $name, which manages nothing",
+    async ({ identity }) => {
+      expect(await (await start(server)).as(Option.some(identity)).discover()).toMatchObject({
+        status: "discovered", canManage: false, bindings: [told("repository", "42"), told("repository", "Jive-sh/Jive", { resource: "metric" })],
+      })
+    },
+  )
+})
+
+test.each([...STRANGERS])("$name is told nothing", async ({ maybeIdentity }) => {
+  expect(await (await start(SERVER)).as(maybeIdentity).discover()).toEqual({ status: "refused", reason: expect.any(String) })
+})
+
+test("the stored state is read by the server's own actions alone", async () => {
+  const flags = new Map(Object.entries((await start(SERVER)).functions._cliState))
+  expect(flags.get("isInternal")).toBe(true)
+  expect(flags.get("isPublic")).not.toBe(true)
+})
+
+describe("the connector a sign-in names", () => {
+  const AWAITS_REDIRECT = refusal("This connector signs in through a redirect back to Jive, which organization servers don't take yet.")
+  const signIn = async (connector: string) => await (await start({ ...SERVER, installed: [GITHUB, JIRA] })).owner.act("connect", { connector })
+
+  test.each([{ connector: "jira" }, { connector: " Jira " }, { connector: "jive-connector-jira" }, { connector: "Jive-Connector-Jira" }, { connector: "taskBoardJira" }])("is Jira for \"$connector\"", async ({ connector }) => {
+    expect(await signIn(connector)).toEqual(AWAITS_REDIRECT)
+  })
+
+  test.each([{ connector: "taskboardjira" }, { connector: "jir" }])("is none installed for \"$connector\"", async ({ connector }) => {
+    expect(await signIn(connector)).toEqual(refusal(`Connector jive-connector-${connector} is not installed and automatic connector installation is not enabled on this organization.`))
+  })
+
+  test("is none for a package's name without a connector's", async () => {
+    expect(await signIn("jive-connector-")).toEqual(refusal("\"jive-connector-\" is not a valid connector name."))
+  })
+})
