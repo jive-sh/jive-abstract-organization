@@ -1,5 +1,5 @@
 import { httpActionGeneric, type GenericActionCtx, type GenericDataModel, type HttpRouter, type UserIdentity } from "convex/server"
-import { GITHUB_OWNER_ID_VARIABLE, jobHolder, lockPreparationJobOf, pipelineIdentitiesOf, pipelineJobOf, type PipelineIdentity, type PipelineJob } from "./claims"
+import { GITHUB_OWNER_ID_VARIABLE, jobHolder, lockPreparationJobOf, pipelineCiJobOf, pipelineIdentitiesOf, pipelineJobOf, type PipelineCiJob, type PipelineIdentity, type PipelineJob } from "./claims"
 import type { InstalledConnector } from "../connectors/inventory"
 import { PREPARATION_CALLBACK } from "../dependencies/lock-preparation"
 import { organizationAudience } from "../worker-access/claims"
@@ -50,6 +50,9 @@ export const ciRefused = (status: number, reason: string) => Response.json({ sta
 
 type CiContext = GenericActionCtx<GenericDataModel>
 type Operation = (ctx: CiContext, args: Record<string, unknown>, job: PipelineJob) => Promise<unknown>
+type NarrowOperation = (ctx: CiContext, args: Record<string, unknown>, job: PipelineJob | PipelineCiJob) => Promise<unknown>
+
+const narrowCiOperations = new WeakMap<Operation, NarrowOperation>()
 
 const accepts = <T extends Record<string, unknown>>(fields: { readonly [K in keyof T]: (value: unknown) => boolean }) =>
   (args: Record<string, unknown>): args is T =>
@@ -65,6 +68,21 @@ export const ciOperation = <T extends Record<string, unknown>>(
   handler: (ctx: CiContext, args: T) => Promise<unknown>,
   fields: { readonly [K in keyof T]: (value: unknown) => boolean },
 ): Operation => async (ctx, args) => accepts<T>(fields)(args) ? handler(ctx, args) : undefined
+
+/**
+ * Adapt a CLI v2 CI route that admits deploy jobs (`pipelineJobOf`, holder `repository:<repoId>`) and narrow
+ * shared-pipeline CI jobs (`pipelineCiJobOf`, separate holder `ci-job:<repoId>`). Deploy-only routes continue to use
+ * `ciOperation` and never admit non-deploy jobs.
+ */
+export const ciPipelineOperation = <T extends Record<string, unknown>>(
+  handler: (ctx: CiContext, args: T) => Promise<unknown>,
+  fields: { readonly [K in keyof T]: (value: unknown) => boolean },
+): Operation => {
+  const run: NarrowOperation = async (ctx, args) => accepts<T>(fields)(args) ? handler(ctx, args) : undefined
+  const op: Operation = (ctx, args, job) => run(ctx, args, job)
+  narrowCiOperations.set(op, run)
+  return op
+}
 
 export const ciArguments = { string, optionalString, any, optional: () => true, empty: accepts({}) }
 
@@ -109,10 +127,20 @@ export const installCiHttp = (http: HttpRouter, input: {
   }
   const expected = () => ({ githubOwnerId: process.env[GITHUB_OWNER_ID_VARIABLE], now: Date.now(), pipelineIdentities })
   for (const [path, operation] of Object.entries(operations)) {
-    register(path, (identity) => {
-      const gate = pipelineJobOf(identity, expected())
-      return gate.status === "refused" ? gate : { run: (ctx, args) => operation(ctx, args, gate.job) }
-    })
+    const narrow = narrowCiOperations.get(operation)
+    if (narrow !== undefined) {
+      register(path, (identity) => {
+        const deploy = pipelineJobOf(identity, expected())
+        if (deploy.status === "allowed") return { run: (ctx, args) => narrow(ctx, args, deploy.job) }
+        const ciJob = pipelineCiJobOf(identity, expected())
+        return ciJob.status === "refused" ? ciJob : { run: (ctx, args) => narrow(ctx, args, ciJob.job) }
+      })
+    } else {
+      register(path, (identity) => {
+        const gate = pipelineJobOf(identity, expected())
+        return gate.status === "refused" ? gate : { run: (ctx, args) => operation(ctx, args, gate.job) }
+      })
+    }
   }
   const prepare = input.lockPreparation
   if (prepare !== undefined) {

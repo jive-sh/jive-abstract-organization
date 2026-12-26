@@ -2,10 +2,11 @@ import type { RepositoryAccounts } from "./repository-accounts"
 import type { GenericActionCtx, GenericDataModel } from "convex/server"
 import { actionGeneric, internalActionGeneric, internalQueryGeneric, queryGeneric } from "convex/server"
 import { v } from "convex/values"
-import { ciArguments, ciOperation, objectOf } from "../ci-gate/http"
+import { ciArguments, ciOperation, ciPipelineOperation, objectOf } from "../ci-gate/http"
 import { seal } from "jive-abstract-connector"
 import { COMPUTE_PROVIDER, workerReportPath } from "../compute/worker-report"
 import { callerArgument, callerOfCall } from "./caller"
+import { cliFunctions, type InstallConnectorOutcome } from "./cli"
 import { connectionMoveFunctions } from "./connection-moves"
 import { connectionValidator, ConnectorInventory, type ConnectionAddress, type InstalledConnector } from "./inventory"
 import { pipelineIdentitiesOf } from "../ci-gate/claims"
@@ -38,10 +39,28 @@ export const connectorFunctions = (input: {
   readonly signInDiagnosticMounts?: readonly string[]
   readonly signInOf?: Readonly<Record<string, (value: string) => string>>
   readonly keysModule?: string
+  /** The Convex module exporting these functions (`"connectors"` by default), used for internal CLI v2 state references. */
+  readonly module?: string
+  /** The Convex module exporting `dependencyFunctions` (`"dependencies"` by default), used when `connect` auto-installs a missing connector. */
+  readonly dependenciesModule?: string
+  /** Optional override for auto-installing a missing connector package during `connect`. */
+  readonly installConnector?: (
+    ctx: GenericActionCtx<GenericDataModel>,
+    args: { readonly package: string },
+  ) => Promise<InstallConnectorOutcome>
 }) => {
   const { organization } = input
   const pipelineIdentities = pipelineIdentitiesOf(input.installed)
   const inventory = new ConnectorInventory(input)
+  const cli = cliFunctions({
+    organization,
+    installed: input.installed,
+    components: input.components,
+    ...(input.module === undefined ? {} : { module: input.module }),
+    ...(input.dependenciesModule === undefined ? {} : { dependenciesModule: input.dependenciesModule }),
+    ...(input.repositoryAccounts === undefined ? {} : { repositoryAccounts: input.repositoryAccounts }),
+    ...(input.installConnector === undefined ? {} : { installConnector: input.installConnector }),
+  })
   const connectorNamed = (mount: string): InstalledConnector => {
     const connector = input.installed.find((one) => one.mount === mount)
     if (connector === undefined) throw new Error(`${mount} is no connector this organization installs`)
@@ -96,6 +115,7 @@ export const connectorFunctions = (input: {
       components: input.components,
       ...(input.keysModule === undefined ? {} : { keysModule: input.keysModule }),
     }),
+    ...cli.functions,
     /**
      * Every connection of the organization's installed connectors, with the provider and type pairs its connector
      * provides: what a workflow's resource may be bound to. Internal: the deploy and the organization's own functions
@@ -115,17 +135,33 @@ export const connectorFunctions = (input: {
       })),
     }),
     disconnect: actionGeneric({
-      args: { connectionId: v.string() },
-      handler: async (ctx, { connectionId }) => {
+      args: {
+        connectionId: v.optional(v.string()),
+        connection: v.optional(v.string()),
+        forgetUnreadable: v.optional(v.boolean()),
+      },
+      handler: async (ctx, args) => {
         const who = await callerOfCall(ctx, { organization, pipelineIdentities })
         if (who.status !== "allowed") return refused(who.reason)
         if (who.caller.kind !== "person" || who.caller.role !== "owner") return refused("Only an owner can disconnect an account.")
-        const address = await ownConnection(ctx, connectionId)
+        const targetSpecifier = args.connection ?? args.connectionId
+        if (targetSpecifier === undefined || targetSpecifier.trim() === "") return refused("That account is not connected.")
+        const resolved = await cli.resolveDisconnectTarget(ctx, targetSpecifier)
+        const address = resolved?.address ?? await ownConnection(ctx, targetSpecifier)
         if (address === null) return refused("That account is not connected.")
+        const canonicalId = resolved?.connectionId ?? `${address.connector.mount}:${address.componentConnection}`
         const result = await ctx.runAction(connectionModule(address.connector.mount).disconnect, {
-          connection: address.componentConnection, organization,
+          connection: address.componentConnection,
+          organization,
+          ...(args.forgetUnreadable === true ? { forgetUnreadable: true } : {}),
         }) as { status: string }
-        return result.status === "disconnected" ? { status: "disconnected" as const } : refused("Could not disconnect that account.")
+        if (result.status !== "disconnected") return refused("Could not disconnect that account.")
+        await cli.forgetConnectionMetadata(ctx, canonicalId)
+        return {
+          status: "disconnected" as const,
+          connectionId: canonicalId,
+          ...(resolved === null ? {} : { ref: resolved.ref }),
+        }
       },
     }),
     /**
@@ -150,14 +186,15 @@ export const connectorFunctions = (input: {
       },
     }),
     /**
-     * An owner's grants on one of the organization's connections: makes `grants` the only ones `holder` has on it. A job's
-     * repository is named by its GitHub repository id (`{ repository: "42" }` becomes `repository:42`), and the owner
-     * may grant their own account (`{ account: "self" }`). The connector checks each grant's type, permission and id.
+     * An owner's grants on one of the organization's connections: makes `grants` the only ones `holder` has on it. A
+     * deploy job's repository is named by its GitHub repository id (`{ repository: "42" }` becomes `repository:42`), a
+     * non-deploy shared-pipeline CI job by `{ ciRepository: "42" }` (`ci-job:42`), and the owner may grant their own
+     * account (`{ account: "self" }`). The connector checks each grant's type, permission and id.
      */
     allow: actionGeneric({
       args: {
         connection: v.string(),
-        holder: v.union(v.object({ repository: v.string() }), v.object({ account: v.literal("self") })),
+        holder: v.union(v.object({ repository: v.string() }), v.object({ ciRepository: v.string() }), v.object({ account: v.literal("self") })),
         grants: v.array(v.object({ resourceType: v.string(), instance: v.string(), permission: v.string(), immutableId: v.optional(v.string()) })),
       },
       handler: async (ctx, args): Promise<unknown> => {
@@ -165,9 +202,15 @@ export const connectorFunctions = (input: {
         if (who.status !== "allowed") return refused(who.reason)
         if (who.caller.kind !== "person" || who.caller.role !== "owner") return refused("Only an owner of this organization may grant.")
         if ("repository" in args.holder && !/^[0-9]{1,20}$/.test(args.holder.repository)) return refused("A repository is named by its GitHub repository id.")
-        const address = await ownConnection(ctx, args.connection)
+        if ("ciRepository" in args.holder && !/^[0-9]{1,20}$/.test(args.holder.ciRepository)) return refused("A repository is named by its GitHub repository id.")
+        const direct = await ownConnection(ctx, args.connection)
+        const address = direct ?? (await cli.resolveDisconnectTarget(ctx, args.connection))?.address ?? null
         if (address === null) return refused("that is no connection of this organization's")
-        const holder = "repository" in args.holder ? `repository:${args.holder.repository}` : who.caller.holder
+        const holder = "repository" in args.holder
+          ? `repository:${args.holder.repository}`
+          : "ciRepository" in args.holder
+            ? `ci-job:${args.holder.ciRepository}`
+            : who.caller.holder
         await ctx.runMutation(connectionModule(address.connector.mount).allow, { connection: address.componentConnection, organization, holder, grants: args.grants })
         return { status: "allowed" as const, holder }
       },
@@ -263,6 +306,24 @@ export const connectorFunctions = (input: {
             [grant["resourceType"], grant["instance"], grant["permission"]].every(ciArguments.string)
         },
       }),
+      [cli.ciPaths.discover]: ciPipelineOperation((ctx) => cli.discoverAction(ctx), {}),
+      [cli.ciPaths.on]: ciPipelineOperation(
+        (ctx, args: { provider: string; resource: string; action: string; connector?: string | undefined; args?: unknown }) =>
+          cli.dispatchOn(ctx, {
+            provider: args.provider,
+            resource: args.resource,
+            action: args.action,
+            ...(args.connector === undefined ? {} : { connector: args.connector }),
+            ...(args.args === undefined ? {} : { args: args.args }),
+          }),
+        {
+          provider: ciArguments.string,
+          resource: ciArguments.string,
+          action: ciArguments.string,
+          connector: ciArguments.optionalString,
+          args: ciArguments.optional,
+        },
+      ),
     },
   }
 }

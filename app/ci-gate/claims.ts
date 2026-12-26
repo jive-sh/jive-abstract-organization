@@ -47,9 +47,21 @@ export interface PipelineJob {
   readonly jobWorkflowRef: string
 }
 
+/** A narrow shared-pipeline CI job (context, build, deploy, or same-repo pull_request), distinct from deploy jobs. */
+export interface PipelineCiJob {
+  readonly repository: { readonly id: string; readonly owner: string; readonly name: string }
+  readonly repositoryOwnerId: string
+  readonly workflowRef: string
+  readonly ref: string
+  readonly eventName: "push" | "workflow_dispatch" | "pull_request"
+  readonly jobWorkflowRef: string
+  readonly environment?: string
+}
+
 type Refused = { readonly status: "refused"; readonly reason: string }
 type Gate<Job> = { readonly status: "allowed"; readonly job: Job } | Refused
 export type GateAnswer = Gate<PipelineJob>
+export type CiGateAnswer = Gate<PipelineCiJob>
 type JobClaims = Omit<PipelineJob, "environment">
 type Expected = { readonly githubOwnerId: string | undefined; readonly now: number; readonly pipelineIdentities: ReadonlyArray<PipelineIdentity> }
 
@@ -60,8 +72,19 @@ const text = (value: unknown): string | null => (typeof value === "string" && va
 /** `owner/repo/.github/workflows/pipeline.yml@refs/heads/main` → `pipeline.yml`. */
 const workflowFileOf = (workflowRef: string): string | null => workflowRef.match(/^[^/]+\/[^/]+\/\.github\/workflows\/([^@/]+)@/)?.[1] ?? null
 
-/** Runner, owner, workflow, branch and token-age checks shared by the deploy and preparation routes. */
-const pipelineClaimsOf = (identity: Record<string, unknown> | null, expected: Expected): Gate<JobClaims> => {
+const PULL_REQUEST_MERGE_REF = /^refs\/pull\/[1-9][0-9]*\/merge$/
+const BRANCH_REF = /^refs\/heads\/[^\s]+$/
+
+/** Runner, owner, workflow, shared-pipeline, and token-age checks common to all shared-pipeline CI gates. */
+const sharedPipelineClaimsOf = (identity: Record<string, unknown> | null, expected: Expected): Gate<{
+  readonly repository: { readonly id: string; readonly owner: string; readonly name: string }
+  readonly repositoryOwnerId: string
+  readonly workflowRef: string
+  readonly ref: string
+  readonly eventName: string
+  readonly jobWorkflowRef: string
+  readonly pipelineIdentity: PipelineIdentity
+}> => {
   if (identity === null) return refused("the call carries no pipeline token for this organization")
   const pipelineIdentity = expected.pipelineIdentities.find(({ issuer }) => issuer === identity["issuer"])
   if (pipelineIdentity === undefined) return refused("the call's token comes from no git host connector this organization installs")
@@ -84,15 +107,23 @@ const pipelineClaimsOf = (identity: Record<string, unknown> | null, expected: Ex
   if (!owner || !name || rest.length > 0) return refused(`the token's repository claim "${repository}" is not owner/name`)
   if (ownerId !== expected.githubOwnerId) return refused(`${owner}/${name} is not a repository of this organization's GitHub owner`)
   if (workflowFileOf(workflowRef) !== PIPELINE_WORKFLOW_FILE) return refused(`only .github/workflows/${PIPELINE_WORKFLOW_FILE} may call; this job runs ${workflowRef}`)
-  if (eventName !== "push" && eventName !== "workflow_dispatch") return refused(`a ${eventName} run may not call; only push and workflow_dispatch may`)
   if (runner !== "github-hosted") return refused("the job runs on a self-hosted runner; only GitHub-hosted runners may call")
   if (jobWorkflowRef !== SHARED_PIPELINE_WORKFLOW_REF) return refused(`only a job of Jive's shared pipeline, ${SHARED_PIPELINE_WORKFLOW_REF}, may call; this job runs ${jobWorkflowRef}`)
-  if (ref !== DEFAULT_BRANCH_REF) return refused(`only a job on the default branch, ${DEFAULT_BRANCH_REF}, may call; this job runs on ${ref}`)
   const issuedAt = identity["iat"]
   if (typeof issuedAt !== "number" || !Number.isFinite(issuedAt) || expected.now - issuedAt * 1000 > JOB_TOKEN_MAX_AGE_MS) {
     return refused("the job's token was issued over an hour ago; ask GitHub for a fresh one")
   }
-  return { status: "allowed", job: { repository: { id: repositoryId, owner, name }, repositoryOwnerId: ownerId, workflowRef, ref, eventName, jobWorkflowRef } }
+  return { status: "allowed", job: { repository: { id: repositoryId, owner, name }, repositoryOwnerId: ownerId, workflowRef, ref, eventName, jobWorkflowRef, pipelineIdentity } }
+}
+
+/** Runner, owner, workflow, branch and token-age checks shared by the deploy and preparation routes. */
+const pipelineClaimsOf = (identity: Record<string, unknown> | null, expected: Expected): Gate<JobClaims> => {
+  const gate = sharedPipelineClaimsOf(identity, expected)
+  if (gate.status === "refused") return gate
+  const { repository, repositoryOwnerId, workflowRef, ref, eventName, jobWorkflowRef } = gate.job
+  if (eventName !== "push" && eventName !== "workflow_dispatch") return refused(`a ${eventName} run may not call; only push and workflow_dispatch may`)
+  if (ref !== DEFAULT_BRANCH_REF) return refused(`only a job on the default branch, ${DEFAULT_BRANCH_REF}, may call; this job runs on ${ref}`)
+  return { status: "allowed", job: { repository, repositoryOwnerId, workflowRef, ref, eventName, jobWorkflowRef } }
 }
 
 /** Normal CI routes admit only a job running in a GitHub Actions environment. */
@@ -105,6 +136,35 @@ export const pipelineJobOf = (identity: Record<string, unknown> | null, expected
   return { status: "allowed", job: { ...gate.job, environment } }
 }
 
+/**
+ * Narrow CI gate for non-deploy shared-pipeline jobs (`context`, `build`, and same-repo `pull_request` runs):
+ * requires the same git-host issuer, organization owner, `pipeline.yml`, `SHARED_PIPELINE_WORKFLOW_REF`, GitHub-hosted
+ * runner, and 1-hour `iat` age cap as `pipelineJobOf`, while refusing `pull_request_target` and `schedule` (GitHub
+ * omits `id-token: write` for fork `pull_request` runs). Callers admitted here receive a separate `ci-job:<repoId>`
+ * holder and never reach deploy-only `repository:<repoId>` grants.
+ */
+export const pipelineCiJobOf = (identity: Record<string, unknown> | null, expected: Expected): CiGateAnswer => {
+  const gate = sharedPipelineClaimsOf(identity, expected)
+  if (gate.status === "refused") return gate
+  const { repository, repositoryOwnerId, workflowRef, ref, eventName, jobWorkflowRef, pipelineIdentity } = gate.job
+  if (eventName !== "push" && eventName !== "workflow_dispatch" && eventName !== "pull_request") {
+    return refused(`a ${eventName} run may not call; only push, workflow_dispatch and pull_request may`)
+  }
+  if (eventName === "pull_request") {
+    if (!PULL_REQUEST_MERGE_REF.test(ref)) return refused(`a pull_request job must run on a pull request merge ref; this job runs on ${ref}`)
+  } else if (!BRANCH_REF.test(ref)) {
+    return refused(`a ${eventName} job must run on a branch ref; this job runs on ${ref}`)
+  }
+  const environment = text(identity?.[pipelineIdentity.claims.environment])
+  return {
+    status: "allowed",
+    job: {
+      repository, repositoryOwnerId, workflowRef, ref, eventName, jobWorkflowRef,
+      ...(environment === null ? {} : { environment }),
+    },
+  }
+}
+
 /** The lock callback is a preparation step in a dispatch. The callback separately checks its bound run. */
 export const lockPreparationJobOf = (identity: Record<string, unknown>, expected: Expected): Gate<JobClaims> => {
   const gate = pipelineClaimsOf(identity, expected)
@@ -113,5 +173,8 @@ export const lockPreparationJobOf = (identity: Record<string, unknown>, expected
   return gate
 }
 
-/** The holder a job's grants name: its repository, by GitHub's immutable id, since a name can be reused. */
+/** The holder a deploy job's grants name: its repository, by GitHub's immutable id, since a name can be reused. */
 export const jobHolder = (job: PipelineJob): string => `repository:${job.repository.id}`
+
+/** The separate, narrower holder for non-deploy shared-pipeline CI jobs (`context`, `build`, same-repo `pull_request`). */
+export const ciJobHolder = (job: PipelineCiJob): string => `ci-job:${job.repository.id}`

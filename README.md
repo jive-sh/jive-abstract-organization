@@ -74,11 +74,12 @@ server, built from this abstract and deployed from the organization's repository
     (Ed25519) key storage and signing APIs, plus `signOrganizationPasskey` and `signOrganizationSsh` for in-process
     org-server signing without an HTTP loopback (Organization keys, below). The app exports them from its `keys`
     module, whose internal `initialize` runs idempotently on deploy.
-- For `schema.ts`: `resourceTables` (what each declared resource is bound to), `workerTables`,
-  `computeLauncherTables` (the platform's launch records), `proposalTables` (proposed versions), `commentTables`
-  (workflow comments and their reactions), `spendingLimitTables` (the organization's spending limit, 0.15.0),
-  `workflowAdmissionTables` (the organization's workflow pause, 0.18.0), and `keyTables` (sealed organization P-256
-  passkey root key, per-`rpId` passkey credentials, and sealed Ed25519 SSH key).
+- For `schema.ts`: `resourceTables` (what each declared resource is bound to), `connectorCliTables` (CLI v2
+  `<connector>.<id>` aliases, per-provider defaults, generic repository/workflow bindings, and pending connect aliases),
+  `workerTables`, `computeLauncherTables` (the platform's launch records), `proposalTables` (proposed versions),
+  `commentTables` (workflow comments and their reactions), `spendingLimitTables` (the organization's spending limit,
+  0.15.0), `workflowAdmissionTables` (the organization's workflow pause, 0.18.0), and `keyTables` (sealed organization
+  P-256 passkey root key, per-`rpId` passkey credentials, and sealed Ed25519 SSH key).
 
 `bun test ./test` checks these over fakes in memory, and sub-workflows and workflow comments over the workflow
 platform's real component under `convex-test`; `bun run test:integration` runs three fixtures on local Convex
@@ -180,12 +181,51 @@ no function here.
 | `configurePasskeySigners` | internal action, `{}` | Registers a Convex function handle for `keys:signPasskeyInternal` (`passkeyReference:configureSigner`) on every installed `npm` connector, failing soft on older connector versions (`{ configured, skipped }`); run automatically during deploy right after `keys:initialize` |
 | `call` | public action, `{ connection, module, function, args? }` | One resource function of one of the organization's connections (`repositories.get`, `workers.create`), for a CI-gate job or a person, as the caller's holder; never the connection's, sign-in's or `passkeyReference`'s own functions, and the caller never names the connection or the caller in `args` |
 | `issue` | public action, `{ connection, grant, idToken? }` | A connector's credential for one grant, made for a CI-gate job (never a person), with the job's repository, environment and token |
-| `allow` | public action, `{ connection, holder, grants }` | An owner replaces a holder's grants on a connection: `{ repository: "<GitHub repository id>" }` or `{ account: "self" }` |
+| `allow` | public action, `{ connection, holder, grants }` | An owner replaces a holder's grants on a connection (`<mount>:<id>` or `<connector>.<id>`): `{ repository: "<GitHub repository id>" }` (deploy holder `repository:<id>`), `{ ciRepository: "<GitHub repository id>" }` (narrow CI holder `ci-job:<id>`), or `{ account: "self" }` |
 | `caller` | public query, `{}` | Who the server takes the caller for (`{ status: "allowed", kind, holder }` or `{ status: "refused", reason }`); the deploy checks it with its own job's token |
 | `connectFromVariable` | internal action, `{ mount, reach, value }` | Connects a connector from a pipeline variable's value, as the app's `signInOf[mount]` makes its sign-in; the deploy calls it over HTTP with its key |
 | `sealForImport` | internal action, `{ mount, credential }` | Seals a credential moved from another server under this server's key, bound as the connector binds it: `{ status: "sealed", sealed, keyVersion, organization, system }` |
 | `groups` | public query, `{}` | A member's view of the connectors, grouped by the provider each implements, with each connection's account. Each connection's `resources` is null: no connector's listing runs here yet, so the app shows them as unknown, never as none. Connected `npm` entries also carry optional `passkeySetup` (`{ rpId, tfaSetupUrl, instructions, signerConfigured, verified, verifiedAt }`) from `passkeyReference:setupStatuses` when supported |
 | `markPasskeyVerified` | public mutation, `{ connectionId }` | Owner-only: reads `keys:lookupPasskeyInternal({ rpId: "www.npmjs.com" })` and calls `passkeyReference:markVerified` on the named npm connection, refusing non-owners, non-npm connections, missing org passkeys, or older connectors lacking `markVerified`. Currently verifies the org server holds a passkey for the connector's `rpId`; live provider-side verification of the org's `credentialId` is tracked in [jive-sh/jive-connector-npm#5](https://github.com/jive-sh/jive-connector-npm/issues/5) |
+| `discover` | public query, `{}` (also `POST /ci/connectors/discover`) | Read-only generic schema and connection discovery: returns installed connectors, their live `connection.schema` (falling back to `connection.types` on pre-`0.12.0` connectors), active `<connector>.<id>` connections, per-provider effective defaults (`configured` or `first-connected`), and visible bindings (CI jobs see only bindings for their own repository) |
+| `connect` | public action, `{ connector, id?, inputs?, requested?, blob?, reach? }` | Owner-only: if `<connector>` is not installed yet, initiates installing `jive-connector-<connector>` through `dependencies:add` (returning `{ status: "installing", ... }`, idempotently reporting `alreadyPending: true` while deploying); once installed, starts a device-code sign-in or completes a direct `blob` connect under `<connector>.<id>` (defaulting `id` to `"default"`, supporting multiple accounts per connector) |
+| `pollConnect` | public action, `{ connector, requestId, id? }` | Owner-only: polls a device-code `connect` request and records the `<connector>.<id>` alias on completion |
+| `disconnect` | public action, `{ connection?, connectionId?, forgetUnreadable? }` | Owner-only: disconnects a connection addressed by `<connector>.<id>` or legacy `<mount>:<id>`, cleaning up its stored alias and any default pointing to it |
+| `on` | public action, `{ provider, resource, action, connector?, workflow?, args? }` (also `POST /ci/connectors/on`) | Generic `<resource-provider>.<resource> <action>` dispatch: resolves the target connection by precedence (explicit `connector` override > organization binding for calling repository or workflow > organization default for `<provider>`), reads `<module>.<action>` from the connector's live `connection.schema`, enforces `resourceFunctionOf`, and invokes the connector under the caller's verified holder (`account:<account>`, deploy `repository:<repoId>`, or narrow CI `ci-job:<repoId>`) |
+| `setProviderDefault` / `clearProviderDefault` | public mutations, `{ provider, connection }` / `{ provider }` | Owner-only: configures or clears the organization's default connection (`<connector>.<id>` or `<mount>:<id>`) for a `<resource-provider>` |
+| `setBinding` / `removeBinding` | public mutations, `{ scopeKind, scopeId, provider, resource?, connection }` | Owner-only: declares or removes a repository (`"repository"`) or workflow (`"workflow"`) binding for a `<resource-provider>` (optionally narrowed to `<resource>`) |
+
+### Generic CLI v2 connector APIs (`connect`, `disconnect`, `discover`, `on`)
+
+Organizations spreading `...connectorCliTables` into `src/convex/schema.ts` and exporting the CLI v2 functions from
+`src/convex/connectors.ts` (as `src/template/` does) expose a fully generic backend for `@jive-sh/jive` CLI v2 and
+`@jive-sh/app` with zero hardcoded provider or connector names:
+
+- **Auto-install on `connect`:** Because Convex mounts connector components statically in `convex.config.ts`, calling
+  `connectors:connect` for an uninstalled connector checks `dependencies:additions` for a pending deploy and otherwise
+  calls `dependencies:add` for `jive-connector-<connector>`, returning `{ status: "installing", package, version, commit,
+  repository, alreadyPending }`. Once the organization's pipeline deploys the commit, calling `connect` initiates or
+  completes connecting the account under `<connector>.<id>`.
+- **Multiple accounts per connector (`<connector>.<id>`):** `connectorConnectionAliases` maps each active connection to
+  its organization-chosen `<id>` (defaulting to `"default"` on first connect). Connecting a second account activates
+  additional accounts when supported and refuses duplicate active aliases. `disconnect` accepts either `<connector>.<id>`
+  or `<mount>:<componentConnection>`.
+- **Precedence on `on`:**
+  1. Explicit `connector` override (`<connector>.<id>` or `<mount>:<id>`),
+  2. Organization's declared binding for the calling repository (`connectorRepositoryBindings`, then `repositoryAccounts`
+     pin) or workflow (`connectorRepositoryBindings`, then `resourceBindings`) — failing closed if the bound connection
+     was disconnected,
+  3. Organization's default connector for `<resource-provider>` (`connectorProviderDefaults`, defaulting to the first
+     connected connector implementing `<resource-provider>`).
+- **Auth & CI gate invariants:** `connect`, `pollConnect`, `disconnect`, `setProviderDefault`, `clearProviderDefault`,
+  `setBinding`, `removeBinding`, and `allow` strictly require an organization `owner` (never non-owner members, workers,
+  or CI OIDC tokens). `discover` and `on` (plus `POST /ci/connectors/discover` and `POST /ci/connectors/on` mounted
+  automatically by `installCiHttp`) admit organization owners/members (`account:<account>`), deploy jobs passing
+  `pipelineJobOf` (`repository:<repoId>`), and non-deploy shared-pipeline CI jobs (`context`, `build`, same-repo
+  `pull_request`) passing `pipelineCiJobOf` under the separate `ci-job:<repoId>` holder. Deploy-only routes
+  (`/ci/connectors/call`, `/ci/connectors/issue`, `/ci/caller`, `/ci/package-registry/provision`, `/ci/pages/*`,
+  `/ci/compute/*`) remain gated solely by `pipelineJobOf`, and `pull_request_target`, `schedule`, self-hosted runners,
+  other-org repositories, non-shared workflows, and tokens older than one hour are always refused.
 
 An owner connects a connector from the Jive app's Connectors page through `startSignIn` and `pollSignIn`, which run the
 connector's own device sign-in inside its component. The sign-in serves this organization, with a reach in the

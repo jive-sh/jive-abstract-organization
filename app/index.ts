@@ -10,11 +10,11 @@ export {
   type CommentAuthor, type CommentTaskFields, type Reactor, type WorkflowCommentsInput, type WorkflowVersion,
 } from "./comments/index"
 export {
-  GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE, JOB_TOKEN_MAX_AGE_MS, SHARED_PIPELINE_WORKFLOW_REF, jobHolder, pipelineIdentitiesOf, pipelineJobOf,
-  type GateAnswer, type PipelineIdentity, type PipelineJob,
+  ciJobHolder, GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE, JOB_TOKEN_MAX_AGE_MS, SHARED_PIPELINE_WORKFLOW_REF, jobHolder, pipelineCiJobOf, pipelineIdentitiesOf, pipelineJobOf,
+  type CiGateAnswer, type GateAnswer, type PipelineCiJob, type PipelineIdentity, type PipelineJob,
 } from "./ci-gate/claims"
 export { CI_CALLER_PATH, organizationHttpBase } from "./ci-gate/http"
-export { installCiHttp } from "./ci-gate/http"
+export { ciPipelineOperation, installCiHttp } from "./ci-gate/http"
 export { computeFunctions } from "./compute/functions"
 export { computeLauncherFunctions } from "./compute/integration"
 export { computeLauncherTables } from "@jive-sh/workflow-platform"
@@ -24,6 +24,17 @@ export { dependencyFunctions, dependencyTables, DEPENDENCIES_HOLDER, SOURCE_OWNE
 export { lockCallback } from "./dependencies/lock-callback"
 export { PREPARATION_CALLBACK } from "./dependencies/lock-preparation"
 export { connectorFunctions } from "./connectors/functions"
+export {
+  CI_DISCOVER_PATH, CI_ON_PATH, connectorCliTables, DEFAULT_CONNECTORS_MODULE, DEFAULT_DEPENDENCIES_MODULE,
+  providerSchemaValidator, serializedOperationValidator, serializedResourceTypeValidator,
+  type ConnectorCliDataModel, type ConnectorProviderSchema, type SerializedOperation, type SerializedResourceType,
+} from "./connectors/cli-tables"
+export {
+  connectResultValidator, discoveredBindingValidator, discoveredConnectionValidator, discoveredConnectorValidator,
+  discoverResultValidator, onResultValidator, providerDefaultValidator, resolvedConnectionValidator,
+  type ConnectResult, type DiscoveredBinding, type DiscoveredConnection, type DiscoveredConnector,
+  type DiscoverResult, type InstallConnectorOutcome, type OnResult, type ProviderDefault, type ResolvedConnection,
+} from "./connectors/cli"
 export { connectionMoveTables } from "./connectors/connection-moves"
 export { connectorGroupsValidator, signInResultValidator } from "./connectors/sign-in"
 export {
