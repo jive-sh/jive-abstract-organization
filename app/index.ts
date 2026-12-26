@@ -50,9 +50,6 @@ export {
   completeSetupStepResultValidator, configurePasskeySignersResultValidator, passkeySetupValidator,
   type CompleteSetupStepResult, type ConfigurePasskeySignersResult, type PasskeySetup,
 } from "./connectors/passkey"
-export { pipelineArchiveTables, PAGES_UPLOAD_PATH } from "./pipeline-sites/archives"
-export { pipelinePublicationTables } from "./pipeline-sites/publications"
-export { LARGEST_ARCHIVE_BYTES, pipelineSiteFunctions } from "./pipeline-sites/functions"
 export { connectorAppEnv, installConnectors, type ConnectorMount } from "./connectors/install"
 export { ConnectorInventory, connectionValidator, type Connection, type InstalledConnector } from "./connectors/inventory"
 export { encodedTaskFields } from "./workflows/task-fields"

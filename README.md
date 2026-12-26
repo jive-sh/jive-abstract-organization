@@ -46,8 +46,6 @@ server, built from this abstract and deployed from the organization's repository
     `removeFilesystem` over the organization's compute connector. Existing apps can also export `createVolume` and
     `removeVolume` as aliases. The HTTP action `workerReport` is routed by `http.ts` at
     `workerReportPath` (`/connectors/compute/digitalocean/worker-report` for DigitalOcean).
-  - `pipelineSiteFunctions({ organization, mount, components, module })`: `archiveUploadUrl`, `publish`, `publication`
-    and the internal `archiveSize`, over the organization's GitHub Pages connector.
   - `workflowFunctions({ workflowNames, workflows, components, connectors, otherUses? })`: the internal functions over
     the workflows (registering, budgets, tasks, binding resources, giving out work, and handing a task to the workflow a
     sub-workflow step names; Sub-workflows, below), and `requirements`, what a member reads of each workflow's resources.
@@ -248,8 +246,8 @@ Organizations spreading `...connectorCliTables` into `src/convex/schema.ts` and 
   automatically by `installCiHttp`) admit organization owners/members (`account:<account>`), deploy jobs passing
   `pipelineJobOf` (`repository:<repoId>`), and non-deploy shared-pipeline CI jobs (`context`, `build`, same-repo
   `pull_request`) passing `pipelineCiJobOf` under the separate `ci-job:<repoId>` holder. Deploy-only routes
-  (`/ci/connectors/call`, `/ci/connectors/issue`, `/ci/caller`, `/ci/package-registry/provision`, `/ci/pages/*`,
-  `/ci/compute/*`) remain gated solely by `pipelineJobOf`, and `pull_request_target`, `schedule`, self-hosted runners,
+  (`/ci/connectors/call`, `/ci/connectors/issue`, `/ci/caller`, `/ci/package-registry/provision`, `/ci/compute/*`) remain
+  gated solely by `pipelineJobOf`, and `pull_request_target`, `schedule`, self-hosted runners,
   other-org repositories, non-shared workflows, and tokens older than one hour are always refused.
 
 An owner connects a connector from the Jive app's Connectors page through `startSignIn` and `pollSignIn`, which run the
@@ -683,15 +681,7 @@ lets in only a job that is all of these, the checks Jive's server makes before i
 A job it lets in acts as `repository:<GitHub repository id>`, and the connector refuses whatever that holder hasn't been
 granted. A person's token from Jive's server acts as `account:<account>` with the role Jive signed into it.
 
-## Publishing a repository's site
-
-A repository's verified deploy job from `main` publishes its own site through the organization's selected GitHub
-connection. On the unified `jive-connector-github` mount, configure `pipelineSiteFunctions` with
-`repositoryDeploy: true` and `repositoryAccounts`. The route records an exact Pages publish grant for the
-signed owner and repository IDs and uses a dedicated holder. A repository can use the route without a consent tap
-once the organization has enabled Pages on the selected connection and GitHub Pages serves the repository's
-`gh-pages` branch. Its deploy cannot choose a site, account, or domain. Deploys configured with the legacy
-Pages mount still require the repository's existing publish grant.
+## CI HTTP routes
 
 The HTTP Actions origin for a recorded `https://<deployment>.convex.cloud` is
 `https://<deployment>.convex.site`. A recorded `.convex.site` origin works directly. A self-hosted deploy probe
@@ -701,23 +691,11 @@ Send JSON POSTs with the original GitHub bearer. Success and operation refusals 
 failures return 401, signed jobs that fail the gate return 403, and malformed requests return 400. Refusals use
 `{ status: "refused", reason }`.
 
-1. `/ci/pages/archive-upload-url` takes `{}` and returns `{ status: "ready", uploadUrl }`.
-2. POST a raw gzipped tar as `application/gzip` to that one-time URL without a bearer. Success returns
-   `{ storageId }`. Expired or used URLs return 403, unsupported media returns 415, and the archive limit is 20 MiB.
-3. `/ci/pages/publish` takes `{ archive, message }` and returns `{ status: "published", revision }` on success.
-   The server verifies the job's immutable repository ID before accessing the archive. On the unified mount the owner ID
-   and the repository's selected connection must also match the upload ticket.
-4. `/ci/pages/publication` takes `{ revision }` and returns `{ status: "building" }`, `{ status: "served" }`, or
-   `{ status: "failed", reason }` for a tracked publication. The unified mount checks that the revision was published
-   by the same repository and owner through the same selected GitHub connection in the last 24 hours.
-   Include `pipelinePublicationTables` in the organization's schema and export `recordPublication`,
-   `hasPublication`, and `expirePublication` from the module that installs `pipelineSiteFunctions`.
-
-Uploads expire after ten minutes. The server cleans up unpublished archives after one hour. For interrupted uploads,
-it removes a stored blob only when its server-issued marker identifies exactly one file.
-
-The same bearer and HTTP statuses apply to `/ci/caller` (`{}` → `{ status: "allowed", kind: "job", holder }`),
+This applies to `/ci/caller` (`{}` → `{ status: "allowed", kind: "job", holder }`),
 `/ci/connectors/call`, `/ci/connectors/issue`, and `/ci/compute/{run,get,remove,create-filesystem,remove-filesystem}`.
+Static sites use the generic `/ci/connectors/discover`, `/ci/connectors/issue`, and `/ci/connectors/call` routes
+(with `jive-connector-github >= 0.9.0` and `jive-abstract-app-github-pages >= 0.5.0`) under the caller's normal
+verified grants, with no organization-specific Pages upload or publish routes.
 The earlier `/ci/compute/create-volume` and `/ci/compute/remove-volume` routes call the same handlers as
 `/ci/compute/create-filesystem` and `/ci/compute/remove-filesystem`. Both pairs require the same verified
 pipeline token, repository grant and arguments. Neither route grants access to a workflow.

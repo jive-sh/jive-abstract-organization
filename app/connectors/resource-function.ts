@@ -37,9 +37,6 @@ export const resourceFunctionOf = async (input: {
   const refused = (reason: string) => ({ status: "refused" as const, reason })
   const named = `${input.module}.${input.function}`
   if (!NAME.test(input.module) || !NAME.test(input.function) || CONNECTION_MODULES.includes(input.module)) return refused(`${named} is not a resource function a caller may call`)
-  if (input.module === "sites" && (input.function === "publish" || input.function === "publication")) {
-    return refused(`Use /ci/pages/${input.function} for repository-bound Pages operations.`)
-  }
   const own = Option.getOrElse(Option.fromNullishOr(input.args), () => ({}))
   if (!Predicate.isObject(own) || SERVER_ARGUMENTS.some((name) => Predicate.hasProperty(own, name))) {
     return refused("a call's arguments are an object, and never name the connection or the caller: this server does")
