@@ -88,10 +88,24 @@ backends: two workflows' tasks (`integration`), workers' tokens (`integration-wo
 
 ## Organization keys (passkeys and SSH)
 
-Each organization owns its signing keys on its own Convex server. Private keys are sealed at rest under the server's
-`CONNECTION_KEY` using `jive-abstract-connector`'s AES-256-GCM `seal`/`open` with explicit 3-tuple context bindings
-(`["jive-organization-key", "passkey", <organization>]` and `["jive-organization-key", "ssh", <organization>]`) and
-never leave the server.
+Each organization owns its signing keys on its own Convex server (since `0.33.0`). Private keys are sealed at rest
+under the server's `CONNECTION_KEY` using `jive-abstract-connector`'s AES-256-GCM `seal`/`open` with explicit 3-tuple
+context bindings (`["jive-organization-key", "passkey", <organization>]` and
+`["jive-organization-key", "ssh", <organization>]`) and never leave the server. Central-server organization passkey
+APIs (`signingPasskey`, `accountKeys.orgKeychain`, and `POST /org-passkey/npm`) have been retired
+([jive-sh/server#7](https://github.com/jive-sh/server/pull/7)).
+
+For v1 connector passkey registration, Jive dropped browser extension page-flow automation
+([jive-sh/jive-abstract-connector#3](https://github.com/jive-sh/jive-abstract-connector/issues/3),
+[jive-sh/extension#1](https://github.com/jive-sh/extension/issues/1)) and embedded WebViews, and retired the manual
+"Approve on npm" / 5-minute 2FA skip UI ([jive-sh/app#13](https://github.com/jive-sh/app/pull/13)). Instead, owners
+register an organization passkey through validated deep links, concise setup instructions, and the Jive app acting as
+a native OS Passkey Provider (Android 14+ `CredentialProviderService`, iOS 17+ and macOS 14+
+`ASCredentialProviderViewController`). Native Jive app (`0.11.0+`) checks OS passkey provider state live
+(`CredentialManager.isEnabledCredentialProviderService` / `ASCredentialIdentityStore`), gates the 2FA deep link behind
+a blocking Step 1 Settings button, and reports `passkeyProviderEnabled` on native sessions to `@jive-sh/server` so
+desktop and mobile web (`jive.sh`) reactively detect whether at least one user device has Jive enabled—supporting
+same-device or cross-device WebAuthn QR passkey registration without localhost probes or Universal Link hacks.
 
 - **Tables (`keyTables`):** spread into `src/convex/schema.ts`:
   - `organizationPasskeyKeys`: one P-256 ECDSA root signing key per organization, reused for every passkey the
@@ -115,7 +129,7 @@ internal functions on `module`, `"keys"` by default):
 | --- | --- | --- | --- |
 | `initialize` | internal action, `{}` | Deployment admin key (deploy) | Idempotently creates the org's P-256 root key and Ed25519 SSH key if missing |
 | `createPasskey` | public action, `{ rpId, origin?, challenge? }` | Organization `owner` | Site-agnostic passkey registration (`fmt: "none"`, no signing). Idempotent per `rpId`; returns `{ credentialId, publicKeySpki, rpId }` backed by the org's single P-256 root key |
-| `lookupPasskey` | public query, `{ rpId }` | Organization `owner` or `member`, or `work` worker scoped to `rpId` | Returns `{ credentialId, publicKeySpki, rpId }` or `null` so the daemon/extension can match `allowCredentials` on `credentials.get` |
+| `lookupPasskey` | public query, `{ rpId }` | Organization `owner` or `member`, or `work` worker scoped to `rpId` | Returns `{ credentialId, publicKeySpki, rpId }` or `null` so the Jive app's native OS Passkey Provider (or daemon/client) can match `allowCredentials` on `credentials.get` |
 | `listPasskeys` | public query, `{}` | Organization `owner` or `member` | Lists every registered passkey for the organization (public metadata only, sorted by `rpId`) |
 | `signPasskeyAssertion` | public action, `{ rpId, credentialId, signedBytes }` | Organization `owner`, or `work` worker scoped to `rpId` | Verifies `credentialId` belongs to this organization and `rpId`, signs `signedBytes` (`v.bytes()`) with the sealed P-256 root key, and returns `{ signature }` (`v.bytes()`, 64-byte raw ECDSA `r\|\|s`) |
 | `sshPublicKey` | public query, `{}` | Organization `owner` or `member` | Returns `{ publicKey }` (`ssh-ed25519 <blob> jive.sh`) or `null` before initialization |
@@ -171,7 +185,7 @@ no function here.
 | `connectFromVariable` | internal action, `{ mount, reach, value }` | Connects a connector from a pipeline variable's value, as the app's `signInOf[mount]` makes its sign-in; the deploy calls it over HTTP with its key |
 | `sealForImport` | internal action, `{ mount, credential }` | Seals a credential moved from another server under this server's key, bound as the connector binds it: `{ status: "sealed", sealed, keyVersion, organization, system }` |
 | `groups` | public query, `{}` | A member's view of the connectors, grouped by the provider each implements, with each connection's account. Each connection's `resources` is null: no connector's listing runs here yet, so the app shows them as unknown, never as none. Connected `npm` entries also carry optional `passkeySetup` (`{ rpId, tfaSetupUrl, instructions, signerConfigured, verified, verifiedAt }`) from `passkeyReference:setupStatuses` when supported |
-| `markPasskeyVerified` | public mutation, `{ connectionId }` | Owner-only: reads `keys:lookupPasskeyInternal({ rpId: "www.npmjs.com" })` and calls `passkeyReference:markVerified` on the named npm connection, refusing non-owners, non-npm connections, missing org passkeys, or older connectors lacking `markVerified` |
+| `markPasskeyVerified` | public mutation, `{ connectionId }` | Owner-only: reads `keys:lookupPasskeyInternal({ rpId: "www.npmjs.com" })` and calls `passkeyReference:markVerified` on the named npm connection, refusing non-owners, non-npm connections, missing org passkeys, or older connectors lacking `markVerified`. Currently verifies the org server holds a passkey for the connector's `rpId`; live provider-side verification of the org's `credentialId` is tracked in [jive-sh/jive-connector-npm#5](https://github.com/jive-sh/jive-connector-npm/issues/5) |
 
 An owner connects a connector from the Jive app's Connectors page through `startSignIn` and `pollSignIn`, which run the
 connector's own device sign-in inside its component. The sign-in serves this organization, with a reach in the
@@ -291,7 +305,9 @@ Nothing is committed for any of these:
 - a caller who isn't an owner of the organization;
 - a package that Jive's index doesn't list, or that is already a dependency;
 - a retired `jive-connector-<kind>-<system>` package, which depends on a `jive-abstract-connector-<kind>` package
-  instead of a resource provider;
+  instead of a resource provider (all 14 legacy pre-rename packages have zero active code dependents, 3 legacy GitHub
+  repositories are deleted, and npm unpublish is tracked in
+  [jive-sh/jive-abstract-connector#1](https://github.com/jive-sh/jive-abstract-connector/issues/1));
 - a connector whose manifest declares no `jive.connector`, because a build before jive-abstract-connector 0.10.2
   published it. The answer says to rebuild it on 0.10.2 or later and publish it again;
 - a connector whose identity `installed.ts` already imports or declares, whose mount `installed.ts` already lists, or
@@ -930,7 +946,9 @@ An organization package names its Jive organization in `jive.organization.name`,
   3. it pushes the app;
   4. it sets each variable `connectors:serverEnvironment` names (`WORKER_REPORT_URL`);
   5. it runs `keys:initialize` if the deployed app exports it as an internal Action, idempotently initializing the
-     organization's sealed P-256 passkey root key and Ed25519 SSH key;
+     organization's sealed P-256 passkey root key and Ed25519 SSH key, and then runs
+     `connectors:configurePasskeySigners` if exported to wire the internal `keys:signPasskeyInternal`
+     `FunctionHandle` into installed `npm` connectors;
   6. it connects each connector `jive.organization.connect` lists (`[{ mount, variable, reach }]`) from the job's own
      variable (`NPM_TOKEN`, which Jive's server hands the deploy job when `jive.cicd.requiredSecrets` lists it), over
      HTTP with the server's key, never on a command line;
