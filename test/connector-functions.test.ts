@@ -518,6 +518,32 @@ describe("compute", () => {
     ])
   })
 
+  test("runs, reads and removes a worker over the CI routes, on the connection the job names in either form", async () => {
+    const server = startServer({ connectorsList: installed, signInOf: {} })
+    held["computeDigitalOcean"] = { [ORGANIZATION]: ["d1", "d2"] }
+    const bearer = await signJobToken()
+    const caller = { holder: "repository:42", organization: ORGANIZATION }
+    expect((await server.ciPost("/ci/compute/run", { spec: { pool: "decomp" }, connection: "d2" }, bearer)).status).toBe(200)
+    expect((await server.ciPost("/ci/compute/get", { id: "decomp/w", connection: "computeDigitalOcean:d1" }, bearer)).status).toBe(200)
+    expect((await server.ciPost("/ci/compute/remove", { id: "decomp/w", connection: "computeDigitalOcean:d2" }, bearer)).status).toBe(200)
+    const asked = [
+      { function: "computeDigitalOcean.workers.create", args: { connection: "d2", caller, spec: { pool: "decomp" } } },
+      { function: "computeDigitalOcean.workers.get", args: { connection: "d1", caller, id: "decomp/w" } },
+      { function: "computeDigitalOcean.workers.remove", args: { connection: "d2", caller, id: "decomp/w" } },
+    ]
+    expect(toComponents()).toEqual(asked)
+    expect(await server.ciPost("/ci/compute/get", { id: "decomp/w" }, bearer)).toEqual({ status: 200, body: { status: "refused", reason: "The organization has several digitalocean connections; name one." } })
+    for (const [path, body] of [["run", {}], ["run", { spec: {}, connection: "" }], ["get", {}], ["get", { id: "" }], ["remove", { id: 1 }], ["remove", { id: "w", connection: 1 }]] as const) {
+      expect((await server.ciPost(`/ci/compute/${path}`, body, bearer)).status).toBe(400)
+    }
+    expect(toComponents()).toEqual(asked)
+  })
+
+  test("is never over a connector the app doesn't mount", () => {
+    expect(() => computeFunctions({ organization: ORGANIZATION, installed: WITH_GITHUB, mount: "computeDigitalOcean", system: "digitalocean", components: {} }))
+      .toThrow("the compute connector computeDigitalOcean has no component")
+  })
+
   const spec = { pool: "jive-compute-test", name: "cache", sizeGib: 100, region: "nyc3" }
   const id = "jive-compute-test/cache"
   for (const name of ["Filesystem", "Volume"] as const) {
@@ -593,5 +619,17 @@ describe("compute", () => {
     expect((await report("not json")).status).toBe(400)
     expect((await report("x".repeat(128 * 1024 + 1))).status).toBe(413)
     expect(toComponents().map(({ args }) => args)).toEqual([valid, { ...valid, secret: "wrong" }])
+    calls = []
+    const never = { ...valid, exitCode: NULL, timedOut: true }
+    expect((await report(JSON.stringify({ ...never, organization: "other" }))).status).toBe(204)
+    expect(toComponents()).toEqual([{ function: "computeDigitalOcean.reports.report", args: never }])
+    calls = []
+    const { exitCode: _exitCode, ...unsaid } = valid
+    for (const wrong of [unsaid, { ...valid, worker: 1 }, { ...valid, secret: NULL }, { ...valid, timedOut: "no" }, { ...valid, outputBase64: NULL }, [valid], NULL]) {
+      expect((await report(JSON.stringify(wrong))).status).toBe(400)
+    }
+    // The limit is on the bytes sent, not on the characters.
+    expect((await report(JSON.stringify({ ...valid, outputBase64: "é".repeat(65_536) }))).status).toBe(413)
+    expect(toComponents()).toEqual([])
   })
 })

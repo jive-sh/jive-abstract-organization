@@ -255,6 +255,24 @@ test("activation installs one platform wake even after a redeploy and an empty q
   await app.run((ctx) => ctx.scheduler.cancel(jobs[0]!._id))
 })
 
+test("machines start only for the installation that was prepared and activated", async () => {
+  const { app, prepare } = fixture()
+  await prepare()
+  await app.mutation(makeFunctionReference<"mutation">("workflows:bindResource"), direct)
+  await app.mutation(makeFunctionReference<"mutation">("workflows:bindResource"), { ...project, connection, instance: share.instance })
+  await app.mutation((components["build"] as ComponentApi).workflows.register, { graph: workflow.graph })
+  await prepare(true)
+  const claim = () => app.mutation(makeFunctionReference<"mutation">("computeLauncher:claim"), { workflow: "build" })
+  const change = (fields: object) => app.run(async ({ db }) => { for (const { _id } of await db.query("computePreparation").collect()) await db.patch(_id, fields) })
+  const right = { organization, mount, active: true, workerScopedPool: installation.workerScopedPool }
+  for (const wrong of [{ active: false }, { workerScopedPool: "other" }, { mount: "otherCompute" }, { organization: "foreign" }]) {
+    await change({ ...right, ...wrong })
+    await expect(claim()).rejects.toThrow("Compute deployment is not active")
+  }
+  await change(right)
+  await claim()
+})
+
 test("a wrong organization, disabled type or wildcard cannot bind a pool", async () => {
   expect(() => computeLauncherFunctions({ ...installation, organization: "foreign" })).toThrow()
   const { app, account, grants, prepare, permissions } = fixture()

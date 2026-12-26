@@ -17,6 +17,7 @@ export function computeLauncherFunctions(input: ComputeInstallation) {
       connectors.installed.filter((one) => one.mount === mount).length !== 1) {
     throw new Error("Compute requires one installed connector of this organization")
   }
+  const scope = { organization, mount, maybeWorkerScopedPool: Option.fromUndefinedOr(input.workerScopedPool) }
   const { resources, installed } = workflowInstallation({ ...input, workflowNames: workflows.map((one) => one.name) })
   const platform = platformFunctions({
     organization, mount, workflows, module: input.module, workerModule: input.workerModule,
@@ -24,13 +25,13 @@ export function computeLauncherFunctions(input: ComputeInstallation) {
     components: input.components,
     resources: {
       async requirementsFor(ctx, workflow) {
-        await requireActiveCompute(ctx.db, organization, mount, input.workerScopedPool)
+        await requireActiveCompute(ctx.db, scope)
         return resources.requirementsFor(ctx, workflow)
       },
       firstAvailableModel: (ctx, workflow, names, bound) => resources.firstAvailableModel(ctx, workflow, names, bound),
       modelChoiceAvailable: async (ctx, workflow, group, bound) => (await resources.selectModel(ctx, workflow, group, bound)) !== null,
       async workerCapability(ctx, request) {
-        await requireActiveCompute(ctx.db, organization, mount, input.workerScopedPool)
+        await requireActiveCompute(ctx.db, scope)
         const { workflow, step, resource, binding, permission } = request
         const graph = installed(workflow).definition.graph
         const declared = graph.resources?.[resource]
@@ -52,5 +53,5 @@ export function computeLauncherFunctions(input: ComputeInstallation) {
     signingKey: () => process.env[WORKER_SIGNING_KEY_VARIABLE],
     signWorkerToken,
   })
-  return { ...platform, prepare: prepareCompute(organization, mount, input.components[mount]!, input.module, input.workerScopedPool) }
+  return { ...platform, prepare: prepareCompute({ ...scope, components: input.components, module: input.module }) }
 }
