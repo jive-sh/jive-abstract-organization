@@ -1,4 +1,4 @@
-import { Array, Option, String } from "effect"
+import { Array, Option, Predicate, String } from "effect"
 import type { GitHostPipelineIdentity } from "jive-resource-provider-git-host"
 import { GITHUB_OWNER_ID_VARIABLE } from "../../src/shared/organization-ci"
 import type { InstalledConnector } from "../connectors/inventory"
@@ -15,9 +15,31 @@ import type { InstalledConnector } from "../connectors/inventory"
 /** How one git host connector identifies its pipeline jobs: its tokens' issuer, its keys and its claim names. */
 export type PipelineIdentity = GitHostPipelineIdentity
 
-/** The pipeline identities of the organization's installed git host connectors, the only issuers its gate trusts. */
+/** Every claim a pipeline identity names. A record, so that one added to the type doesn't compile until it is added here. */
+const PIPELINE_CLAIMS = Object.keys({
+  repository: true, repositoryId: true, repositoryOwnerId: true, workflowRef: true, jobWorkflowRef: true, ref: true, refProtected: true, eventName: true,
+  runnerEnvironment: true, environment: true,
+} satisfies Record<keyof PipelineIdentity["claims"], true>)
+
+const isPipelineIdentity = (value: unknown): value is PipelineIdentity => {
+  if (!Predicate.isObject(value) || !Predicate.isString(value["issuer"]) || !Predicate.isString(value["jwksUrl"])) return false
+  const claims = value["claims"]
+  return Predicate.isObject(claims) && PIPELINE_CLAIMS.every((claim) => Predicate.isString(claims[claim]))
+}
+
+/**
+ * The pipeline identities of the organization's installed git host connectors, the only issuers its gate trusts. A
+ * connector's `pipelineIdentity` that isn't one is refused, which stops the deploy: passed over, it would leave a git
+ * host whose jobs the gate turns away with no word of why.
+ */
 export const pipelineIdentitiesOf = (installed: ReadonlyArray<InstalledConnector>): ReadonlyArray<PipelineIdentity> =>
-  Array.getSomes(installed.map(({ identity }) => Option.fromUndefinedOr(identity.pipelineIdentity)))
+  installed.flatMap(({ mount, identity }) => {
+    if (!Predicate.hasProperty(identity, "pipelineIdentity")) return []
+    if (!isPipelineIdentity(identity.pipelineIdentity)) {
+      throw new Error(`the connector ${mount} declares a pipelineIdentity this organization can't read: it needs an issuer, a jwksUrl and the claims ${PIPELINE_CLAIMS.join(", ")}`)
+    }
+    return [identity.pipelineIdentity]
+  })
 
 /** The only workflow file of a repository that may call: every Jive package's pipeline is this one. */
 export const PIPELINE_WORKFLOW_FILE = "pipeline.yml"

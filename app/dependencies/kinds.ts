@@ -101,7 +101,7 @@ export const connectorKind: DependencyKind = {
     const imported = yield* withImport({ source: inventory, file: INSTALLED_FILE, line: `import { ${connector.identity} } from ${JSON.stringify(published.name)}` })
     const installed = yield* appendToArray({
       source: imported, file: INSTALLED_FILE, anchor: "export const connectors",
-      entry: `{ mount: ${mount}, identity: ${connector.identity}, requestedResources: true }`,
+      entry: `{ mount: ${mount}, identity: ${connector.identity}, requestedResources: true, modelGroups: false, movesFrom: [] }`,
     })
     const component = yield* withImport({
       source: config, file: CONVEX_CONFIG_FILE,
@@ -110,7 +110,7 @@ export const connectorKind: DependencyKind = {
     const env = componentEnvOf(connector.environment)
     const mounted = yield* appendToObject({
       source: component, file: CONVEX_CONFIG_FILE, anchor: "components:",
-      entry: `${connector.component}: { component: ${connector.component}${env.length === 0 ? "" : `, env: { ${env.join(", ")} }`} }`,
+      entry: `${connector.component}: { component: ${connector.component}, env: ${env.length === 0 ? "{}" : `{ ${env.join(", ")} }`} }`,
     })
     return { [INSTALLED_FILE]: installed, [CONVEX_CONFIG_FILE]: mounted }
   }),

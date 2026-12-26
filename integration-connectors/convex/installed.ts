@@ -10,7 +10,7 @@ export const workflowNames: ReadonlyArray<string> = []
 
 /** Two real connectors, as an organization's `installed.ts` lists them, and one that signs with its passkey. GitHub's also hosts Pages sites. */
 export const connectors: ReadonlyArray<InstalledConnector> = [
-  { mount: "github", identity: githubIdentity, requestedResources: true },
-  { mount: "computeDigitalOcean", identity: digitalOceanIdentity, requestedResources: true },
-  { mount: "signer", identity: signerIdentity },
+  { mount: "github", identity: githubIdentity, requestedResources: true, modelGroups: false, movesFrom: [] },
+  { mount: "computeDigitalOcean", identity: digitalOceanIdentity, requestedResources: true, modelGroups: false, movesFrom: [] },
+  { mount: "signer", identity: signerIdentity, requestedResources: false, modelGroups: false, movesFrom: [] },
 ]

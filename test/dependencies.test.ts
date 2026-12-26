@@ -48,7 +48,7 @@ const replacedOnce = (text: string, from: string, to: string): string => {
 /** The template's GitHub connector, as `installed.ts`, `convex.config.ts` and `package.json` wire it. */
 const TEMPLATE_GITHUB = {
   identityImport: `import { githubIdentity } from "jive-connector-github"\n`,
-  entry: `  { mount: "github", identity: githubIdentity, requestedResources: true },\n`,
+  entry: `  { mount: "github", identity: githubIdentity, requestedResources: true, modelGroups: false, movesFrom: [] },\n`,
   componentImport: `import github from "jive-connector-github/convex.config.js"\n`,
   mount: `  github: { component: github, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n`,
   dependency: `,\n    "jive-connector-github": "0.7.0"`,
@@ -266,7 +266,7 @@ describe("an owner adds a connector", () => {
     expect(JSON.parse(host.file("package.json")).dependencies["jive-connector-jira"]).toBe("0.1.1")
     expect(Object.keys(JSON.parse(host.file("package.json")).dependencies)).toEqual([...Object.keys(JSON.parse(MANIFEST).dependencies), "jive-connector-jira"].sort())
     expect(host.file(INSTALLED_FILE)).toContain(`import { jiraIdentity } from "jive-connector-jira"`)
-    expect(host.file(INSTALLED_FILE)).toContain(`  { mount: "github", identity: githubIdentity, requestedResources: true },\n  { mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true },\n]`)
+    expect(host.file(INSTALLED_FILE)).toContain(`  { mount: "github", identity: githubIdentity, requestedResources: true, modelGroups: false, movesFrom: [] },\n  { mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true, modelGroups: false, movesFrom: [] },\n]`)
     expect(host.file(CONVEX_CONFIG_FILE)).toContain(`import taskBoardJira from "jive-connector-jira/convex.config.js"`)
     expect(host.file(CONVEX_CONFIG_FILE)).toContain(`  github: { component: github, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n  taskBoardJira: { component: taskBoardJira, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n} })`)
     expect(db.rows).toMatchObject([{ package: "jive-connector-jira", kind: "connector", version: "0.1.1", commit: host.head(), addedBy: "account-alex" }])
@@ -339,42 +339,42 @@ const WIRING = [
   {
     name: "jive-connector-github",
     identityImport: `import { githubIdentity } from "jive-connector-github"`,
-    entry: `{ mount: "github", identity: githubIdentity, requestedResources: true }`,
+    entry: `{ mount: "github", identity: githubIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
     componentImport: `import github from "jive-connector-github/convex.config.js"`,
     mount: `github: { component: github, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
   },
   {
     name: "jive-connector-jira",
     identityImport: `import { jiraIdentity } from "jive-connector-jira"`,
-    entry: `{ mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true }`,
+    entry: `{ mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
     componentImport: `import taskBoardJira from "jive-connector-jira/convex.config.js"`,
     mount: `taskBoardJira: { component: taskBoardJira, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
   },
   {
     name: "jive-connector-convex",
     identityImport: `import { convexIdentity } from "jive-connector-convex"`,
-    entry: `{ mount: "backendHostConvex", identity: convexIdentity, requestedResources: true }`,
+    entry: `{ mount: "backendHostConvex", identity: convexIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
     componentImport: `import backendHostConvex from "jive-connector-convex/convex.config.js"`,
-    mount: `backendHostConvex: { component: backendHostConvex }`,
+    mount: `backendHostConvex: { component: backendHostConvex, env: {} }`,
   },
   {
     name: "jive-connector-cloudflare",
     identityImport: `import { cloudflareIdentity } from "jive-connector-cloudflare"`,
-    entry: `{ mount: "cloudflare", identity: cloudflareIdentity, requestedResources: true }`,
+    entry: `{ mount: "cloudflare", identity: cloudflareIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
     componentImport: `import cloudflare from "jive-connector-cloudflare/convex.config.js"`,
     mount: `cloudflare: { component: cloudflare, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
   },
   {
     name: "jive-connector-digitalocean",
     identityImport: `import { digitalOceanIdentity } from "jive-connector-digitalocean"`,
-    entry: `{ mount: "computeDigitalocean", identity: digitalOceanIdentity, requestedResources: true }`,
+    entry: `{ mount: "computeDigitalocean", identity: digitalOceanIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
     componentImport: `import computeDigitalocean from "jive-connector-digitalocean/convex.config.js"`,
     mount: `computeDigitalocean: { component: computeDigitalocean, env: { WORKER_REPORT_URL: app.env.WORKER_REPORT_URL } }`,
   },
   {
     name: "jive-connector-npm",
     identityImport: `import { npmIdentity } from "jive-connector-npm"`,
-    entry: `{ mount: "packageRegistryNpm", identity: npmIdentity, requestedResources: true }`,
+    entry: `{ mount: "packageRegistryNpm", identity: npmIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
     componentImport: `import packageRegistryNpm from "jive-connector-npm/convex.config.js"`,
     mount: `packageRegistryNpm: { component: packageRegistryNpm, env: { NPM_REGISTRY_URL: app.env.NPM_REGISTRY_URL, REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
   },

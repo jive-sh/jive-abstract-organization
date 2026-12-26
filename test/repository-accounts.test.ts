@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test"
 import { repositoryAccountFunctions } from "../app/connectors/repository-accounts"
 import { organizationAccessAudience, WORKER_ISSUER } from "../app/worker-access/claims"
 import { githubIdentity } from "jive-connector-github"
+import { PLAIN } from "./github-pipeline"
 
 const mount = "github"
 const organization = "acme"
@@ -24,7 +25,7 @@ afterEach(() => {
 
 function fixture() {
   const repo = repositoryAccountFunctions({
-    organization, module: name, installed: [{ mount, identity: githubIdentity }],
+    organization, module: name, installed: [{ ...PLAIN, mount, identity: githubIdentity }],
     components: { [mount]: { connection: { forOrganization: "connections", activateAdditionalAccounts: "enable" } } },
     additionalAccountMounts: [mount],
   })

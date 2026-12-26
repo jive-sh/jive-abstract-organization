@@ -13,6 +13,7 @@ import type { WorkerModelResources } from "../app/workflows/model-offers"
 import { resourceTables } from "../app/workflows/resources"
 import { spendingLimitTables } from "../app/workflows/spending-limit"
 import { workflowViewFunctions } from "../app/workflows/view"
+import { PLAIN } from "./github-pipeline"
 
 const workflow = "editing"
 const organization = "acme"
@@ -57,7 +58,7 @@ const runtime = makeFunctionReference<"query">("workflowView:activityRuntime")
 const resetsAt = Date.UTC(2100, 0, 1)
 
 async function fixture(local = false) {
-  const installed = local ? [] : [{ mount: "provider", identity: { system: "fixture", name: "Fixture", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } }, modelGroups: true as const }]
+  const installed = local ? [] : [{ ...PLAIN, mount: "provider", identity: { system: "fixture", name: "Fixture", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } }, modelGroups: true }]
   const workflows = [definition(local)]
   const workerModelResources: WorkerModelResources = local ? { [workflow]: ["primary", "backup", "judge"] } : {}
   const components = componentsGeneric()

@@ -343,7 +343,7 @@ For `jive-connector-jira`:
 
 - `installed.ts` imports the identity: `import { jiraIdentity } from "jive-connector-jira"`.
 - `installed.ts` lists the connector last in `connectors`:
-  `{ mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true }`.
+  `{ mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`.
 - `convex.config.ts` imports the component: `import taskBoardJira from "jive-connector-jira/convex.config.js"`.
 - `convex.config.ts` mounts it last in `components`:
   `taskBoardJira: { component: taskBoardJira, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`.
@@ -352,7 +352,7 @@ The `env` holds only variables in `environment`. `REQUIRE_ACCOUNT_ACTIVATION` is
 for GitHub. `WORKER_REPORT_URL` and `NPM_REGISTRY_URL` come from the app, as `app.env.WORKER_REPORT_URL` and
 `app.env.NPM_REGISTRY_URL`. No other variable is set. `installConnectors` gives every component `CONNECTION_KEY`, and the
 Jira and Convex OAuth client variables stay unset while where their secrets live is still open. A component that
-declares none of these variables is mounted with no `env`, as in `backendHostConvex: { component: backendHostConvex }`.
+declares none of these variables is mounted with an empty `env`: `backendHostConvex: { component: backendHostConvex, env: {} }`.
 
 Add connector writes only these lines. A compute connector also needs `computeFunctions` and its worker report route in
 `http.ts` (Compute, below). The npm connector's sign-in from a pipeline variable also needs `jive.organization.connect`
@@ -467,7 +467,7 @@ model and connector display name. `modelResource` names the same resource. The w
 binding and the step's other required bindings. If no choice qualifies, that step stays queued. Other steps
 can run, and a later claim can use a recovered account.
 
-**Connector resources.** Set `modelGroups: true` on each installed connector that supports exact model checks.
+**Connector resources.** Set `modelGroups: true` on each installed connector that supports exact model checks, and `false` on the others.
 Bind each resource to an organization connection and one instance. The connector must expose the following
 read-only Convex query and check the caller's grant and model support without performing inference.
 
@@ -1141,6 +1141,13 @@ Upgrading to 0.41.0: `deploySetupFunctions` takes the `module` that exports the 
 Upgrading to 0.42.0: `ConvexCliDeployer.deploy` takes every part of a `DeploySetup`. A test that deploys spreads
 `DEPLOY_SETUP_DEFAULTS` before the `organization` and `githubOwner` it gives. `maybeSource`, an `Option`, is in place of
 `source`.
+
+Upgrading to 0.43.0: an organization writes out what it left out before, in the two files that list its connectors. Its type
+check names each line to change, and what is installed stays the same.
+1. In `installed.ts`, each connector says whether it has `requestedResources` and `modelGroups`, and which connectors it
+   replaces: `{ mount: "maple", identity: mapleIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`.
+2. In `convex.config.ts`, a component that takes no environment is mounted with an empty one:
+   `maple: { component: maple, env: {} }`.
 
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

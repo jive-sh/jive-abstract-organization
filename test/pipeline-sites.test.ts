@@ -2,7 +2,7 @@ import { getFunctionName } from "convex/server"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Option } from "effect"
 import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims"
-import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, WITH_GITHUB } from "./github-pipeline"
+import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./github-pipeline"
 import { connectorFunctions } from "../app/connectors/functions"
 import { LARGEST_ARCHIVE_BYTES, pipelineSiteFunctions } from "../app/pipeline-sites/functions"
 
@@ -164,9 +164,10 @@ describe("publishing a repository's site", () => {
 })
 
 describe("an owner's grants, a deploy's connect and an import", () => {
+  const pages = { system: "github-pages", name: "github-pages", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const }, pipelineIdentity: GITHUB_PIPELINE }
   const connectors = connectorFunctions({
     organization: ORGANIZATION,
-    installed: [{ mount: "staticSiteHostGithubPages", identity: { system: "github-pages", name: "github-pages", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const }, pipelineIdentity: GITHUB_PIPELINE } }, { mount: "packageRegistryNpm", identity: { system: "npm", name: "npm", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } }],
+    installed: [{ ...PLAIN, mount: "staticSiteHostGithubPages", identity: pages }, { ...PLAIN, mount: "packageRegistryNpm", identity: { system: "npm", name: "npm", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } }],
     components,
     signInOf: { packageRegistryNpm: (token) => JSON.stringify({ token, endable: false }) },
   })

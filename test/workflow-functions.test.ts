@@ -8,6 +8,7 @@ import { workflowFunctions } from "../app/workflows/functions"
 import { installWorkflows } from "../app/workflows/install"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
 import { legacyAgent } from "./legacy-agent"
+import { PLAIN } from "./github-pipeline"
 
 /**
  * The organization's workflow functions as Convex runs them, over a database in memory that counts what is read of it, and workflow
@@ -83,7 +84,7 @@ let inventoryReads: Array<{ readonly function: string; readonly args: any }>
 let grantsWritten: Array<{ readonly function: string; readonly args: any }>
 /** The resource functions connectors ran, with the connection and caller this server named. */
 let resourceCalls: Array<{ readonly function: string; readonly args: any }>
-const installedConnectors = [{ mount: "github", identity: { system: "github", name: "github", reach: "repositoryOwner" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } } }, { mount: "jira", identity: { system: "jira", name: "jira", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } } }]
+const installedConnectors = [{ ...PLAIN, mount: "github", identity: { system: "github", name: "github", reach: "repositoryOwner" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } } }, { ...PLAIN, mount: "jira", identity: { system: "jira", name: "jira", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } } }]
 /** Gives the organization exactly these connections of a connector, as its component would after a sign-in or disconnect. */
 const holds = (mount: string, ...ids: ReadonlyArray<string>) => { connectors[mount]!.held[ORGANIZATION] = [...ids] }
 const github = "github:1"
@@ -671,7 +672,7 @@ test("connector operations use only the current step's named binding and preserv
   connectors.services = { types: Object.values(resources), held: { [ORGANIZATION]: ["installed"] } }
   const functions = workflowFunctions({
     workflowNames: ["reading"], workflows: [reading], components: { reading: componentOf("reading"), services: componentOf("services") },
-    connectors: { organization: ORGANIZATION, installed: [{ mount: "services",
+    connectors: { organization: ORGANIZATION, installed: [{ ...PLAIN, mount: "services",
       identity: { system: "services", name: "Services", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } } }] },
   })
   const instances = {
@@ -811,7 +812,7 @@ describe("model account priority for an agent step", () => {
   }))
   const workflow = agentWorkflow("thinking")
   const other = agentWorkflow("other")
-  const installed = ["generator", "jev"].map((mount) => ({ mount, identity: { system: mount, name: mount, reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } } }))
+  const installed = ["generator", "jev"].map((mount) => ({ ...PLAIN, mount, identity: { system: mount, name: mount, reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } } }))
   const functions = workflowFunctions({
     workflowNames: ["thinking", "other", "plain"],
     workflows: [workflow, other, plain],

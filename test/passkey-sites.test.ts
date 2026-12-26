@@ -5,7 +5,7 @@ import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims"
 import { connectorFunctions } from "../app/connectors/functions"
 import type { InstalledConnector } from "../app/connectors/inventory"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
-import { GITHUB_ACTIONS_ISSUER, WITH_GITHUB } from "./github-pipeline"
+import { GITHUB_ACTIONS_ISSUER, PLAIN, WITH_GITHUB } from "./github-pipeline"
 import schema from "./keys/convex/schema"
 import { assertionFor, BOX, passkeyConnector } from "./passkey-connectors"
 
@@ -21,9 +21,9 @@ const UNDECLARED_SITE = "bank.example"
 
 const identityOf = (system: string, passkeySites: ReadonlyArray<string>) => ({ system, name: system, signIn: { _tag: "NotOffered" as const }, reach: "account" as const, passkeySites })
 const installed: ReadonlyArray<InstalledConnector> = [
-  { mount: "signs", identity: identityOf("signs", [SITE]) },
-  { mount: "signsElsewhere", identity: identityOf("signs-elsewhere", [OTHER_SITE]) },
-  { mount: "neverSigns", identity: identityOf("never-signs", []) },
+  { ...PLAIN, mount: "signs", identity: identityOf("signs", [SITE]) },
+  { ...PLAIN, mount: "signsElsewhere", identity: identityOf("signs-elsewhere", [OTHER_SITE]) },
+  { ...PLAIN, mount: "neverSigns", identity: identityOf("never-signs", []) },
 ]
 let proven = true
 

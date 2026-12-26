@@ -3,6 +3,7 @@ import { gitHost } from "jive-resource-provider-git-host"
 import { githubIdentity } from "jive-connector-github"
 import { requiredRepositoryFunctions } from "../app/connectors/required-repositories"
 import { ORGANIZATION_REQUIRED_RESOURCES } from "../app/required-resources"
+import { PLAIN } from "./github-pipeline"
 
 const providers = [gitHost]
 
@@ -31,7 +32,7 @@ describe("repository choices on the organization's server", () => {
   }
   const actions = requiredRepositoryFunctions({
     organization,
-    installed: [{ mount: "github", identity: githubIdentity }],
+    installed: [{ ...PLAIN, mount: "github", identity: githubIdentity }],
     components,
   })
   const listArgs = { resource: "infrastructureRepository", connection: "github:own" }

@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test"
 import { Option, Struct } from "effect"
 import { organizationAuthConfig, organizationAuthConfigWithKeys, publishedKeys, JIVE_JWKS_URL } from "../app/auth-config"
 import { callerOf } from "../app/callers"
-import { JOB_TOKEN_MAX_AGE_MS, pipelineCiJobOf, pipelineJobOf, type GateExpectation } from "../app/ci-gate/claims"
-import { GITHUB_ACTIONS_ISSUER, GITHUB_ACTIONS_JWKS_URL, GITHUB_PIPELINE, WITH_GITHUB } from "./github-pipeline"
+import { JOB_TOKEN_MAX_AGE_MS, pipelineCiJobOf, pipelineIdentitiesOf, pipelineJobOf, type GateExpectation } from "../app/ci-gate/claims"
+import { GITHUB_ACTIONS_ISSUER, GITHUB_ACTIONS_JWKS_URL, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./github-pipeline"
 
 /**
  * The CI gate's checks, each one Jive's server makes before it hands a deploy job a credential, over the identity
@@ -163,6 +163,28 @@ describe("the organization's auth config", () => {
 })
 
 describe("the issuers and claim names come from the organization's installed git host connectors", () => {
+  const connector = { system: "host", name: "Host", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } }
+  const installing = (identity: typeof connector) => [{ ...PLAIN, mount: "host", identity }, ...WITH_GITHUB]
+  const { claims, ...addresses } = GITHUB_PIPELINE
+
+  test("a connector that is no git host adds none", () => {
+    expect(pipelineIdentitiesOf(installing(connector))).toEqual([GITHUB_PIPELINE])
+  })
+
+  test.each([
+    { given: "none of it", pipelineIdentity: Option.getOrNull(Option.none()) },
+    { given: "an address alone", pipelineIdentity: GITHUB_ACTIONS_ISSUER },
+    { given: "no claims", pipelineIdentity: addresses },
+    { given: "no issuer", pipelineIdentity: Struct.omit(GITHUB_PIPELINE, ["issuer"]) },
+    { given: "no address of its keys", pipelineIdentity: Struct.omit(GITHUB_PIPELINE, ["jwksUrl"]) },
+    ...Object.keys(claims).map((claim) => ({ given: `no name for the claim ${claim}`, pipelineIdentity: { ...GITHUB_PIPELINE, claims: Object.fromEntries(Object.entries(claims).filter(([name]) => name !== claim)) } })),
+    { given: "a claim's name that isn't text", pipelineIdentity: { ...GITHUB_PIPELINE, claims: { ...claims, repositoryOwnerId: 1 } } },
+  ])("a git host connector that gives $given is refused, never passed over", ({ pipelineIdentity }) => {
+    const installed = installing(Object.assign({ pipelineIdentity }, connector))
+    expect(() => pipelineIdentitiesOf(installed)).toThrow("the connector host declares a pipelineIdentity this organization can't read")
+    expect(() => organizationAuthConfig({ organization: "jive-sh", installed })).toThrow("the connector host declares a pipelineIdentity this organization can't read")
+  })
+
   test("an organization that installs no git host connector lets no job in", () => {
     expect(pipelineJobOf(Option.some(job), { ...expected, pipelineIdentities: [] })).toEqual({
       status: "refused", reason: "the call's token comes from no git host connector this organization installs",

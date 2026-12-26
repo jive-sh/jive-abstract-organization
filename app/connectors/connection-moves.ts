@@ -73,7 +73,7 @@ export const checkConnectionMoveSources = (installed: ReadonlyArray<InstalledCon
   const problems: Array<string> = []
   const replaced = new Set<string>()
   for (const connector of installed) {
-    for (const source of connector.movesFrom ?? []) {
+    for (const source of connector.movesFrom) {
       if (source.mount === connector.mount) problems.push(`${connector.mount} replaces itself`)
       else if (!installed.some(({ mount }) => mount === source.mount)) problems.push(`${connector.mount} replaces ${source.mount}, which installed.ts doesn't install`)
       if (replaced.has(source.mount)) problems.push(`${source.mount} is replaced by more than one connector`)
@@ -99,7 +99,7 @@ export const connectionMoveFunctions = (input: {
   const typesOf = (mount: string) => (input.components[mount] as TypesModule).connection.types
   /** A connector a move imports into: only one installed as replacing another, never any other mount. */
   const replacingConnectionOf = (mount: string) => {
-    if (!input.installed.some((connector) => connector.mount === mount && (connector.movesFrom ?? []).length > 0)) {
+    if (!input.installed.some((connector) => connector.mount === mount && connector.movesFrom.length > 0)) {
       throw new Error(`${mount} replaces no installed connector, so no connection moves into it`)
     }
     return (input.components[mount] as ReplacingModule).connection
@@ -114,7 +114,7 @@ export const connectionMoveFunctions = (input: {
         const steps: Array<ConnectionMoveStep> = []
         const recorded = await ctx.db.query("connectionMoves").collect()
         for (const connector of input.installed) {
-          for (const source of connector.movesFrom ?? []) {
+          for (const source of connector.movesFrom) {
             const old = input.installed.find(({ mount }) => mount === source.mount)
             if (old === undefined) throw new Error(`${connector.mount} replaces ${source.mount}, which installed.ts doesn't install`)
             const offered: ReadonlyArray<{ readonly provider: string; readonly type: string }> = await ctx.runQuery(typesOf(source.mount), {})

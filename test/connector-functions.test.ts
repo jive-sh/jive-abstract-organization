@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims"
-import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, WITH_GITHUB } from "./github-pipeline"
+import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./github-pipeline"
 import { computeFunctions } from "../app/compute/functions"
 import { workerReportPath } from "../app/compute/worker-report"
 import { connectorFunctions } from "../app/connectors/functions"
@@ -35,7 +35,7 @@ const run = async (reference: string, args: any) => {
   return { status: "answered" }
 }
 const ctxOf = (identity: Record<string, unknown> | null) => ({ auth: { getUserIdentity: async () => identity }, runQuery: run, runAction: run, runMutation: run })
-const installed = [{ mount: "gitHostGithub", identity: { system: "github", name: "github", reach: "repositoryOwner" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const }, pipelineIdentity: GITHUB_PIPELINE } }, { mount: "computeDigitalOcean", identity: { system: "digitalocean", name: "digitalocean", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } } }]
+const installed = [{ ...PLAIN, mount: "gitHostGithub", identity: { system: "github", name: "github", reach: "repositoryOwner" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const }, pipelineIdentity: GITHUB_PIPELINE } }, { ...PLAIN, mount: "computeDigitalOcean", identity: { system: "digitalocean", name: "digitalocean", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } } }]
 const connectors = connectorFunctions({ organization: ORGANIZATION, installed, components })
 const compute = computeFunctions({ organization: ORGANIZATION, installed: WITH_GITHUB, mount: "computeDigitalOcean", system: "digitalocean", components })
 const invoke = (fn: unknown, identity: Record<string, unknown> | null, args: unknown = {}): Promise<any> => (fn as any)._handler(ctxOf(identity), args)
@@ -61,7 +61,7 @@ describe("installing the organization's connectors", () => {
 
   test("installs each listed connector under its mount with the server's own CONNECTION_KEY and its own env", () => {
     const { used, app: target } = app()
-    installConnectors({ app: target, installed, components: { gitHostGithub: { component: "github", env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }, computeDigitalOcean: { component: "do" } } })
+    installConnectors({ app: target, installed, components: { gitHostGithub: { component: "github", env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }, computeDigitalOcean: { component: "do", env: {} } } })
     expect(used).toEqual([
       { component: "github", options: { name: "gitHostGithub", env: { REQUIRE_ACCOUNT_ACTIVATION: "true", CONNECTION_KEY: "app.env.CONNECTION_KEY" } } },
       { component: "do", options: { name: "computeDigitalOcean", env: { CONNECTION_KEY: "app.env.CONNECTION_KEY" } } },
@@ -74,11 +74,44 @@ describe("installing the organization's connectors", () => {
     expect(used).toEqual([])
   })
 
+  test.each([
+    { replacing: "one the organization doesn't install", github: [], compute: ["oldCompute"], reason: "computeDigitalOcean replaces oldCompute, which installed.ts doesn't install" },
+    { replacing: "itself", github: [], compute: ["computeDigitalOcean"], reason: "computeDigitalOcean replaces itself" },
+    { replacing: "one that another replaces too", github: ["old"], compute: ["old"], reason: "old is replaced by more than one connector" },
+  ])("refuses a connector that replaces $replacing, installing nothing", ({ github, compute: replaced, reason }) => {
+    const { used, app: target } = app()
+    const from = (mounts: ReadonlyArray<string>) => mounts.map((mount) => ({ mount, covers: [] }))
+    const [first, second] = installed.map((connector) => ({ ...connector, movesFrom: from(connector.mount === "gitHostGithub" ? github : replaced) }))
+    expect(() => installConnectors({
+      app: target, installed: [first!, second!, { ...first!, mount: "old", movesFrom: [] }],
+      components: { gitHostGithub: { component: "github", env: {} }, computeDigitalOcean: { component: "do", env: {} }, old: { component: "old", env: {} } },
+    })).toThrow(reason)
+    expect(used).toEqual([])
+  })
+
+  test("moves a connection, and its grants, only into a connector that replaces one", async () => {
+    const replacing = connectorFunctions({
+      organization: ORGANIZATION, components: { ...components, github: componentOf("github") },
+      installed: [...installed, { ...PLAIN, mount: "github", identity: { system: "github", name: "GitHub", reach: "repositoryOwner", passkeySites: [], signIn: { _tag: "NotOffered" } }, movesFrom: [{ mount: "gitHostGithub", covers: [] }] }],
+    })
+    for (const mount of ["computeDigitalOcean", "gitHostGithub", "elsewhere"]) {
+      await expect(invoke(replacing.importMovedConnection, null, { mount, connection: {} })).rejects.toThrow(`${mount} replaces no installed connector`)
+      await expect(invoke(replacing.allowMovedConnection, null, { mount, connection: "c", organization: ORGANIZATION, holder: "h", grants: [] })).rejects.toThrow(`${mount} replaces no installed connector`)
+    }
+    expect(calls).toEqual([])
+    await invoke(replacing.importMovedConnection, null, { mount: "github", connection: { sealed: "s" } })
+    await invoke(replacing.allowMovedConnection, null, { mount: "github", connection: "c", organization: ORGANIZATION, holder: "h", grants: [] })
+    expect(calls).toEqual([
+      { function: "github.connection.importSealed", args: { sealed: "s" } },
+      { function: "github.connection.allow", args: { connection: "c", organization: ORGANIZATION, holder: "h", grants: [] } },
+    ])
+  })
+
   test("refuses lists that disagree or name one connector twice, installing nothing", () => {
     const { used, app: target } = app()
-    expect(() => installConnectors({ app: target, installed, components: { gitHostGithub: { component: "github" } } })).toThrow("computeDigitalOcean has no component")
-    expect(() => installConnectors({ app: target, installed: [installed[0]!], components: { gitHostGithub: { component: "github" }, extra: { component: "x" } } })).toThrow("extra is not in installed.ts")
-    expect(() => installConnectors({ app: target, installed: [installed[0]!, installed[0]!], components: { gitHostGithub: { component: "github" } } })).toThrow("more than once")
+    expect(() => installConnectors({ app: target, installed, components: { gitHostGithub: { component: "github", env: {} } } })).toThrow("computeDigitalOcean has no component")
+    expect(() => installConnectors({ app: target, installed: [installed[0]!], components: { gitHostGithub: { component: "github", env: {} }, extra: { component: "x", env: {} } } })).toThrow("extra is not in installed.ts")
+    expect(() => installConnectors({ app: target, installed: [installed[0]!, installed[0]!], components: { gitHostGithub: { component: "github", env: {} } } })).toThrow("more than once")
     expect(used).toEqual([])
   })
 })
@@ -110,7 +143,7 @@ describe("the organization's connection inventory", () => {
 
   test("a compute migration preserves the worker report route of the installed source", async () => {
     const replacement = {
-      mount: "nextCompute", identity: { system: "next-compute", name: "Next compute", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } },
+      ...PLAIN, mount: "nextCompute", identity: { system: "next-compute", name: "Next compute", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } },
       movesFrom: [{ mount: "computeDigitalOcean", covers: [{ provider: "compute", resourceType: "filesystem" }] }],
     }
     const configured = connectorFunctions({

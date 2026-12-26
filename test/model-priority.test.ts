@@ -10,6 +10,7 @@ import { workflowFunctions } from "../app/workflows/functions"
 import { resourceTables } from "../app/workflows/resources"
 import { spendingLimitTables } from "../app/workflows/spending-limit"
 import { legacyAgent } from "./legacy-agent"
+import { PLAIN } from "./github-pipeline"
 
 const model = { provider: "agentic", type: "generative-inference", permissions: ["generate"] }
 const thinking = legacyAgent(Workflow.make({
@@ -32,7 +33,7 @@ test("competing takes of three queued tasks use two installed models and resume 
     "./convex/_generated/api.ts": async () => ({}),
     "./convex/workflows.ts": async () => workflowFunctions({
       workflowNames: ["thinking"], workflows: [thinking], components: componentsGeneric(),
-      connectors: { organization: "acme", installed: [{ mount: "generator", identity: { system: "generator", name: "Generator", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } }] },
+      connectors: { organization: "acme", installed: [{ ...PLAIN, mount: "generator", identity: { system: "generator", name: "Generator", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } }] },
     }),
   })
   t.registerComponent("thinking", (await import(path + "schema.ts")).default, modules)

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { getFunctionName, httpRouter, makeFunctionReference } from "convex/server"
 import { GITHUB_OWNER_ID_VARIABLE, SHARED_PIPELINE_WORKFLOW_REF } from "../app/ci-gate/claims"
-import { GITHUB_ACTIONS_ISSUER, WITH_GITHUB } from "./github-pipeline"
+import { GITHUB_ACTIONS_ISSUER, PLAIN, WITH_GITHUB } from "./github-pipeline"
 import { installCiHttp } from "../app/ci-gate/http"
 import { connectorFunctions } from "../app/connectors/functions"
 import { CI_NPM_PROVISION_PATH } from "../app/connectors/npm-provision"
@@ -31,7 +31,7 @@ test("the npm CI route uses only the signed repository, its pinned account and t
   const mounted = "packageRegistryNpm"
   const config = {
     organization: "acme",
-    installed: [{ mount: mounted, identity: { system: "npm", name: "npm", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } as never }],
+    installed: [{ ...PLAIN, mount: mounted, identity: { system: "npm", name: "npm", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } as never }],
     components: {
       [mounted]: {
         packages: { create: makeFunctionReference<"action">("fixture:createPackage") },
@@ -128,7 +128,7 @@ test("generic connector calls cannot bypass signed npm publisher selection", asy
   const attached = makeFunctionReference<"query">("fixture:npmAttached")
   const connector = connectorFunctions({
     organization: "acme",
-    installed: [{ mount: "npm", identity: { system: "npm", name: "npm", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } as never }, ...WITH_GITHUB],
+    installed: [{ ...PLAIN, mount: "npm", identity: { system: "npm", name: "npm", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } as never }, ...WITH_GITHUB],
     components: { npm: { connection: { types: type, forOrganization: attached } } },
   })
   const now = Math.floor(Date.now() / 1000)

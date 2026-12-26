@@ -1,4 +1,5 @@
 import { ConvexError, v } from "convex/values"
+import { Array, Option, Record, Result } from "effect"
 import { checkConnectionMoveSources } from "./connection-moves"
 import type { InstalledConnector } from "./inventory"
 
@@ -24,10 +25,11 @@ export const connectorAppEnv = {
   JIRA_OAUTH_REDIRECT_URI: v.optional(v.string()),
 }
 
-/** One connector's component, as `convex.config.ts` imports it, and the environment it gets besides `CONNECTION_KEY`. */
+/** One connector's component, as `convex.config.ts` imports it. */
 export interface ConnectorMount<Component> {
   readonly component: Component
-  readonly env?: Readonly<Record<string, unknown>>
+  /** The environment the component gets besides `CONNECTION_KEY`: `{}` when it takes none. */
+  readonly env: Readonly<Record<string, unknown>>
 }
 
 /**
@@ -48,9 +50,14 @@ export const installConnectors = <const Mounts extends Readonly<Record<string, C
   const listed = input.installed.map((connector) => connector.mount)
   const twice = [...new Set(listed.filter((mount, index) => listed.indexOf(mount) !== index))]
   if (twice.length > 0) throw new ConvexError({ tag: "ConnectorListedTwice", message: `the organization lists the connector ${twice.join(", ")} more than once` })
-  const given = Object.keys(input.components)
-  const unmounted = listed.filter((mount) => !given.includes(mount))
-  const unlisted = given.filter((mount) => !listed.includes(mount))
+  const given = new Map<string, Mounts[keyof Mounts]>()
+  for (const mount in input.components) given.set(mount, input.components[mount])
+  const [mounted, unmounted] = Array.partition(listed, (mount) =>
+    Option.match(Option.fromUndefinedOr(given.get(mount)), {
+      onNone: () => Result.fail(mount),
+      onSome: ({ component, env }) => Result.succeed({ mount, component, env }),
+    }))
+  const unlisted = [...given.keys()].filter((mount) => !listed.includes(mount))
   if (unmounted.length > 0 || unlisted.length > 0) {
     throw new ConvexError({
       tag: "ConnectorListsDiffer",
@@ -59,9 +66,8 @@ export const installConnectors = <const Mounts extends Readonly<Record<string, C
   }
   const moveProblems = checkConnectionMoveSources(input.installed)
   if (moveProblems.length > 0) throw new ConvexError({ tag: "ConnectionMoveSourcesInvalid", message: `installed.ts names connectors to replace wrongly: ${moveProblems.join("; ")}` })
-  for (const mount of listed) {
-    const { component, env } = input.components[mount as keyof Mounts]!
-    if (env !== undefined && "CONNECTION_KEY" in env) {
+  for (const { mount, component, env } of mounted) {
+    if (Record.has(env, "CONNECTION_KEY")) {
       throw new ConvexError({ tag: "ConnectionKeyOverridden", message: `${mount} names its own CONNECTION_KEY; every connector seals under the server's` })
     }
     input.app.use(component, { name: mount, env: { ...env, CONNECTION_KEY: input.app.env.CONNECTION_KEY } })

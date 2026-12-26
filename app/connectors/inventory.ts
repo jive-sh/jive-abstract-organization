@@ -3,7 +3,6 @@ import type { FunctionReference } from "convex/server"
 import type { ActivityModelBinding, BoundResource } from "@jive-sh/workflow-platform"
 import { v, type Infer } from "convex/values"
 import type { ConnectorIdentity } from "jive-abstract-connector"
-import type { GitHostPipelineIdentity } from "jive-resource-provider-git-host"
 
 /**
  * One connector the organization installs: the name its component is mounted under, and the connector package's own
@@ -11,18 +10,18 @@ import type { GitHostPipelineIdentity } from "jive-resource-provider-git-host"
  */
 export interface InstalledConnector {
   readonly mount: string
-  /** A git host connector's identity also says how its pipelines' tokens look (`pipelineIdentity`), which the CI gate trusts. */
-  readonly identity: ConnectorIdentity & { readonly pipelineIdentity?: GitHostPipelineIdentity }
-  /** The mounted component implements the requested-resource sign-in and offers APIs. */
-  readonly requestedResources?: true
-  /** The mounted component checks the workflow grant and exact model in its capacity query. */
-  readonly modelGroups?: true
+  /** A git host connector's identity also says how its pipelines' tokens look, which the CI gate reads (`pipelineIdentitiesOf`). */
+  readonly identity: ConnectorIdentity
+  /** Whether the mounted component implements the requested-resource sign-in and offers APIs. */
+  readonly requestedResources: boolean
+  /** Whether the mounted component checks the workflow grant and exact model in its capacity query. */
+  readonly modelGroups: boolean
   /**
    * The connectors this one replaces, which the organization still installs until their connections have moved here:
    * each one's mount, and the resource types (this connector's own names) its sign-in already covers. The deploy moves
-   * each of their connections here without opening its credential (`connectionMovePlan`).
+   * each of their connections here without opening its credential (`connectionMovePlan`). Empty for one that replaces none.
    */
-  readonly movesFrom?: ReadonlyArray<ConnectionMoveSource>
+  readonly movesFrom: ReadonlyArray<ConnectionMoveSource>
 }
 
 /** A resource type of one provider, as a connector's offers and a connection's resources name it. */

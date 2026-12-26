@@ -7,6 +7,7 @@ import { connectorCliTables } from "../app/connectors/cli-tables"
 import { connectorFunctions } from "../app/connectors/functions"
 import type { InstalledConnector } from "../app/connectors/inventory"
 import type { DeploySetupReport, DeploySetupResourceInput } from "../app/connectors/setup"
+import { PLAIN } from "./github-pipeline"
 
 /**
  * What `connectors:runDeploySetup` asks of a connector and answers the deploy, as the deployment's admin runs it. The
@@ -77,7 +78,7 @@ const SERVER = {
 }
 
 const installedOf = ({ mount, system }: FakeConnector): InstalledConnector => ({
-  mount, identity: { system, name: system, reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" } },
+  ...PLAIN, mount, identity: { system, name: system, reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" } },
 })
 const OPERATIONS = { create: "manage", get: "manage", list: "manage", update: "manage", remove: "manage" }
 const schemaOf = ({ provider, resourceType, module, maybeSetup }: FakeConnector) => [{

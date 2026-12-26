@@ -186,7 +186,7 @@ export const connectorFunctions = (input: {
       returns: v.array(v.object({ name: v.string(), value: v.string() })),
       handler: async (ctx) => {
         const installedCompute = await inventory.providing(ctx, COMPUTE_PROVIDER)
-        const compute = installedCompute.filter((connector) => !connector.movesFrom?.some(
+        const compute = installedCompute.filter((connector) => !connector.movesFrom.some(
           ({ mount }) => installedCompute.some((source) => source.mount === mount),
         ))
         if (compute.length > 1) throw new Error(`the organization installs ${compute.length} compute connectors; WORKER_REPORT_URL names one route`)

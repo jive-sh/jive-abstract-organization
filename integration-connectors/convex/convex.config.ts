@@ -14,7 +14,7 @@ installConnectors({
   components: {
     github: { component: github, env: { REQUIRE_ACCOUNT_ACTIVATION: "true", GITHUB_API_URL: app.env.GITHUB_API_URL } },
     computeDigitalOcean: { component: computeDigitalOcean, env: { WORKER_SCOPED_POOL: "jive-compute-test", WORKER_REPORT_URL: app.env.WORKER_REPORT_URL, DIGITALOCEAN_API_URL: app.env.DIGITALOCEAN_API_URL } },
-    signer: { component: signer },
+    signer: { component: signer, env: {} },
   },
 })
 export default app
