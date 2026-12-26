@@ -1,6 +1,24 @@
 import { Schema } from "effect"
-import { consistentResources, ManifestBinding, NamedResource, ResourceBinding } from "./named-resources"
+import {
+  consistentResources,
+  ManifestBinding,
+  NamedResource,
+  ResourceBinding,
+  resolveDeploySetupPlan,
+  type ComputeNamedResource,
+  type DeploySetupLinkedResource,
+  type DeploySetupResource,
+  type OrgNamedResource,
+} from "./named-resources"
 export type ResourceBinding = typeof ResourceBinding.Type & { readonly provider?: string; readonly type?: string }
+export {
+  resolveDeploySetupPlan,
+  type ComputeNamedResource,
+  type DeploySetupLinkedResource,
+  type DeploySetupResource,
+  type NamedResource,
+  type OrgNamedResource,
+}
 
 /**
  * A connector the deploy connects from one of its job's pipeline variables (`NPM_TOKEN`, which Jive's server hands the

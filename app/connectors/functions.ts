@@ -13,6 +13,7 @@ import { pipelineIdentitiesOf } from "../ci-gate/claims"
 import { CI_NPM_PROVISION_PATH, npmProvision } from "./npm-provision"
 import { passkeyConnectorFunctions } from "./passkey"
 import { resourceFunctionOf } from "./resource-function"
+import { deploySetupFunctions } from "./setup"
 import { signInFunctions } from "./sign-in"
 
 const refused = (reason: string) => ({ status: "refused" as const, reason })
@@ -114,6 +115,12 @@ export const connectorFunctions = (input: {
       installed: input.installed,
       components: input.components,
       ...(input.keysModule === undefined ? {} : { keysModule: input.keysModule }),
+    }),
+    ...deploySetupFunctions({
+      organization,
+      installed: input.installed,
+      components: input.components,
+      ...(input.module === undefined ? {} : { module: input.module }),
     }),
     ...cli.functions,
     /**

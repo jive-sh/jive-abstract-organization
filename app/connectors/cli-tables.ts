@@ -36,6 +36,23 @@ export const serializedOperationValidator = v.object({
 })
 export type SerializedOperation = Infer<typeof serializedOperationValidator>
 
+export const serializedResourceArgumentValidator = v.object({
+  argument: v.string(),
+  provider: v.string(),
+  resourceType: v.string(),
+  optional: v.boolean(),
+})
+export type SerializedResourceArgument = Infer<typeof serializedResourceArgumentValidator>
+
+export const serializedSetupValidator = v.object({
+  requires: v.string(),
+  authorizeAt: v.optional(v.literal("createdIn")),
+  resourceArguments: v.array(serializedResourceArgumentValidator),
+  args: v.record(v.string(), serializedObjectFieldValidator),
+  returns: v.any(),
+})
+export type SerializedSetup = Infer<typeof serializedSetupValidator>
+
 export const serializedResourceTypeValidator = v.object({
   name: v.string(),
   module: v.string(),
@@ -54,6 +71,7 @@ export const serializedResourceTypeValidator = v.object({
   changes: v.any(),
   parent: v.any(),
   idParts: v.optional(v.array(v.string())),
+  setup: v.optional(serializedSetupValidator),
   operations: v.array(serializedOperationValidator),
 })
 export type SerializedResourceType = Infer<typeof serializedResourceTypeValidator>

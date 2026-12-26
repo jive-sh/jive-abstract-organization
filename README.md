@@ -179,6 +179,7 @@ no function here.
 | `connections` | internal query, `{}` | The inventory: `[{ connection: "<mount>:<id>", system, types: [{ provider, type }] }]`, every connection of every installed connector, with no credential |
 | `serverEnvironment` | internal action, `{}` | `[{ name, value }]`: the variables the connectors need from this server's own address (a compute connector's `WORKER_REPORT_URL`), which the deploy sets. An action, so on a server that has just started, each connector's first query runs under its own one-second limit |
 | `configurePasskeySigners` | internal action, `{}` | Registers a Convex function handle for `keys:signPasskeyInternal` (`passkeyReference:configureSigner`) on every installed `npm` connector, failing soft on older connector versions (`{ configured, skipped }`); run automatically during deploy right after `keys:initialize` |
+| `runDeploySetup` | internal action, `{ resources }` | Generic deploy-time cross-resource `setup` runner: resolves each declared resource's connection (`<connector>.<id>` or configured/unique `<provider>` default), validates its `setup` contract from the connector's live `connection.schema`, constructs `ResourceRef` arguments (`{ provider, resourceType, id, system?, parts? }`), grants and revokes a single-resource ephemeral permission, and invokes `<mount>:<module>:setup` returning per-resource results (`ready`, `inProgress`, `personNeeded`, `passkeyApproval`, `refused`, or `skipped`) |
 | `call` | public action, `{ connection, module, function, args? }` | One resource function of one of the organization's connections (`repositories.get`, `workers.create`), for a CI-gate job or a person, as the caller's holder; never the connection's, sign-in's or `passkeyReference`'s own functions, and the caller never names the connection or the caller in `args` |
 | `issue` | public action, `{ connection, grant, idToken? }` | A connector's credential for one grant, made for a CI-gate job (never a person), with the job's repository, environment and token |
 | `allow` | public action, `{ connection, holder, grants }` | An owner replaces a holder's grants on a connection (`<mount>:<id>` or `<connector>.<id>`): `{ repository: "<GitHub repository id>" }` (deploy holder `repository:<id>`), `{ ciRepository: "<GitHub repository id>" }` (narrow CI holder `ci-job:<id>`), or `{ account: "self" }` |
@@ -985,20 +986,82 @@ An organization package names its Jive organization in `jive.organization.name`,
   2. it sets `ORGANIZATION_GITHUB_OWNER_ID` from the job's own repository's owner (`GITHUB_REPOSITORY_OWNER_ID`);
   3. it pushes the app;
   4. it sets each variable `connectors:serverEnvironment` names (`WORKER_REPORT_URL`);
-  5. it runs `keys:initialize` if the deployed app exports it as an internal Action, idempotently initializing the
+  5. it connects each connector `jive.organization.connect` lists (`[{ mount, variable, reach }]`) from the job's own
+     variable (`NPM_TOKEN`, which Jive's server hands the deploy job when `jive.cicd.requiredSecrets` lists it), over
+     HTTP with the server's key, never on a command line;
+  6. it runs `keys:initialize` if the deployed app exports it as an internal Action, idempotently initializing the
      organization's sealed P-256 passkey root key and Ed25519 SSH key, and then runs
      `connectors:configurePasskeySigners` if exported to wire the internal `keys:signPasskeyInternal`
      `FunctionHandle` into installed `npm` connectors;
-  6. it connects each connector `jive.organization.connect` lists (`[{ mount, variable, reach }]`) from the job's own
-     variable (`NPM_TOKEN`, which Jive's server hands the deploy job when `jive.cicd.requiredSecrets` lists it), over
-     HTTP with the server's key, never on a command line;
-  7. it prepares compute if installed, provisions only explicit creation requests, applies the direct and named
+  7. if `jive.organization.namedResources` declares any generic resources with a `setup` block, it runs
+     `connectors:runDeploySetup` (internal Action) with those resources in topological dependency order (fast no-op with
+     zero extra Convex calls when none are declared). Each resource's `setup` is dispatched generically from the bound
+     connector's live `connection.schema`: `ready` proceeds, `inProgress` / `personNeeded` / `passkeyApproval` logs a
+     warning on stderr with its reason/URL and proceeds, and `refused` (or a missing internal `connectors:runDeploySetup`
+     export) fails the deploy closed with per-resource diagnostics;
+  8. it prepares compute if installed, provisions only explicit creation requests, applies the direct and named
      bindings, moves any replaced connections, registers the workflows and activates compute, activating it as well
      when any of those steps fails, except while two or more bindings are being applied;
-  8. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
+  9. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
      unless the gate lets it in.
 - `get-config` prints the package's `jive` block, `audit` type-checks it, and `build` and `upload-artifacts` have
   nothing to do, since the deploy pushes source.
+
+### Generic organization resource wiring and deploy-time `setup`
+
+An organization's `package.json` can declare generic named resources across any `<provider>.<resourceType>` under
+`jive.organization.namedResources` (coexisting cleanly with legacy compute `namedResources` and workflow `resources`
+bindings):
+
+```json
+{
+  "jive": {
+    "organization": {
+      "name": "acme",
+      "namedResources": [
+        {
+          "name": "acme-lib-repo",
+          "provider": "git-host",
+          "resourceType": "repository",
+          "id": "acme/lib",
+          "connector": "github.default"
+        },
+        {
+          "name": "acme-lib-package",
+          "provider": "package-registry",
+          "resourceType": "package",
+          "id": "@acme/lib",
+          "setup": {
+            "resources": {
+              "repository": "acme-lib-repo"
+            },
+            "args": {
+              "access": "public",
+              "workflowFile": "pipeline.yml",
+              "environment": "latest"
+            }
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
+- **Fields:** `name` (unique resource key), `provider` (lowercase kebab-case provider kind), `resourceType`, `id`,
+  optional `connector` (`<connector>.<connectionId>` — when omitted, resolves via `connectorProviderDefaults` or the
+  unique active connection for `<provider>.<resourceType>`), and optional `setup` (`resources`: map of setup argument
+  name to either a declared resource key or an inline `{ provider, resourceType, id, connector?, parts? }`; `args`:
+  extra generic arguments matching the provider's `setup` schema).
+- **Static validation (at `get-config`, `deploy-plan`, and `deploy`):** rejects duplicate resource keys, malformed
+  `<connector>.<connectionId>` references, unknown named `setup.resources` references, reserved argument names or
+  collisions, excess/misspelled fields, and dependency cycles. Independent resources preserve declaration order while
+  dependencies are topologically ordered before dependents.
+- **Security & authorization:** `connectors:runDeploySetup` is strictly an internal Convex action (callable only with
+  the deployment's deploy/admin key during deploy, never exposed publicly or over CI HTTP). For each resource, it
+  validates the connector's live `connection.schema`, derives each linked `ResourceRef`'s `system` from its bound
+  connector when available, grants a single-resource ephemeral permission (`organization:deploy-setup:<uuid>`) for
+  `setup.requires`, invokes `<mount>:<module>:setup`, and always revokes the ephemeral grant in `finally`.
 
 Every hook prints its logs and, when it fails, its error and that error's cause on stderr, which the job log shows. Stdout
 holds only `get-config`'s and `deploy-plan`'s answers, the only output the pipeline reads, and the pipeline drops stdout

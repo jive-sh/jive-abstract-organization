@@ -1,4 +1,4 @@
-import type { NamedResource } from "./named-resources"
+import type { DeploySetupResource, NamedResource } from "./named-resources"
 import { Effect, type Redacted } from "effect"
 import { organizationAudience } from "../shared/organization-ci"
 import { ConvexDeployer, type DeploymentTarget } from "./convex-deployer"
@@ -31,6 +31,7 @@ export const deploy = function* (input: {
   readonly source?: { readonly name: string; readonly id: string } | undefined
   readonly githubOwner: { readonly id: string; readonly login: string }
   readonly namedResources?: ReadonlyArray<NamedResource> | undefined
+  readonly setupResources?: ReadonlyArray<DeploySetupResource> | undefined
   readonly bindings?: ReadonlyArray<ResourceBinding> | undefined
   readonly connect?: ReadonlyArray<{ readonly mount: string; readonly reach: ReadonlyArray<string>; readonly value: Redacted.Redacted<string> }> | undefined
 }): Effect.fn.Return<Deployed, unknown, DeploymentProvisioner | ConvexDeployer | OrganizationDirectory | OrganizationServer | GitHubActionsIdTokens> {
@@ -43,7 +44,7 @@ export const deploy = function* (input: {
     return yield* Effect.fail(new NoConvexServer({ organization, cause: "the recorded server changed while preparing the deploy" }))
   }
   const deployer = yield* ConvexDeployer
-  yield* deployer.deploy(target, { organization, githubOwner: input.githubOwner, ...(input.source === undefined ? {} : { source: input.source }), ...(input.namedResources ? { namedResources: input.namedResources } : {}), bindings: input.bindings ?? [], connect: input.connect ?? [] })
+  yield* deployer.deploy(target, { organization, githubOwner: input.githubOwner, ...(input.source === undefined ? {} : { source: input.source }), ...(input.namedResources ? { namedResources: input.namedResources } : {}), ...(input.setupResources ? { setupResources: input.setupResources } : {}), bindings: input.bindings ?? [], connect: input.connect ?? [] })
   const idTokens = yield* GitHubActionsIdTokens
   const idToken = yield* idTokens.idToken(organizationAudience(organization))
   const server = yield* OrganizationServer

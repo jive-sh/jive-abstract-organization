@@ -26,9 +26,18 @@ export { PREPARATION_CALLBACK } from "./dependencies/lock-preparation"
 export { connectorFunctions } from "./connectors/functions"
 export {
   CI_DISCOVER_PATH, CI_ON_PATH, connectorCliTables, DEFAULT_CONNECTORS_MODULE, DEFAULT_DEPENDENCIES_MODULE,
-  providerSchemaValidator, serializedOperationValidator, serializedResourceTypeValidator,
-  type ConnectorCliDataModel, type ConnectorProviderSchema, type SerializedOperation, type SerializedResourceType,
+  providerSchemaValidator, serializedOperationValidator, serializedResourceArgumentValidator,
+  serializedResourceTypeValidator, serializedSetupValidator,
+  type ConnectorCliDataModel, type ConnectorProviderSchema, type SerializedOperation,
+  type SerializedResourceArgument, type SerializedResourceType, type SerializedSetup,
 } from "./connectors/cli-tables"
+export {
+  deploySetupConfigValidator, deploySetupConnectionValidator, deploySetupFunctions,
+  deploySetupItemResultValidator, deploySetupLinkedResourceValidator, deploySetupReportValidator,
+  deploySetupResourceValidator,
+  type DeploySetupConfigInput, type DeploySetupConnection, type DeploySetupItemResult,
+  type DeploySetupLinkedResourceInput, type DeploySetupReport, type DeploySetupResourceInput,
+} from "./connectors/setup"
 export {
   connectResultValidator, discoveredBindingValidator, discoveredConnectionValidator, discoveredConnectorValidator,
   discoverResultValidator, onResultValidator, providerDefaultValidator, resolvedConnectionValidator,

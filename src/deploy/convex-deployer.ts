@@ -1,4 +1,4 @@
-import type { NamedResource } from "./named-resources"
+import { isComputeNamedResource, type DeploySetupResource, type NamedResource } from "./named-resources"
 import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE, sourceRepositoryOf } from "../shared/source-repository"
 import { ConvexHttpClient } from "convex/browser"
 import { makeFunctionReference } from "convex/server"
@@ -42,6 +42,8 @@ export interface DeploySetup {
   readonly source?: { readonly name: string; readonly id: string } | undefined
   /** The workflow resources the manifest binds, applied after the push. */
   readonly namedResources?: ReadonlyArray<NamedResource> | undefined
+  /** Topologically ordered generic named resources declaring deploy-time `setup`, invoked via `connectors:runDeploySetup`. */
+  readonly setupResources?: ReadonlyArray<DeploySetupResource> | undefined
   readonly bindings: ReadonlyArray<ResourceBinding>
   /** The connectors connected from the job's pipeline variables, each with the variable's value, after the push. */
   readonly connect?: ReadonlyArray<{ readonly mount: string; readonly reach: ReadonlyArray<string>; readonly value: Redacted.Redacted<string> }>
@@ -67,6 +69,66 @@ const Connected = Schema.Union([
   Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String }),
   Schema.Struct({ status: Schema.Literal("refused"), reason: Schema.String }),
 ])
+
+/** What `connectors:runDeploySetup` answers on stdout. */
+const DeploySetupItemResultSchema = Schema.Union([
+  Schema.Struct({
+    name: Schema.String,
+    provider: Schema.String,
+    resourceType: Schema.String,
+    id: Schema.String,
+    status: Schema.Literal("ready"),
+  }),
+  Schema.Struct({
+    name: Schema.String,
+    provider: Schema.String,
+    resourceType: Schema.String,
+    id: Schema.String,
+    status: Schema.Literal("inProgress"),
+    retryAfterSeconds: Schema.Number,
+  }),
+  Schema.Struct({
+    name: Schema.String,
+    provider: Schema.String,
+    resourceType: Schema.String,
+    id: Schema.String,
+    status: Schema.Literal("personNeeded"),
+    reason: Schema.String,
+    url: Schema.String,
+  }),
+  Schema.Struct({
+    name: Schema.String,
+    provider: Schema.String,
+    resourceType: Schema.String,
+    id: Schema.String,
+    status: Schema.Literal("passkeyApproval"),
+    reason: Schema.String,
+    url: Schema.String,
+    rpId: Schema.String,
+    passkeyId: Schema.optionalKey(Schema.String),
+  }),
+  Schema.Struct({
+    name: Schema.String,
+    provider: Schema.String,
+    resourceType: Schema.String,
+    id: Schema.String,
+    status: Schema.Literal("refused"),
+    reason: Schema.String,
+  }),
+  Schema.Struct({
+    name: Schema.String,
+    provider: Schema.String,
+    resourceType: Schema.String,
+    id: Schema.String,
+    status: Schema.Literal("skipped"),
+    reason: Schema.String,
+  }),
+])
+
+const DeploySetupReportSchema = Schema.fromJsonString(Schema.Struct({
+  status: Schema.Literals(["ready", "attention", "refused"]),
+  results: Schema.Array(DeploySetupItemResultSchema),
+}))
 
 /** The root functions listed by the deployment's `convex function-spec`. HTTP actions have no function identifier. */
 const FunctionSpec = Schema.fromJsonString(Schema.Struct({
@@ -248,7 +310,38 @@ export class ConvexCliDeployer implements IConvexDeployer {
         "identifier" in fn && fn.identifier === "connectors.js:configurePasskeySigners" && fn.functionType === "Action" && fn.visibility.kind === "internal",
       )
       if (configuresPasskeySigners) yield* convex(["run", "connectors:configurePasskeySigners", "{}"])
-      const compute = setup.namedResources?.length || setup.bindings.some((binding) => binding.provider === "compute" || binding.immutableId !== undefined)
+      const setupResources = setup.setupResources ?? []
+      if (setupResources.length > 0) {
+        const supportsDeploySetup = functions.some((fn) =>
+          "identifier" in fn && fn.identifier === "connectors.js:runDeploySetup" && fn.functionType === "Action" && fn.visibility.kind === "internal",
+        )
+        if (!supportsDeploySetup) {
+          return yield* Effect.fail(new Error("Export connectors:runDeploySetup as an internal Action before declaring manifest resource setup."))
+        }
+        const setupReply = yield* convex(["run", "connectors:runDeploySetup", JSON.stringify({ resources: setupResources })])
+        const report = yield* pipe(
+          Schema.decodeUnknownEffect(DeploySetupReportSchema)(setupReply.stdout.trim()),
+          Effect.mapError(() => new Error("connectors:runDeploySetup returned an unreadable deploy setup report.")),
+        )
+        for (const item of report.results) {
+          if (item.status === "inProgress") {
+            yield* Effect.logWarning(`Deploy setup for ${item.name} (${item.provider}.${item.resourceType} "${item.id}") is in progress; retry after ${item.retryAfterSeconds}s.`)
+          } else if (item.status === "personNeeded") {
+            yield* Effect.logWarning(`Deploy setup for ${item.name} (${item.provider}.${item.resourceType} "${item.id}") requires person action: ${item.reason} (${item.url})`)
+          } else if (item.status === "passkeyApproval") {
+            yield* Effect.logWarning(`Deploy setup for ${item.name} (${item.provider}.${item.resourceType} "${item.id}") requires passkey approval on ${item.rpId}: ${item.reason} (${item.url})`)
+          }
+        }
+        if (report.status === "refused") {
+          const refusedDetails = report.results
+            .filter((item) => item.status === "refused")
+            .map((item) => `${item.name} (${item.provider}.${item.resourceType} "${item.id}"): ${item.reason}`)
+            .join("; ")
+          return yield* Effect.fail(new Error(`Deploy resource setup refused: ${refusedDetails}`))
+        }
+      }
+      const computeNamedResources = (setup.namedResources ?? []).filter(isComputeNamedResource)
+      const compute = computeNamedResources.length > 0 || setup.bindings.some((binding) => binding.provider === "compute" || binding.immutableId !== undefined)
       if (prepare || compute) {
         for (const [name, type] of computeExports) {
           if (!functions.some((fn) => "identifier" in fn && fn.identifier === `computeLauncher.js:${name}` &&
@@ -258,16 +351,16 @@ export class ConvexCliDeployer implements IConvexDeployer {
         }
       }
       if (prepare) {
-        const provision = setup.namedResources?.filter((entry) => entry.create).map(({ connection, instance }) => ({ connection, instance }))
+        const provision = computeNamedResources.filter((entry) => entry.create).map(({ connection, instance }) => ({ connection, instance }))
         yield* convex(["run", "computeLauncher:prepare", JSON.stringify({
-          organization: setup.organization, ...(provision?.length ? { provision } : {}),
+          organization: setup.organization, ...(provision.length > 0 ? { provision } : {}),
         })])
       }
       // A bind call that failed may still have committed, so while two or more are being applied the deploy cannot know
       // which applied: a machine started then could hold a mix of old and new bindings.
       let bindingsMayBeMixed = false
       const heldSteps = Effect.gen(function* () {
-        for (const entry of setup.namedResources ?? []) {
+        for (const entry of computeNamedResources) {
           if (!entry.create) continue
           if (!setup.source) return yield* Effect.fail(new Error("Provisioning requires the deploy repository."))
           yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:provisionResource`, JSON.stringify({

@@ -46,8 +46,9 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
         () => newClient().action(makeFunctionReference<"action">(path), {}),
       ]) await expect(call()).rejects.toThrow("Could not find public function")
     }
-    for (const name of ["connections", "serverEnvironment", "configurePasskeySigners"]) {
+    for (const name of ["connections", "serverEnvironment", "configurePasskeySigners", "runDeploySetup"]) {
       await expect(newClient().query(makeFunctionReference<"query">(`connectors:${name}`), {})).rejects.toThrow("Could not find public function")
+      await expect(newClient().action(makeFunctionReference<"action">(`connectors:${name}`), {})).rejects.toThrow("Could not find public function")
     }
     // The CI gate's functions are public, and answer a caller with no token only that it may not.
     expect(await newClient().query(makeFunctionReference<"query">("connectors:caller"), {})).toMatchObject({ status: "refused" })
