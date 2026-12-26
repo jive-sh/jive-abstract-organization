@@ -86,8 +86,28 @@ describe("a call to classify", () => {
   })
 })
 
+describe("a call on a bound bucket", () => {
+  const BUCKET = "account-1/default/reports"
+  const bucket = (...permissions: ReadonlyArray<string>) => call("object-store", "bucket", BUCKET, permissions, "buckets")
+  const written = { key: "report.json", bytesBase64: "e30=", ifVersion: "v1" }
+  const removed = { key: "report.json", ifVersion: "v1" }
+
+  test("reads and writes the objects of that bucket, each by its own permission", () => {
+    expect(bucket("read")("getObject", { key: "report.json" })).toEqual(Option.some({ key: "report.json", id: BUCKET }))
+    expect(bucket("write")("putObject", written)).toEqual(Option.some({ ...written, id: BUCKET }))
+    expect(bucket("write")("removeObject", removed)).toEqual(Option.some({ ...removed, id: BUCKET }))
+  })
+
+  test("is refused where the step may only read, only write, or names more than the operation takes", () => {
+    expect(bucket("read")("putObject", written)).toEqual(refused)
+    expect(bucket("read")("removeObject", removed)).toEqual(refused)
+    expect(bucket("write")("getObject", { key: "report.json" })).toEqual(refused)
+    for (const more of [{ id: BUCKET }, { id: "account-1/default/other" }, { bucket: "other" }, { connection: "c:2" }]) expect(bucket("read", "write")("putObject", { ...written, ...more })).toEqual(refused)
+  })
+})
+
 test("a call on a service that takes data only never names an id", () => {
-  const services = [["object-store", "bucket", "bucket-1", "buckets"], ["skill-files", "library", "one", "libraries"]] as const
+  const services = [["object-store", "bucket", "account-1/default/reports", "buckets"], ["skill-files", "library", "one", "libraries"]] as const
   expect(Array.map(services, ([provider, type, instance, module]) => call(provider, type, instance, ["read", "write"], module)("get", { id: instance }))).toEqual([refused, refused])
 })
 

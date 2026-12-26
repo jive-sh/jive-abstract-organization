@@ -905,6 +905,8 @@ A child key or path stays in the request. For example, a step listing `inputs` c
 | `classifier.classifier` | `classifiers:classify` | `state`, `questions` | `classify` |
 | `object-store.bucket` | `buckets:getObject` | `key` | `read` |
 | `object-store.bucket` | `buckets:listObjects` | `prefix`, optional `cursor` | `read` |
+| `object-store.bucket` | `buckets:putObject` | `key`, `bytesBase64`, `ifVersion` | `write` |
+| `object-store.bucket` | `buckets:removeObject` | `key`, `ifVersion` | `write` |
 | `skill-files.library` | `libraries:listSkills` | none | `read` |
 | `skill-files.library` | `libraries:listFiles` | optional `cursor` | `read` |
 | `skill-files.library` | `libraries:readFile` | `path` | `read` |
@@ -1068,7 +1070,8 @@ An organization package names its Jive organization in `jive.organization.name`,
 find, and the audit ends by listing each that failed. Before 0.60.0 it only type-checked. The template is set up for it. An
 organization made earlier needs:
 
-- **a `tsconfig.json` that reads all of its TypeScript.** The template's is
+- **a `tsconfig.json` that reads its TypeScript.** Since 0.67.0 a file it leaves out is type-checked too, with the options of the
+  nearest `tsconfig.json` above it. The template's is
   `{ "extends": "jive-abstract-organization/tsconfig.package.json" }`: the library's strict settings and the web's types, for
   every TypeScript file of the organization. `src/convex/tsconfig.json` stays as Convex wrote it.
 - **its code formatted with the library's settings.** The audit names each file that isn't, and prints the command that
@@ -1263,6 +1266,10 @@ Upgrading to 0.66.0: `dependencyFunctions` takes what may be absent as an Option
 
 A shared pipeline that prepares lockfiles sends `jiveSha256` and no `config`, as @jive-sh/jive's has since its copy of
 `preparation-artifacts.ts` went, which this package no longer has either.
+
+Upgrading to 0.67.0: `jive-organization cicd audit` runs jive-abstract-library 0.22.0's audit, which can turn red on code that passed. It
+type-checks every TypeScript file git tracks, where it only named those that no `tsconfig.json` reads, and it refuses a variable declared
+with an exclamation mark (`let backend!: Backend`), which TypeScript lets code read before it holds anything.
 
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.
