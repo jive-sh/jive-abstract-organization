@@ -193,7 +193,7 @@ export const start = async (server: Server) => {
         diagnostics: queryGeneric(recording("diagnostics", () => ["one attempt"])),
       }),
       ...Object.fromEntries(RESOURCE_MODULES.map((module) => [`./${mount}/${module}.ts`, () => Promise.resolve(
-        Object.fromEntries(["create", "get", "list", "update", "remove", "ingestBatch"].map((name) => [name, actionGeneric(recording(`${module}.${name}`, () => connector.answer))])),
+        Object.fromEntries(["create", "get", "list", "update", "remove", "ingestBatch", "setup"].map((name) => [name, actionGeneric(recording(`${module}.${name}`, () => connector.answer))])),
       )])),
     })
   }

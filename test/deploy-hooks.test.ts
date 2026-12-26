@@ -438,7 +438,7 @@ describe("the Convex CLI deploy", () => {
 describe("organization manifest", () => {
   test("the template's manifest names its Jive organization", async () => {
     const manifest = await Effect.runPromise(decodeOrganizationManifest(await Bun.file(new URL("../src/template/package.json", import.meta.url)).text()))
-    expect(manifest.jive.organization).toEqual({ name: "example-jive-organization", npmProvisionOnUnprotectedRef: Option.none(), namedResources: [], resources: [], connect: [] })
+    expect(manifest.jive.organization).toEqual({ name: "example-jive-organization", namedResources: [], resources: [], connect: [] })
   })
 
   test("a manifest with no organization name is refused", async () => {

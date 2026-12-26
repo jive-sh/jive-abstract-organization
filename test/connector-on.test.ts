@@ -193,6 +193,23 @@ describe("what runs", () => {
     expect(calls).toEqual([])
   })
 
+  test("is never setup, even if a connector's schema lists setup as an operation", async () => {
+    const listedSetup = {
+      name: "setup", requires: "write", authorizeAt: "createdIn", idArguments: [],
+      args: { id: { fieldType: { type: "string" }, optional: false } }, returns: { type: "object", value: {} },
+    }
+    const exposingSetup = withMaple({
+      ...maple,
+      maybeSchema: Option.some(() => [{ provider: "observability", resourceTypes: [resourceType("monitor", "monitors", [listedSetup])] }]),
+    })
+    const { answer: unlistedAnswer, calls: unlistedCalls } = await on(NAMED, owner, { ...MONITORS, action: "setup" })
+    expect(unlistedAnswer).toEqual(refusedOn("observability.monitor has no action setup on maple."))
+    expect(unlistedCalls).toEqual([])
+    const { answer: listedAnswer, calls: listedCalls } = await on(exposingSetup, owner, { ...MONITORS, action: "setup", args: { id: "prod" } })
+    expect(listedAnswer).toEqual(refusedOn("setup runs only through organization deploy setup."))
+    expect(listedCalls).toEqual([])
+  })
+
   test.each([
     { name: "that doesn't say its schema", maybeSchema: Option.none(), reason: "Connector maple does not expose connection.schema; upgrade it to jive-abstract-connector 0.12.0 or later." },
     { name: "whose schema lacks the resource", maybeSchema: Option.some(() => [{ provider: "observability", resourceTypes: [resourceType("metric", "metrics")] }]), reason: "Connector maple does not provide observability.monitor." },
@@ -250,6 +267,32 @@ describe("the routes a CI job calls", () => {
   test.each([{ path: CI_DISCOVER_PATH, body: {} }, { path: CI_ON_PATH, body: INGEST }])("refuse a pull_request_target job on $path", async ({ path, body }) => {
     const { status, calls } = await post(path, { ...buildJob, event_name: "pull_request_target" }, body)
     expect(status).toBe(403)
+    expect(calls).toEqual([])
+  })
+
+  test.each([
+    { name: "a deploy job", identity: deployJob },
+    { name: "a build job", identity: buildJob },
+  ])("refuse setup over /ci/connectors/on for $name before calling the component, even if schema lists setup", async ({ identity }) => {
+    const listedSetup = {
+      name: "setup", requires: "write", authorizeAt: "createdIn", idArguments: [],
+      args: { id: { fieldType: { type: "string" }, optional: false } }, returns: { type: "object", value: {} },
+    }
+    const exposingSetup = withMaple({
+      ...maple,
+      maybeSchema: Option.some(() => [{ provider: "observability", resourceTypes: [resourceType("monitor", "monitors", [listedSetup])] }]),
+    })
+    const { app, calls } = await start(exposingSetup)
+    const response = await app.fetch(CI_ON_PATH, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${await tokenOf(identity)}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ ...MONITORS, action: "setup", args: { id: "prod" } }),
+    })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({
+      ...refusal("setup runs only through organization deploy setup."),
+      connection: { ...PROD, source: "default" },
+    })
     expect(calls).toEqual([])
   })
 

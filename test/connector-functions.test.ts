@@ -142,6 +142,17 @@ const registerFakeComponent = (app: ReturnType<typeof convexTest>, mount: string
     [`./${mount}/sites.ts`]: () => Promise.resolve({
       get: actionGeneric(answer("sites", "get")),
       publication: actionGeneric(answer("sites", "publication")),
+      setup: actionGeneric(answer("sites", "setup")),
+    }),
+    [`./${mount}/packages.ts`]: () => Promise.resolve({
+      get: actionGeneric(answer("packages", "get")),
+      create: actionGeneric(answer("packages", "create")),
+      update: actionGeneric(answer("packages", "update")),
+      setup: actionGeneric(answer("packages", "setup")),
+    }),
+    [`./${mount}/widgets.ts`]: () => Promise.resolve({
+      get: actionGeneric(answer("widgets", "get")),
+      setup: actionGeneric(answer("widgets", "setup")),
     }),
     [`./${mount}/workers.ts`]: () => Promise.resolve({
       create: actionGeneric(answer("workers", "create")),
@@ -575,10 +586,45 @@ describe("calling a connector through the CI gate", () => {
     expect(toComponents()).toEqual([])
   })
 
-  test("exposes no legacy Pages routes or site-publishing exports", () => {
-    const { connectors } = startServer({ connectorsList: installed, signInOf: {} })
-    expect(Object.keys(connectors.ci).filter((path) => path.includes("/pages"))).toEqual([])
-    expect(Object.keys(appIndex).filter((name) => /pages|pipeline(?:site|archive|publication)|largest_archive/i.test(name))).toEqual([])
+  test("refuses setup generically across connectors on connectors:call and /ci/connectors/call before calling the component", async () => {
+    const customConnector: InstalledConnector = {
+      ...PLAIN,
+      mount: "customWidgets",
+      identity: { system: "custom", name: "Custom", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" } },
+    }
+    held["packageRegistryNpm"] = { [ORGANIZATION]: ["n1"] }
+    held["customWidgets"] = { [ORGANIZATION]: ["w1"] }
+    const server = startServer({ connectorsList: [...installedWithNpm, customConnector], signInOf: {} })
+    const bearer = await signJobToken()
+    const refusedSetup = { status: "refused", reason: "setup runs only through organization deploy setup." }
+    for (const target of [
+      { connection: "packageRegistryNpm:n1", module: "packages", function: "setup", args: { id: "@jive-sh/demo" } },
+      { connection: "gitHostGithub:g1", module: "sites", function: "setup", args: { id: "jive-sh/site" } },
+      { connection: "customWidgets:w1", module: "widgets", function: "setup", args: { id: "widget-1" } },
+    ]) {
+      expect(await callAs(server, Option.some(owner), target)).toEqual(refusedSetup)
+      expect(await callAs(server, Option.some(job), target)).toEqual(refusedSetup)
+      expect(await server.ciPost("/ci/connectors/call", target, bearer)).toEqual({ status: 200, body: refusedSetup })
+    }
+    expect(toComponents()).toEqual([])
+  })
+
+  test("exposes no legacy Pages routes, package-registry provision routes, or site-publishing exports", async () => {
+    const server = startServer({ connectorsList: installedWithNpm, signInOf: {} })
+    expect(Object.keys(server.connectors.ci).sort()).toEqual([
+      "/ci/connectors/call",
+      "/ci/connectors/discover",
+      "/ci/connectors/issue",
+      "/ci/connectors/on",
+    ])
+    expect(Object.keys(appIndex).filter((name) => /pages|pipeline(?:site|archive|publication)|largest_archive|provision/i.test(name))).toEqual([])
+    const bearer = await signJobToken()
+    const response = await server.app.fetch(["/ci", "package-registry", "provision"].join("/"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
+      body: JSON.stringify({ packageName: "@jive-sh/demo" }),
+    })
+    expect(response.status).toBe(404)
   })
 })
 

@@ -16,7 +16,6 @@ import { componentFunction } from "./component-function"
 import { connectionMoveFunctions } from "./connection-moves"
 import { connectionValidator, ConnectorInventory, type ConnectionAddress, type InstalledConnector, type InventoryReader } from "./inventory"
 import type { InstallConnector } from "./missing-connector"
-import { CI_NPM_PROVISION_PATH, npmProvision } from "./npm-provision"
 import { passkeyConnectorFunctions } from "./passkey"
 import type { RepositoryAccounts } from "./repository-accounts"
 import { resourceFunctionOf } from "./resource-function"
@@ -36,8 +35,6 @@ const refused = (reason: string) => ({ status: "refused" as const, reason })
 export interface ConnectorSettings {
   /** The account of each connector that each repository uses, for an organization that keeps several (`repositoryAccountFunctions`). */
   readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>
-  /** Whether a job on a branch without protection may have its npm package made. */
-  readonly npmProvisionOnUnprotectedRef: boolean
   /** Why this organization takes no new connector, for the app to show. */
   readonly maybeInstallBlocked: Option.Option<string>
   /** The mounts whose sign-in attempts `signInDiagnostics` lists. */
@@ -59,7 +56,6 @@ export interface ConnectorSettings {
 }
 export const CONNECTOR_DEFAULTS: ConnectorSettings = {
   maybeRepositoryAccounts: Option.none(),
-  npmProvisionOnUnprotectedRef: false,
   maybeInstallBlocked: Option.none(),
   signInDiagnosticMounts: [],
   signInOf: {},
@@ -323,8 +319,8 @@ export const connectorFunctions = (input: ConnectorSettings & {
     }),
     /**
      * Calls one function of one of the organization's connections for a job the CI gate let in or a person Jive signed a
-     * token for: a resource type's function (`repositories.get`, `workers.create`), never the connection's own. The
-     * connector is given the connection and the caller, as this server read them, and checks the caller's grant on what
+     * token for: a resource type's function (`repositories.get`, `workers.create`), never the connection's own or `setup`.
+     * The connector is given the connection and the caller, as this server read them, and checks the caller's grant on what
      * the call touches before it opens the credential; the credential itself never leaves the connector.
      */
     call: action({
@@ -349,10 +345,6 @@ export const connectorFunctions = (input: ConnectorSettings & {
   return {
     ...functions,
     ci: {
-      [CI_NPM_PROVISION_PATH]: npmProvision({
-        organization, installed: input.installed, components, npmProvisionOnUnprotectedRef: input.npmProvisionOnUnprotectedRef,
-        ...Record.getSomes({ repositoryAccounts: maybeRepositoryAccounts }),
-      }),
       "/ci/connectors/call": ciOperation(call, {
         connection: ciArguments.string, module: ciArguments.string, function: ciArguments.string, args: ciArguments.optional,
       }),

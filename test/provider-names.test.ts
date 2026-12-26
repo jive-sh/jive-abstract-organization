@@ -14,9 +14,6 @@ const EXCEPTIONS: Readonly<Record<string, string>> = {
   // https://github.com/jive-sh/jive-abstract-organization/issues/15
   "app/compute/prepare.ts": "compute on DigitalOcean",
   "app/workflows/organization-resources.ts": "compute on DigitalOcean",
-  // https://github.com/jive-sh/jive-abstract-organization/issues/16
-  "app/connectors/npm-provision.ts": "creating npm packages",
-  "app/connectors/resource-function.ts": "creating npm packages",
 }
 
 /** The systems Jive has connectors for. A comparison with any other name is caught by what it is compared with. */

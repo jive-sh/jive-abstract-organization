@@ -210,7 +210,7 @@ no function here.
 | `signPasskey` | internal action, `{ key, rpId, credentialId?, signedBytes }` | Signs for the connector the key belongs to, only for a site it declares. Connectors reach it through the handle they were given |
 | `runDeploySetup` | internal action, `{ resources }` | Generic deploy-time cross-resource `setup` runner: resolves each declared resource's connection (`<connector>.<id>` or configured/unique `<provider>` default), validates its `setup` contract from the connector's live `connection.schema`, reads each bound linked resource's authoritative `immutableId` via `<linkedMount>:<linkedModule>:get` under a single-resource ephemeral `requires.get` grant revoked in `finally` (failing closed on miss, refusal, invalid `immutableId`, or error; omitting `immutableId` only when the found resource carries no `immutableId` field), constructs `ResourceRef` arguments (`{ provider, resourceType, id, system?, parts?, immutableId? }`), grants and revokes a single-resource ephemeral `setup.requires` permission, and invokes `<mount>:<module>:setup` returning per-resource results (`ready`, `inProgress`, `personNeeded`, `passkeyApproval`, `refused`, or `skipped`) |
 | `removeResource` | internal action, `{ connection, provider, resourceType, id }` | Removes one resource through one of the organization's connections (`<connector>.<id>` or `<mount>:<id>`), as the organization: a holder made for this one call is granted the permission the connector's live `connection.schema` names in `requires.remove`, on that one resource, then `<mount>:<module>:remove` runs with `{ id }`, and the grant is revoked in `finally`. It answers what the connector answers, unchanged (npm's `packages.remove`: `removed`, `missing`, `personNeeded` or `refused`). Refused before any grant for a connection that isn't the organization's, a connector without `connection.schema`, or a type it doesn't provide |
-| `call` | public action, `{ connection, module, function, args? }` | One resource function of one of the organization's connections (`repositories.get`, `workers.create`), for a CI-gate job or a person, as the caller's holder; never the connection's, sign-in's or `passkeyReference`'s own functions, and the caller never names the connection or the caller in `args` |
+| `call` | public action, `{ connection, module, function, args? }` | One resource function of one of the organization's connections (`repositories.get`, `workers.create`), for a CI-gate job or a person, as the caller's holder; never `setup` (which runs only through `connectors:runDeploySetup`) or the connection's, sign-in's or `passkeyReference`'s own functions, and the caller never names the connection or the caller in `args` |
 | `issue` | public action, `{ connection, grant, idToken? }` | A connector's credential for one grant, made for a CI-gate job (never a person), with the job's repository, environment and token |
 | `allow` | public action, `{ connection, holder, grants }` | An owner replaces a holder's grants on a connection (`<mount>:<id>` or `<connector>.<id>`): `{ repository: "<GitHub repository id>" }` (deploy holder `repository:<id>`), `{ ciRepository: "<GitHub repository id>" }` (narrow CI holder `ci-job:<id>`), or `{ account: "self" }` |
 | `caller` | public query, `{}` | Who the server takes the caller for (`{ status: "allowed", kind, holder }` or `{ status: "refused", reason }`); the deploy checks it with its own job's token |
@@ -223,7 +223,7 @@ no function here.
 | `connect` | public action, `{ connector, id?, inputs?, requested?, blob?, reach? }` | Owner-only: if `<connector>` is not installed yet, initiates installing `jive-connector-<connector>` through `dependencies:add` (returning `{ status: "installing", ... }`, idempotently reporting `alreadyPending: true` while deploying); once installed, starts a device-code sign-in or completes a direct `blob` connect under `<connector>.<id>` (defaulting `id` to `"default"`, supporting multiple accounts per connector) |
 | `pollConnect` | public action, `{ connector, requestId, id? }` | Owner-only: polls a device-code `connect` request and records the `<connector>.<id>` alias on completion |
 | `disconnect` | public action, `{ connection?, connectionId?, forgetUnreadable? }` | Owner-only: disconnects a connection addressed by `<connector>.<id>` or legacy `<mount>:<id>`, cleaning up its stored alias and any default pointing to it |
-| `on` | public action, `{ provider, resource, action, connector?, workflow?, args? }` (also `POST /ci/connectors/on`) | Generic `<resource-provider>.<resource> <action>` dispatch: resolves the target connection by precedence (explicit `connector` override > organization binding for calling repository or workflow > organization default for `<provider>`), reads `<module>.<action>` from the connector's live `connection.schema`, enforces `resourceFunctionOf`, and invokes the connector under the caller's verified holder (`account:<account>`, deploy `repository:<repoId>`, or narrow CI `ci-job:<repoId>`) |
+| `on` | public action, `{ provider, resource, action, connector?, workflow?, args? }` (also `POST /ci/connectors/on`) | Generic `<resource-provider>.<resource> <action>` dispatch: resolves the target connection by precedence (explicit `connector` override > organization binding for calling repository or workflow > organization default for `<provider>`), reads `<module>.<action>` from the connector's live `connection.schema`, enforces `resourceFunctionOf` (refusing `setup`, which runs only through `connectors:runDeploySetup`), and invokes the connector under the caller's verified holder (`account:<account>`, deploy `repository:<repoId>`, or narrow CI `ci-job:<repoId>`) |
 | `setProviderDefault` / `clearProviderDefault` | public mutations, `{ provider, connection }` / `{ provider }` | Owner-only: configures or clears the organization's default connection (`<connector>.<id>` or `<mount>:<id>`) for a `<resource-provider>` |
 | `setBinding` / `removeBinding` | public mutations, `{ scopeKind, scopeId, provider, resource?, connection }` | Owner-only: declares or removes a repository (`"repository"`) or workflow (`"workflow"`) binding for a `<resource-provider>` (optionally narrowed to `<resource>`) |
 
@@ -255,7 +255,7 @@ Organizations spreading `...connectorCliTables` into `src/convex/schema.ts` and 
   automatically by `installCiHttp`) admit organization owners/members (`account:<account>`), deploy jobs passing
   `pipelineJobOf` (`repository:<repoId>`), and non-deploy shared-pipeline CI jobs (`context`, `build`, same-repo
   `pull_request`) passing `pipelineCiJobOf` under the separate `ci-job:<repoId>` holder. Deploy-only routes
-  (`/ci/connectors/call`, `/ci/connectors/issue`, `/ci/caller`, `/ci/package-registry/provision`, `/ci/compute/*`) remain
+  (`/ci/connectors/call`, `/ci/connectors/issue`, `/ci/caller`, `/ci/compute/*`) remain
   gated solely by `pipelineJobOf`, and `pull_request_target`, `schedule`, self-hosted runners,
   other-org repositories, non-shared workflows, and tokens older than one hour are always refused.
 
@@ -883,8 +883,9 @@ function of the connector the resource is bound to, as its run:
 2. `callResource` (`workflowFunctions`) reads, through `resourceOfRun`, whether the step's access lists the resource and
    which connection and instance the organization bound it to. A step that doesn't list it, a resource left unbound and
    the machines the step runs on are each refused with why.
-3. The function must be one a caller may call: never a connection's or sign-in's own function, and arguments that name
-   neither the connection nor the caller (`resourceFunctionOf`, the same rule `call` holds a CI job or a person to).
+3. The function must be one a caller may call: never a connection's or sign-in's own function, never `setup` (which runs
+   only through `connectors:runDeploySetup`), and arguments that name neither the connection nor the caller
+   (`resourceFunctionOf`, the same rule `call` and `on` hold a CI job or a person to).
 4. The organization checks the run is still active for that workflow and step. It matches the module, operation
    and required permission to the declared resource's provider definition and supplies the bound instance.
    A conflicting ID, a sibling resource's operation and an unrestricted list are refused.
@@ -1228,6 +1229,16 @@ Upgrading to 0.60.0: `jive-organization cicd audit` runs the shared lint, format
 
 Upgrading to 0.62.0: `workflowCommentFunctions` takes `maybeAnsweredBy: Option.some("<workflow>")` where it took `answeredBy`. It has no
 default: an organization whose comments no workflow answers says `Option.none()`.
+
+Upgrading to 0.63.0 (removing npm package provisioning): the npm-specific CI package provisioning route and unprotected
+ref setting are gone, and ordinary connector calls (`connectors:call`, `/ci/connectors/call`, `connectors:on`,
+`/ci/connectors/on`, and `workflows:callResource`) now refuse `setup` generically (`setup` runs only through the
+internal `connectors:runDeploySetup` action). In this order:
+1. Move the organization to `jive-connector-npm` 0.7.0 or later (which refuses `packages.create`, refuses
+   caller-supplied `changes.publishers` on `packages.update`, and restricts `packages.setup` to deploy setup inside the
+   connector) and move libraries to `jive-abstract-library` 0.21.0 or later.
+2. Remove `npmProvisionOnUnprotectedRef` from the organization's `package.json`, `src/convex/http.ts`, and
+   `src/convex/connectors.ts` if present.
 
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

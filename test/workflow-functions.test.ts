@@ -651,6 +651,7 @@ describe("a run's call on its resource", () => {
   test.each([
     { name: "a connection's own function", call: { module: "connection", function: "allow" }, reason: "connection.allow is not a resource function a caller may call" },
     { name: "the sign-in's", call: { module: "deviceSignIn", function: "start" }, reason: "deviceSignIn.start is not a resource function a caller may call" },
+    { name: "a resource's setup function", call: { function: "setup" }, reason: "setup runs only through organization deploy setup." },
     { name: "arguments naming the caller", call: { args: { caller: { holder: "account:owner" } } }, reason: "a call's arguments are an object, and never name the connection or the caller: this server does" },
     { name: "arguments naming the connection", call: { args: { connection: "2" } }, reason: "a call's arguments are an object, and never name the connection or the caller: this server does" },
   ])("is refused for $name, and reaches no connector", async ({ call, reason }) => {
