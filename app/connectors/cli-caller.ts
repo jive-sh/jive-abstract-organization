@@ -1,5 +1,5 @@
 import type { Auth } from "convex/server"
-import { Option } from "effect"
+import { Option, Result } from "effect"
 import { callerOf, type Caller } from "../callers"
 import { ciJobHolder, githubOwnerIdOfServer, pipelineCiJobOf, type PipelineCiJob, type PipelineIdentity } from "../ci-gate/claims"
 
@@ -14,6 +14,8 @@ export type CliCaller =
 type CliCallerAnswer =
   | { readonly status: "allowed"; readonly caller: CliCaller }
   | { readonly status: "refused"; readonly reason: string }
+
+const NOT_AN_OWNER = "Only an owner of this organization may manage connectors."
 
 export const cliCallerOf = async (
   ctx: { readonly auth: Auth },
@@ -32,4 +34,15 @@ export const cliCallerOf = async (
   const narrow = pipelineCiJobOf(maybeIdentity, expected)
   if (narrow.status !== "allowed") return narrow
   return { status: "allowed", caller: { kind: "ci-job", holder: ciJobHolder(narrow.job), job: narrow.job } }
+}
+
+/** The account of the owner who calls, or why nobody else may manage the connectors: no member, and no job of any kind. */
+export const ownerOf = async (
+  ctx: { readonly auth: Auth },
+  input: { readonly organization: string; readonly pipelineIdentities: ReadonlyArray<PipelineIdentity> },
+): Promise<Result.Result<string, { readonly status: "refused"; readonly reason: string }>> => {
+  const who = await cliCallerOf(ctx, { ...input, allowNarrowCiJob: false })
+  if (who.status !== "allowed") return Result.fail(who)
+  if (who.caller.kind !== "person" || who.caller.role !== "owner") return Result.fail({ status: "refused", reason: NOT_AN_OWNER })
+  return Result.succeed(who.caller.account)
 }

@@ -35,6 +35,10 @@ export const buildJob = Struct.omit(deployJob, ["environment"])
 export const pullRequestJob = {
   ...buildJob, event_name: "pull_request", ref: "refs/pull/12/merge", workflow_ref: "jive-sh/jive/.github/workflows/pipeline.yml@refs/pull/12/merge",
 }
+/** The jobs of the shared pipeline: none of them manages anything. */
+export const JOBS: ReadonlyArray<{ readonly name: string; readonly maybeIdentity: Option.Option<object> }> = [
+  { name: "a deploy job", maybeIdentity: Option.some(deployJob) }, { name: "a build job", maybeIdentity: Option.some(buildJob) }, { name: "a pull request's job", maybeIdentity: Option.some(pullRequestJob) },
+]
 /** Every caller that is neither a person of the organization nor a job of its shared pipeline, and the call with no token at all. */
 export const STRANGERS: ReadonlyArray<{ readonly name: string; readonly maybeIdentity: Option.Option<object> }> = [
   { name: "a call with no token", maybeIdentity: Option.none() },
@@ -90,6 +94,7 @@ const offered = (provider: string, resourceTypes: ReadonlyArray<ReturnType<typeo
   maybeSchema: Option.some(() => [{ provider, resourceTypes }]),
   accounts: [],
   answer: { status: "done" },
+  signIn: SIGN_IN,
 })
 
 export interface Connector {
@@ -101,8 +106,27 @@ export interface Connector {
   readonly accounts: ReadonlyArray<object>
   /** What every function of its resource types answers. */
   readonly answer: unknown
+  readonly signIn: SignIn
+}
+/** What a connector answers while a person signs in to it. An account that connects is listed from then on. */
+interface SignIn {
+  readonly connect: object
+  readonly start: object
+  readonly poll: object
+  readonly present: object
+  /** Lets it take another account: none for a connector that has no such function. */
+  readonly maybeActivate: Option.Option<() => unknown>
+}
+export const STARTED = { status: "started", requestId: "req-1", verificationUrl: "https://auth.example.test/device", userCode: "ABCD", expiresAt: 1_900_000_000_000, pollAfterMs: 5000 }
+const SIGN_IN: SignIn = {
+  connect: { status: "connected", connection: "new", account: { id: "id-new", name: "name-new" } },
+  start: STARTED,
+  poll: { status: "connected", account: "approved", connectionId: "new" },
+  present: STARTED,
+  maybeActivate: Option.none(),
 }
 const OBSERVABILITY = offered("observability", [resourceType("monitor", "monitors"), resourceType("metric", "metrics", [INGEST])])
+/** An account as its connector lists it. */
 export const account = (connection: string) => ({ connection, account: { id: `id-${connection}`, name: `name-${connection}` }, expiresAt: NULL })
 
 type Settings = Omit<Parameters<typeof connectorFunctions>[0], "organization" | "installed" | "components">
@@ -121,8 +145,10 @@ interface Rows {
   readonly connectorRepositoryBindings: ReadonlyArray<object>
   /** What each resource a workflow declares is bound to. */
   readonly resourceBindings: ReadonlyArray<object>
+  /** The device sign-ins that haven't ended. */
+  readonly connectorPendingConnects: ReadonlyArray<object>
 }
-export const NO_ROWS: Rows = { connectorConnectionAliases: [], connectorProviderDefaults: [], connectorRepositoryBindings: [], resourceBindings: [] }
+export const NO_ROWS: Rows = { connectorConnectionAliases: [], connectorProviderDefaults: [], connectorRepositoryBindings: [], resourceBindings: [], connectorPendingConnects: [] }
 export const SERVER: Server = {
   installed: [GITHUB, MAPLE, DATADOG],
   settings: {},
@@ -167,6 +193,8 @@ export const start = async (server: Server) => {
   for (const [mount, connector] of Object.entries(server.connectors)) {
     if (!server.installed.some((one) => one.mount === mount)) continue
     const ended = new Set<unknown>()
+    const added: Array<object> = []
+    const { signIn } = connector
     const recording = (name: string, answer: (args: Readonly<Record<string, unknown>>) => unknown) => (_ctx: unknown, args: Readonly<Record<string, unknown>>) => {
       calls.push({ mount, name, args })
       return answer(args)
@@ -180,12 +208,25 @@ export const start = async (server: Server) => {
         ...answering("offers", connector.maybeOffers),
         ...answering("schema", connector.maybeSchema),
         forOrganization: queryGeneric((_ctx, { organization }: { readonly organization: string }) =>
-          organization === ORGANIZATION ? connector.accounts.filter((one) => Predicate.hasProperty(one, "connection") && !ended.has(one.connection)) : []),
+          organization === ORGANIZATION ? [...connector.accounts, ...added].filter((one) => Predicate.hasProperty(one, "connection") && !ended.has(one.connection)) : []),
         allow: mutationGeneric(recording("allow", () => NULL)),
+        ...Object.fromEntries(Array.fromOption(signIn.maybeActivate).map((activate) => ["activateAdditionalAccounts", mutationGeneric(recording("activateAdditionalAccounts", activate))])),
+        connect: actionGeneric(recording("connect", () => {
+          if (Predicate.hasProperty(signIn.connect, "connection")) added.push(account("new"))
+          return signIn.connect
+        })),
         disconnect: actionGeneric(recording("disconnect", ({ connection }) => {
           ended.add(connection)
           return { status: "disconnected" }
         })),
+      }),
+      [`./${mount}/deviceSignIn.ts`]: () => Promise.resolve({
+        start: actionGeneric(recording("start", () => signIn.start)),
+        poll: actionGeneric(recording("poll", () => {
+          if (Predicate.hasProperty(signIn.poll, "connectionId") && signIn.poll.connectionId === "new") added.push(account("new"))
+          return signIn.poll
+        })),
+        present: queryGeneric(recording("present", () => signIn.present)),
       }),
       ...Object.fromEntries(RESOURCE_MODULES.map((module) => [`./${mount}/${module}.ts`, () => Promise.resolve(
         Object.fromEntries(["create", "get", "list", "update", "remove", "ingestBatch"].map((name) => [name, actionGeneric(recording(`${module}.${name}`, () => connector.answer))])),
@@ -209,6 +250,9 @@ export const start = async (server: Server) => {
         caller.action(makeFunctionReference<"action">(`connectors:${name}`), { ...args }),
     }
   }
-  return { functions, app, calls, as, owner: as(Option.some(owner)), member: as(Option.some(member)) }
+  /** The rows of one table, without what Convex adds and when they were written. */
+  const rowsOf = async (table: keyof Rows): Promise<ReadonlyArray<unknown>> =>
+    (await app.run(({ db }) => db.query(table).collect())).map((row: Readonly<Record<string, unknown>>) => Object.fromEntries(Object.entries(row).filter(([name]) => !["_id", "_creationTime", "createdAt", "updatedAt"].includes(name))))
+  return { functions, app, calls, rowsOf, as, owner: as(Option.some(owner)), member: as(Option.some(member)) }
 }
 export const refusal = (reason: string) => ({ status: "refused", reason })

@@ -167,7 +167,7 @@ export const connectorFunctions = (input: {
           ...(args.forgetUnreadable === true ? { forgetUnreadable: true } : {}),
         }) as { status: string }
         if (result.status !== "disconnected") return refused("Could not disconnect that account.")
-        await cli.forgetConnectionMetadata(ctx, canonicalId)
+        await cli.forgetConnection(ctx, canonicalId)
         return {
           status: "disconnected" as const,
           connectionId: canonicalId,

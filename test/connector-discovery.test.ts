@@ -3,7 +3,7 @@ import { makeFunctionReference } from "convex/server"
 import { Option } from "effect"
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims"
 import {
-  account, alias, buildJob, chosenDefault, DATADOG, deployJob, GITHUB, GITHUB_OWNER_ID, JIRA, MAPLE, NO_ROWS, NULL, ORGANIZATION, owner,
+  account, alias, buildJob, chosenDefault, DATADOG, deployJob, GITHUB, GITHUB_OWNER_ID, JIRA, JOBS, MAPLE, member, NO_ROWS, NULL, ORGANIZATION, owner,
   pullRequestJob, refusal, resourceType, SERVER, start, STRANGERS, type Connector, type Server,
 } from "./connector-server"
 
@@ -116,6 +116,21 @@ describe("a connection's name", () => {
     const { app, owner: person } = await start(withRows({ ...NO_ROWS, connectorConnectionAliases: named }))
     expect(await person.change("setProviderDefault", { provider: "observability", connection })).toEqual(refusal(`Connection ${connection} is not an active connection of this organization.`))
     expect(await app.run(({ db }) => db.query("connectorProviderDefaults").collect())).toEqual([])
+  })
+
+  test.each([...STRANGERS, ...JOBS, { name: "a member", maybeIdentity: Option.some(member) }])("lets $name neither disconnect it nor grant on it", async ({ maybeIdentity }) => {
+    const { as, calls } = await start(withRows({ ...NO_ROWS, connectorConnectionAliases: named }))
+    expect(await as(maybeIdentity).act("disconnect", { connection: "maple.prod" })).toEqual({ status: "refused", reason: expect.any(String) })
+    expect(await as(maybeIdentity).act("allow", { connection: "maple.prod", holder: { ciRepository: "42" }, grants: [] })).toEqual({ status: "refused", reason: expect.any(String) })
+    expect(calls).toEqual([])
+  })
+
+  test("is granted on only to a repository named by its id", async () => {
+    const { owner: person, calls } = await start(SERVER)
+    for (const holder of [{ ciRepository: "jive-sh/jive" }, { repository: "jive-sh/jive" }]) {
+      expect(await person.act("allow", { connection: "observabilityMaple:m-1", holder, grants: [] })).toEqual(refusal("A repository is named by its GitHub repository id."))
+    }
+    expect(calls).toEqual([])
   })
 
   test("is what an owner disconnects it by, and grants a holder on it by", async () => {

@@ -42,10 +42,8 @@ export {
   discoveredConnectionValidator, discoveredConnectorValidator, providerDefaultValidator,
   type DiscoveredConnection, type DiscoveredConnector, type ProviderDefault,
 } from "./connectors/catalog"
-export {
-  connectResultValidator, discoveredBindingValidator, discoverResultValidator,
-  type ConnectResult, type DiscoveredBinding, type DiscoverResult,
-} from "./connectors/cli"
+export { discoveredBindingValidator, discoverResultValidator, type DiscoveredBinding, type DiscoverResult } from "./connectors/cli"
+export { connectResultValidator, type ConnectResult } from "./connectors/connect"
 export { type InstallConnectorOutcome } from "./connectors/missing-connector"
 export { onResultValidator, resolvedConnectionValidator, type OnResult, type ResolvedConnection } from "./connectors/on"
 export { connectionMoveTables } from "./connectors/connection-moves"

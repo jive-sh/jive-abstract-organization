@@ -10,6 +10,7 @@ import { callerOfCall } from "./caller"
 import { componentFunction, findComponentFunction } from "./component-function"
 import { connectDeclarationValidator, declarationOf, validInputs, type ConnectDeclaration } from "./connect-declaration"
 import { Offers, ProvidedTypes, Refused, ResourceType } from "./connection-answers"
+import { DevicePoll, DeviceStart, DeviceStarted, deviceStepOf, deviceStepValidator } from "./device-sign-in"
 import type { InstalledConnector } from "./inventory"
 import { passkeySetupOf, passkeySetupValidator, SetupStep } from "./passkey"
 import { signInReachOf } from "./reach"
@@ -95,13 +96,9 @@ const linkedConnectorOf = (mount: string, { connection, account, resources, stat
     ...Record.getSomes({ passkeySetup: Option.flatMap(maybeSetup, passkeySetupOf) }),
   }
 }
-const deviceStep = v.object({
-  kind: v.literal("device-code"), verificationUrl: v.string(), verificationUrlComplete: v.optional(v.string()),
-  userCode: v.string(), expiresAt: v.number(), pollAfterMs: v.number(),
-})
 const oauthStep = v.object({ kind: v.literal("oauth-pkce"), authorizationUrl: v.string(), expiresAt: v.number(), pollAfterMs: v.number() })
 export const signInResultValidator = v.union(
-  v.object({ status: v.literal("waiting"), requestId: v.string(), step: v.union(deviceStep, oauthStep) }),
+  v.object({ status: v.literal("waiting"), requestId: v.string(), step: v.union(deviceStepValidator, oauthStep) }),
   v.object({ status: v.literal("completed"), step: v.object({ kind: v.literal("done"), connectionId: v.string() }) }),
   v.object({ status: v.literal("refused"), reason: v.string() }),
 )
@@ -113,34 +110,6 @@ const UNAVAILABLE = refused("This connector sign-in is unavailable.")
 const EXPIRED = refused("This connector sign-in expired. Start it again.")
 const NOT_AN_OWNER = refused("Only an owner of this organization may connect it.")
 const AWAITS_REDIRECT = refused("This connector signs in through a redirect back to Jive, which organization servers don't take yet.")
-
-/** What a connector component's device sign-in shows (`defineDeviceSignIn` in jive-abstract-connector). */
-const DeviceStarted = Schema.Struct({
-  status: Schema.Literal("started"),
-  requestId: Schema.String,
-  verificationUrl: Schema.String,
-  verificationUrlComplete: Schema.OptionFromOptionalKey(Schema.String),
-  userCode: Schema.String,
-  expiresAt: Schema.Number,
-  pollAfterMs: Schema.Number,
-})
-const DeviceStart = Schema.Union([DeviceStarted, Refused])
-const DevicePoll = Schema.Union([
-  Schema.Struct({ status: Schema.Literal("connected"), connectionId: Schema.OptionFromOptionalKey(Schema.String) }),
-  Schema.Struct({ status: Schema.Literal("pending"), pollAfterMs: Schema.Number }),
-  Schema.Struct({ status: Schema.Literal("denied"), reason: Schema.String }),
-  Schema.Struct({ status: Schema.Literal("expired") }),
-  Refused,
-])
-
-const showDevice = (
-  { requestId, verificationUrl, verificationUrlComplete, userCode, expiresAt }: typeof DeviceStarted.Type,
-  pollAfterMs: number,
-): SignInResult => ({
-  status: "waiting",
-  requestId,
-  step: { kind: "device-code", verificationUrl, userCode, expiresAt, pollAfterMs, ...Record.getSomes({ verificationUrlComplete }) },
-})
 
 /** Whether the person can sign in to the connector here: a device-code sign-in can; one needing a redirect back can't yet. */
 const signsInHere = ({ steps }: ConnectDeclaration): boolean => Option.exists(Array.head(steps), ({ kind }) => kind === "device-code")
@@ -260,7 +229,7 @@ export const signInFunctions = (input: {
         const started = Schema.decodeUnknownSync(DeviceStart)(await ctx.runAction(componentFunction<"action">(components, { mount, module: "deviceSignIn", name: "start" }), {
           owner: owner.success, organization, ...(Object.keys(inputs).length === 0 ? {} : { inputs }), ...(connector.requestedResources ? { requested } : {}),
         }))
-        return started.status === "refused" ? refused(started.reason) : showDevice(started, started.pollAfterMs)
+        return started.status === "refused" ? refused(started.reason) : { status: "waiting", requestId: started.requestId, step: deviceStepOf(started, started.pollAfterMs) }
       },
     }),
     /** Where an owner's sign-in is: still waiting on the device code, connected, or ended. */
@@ -281,7 +250,7 @@ export const signInFunctions = (input: {
           case "pending": {
             const presented = await ctx.runQuery(componentFunction<"query">(components, { mount, module: "deviceSignIn", name: "present" }), { owner: owner.success, organization, requestId })
             const maybeWaiting = Option.filter(Schema.decodeUnknownOption(DeviceStarted)(presented), (instructions) => instructions.requestId === requestId)
-            return Option.match(maybeWaiting, { onNone: () => EXPIRED, onSome: (instructions) => showDevice(instructions, result.pollAfterMs) })
+            return Option.match(maybeWaiting, { onNone: () => EXPIRED, onSome: (instructions): SignInResult => ({ status: "waiting", requestId, step: deviceStepOf(instructions, result.pollAfterMs) }) })
           }
           case "connected":
             if (Option.isNone(result.connectionId)) return UNAVAILABLE

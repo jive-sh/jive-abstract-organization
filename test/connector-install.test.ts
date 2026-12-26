@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { Option } from "effect"
-import { buildJob, deployJob, member, owner, refusal, SERVER, start, STRANGERS, type Server } from "./connector-server"
+import { JOBS, member, owner, refusal, SERVER, start, STRANGERS, type Server } from "./connector-server"
 
 /** What connecting a connector does when the organization doesn't install it: its package is added, once, and by an owner alone. */
 const ADDED = { package: "jive-connector-sentry", version: "0.1.0", commit: "abc1234", repository: "jive-sh/organization" }
@@ -69,7 +69,7 @@ describe("a connector the organization doesn't install", () => {
   })
 
   test.each([
-    ...STRANGERS, { name: "a member", maybeIdentity: Option.some(member) }, { name: "a deploy job", maybeIdentity: Option.some(deployJob) }, { name: "a build job", maybeIdentity: Option.some(buildJob) },
+    ...STRANGERS, { name: "a member", maybeIdentity: Option.some(member) }, ...JOBS,
   ])("is never added by $name", async ({ maybeIdentity }) => {
     const { as, calls } = await start(COMMITS)
     expect(await as(maybeIdentity).act("connect", { connector: "sentry" })).toEqual({ status: "refused", reason: expect.any(String) })

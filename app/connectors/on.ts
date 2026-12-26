@@ -1,4 +1,4 @@
-import type { GenericActionCtx, GenericDataModel } from "convex/server"
+import { actionGeneric, type ActionBuilder, type GenericActionCtx, type GenericDataModel } from "convex/server"
 import { v, type Infer } from "convex/values"
 import { Array, Option, Order, pipe, Record, Result, Schema } from "effect"
 import { pipelineIdentitiesOf } from "../ci-gate/claims"
@@ -10,6 +10,8 @@ import { Refused } from "./connection-answers"
 import type { InstalledConnector } from "./inventory"
 import type { RepositoryAccounts } from "./repository-accounts"
 import { resourceFunctionOf } from "./resource-function"
+
+const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric
 
 const STANDARD_CRUD_ACTIONS: ReadonlySet<string> = new Set(["create", "get", "list", "update", "remove"])
 
@@ -64,7 +66,7 @@ const refused = (reason: string) => ({ status: "refused" as const, reason })
  * names, else the one the organization bound the caller's repository or workflow to, else the provider's default. The
  * connector is told who calls (`account:<account>`, `repository:<id>` or `ci-job:<id>`) and checks that holder's grants.
  */
-export const dispatchOnOf = (input: {
+export const onFunction = (input: {
   readonly organization: string
   readonly installed: ReadonlyArray<InstalledConnector>
   readonly components: Readonly<Record<string, object>>
@@ -155,11 +157,11 @@ export const dispatchOnOf = (input: {
     )
   }
 
-  return async (ctx: GenericActionCtx<GenericDataModel>, request: OnRequest): Promise<OnResult> => {
+  const dispatchOn = async (ctx: GenericActionCtx<GenericDataModel>, request: OnRequest): Promise<OnResult> => {
     const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true })
     if (who.status !== "allowed") return refused(who.reason)
-    const { provider, resource, action, maybeWorkflow } = request
-    if (!isValidProviderName(provider) || !isValidResourceName(resource) || !isValidActionName(action)) return refused("Expected valid provider, resource, and action names.")
+    const { provider, resource, maybeWorkflow } = request
+    if (!isValidProviderName(provider) || !isValidResourceName(resource) || !isValidActionName(request.action)) return refused("Expected valid provider, resource, and action names.")
     if (Option.isSome(maybeWorkflow) && who.caller.kind !== "person") return refused("CI jobs may not specify a workflow scope.")
     if (Option.exists(maybeWorkflow, ({ length }) => length === 0 || length > 200)) return refused("Expected a valid workflow name.")
 
@@ -175,10 +177,11 @@ export const dispatchOnOf = (input: {
       Array.findFirst(resourceTypes, ({ name }) => name === resource))
     if (Option.isNone(maybeType)) return refusedOn(`Connector ${system} does not provide ${provider}.${resource}.`)
     const { module, operations } = maybeType.value
-    if (!STANDARD_CRUD_ACTIONS.has(action) && !operations.some(({ name }) => name === action)) return refusedOn(`${provider}.${resource} has no action ${action} on ${system}.`)
+    const { action: name } = request
+    if (!STANDARD_CRUD_ACTIONS.has(name) && !operations.some((one) => one.name === name)) return refusedOn(`${provider}.${resource} has no action ${name} on ${system}.`)
 
     const target = await resourceFunctionOf({
-      findAddress: () => Promise.resolve(Option.some({ connector, componentConnection })), components, module, function: action, args: request.args,
+      findAddress: () => Promise.resolve(Option.some({ connector, componentConnection })), components, module, function: name, args: request.args,
     })
     if (target.status === "refused") return refusedOn(target.reason)
     const result: unknown = await ctx.runAction(target.reference, { ...target.args, connection: componentConnection, caller: { holder: who.caller.holder, organization } })
@@ -186,5 +189,22 @@ export const dispatchOnOf = (input: {
       onNone: () => ({ status: "answered" as const, connection, result }),
       onSome: ({ reason }) => refusedOn(reason),
     })
+  }
+
+  return {
+    dispatchOn,
+    on: action({
+      args: {
+        provider: v.string(),
+        resource: v.string(),
+        action: v.string(),
+        connector: v.optional(v.string()),
+        workflow: v.optional(v.string()),
+        args: v.optional(v.any()),
+      },
+      returns: onResultValidator,
+      handler: async (ctx, { connector, workflow, args, ...asked }): Promise<OnResult> =>
+        await dispatchOn(ctx, { ...asked, maybeConnector: Option.fromUndefinedOr(connector), maybeWorkflow: Option.fromUndefinedOr(workflow), args }),
+    }),
   }
 }
