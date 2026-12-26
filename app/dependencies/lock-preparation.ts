@@ -1,4 +1,5 @@
-import { kindNamed } from "./kinds"
+import { Option, Predicate, Schema } from "effect"
+import { kindNamed, type SourceFiles } from "./kinds"
 import type { SourceRepository } from "./source-repository"
 
 export const PREPARATION_WORKFLOW = "jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/main"
@@ -20,13 +21,6 @@ export interface LockRun {
   readonly runId: string | null
 }
 
-export type LockResult = LockDispatch & {
-  readonly manifest: string
-  readonly config: Readonly<Record<string, string>>
-  readonly manifestSha256: string
-  readonly baseLockSha256: string
-  readonly lockfile: string
-}
 
 const oid = /^[0-9a-f]{40}$/
 const hash = /^[0-9a-f]{64}$/
@@ -39,26 +33,56 @@ export function isLockDispatch(value: Record<string, unknown>): value is Record<
     typeof value["expectedHead"] === "string" && oid.test(value["expectedHead"])
 }
 
-export function isLockResult(value: Record<string, unknown>): value is Record<string, unknown> & LockResult {
-  if (Object.keys(value).length !== 8 || !isLockDispatch(value) ||
-      typeof value["manifestSha256"] !== "string" || !hash.test(value["manifestSha256"]) ||
-      typeof value["baseLockSha256"] !== "string" || !hash.test(value["baseLockSha256"]) ||
-      typeof value["manifest"] !== "string" || value["manifest"].length === 0 || value["manifest"].length > ARTIFACT_LIMIT ||
-      typeof value["lockfile"] !== "string" || value["lockfile"].length === 0 || value["lockfile"].length > LOCK_LIMIT ||
-      typeof value["config"] !== "object" || value["config"] === null || Array.isArray(value["config"])) return false
-  const kind = kindNamed(value.package)
-  if (kind === undefined) return false
-  const paths = kind.files
-  const files = Object.entries(value["config"])
-  if (files.length !== paths.length) return false
-  let size = utf8.encode(value["manifest"]).length
-  for (const [path, text] of files) {
-    if (!paths.includes(path) || typeof text !== "string" || text.length === 0 || text.length > ARTIFACT_LIMIT) return false
-    size += utf8.encode(text).length
-  }
-  const lockSize = utf8.encode(value["lockfile"]).length
-  return size <= ARTIFACT_LIMIT && lockSize <= LOCK_LIMIT && size + lockSize <= TOTAL_LIMIT
-}
+const textUpTo = (limit: number) => Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(limit))
+const Sha256 = Schema.String.check(Schema.isPattern(hash))
+
+/** What the shared pipeline answers for a dispatch: the lockfile, and what it was made from. */
+const LockAnswer = Schema.Struct({
+  package: Schema.String,
+  version: Schema.String,
+  expectedHead: Schema.String,
+  /** `package.json` with the package pinned, which the lockfile was resolved from. */
+  manifest: textUpTo(ARTIFACT_LIMIT),
+  /** The other files that install the package, as the pipeline edited them. The lockfile doesn't depend on them, so a pipeline may leave them out. */
+  config: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, textUpTo(ARTIFACT_LIMIT))),
+  /** The package's `jive` block as the pipeline read it from npm: the SHA-256 of its `canonicalJson`. A pipeline that sends the edited files needn't. */
+  jiveSha256: Schema.OptionFromOptionalKey(Sha256),
+  manifestSha256: Sha256,
+  baseLockSha256: Sha256,
+  lockfile: textUpTo(LOCK_LIMIT),
+})
+export type LockAnswer = typeof LockAnswer.Type
+/** The answer as it is sent and stored. */
+export type LockResult = typeof LockAnswer.Encoded
+
+const decodeLockAnswer = Schema.decodeUnknownOption(LockAnswer, { onExcessProperty: "error" })
+
+/** The answer `value` is, none when a field is missing, wrong, too large or not one of these. */
+export const lockAnswerOf = (value: Readonly<Record<string, unknown>>): Option.Option<LockAnswer> =>
+  Option.filter(decodeLockAnswer(value), (answer) => {
+    const paths = Option.match(Option.fromUndefinedOr(kindNamed(answer.package)), { onNone: () => [], onSome: (kind) => kind.files })
+    const editsThoseOnly = Option.match(answer.config, {
+      onNone: () => true,
+      onSome: (config) => Object.keys(config).length === paths.length && paths.every((path) => Object.hasOwn(config, path)),
+    })
+    const edited = Option.match(answer.config, { onNone: () => [], onSome: (config: SourceFiles) => Object.values(config) })
+    const size = [answer.manifest, ...edited].reduce((total, text) => total + utf8.encode(text).length, 0)
+    const lockSize = utf8.encode(answer.lockfile).length
+    return isLockDispatch(value) && editsThoseOnly && size <= ARTIFACT_LIMIT && lockSize <= LOCK_LIMIT && size + lockSize <= TOTAL_LIMIT
+  })
+
+export const isLockResult = (value: Record<string, unknown>): value is Record<string, unknown> & LockResult => Option.isSome(lockAnswerOf(value))
+
+/**
+ * `value` as JSON with every object's keys in order, so that two readings of one value are the same text whatever order
+ * npm gave its keys in; empty for no value. The shared pipeline has the same function.
+ */
+export const canonicalJson = (value: unknown): string =>
+  Option.getOrElse(
+    Option.fromUndefinedOr<string | undefined>(JSON.stringify(value, (_key, part: unknown) =>
+      Predicate.isObject(part) ? Object.fromEntries(Object.entries(part).sort(([left], [right]) => (left < right ? -1 : 1))) : part)),
+    () => "",
+  )
 
 export async function sha256(text: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))

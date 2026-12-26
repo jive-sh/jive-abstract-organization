@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { getFunctionName } from "convex/server"
 import { Result } from "effect"
-import { sha256, type LockDispatch } from "../app/dependencies/lock-preparation"
+import { canonicalJson, sha256, type LockDispatch, type LockResult } from "../app/dependencies/lock-preparation"
 import { preparationArtifacts, preparationSourceFiles } from "../app/dependencies/preparation-artifacts"
 import { DEPENDENCIES_HOLDER, dependencyFunctions } from "../app/dependencies/functions"
 import { CONVEX_CONFIG_FILE, INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE, workflowKind, type PublishedPackage, type SourceFiles } from "../app/dependencies/kinds"
@@ -609,8 +609,8 @@ describe("tracked Bun lockfile", () => {
   }
 
   /** What the shared CI runner returns: the edits it makes to the files it reads for the package, which the template holds. */
-  const result = async (dispatch: LockDispatch, base: string, lockfile: string) => {
-    const files = Object.fromEntries(preparationSourceFiles(dispatch.package).map((path) => [path, TEMPLATE_FILES[path as keyof typeof TEMPLATE_FILES]]))
+  const result = async (dispatch: LockDispatch, base: string, lockfile: string, template: SourceFiles = TEMPLATE_FILES) => {
+    const files = Object.fromEntries(preparationSourceFiles(dispatch.package).map((path) => [path, template[path]!]))
     const artifacts = preparationArtifacts(files, catalog.registry[dispatch.package]!)
     return { ...dispatch, ...artifacts, manifestSha256: await sha256(artifacts.manifest), baseLockSha256: await sha256(base), lockfile }
   }
@@ -668,6 +668,78 @@ describe("tracked Bun lockfile", () => {
     expect(host.calls.some(({ function: name }) => name.endsWith(".commitSource"))).toBe(false)
     expect(host.head()).toBe(before)
     expect(db.rows).toEqual([])
+  })
+
+  /** Adds `name` with the pipeline's answer changed by `change`. */
+  const addWith = async (name: string, change: (answer: Awaited<ReturnType<typeof result>>) => LockResult | Promise<LockResult>) => {
+    const { add } = functionsFor({}, async ({ dispatch }) => Result.succeed(await change(await result(dispatch, "old lock\n", "new lock\n"))))
+    return (add as any)._handler(ctxFor(person("owner")), { package: name })
+  }
+  const nothingCommitted = (before: string) => {
+    expect(host.calls.some(({ function: called }) => called.endsWith(".commitSource"))).toBe(false)
+    expect(host.head()).toBe(before)
+    expect(db.rows).toEqual([])
+  }
+  const different = { status: "refused", reason: "the prepared lockfile was generated from different inputs" }
+
+  test.each([
+    ["another package", (answer) => ({ ...answer, package: "jive-connector-npm" })],
+    ["another version", (answer) => ({ ...answer, version: "9.9.9" })],
+    ["another commit", (answer) => ({ ...answer, expectedHead: "0".repeat(40) })],
+    ["another package.json", async (answer) => ({ ...answer, manifest: `${answer.manifest}\n`, manifestSha256: await sha256(`${answer.manifest}\n`) })],
+    ["another package.json under the right one's hash", (answer) => ({ ...answer, manifest: `${answer.manifest}\n` })],
+    ["another package.json than its hash says", async (answer) => ({ ...answer, manifestSha256: await sha256("other") })],
+    ["another old lockfile", async (answer) => ({ ...answer, baseLockSha256: await sha256("other lock\n") })],
+  ] satisfies ReadonlyArray<readonly [string, Parameters<typeof addWith>[1]]>)("refuses an answer for %s, and commits nothing", async (_name, change) => {
+    trackLock()
+    const before = host.head()
+    expect(await addWith("jive-connector-jira", change)).toEqual(different)
+    nothingCommitted(before)
+  })
+
+  /** What a pipeline that edits only package.json returns: no edited files, and the hash of the `jive` block it read from npm. */
+  const withoutEdits = async ({ config: _, ...answer }: Awaited<ReturnType<typeof result>>, jive: unknown = catalog.registry[answer.package]!.jive) =>
+    ({ ...answer, jiveSha256: await sha256(canonicalJson(jive)) })
+
+  test.each([...PUBLISHED_CONNECTORS.map(({ name }) => name), "jive-agentic-workflow-skill-refinement"])("commits the same files for %s whether the pipeline sends its edits or not", async (name) => {
+    const files = name === "jive-connector-github" ? withoutGitHub() : TEMPLATE_FILES
+    const committed = async (change: (answer: Awaited<ReturnType<typeof result>>) => LockResult | Promise<LockResult>) => {
+      host = new FakeGitHost(files)
+      trackLock()
+      const { add } = functionsFor({}, async ({ dispatch }) => Result.succeed(await change(await result(dispatch, "old lock\n", "new lock\n", files))))
+      expect(await (add as any)._handler(ctxFor(person("owner")), { package: name })).toMatchObject({ status: "committed", package: name })
+      return git(host.folder, "rev-parse", "HEAD^{tree}")
+    }
+    const today = await committed((answer) => answer)
+    expect(await committed(withoutEdits)).toBe(today)
+    expect(await committed(({ config: _, ...answer }) => answer)).toBe(today)
+    expect(await committed(async (answer) => ({ ...(await withoutEdits(answer)), config: answer.config }))).toBe(today)
+  })
+
+  test("reads the package's jive block as the same whatever order npm gives its keys in", async () => {
+    trackLock()
+    const jive = { connector: { environment: ["REQUIRE_ACCOUNT_ACTIVATION"], component: "taskBoardJira", identity: "jiraIdentity" } }
+    const reordered = { connector: { identity: "jiraIdentity", component: "taskBoardJira", environment: ["REQUIRE_ACCOUNT_ACTIVATION"] } }
+    expect(JSON.stringify(jive)).not.toBe(JSON.stringify(reordered))
+    catalog.registry["jive-connector-jira"] = { ...catalog.registry["jive-connector-jira"]!, jive }
+    expect(await addWith("jive-connector-jira", (answer) => withoutEdits(answer, reordered))).toMatchObject({ status: "committed" })
+  })
+
+  test.each([
+    ["another jive block", (answer) => withoutEdits(answer, { connector: { identity: "otherIdentity", component: "taskBoardJira", environment: [] } })],
+    ["no jive block", (answer) => withoutEdits(answer, "")],
+    ["another jive block beside the right edits", async (answer) => ({ ...(await withoutEdits(answer, {})), config: answer.config })],
+    ["other edits beside the right jive block", async (answer) => ({ ...(await withoutEdits(answer)), config: { ...answer.config, [INSTALLED_FILE]: "different" } })],
+    ["no edits and another package", async (answer) => ({ ...(await withoutEdits(answer)), package: "jive-connector-npm" })],
+    ["no edits and another version", async (answer) => ({ ...(await withoutEdits(answer)), version: "9.9.9" })],
+    ["no edits and another commit", async (answer) => ({ ...(await withoutEdits(answer)), expectedHead: "0".repeat(40) })],
+    ["no edits and another package.json", async (answer) => ({ ...(await withoutEdits(answer)), manifest: `${answer.manifest}\n`, manifestSha256: await sha256(`${answer.manifest}\n`) })],
+    ["no edits and another old lockfile", async (answer) => ({ ...(await withoutEdits(answer)), baseLockSha256: await sha256("other lock\n") })],
+  ] satisfies ReadonlyArray<readonly [string, Parameters<typeof addWith>[1]]>)("refuses an answer with %s, and commits nothing", async (_name, change) => {
+    trackLock()
+    const before = host.head()
+    expect(await addWith("jive-connector-jira", change)).toEqual(different)
+    nothingCommitted(before)
   })
 
   test("refuses a resolver failure before issuing a source write", async () => {

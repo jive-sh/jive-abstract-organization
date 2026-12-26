@@ -395,12 +395,21 @@ installs the retired `jive-connector-git-host-github`, whose identity is also na
 organization moves to `jive-connector-github` with `movesFrom` (Making an organization, below).
 
 A repository that commits `bun.lock` is refused unless the organization prepares lockfiles (`trackedLockAdd`). Then
-Jive's shared CI runner resolves the lockfile, and the commit carries it with the other edits. The server accepts the
-runner's result only if the runner wrote the same edits. So the runner must write them with this package's
-`preparationArtifacts`, bundled from `app/dependencies/preparation-artifacts.ts`, and give it npm's document of the same
-version, `jive` block and `exports` included. It reads the files `preparationSourceFiles` names for the package, from
-the same bundle: `package.json` and each file the package's kind edits, which for a workflow package includes
-`src/convex/installedWorkflows.ts` since 0.23.0.
+Jive's shared CI runner resolves the lockfile, and the commit carries it with the server's own edits. The server accepts
+the runner's result only for the package, version and commit it asked for, made from the same old `bun.lock` and the same
+`package.json` with the package pinned.
+
+Since 0.53.0 the runner may leave out the other files that install the package (`config`), because the lockfile doesn't
+depend on them. Two more things are checked when they are there:
+
+- `config`: the edited files are the server's, letter for letter. A runner that sends them writes them with this
+  package's `preparationArtifacts`, bundled from `app/dependencies/preparation-artifacts.ts`, and gives it npm's document
+  of the same version, `jive` block and `exports` included. It reads the files `preparationSourceFiles` names for the
+  package, from the same bundle: `package.json` and each file the package's kind edits, which for a workflow package
+  includes `src/convex/installedWorkflows.ts` since 0.23.0.
+- `jiveSha256`: npm told the runner and the server the same `jive` block of the package. It is the SHA-256 of the block as
+  JSON without spaces, with the keys of every object sorted, or of nothing when the package has no such block
+  (`canonicalJson` in `app/dependencies/lock-preparation.ts`).
 
 ## Workflow views (0.9.0)
 

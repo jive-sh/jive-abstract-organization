@@ -5,7 +5,7 @@ import { GITHUB_ACTIONS_ISSUER, WITH_GITHUB } from "./github-pipeline"
 import { CI_CALLER_PATH, installCiHttp } from "../app/ci-gate/http"
 import { lockCallback } from "../app/dependencies/lock-callback"
 import { dependencyFunctions } from "../app/dependencies/functions"
-import { isLockDispatch, matchesLockRun, PREPARATION_CALLBACK, PREPARATION_WORKFLOW, type LockRun } from "../app/dependencies/lock-preparation"
+import { isLockDispatch, isLockResult, matchesLockRun, PREPARATION_CALLBACK, PREPARATION_WORKFLOW, type LockRun } from "../app/dependencies/lock-preparation"
 
 const fixture = () => {
   const expectedHead = "a".repeat(40)
@@ -32,6 +32,40 @@ test("only the GitHub-signed identity of the bound preparation run can return th
   expect(isLockDispatch({ ...dispatch, version: "latest" })).toBe(false)
 })
 
+test("an answer has the edited files or leaves them out, and nothing it shouldn't", () => {
+  const { result } = fixture()
+  const { config, ...bare } = result
+  const jiveSha256 = "c".repeat(64)
+  for (const answer of [result, bare, { ...bare, jiveSha256 }, { ...result, jiveSha256 }]) expect(isLockResult(answer)).toBe(true)
+  const wrong: ReadonlyArray<Record<string, unknown>> = [
+    { ...bare, jiveSha256: "c".repeat(63) },
+    { ...bare, jiveSha256: 1 },
+    { ...bare, jive: {} },
+    { ...result, extra: "" },
+    { ...result, config: {} },
+    { ...result, config: { ...config, "src/other.ts": "x" } },
+    { ...result, config: { "src/convex/installed.ts": "x", "src/other.ts": "x" } },
+    { ...result, config: { ...config, "src/convex/installed.ts": "" } },
+    { ...result, config: { ...config, "src/convex/installed.ts": 1 } },
+    { ...result, config: ["x", "x"] },
+    { ...result, config: { ...config, "src/convex/installed.ts": "é".repeat(50_000) } },
+    { ...bare, manifest: "" },
+    { ...bare, manifest: "x".repeat(100_001) },
+    { ...bare, manifest: "é".repeat(50_001) },
+    { ...bare, lockfile: "" },
+    { ...bare, lockfile: "x".repeat(700_001) },
+    { ...bare, lockfile: "é".repeat(350_001) },
+    { ...bare, manifest: "x".repeat(50_000), lockfile: "x".repeat(690_001) },
+    { ...bare, manifestSha256: "" },
+    { ...bare, baseLockSha256: "B".repeat(64) },
+    { ...bare, package: "left-pad" },
+    { ...bare, version: "latest" },
+    { ...bare, expectedHead: "main" },
+    ...Object.keys(bare).map((left) => Object.fromEntries(Object.entries(bare).filter(([name]) => name !== left))),
+  ]
+  for (const answer of wrong) expect(isLockResult(answer), JSON.stringify(answer).slice(0, 300)).toBe(false)
+})
+
 test("an early or replayed callback cannot store a result", async () => {
   const { run, claims, result } = fixture()
   const handlers = dependencyFunctions({ organization: "acme", connectors: [], components: {}, dependencies: {}, module: "dependencies" })
@@ -52,8 +86,10 @@ test("an early or replayed callback cannot store a result", async () => {
   expect(writes).toBe(1)
 })
 
-test("a signed dispatch without a deploy environment reaches only the bound lock callback", async () => {
-  const { run, claims, result } = fixture()
+test.each(["with", "without"] as const)("a signed dispatch without a deploy environment reaches only the bound lock callback, %s the edited files", async (form) => {
+  const { run, claims, result: today } = fixture()
+  const { config, ...bare } = today
+  const result = form === "with" ? { ...bare, config } : { ...bare, jiveSha256: "c".repeat(64) }
   const keys = await crypto.subtle.generateKey({
     name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256",
   }, true, ["sign", "verify"])

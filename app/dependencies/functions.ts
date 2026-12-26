@@ -1,9 +1,9 @@
 import type { RepositoryAccounts } from "../connectors/repository-accounts"
 import { actionGeneric, defineTable, internalActionGeneric, internalMutationGeneric, internalQueryGeneric, makeFunctionReference, queryGeneric, type FunctionReference } from "convex/server"
 import { v } from "convex/values"
-import { Result } from "effect"
-import { isLockDispatch, isLockResult, matchesLockRun, sha256, type LockDispatch, type LockResult } from "./lock-preparation"
-import { kindNamed, type DependencyKind, type PublishedPackage } from "./kinds"
+import { Option, Result } from "effect"
+import { canonicalJson, isLockDispatch, isLockResult, lockAnswerOf, matchesLockRun, sha256, type LockDispatch, type LockResult } from "./lock-preparation"
+import { kindNamed, type DependencyKind, type PublishedPackage, type SourceFiles } from "./kinds"
 import { HttpPackageCatalog, JIVE_PACKAGE_INDEX_URL, NPM_REGISTRY_URL, type PackageCatalog } from "./package-catalog"
 import { personOf } from "./person"
 import { readSourceArchive } from "./source-archive"
@@ -30,7 +30,7 @@ const ATTEMPTS = 2
 
 /** One package an owner added, and the commit that added it. Big text is never stored: these are names and ids. */
 const lockDispatchFields = { package: v.string(), version: v.string(), expectedHead: v.string() }
-const lockResult = v.object({ ...lockDispatchFields, manifest: v.string(), config: v.record(v.string(), v.string()), manifestSha256: v.string(), baseLockSha256: v.string(), lockfile: v.string() })
+const lockResult = v.object({ ...lockDispatchFields, manifest: v.string(), config: v.optional(v.record(v.string(), v.string())), jiveSha256: v.optional(v.string()), manifestSha256: v.string(), baseLockSha256: v.string(), lockfile: v.string() })
 const lockSource = v.object({ id: v.string(), immutableId: v.string(), ownerImmutableId: v.string(), branch: v.string() })
 const LOCK_WAIT_MS = 230_000
 
@@ -105,6 +105,28 @@ const base64Of = (text: string): string => {
 }
 
 const refused = (reason: string): Answer => ({ status: "refused", reason })
+
+/** Whether the pipeline made `result` from what this server read and wrote itself: the dispatch, both manifests, the old lockfile and what npm says of the package. */
+const madeFrom = async (result: LockResult, own: {
+  readonly dispatch: LockDispatch
+  readonly manifest: string
+  readonly oldLock: string
+  readonly installed: SourceFiles
+  readonly published: PublishedPackage
+}): Promise<boolean> => {
+  const maybeAnswer = lockAnswerOf(result)
+  if (Option.isNone(maybeAnswer)) return false
+  const answer = maybeAnswer.value
+  const [manifestSha256, baseLockSha256, jiveSha256] = await Promise.all([sha256(own.manifest), sha256(own.oldLock), sha256(canonicalJson(own.published.jive))])
+  return answer.package === own.dispatch.package && answer.version === own.dispatch.version && answer.expectedHead === own.dispatch.expectedHead &&
+    answer.manifest === own.manifest && answer.manifestSha256 === manifestSha256 && answer.baseLockSha256 === baseLockSha256 &&
+    // A pipeline that edits the files that install the package sends them, and they are this server's letter for letter.
+    Option.match(answer.config, {
+      onNone: () => true,
+      onSome: (config) => Object.keys(config).length === Object.keys(own.installed).length && Object.entries(own.installed).every(([path, text]) => config[path] === text),
+    }) &&
+    Option.match(answer.jiveSha256, { onNone: () => true, onSome: (sent) => sent === jiveSha256 })
+}
 
 /**
  * The functions that add a connector or a workflow package to the organization: an owner names a package of Jive's
@@ -312,11 +334,7 @@ export const dependencyFunctions = (input: {
             await ctx.runMutation(clearLockRun, { runId: sent.runId })
           }
         }
-        if (!isLockResult(result) || result.package !== dispatch.package || result.version !== dispatch.version || result.expectedHead !== dispatch.expectedHead ||
-            result.manifest !== pinned.success || result.manifestSha256 !== await sha256(pinned.success) ||
-            result.baseLockSha256 !== await sha256(oldLock) ||
-            Object.keys(result.config).length !== Object.keys(installed.success).length ||
-            Object.entries(installed.success).some(([path, text]) => result.config[path] !== text)) {
+        if (!(await madeFrom(result, { dispatch, manifest: pinned.success, oldLock, installed: installed.success, published }))) {
           return refused("the prepared lockfile was generated from different inputs")
         }
         if (result.lockfile.trim() === "" || result.lockfile === oldLock) return refused("Bun returned no updated lockfile")
