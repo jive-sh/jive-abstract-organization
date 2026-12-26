@@ -1,17 +1,15 @@
 import {
   internalActionGeneric,
   makeFunctionReference,
+  type ActionBuilder,
+  type DefaultFunctionArgs,
   type GenericActionCtx,
   type GenericDataModel,
 } from "convex/server"
 import { v, type Infer } from "convex/values"
-import {
-  DEFAULT_CONNECTORS_MODULE,
-  isValidProviderName,
-  parseConnectionSpecifier,
-  type ConnectorProviderSchema,
-  type SerializedSetup,
-} from "./cli-tables"
+import { Array, Option, pipe, Predicate, Record, Result, Schema } from "effect"
+import { isValidProviderName, parseConnectionSpecifier } from "./cli-tables"
+import { findComponentFunction, type ComponentFunction } from "./component-function"
 import type { InstalledConnector } from "./inventory"
 
 /** Connector component modules reserved for connection/auth management, never callable as resource `setup`. */
@@ -127,22 +125,49 @@ export const deploySetupReportValidator = v.object({
 })
 export type DeploySetupReport = Infer<typeof deploySetupReportValidator>
 
-interface StoredAlias {
-  readonly connector: string
-  readonly mount: string
-  readonly alias: string
-  readonly connectionId: string
-}
+const internalAction: ActionBuilder<GenericDataModel, "internal"> = internalActionGeneric
 
-interface StoredDefault {
-  readonly provider: string
-  readonly connectionId: string
-}
+/** What `_cliState` answers that setup reads: each connection's alias, and each provider's default connection. */
+const CliState = Schema.Struct({
+  aliases: Schema.Array(Schema.Struct({ connectionId: Schema.String, alias: Schema.String })),
+  defaults: Schema.Array(Schema.Struct({ provider: Schema.String, connectionId: Schema.String })),
+})
+type CliState = typeof CliState.Type
+const NO_CLI_STATE: CliState = { aliases: [], defaults: [] }
 
-interface SetupCliState {
-  readonly aliases: ReadonlyArray<StoredAlias>
-  readonly defaults: ReadonlyArray<StoredDefault>
-}
+/** What a connector's `connection.types` answers. */
+const ProvidedTypes = Schema.Array(Schema.Struct({ provider: Schema.String, type: Schema.String }))
+/** What a connector's `connection.forOrganization` answers that setup reads. */
+const AttachedConnections = Schema.Array(Schema.Struct({ connection: Schema.String }))
+
+/** What a connector's `connection.schema` answers that setup reads. A contract it doesn't know is no contract it may run. */
+const ProviderSchemas = Schema.Array(Schema.Struct({
+  provider: Schema.String,
+  resourceTypes: Schema.Array(Schema.Struct({
+    name: Schema.String,
+    module: Schema.String,
+    operations: Schema.Array(Schema.Unknown),
+    setup: Schema.OptionFromOptionalKey(Schema.Struct({
+      requires: Schema.NonEmptyString,
+      authorizeAt: Schema.OptionFromOptionalKey(Schema.Literal("createdIn")),
+      resourceArguments: Schema.Array(Schema.Struct({
+        argument: Schema.String, provider: Schema.String, resourceType: Schema.String, optional: Schema.Boolean,
+      })),
+      args: Schema.Record(Schema.String, Schema.Struct({ fieldType: Schema.Unknown, optional: Schema.Boolean })),
+    })),
+  })),
+}))
+type ProviderSchemas = typeof ProviderSchemas.Type
+
+/** What a connector's `setup` answers, beside its `status`. */
+const Answer = Schema.Struct({ status: Schema.String })
+const Ready = Schema.Struct({ resource: Schema.OptionFromOptionalKey(Schema.Unknown) })
+const InProgress = Schema.Struct({ retryAfterSeconds: Schema.Finite })
+const PersonNeeded = Schema.Struct({ reason: Schema.String, url: Schema.String })
+const PasskeyApproval = Schema.Struct({
+  reason: Schema.String, url: Schema.String, rpId: Schema.String, passkeyId: Schema.OptionFromOptionalKey(Schema.String),
+})
+const Refused = Schema.Struct({ reason: Schema.NonEmptyString })
 
 interface ActiveConnection {
   readonly connector: InstalledConnector
@@ -150,235 +175,245 @@ interface ActiveConnection {
   readonly connectionId: string
   readonly id: string
   readonly ref: string
-  readonly types: ReadonlyArray<{ readonly provider: string; readonly type: string }>
-  readonly schemaAvailable: boolean
-  readonly providers: ReadonlyArray<ConnectorProviderSchema>
+  readonly types: typeof ProvidedTypes.Type
+  /** None for a connector whose `connection.schema` is missing, fails, or isn't one this server can read. */
+  readonly maybeProviders: Option.Option<ProviderSchemas>
 }
 
-interface ConnectorComponentLike {
-  readonly connection?: {
-    readonly types: any
-    readonly forOrganization: any
-    readonly schema?: any
-    readonly allow?: any
-  }
-  readonly [module: string]: unknown
+/** The organization's connections, and the default one of each provider that has one. */
+interface Connections {
+  readonly active: ReadonlyArray<ActiveConnection>
+  readonly defaults: ReadonlyMap<string, string>
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
 
 const isSafeResourceId = (value: string): boolean =>
   value.trim().length > 0 && value === value.trim() && !CONTROL_CHAR_PATTERN.test(value)
 
-const isSerializedSetup = (value: unknown): value is SerializedSetup =>
-  isRecord(value) &&
-  typeof value["requires"] === "string" &&
-  value["requires"].length > 0 &&
-  (value["authorizeAt"] === undefined || value["authorizeAt"] === "createdIn") &&
-  Array.isArray(value["resourceArguments"]) &&
-  value["resourceArguments"].every(
-    (entry) =>
-      isRecord(entry) &&
-      typeof entry["argument"] === "string" &&
-      typeof entry["provider"] === "string" &&
-      typeof entry["resourceType"] === "string" &&
-      typeof entry["optional"] === "boolean",
-  ) &&
-  isRecord(value["args"])
-
-const isProviderSchemaList = (value: unknown): value is Array<ConnectorProviderSchema> =>
-  Array.isArray(value) &&
-  value.every(
-    (entry) =>
-      isRecord(entry) &&
-      typeof entry["provider"] === "string" &&
-      Array.isArray(entry["resourceTypes"]) &&
-      entry["resourceTypes"].every(
-        (rt) =>
-          isRecord(rt) &&
-          typeof rt["name"] === "string" &&
-          typeof rt["module"] === "string" &&
-          Array.isArray(rt["operations"]) &&
-          (rt["setup"] === undefined || isSerializedSetup(rt["setup"])),
-      ),
-  )
-
-const isSetupCliState = (value: unknown): value is SetupCliState =>
-  isRecord(value) && Array.isArray(value["aliases"]) && Array.isArray(value["defaults"])
-
-/** Validates a manifest argument value against a serialized Convex `ValidatorJSON` node. */
-const matchesSerializedValidator = (schema: unknown, value: unknown): boolean => {
-  if (!isRecord(schema)) return true
-  const type = schema["type"]
-  if (typeof type !== "string") return true
-  switch (type) {
-    case "any":
-      return true
+/** Whether a manifest's argument fits a serialized Convex validator (`ValidatorJSON`). One of no known kind takes anything. */
+const fitsSerializedValidator = (validator: unknown, value: unknown): boolean => {
+  if (!Predicate.isObject(validator)) return true
+  switch (validator["type"]) {
     case "null":
-      return value === null
+      return Predicate.isNull(value)
     case "boolean":
-      return typeof value === "boolean"
+      return Predicate.isBoolean(value)
     case "string":
     case "id":
-      return typeof value === "string"
+      return Predicate.isString(value)
     case "number":
-      return typeof value === "number" && Number.isFinite(value)
+      return Number.isFinite(value)
     case "bigint":
-      return typeof value === "bigint"
+      return Predicate.isBigInt(value)
     case "literal":
-      return value === schema["value"]
+      return value === validator["value"]
     case "array":
-      return Array.isArray(value) && value.every((item) => matchesSerializedValidator(schema["value"], item))
+      return Array.isArray(value) && value.every((item) => fitsSerializedValidator(validator["value"], item))
     case "union": {
-      const members = schema["value"]
-      return Array.isArray(members) && members.some((member) => matchesSerializedValidator(member, value))
+      const members = validator["value"]
+      return Array.isArray(members) && members.some((member) => fitsSerializedValidator(member, value))
     }
     case "record": {
-      if (!isRecord(value)) return false
-      const values = schema["values"]
-      const fieldType = isRecord(values) ? values["fieldType"] : undefined
-      return Object.values(value).every((entry) => matchesSerializedValidator(fieldType, entry))
+      const values = validator["values"]
+      return Predicate.isObject(value) &&
+        (!Predicate.isObject(values) || Object.values(value).every((entry) => fitsSerializedValidator(values["fieldType"], entry)))
     }
     case "object": {
-      if (!isRecord(value)) return false
-      const fields = schema["value"]
-      if (!isRecord(fields)) return true
-      for (const key of Object.keys(value)) {
-        if (!Object.hasOwn(fields, key)) return false
-      }
-      for (const [fieldName, fieldDef] of Object.entries(fields)) {
-        if (!isRecord(fieldDef)) continue
-        const fieldValue = value[fieldName]
-        if (fieldValue === undefined) {
-          if (fieldDef["optional"] !== true) return false
-        } else if (!matchesSerializedValidator(fieldDef["fieldType"], fieldValue)) {
-          return false
-        }
-      }
-      return true
+      if (!Predicate.isObject(value)) return false
+      const fields = validator["value"]
+      if (!Predicate.isObject(fields)) return true
+      return Object.keys(value).every((name) => Object.hasOwn(fields, name)) &&
+        Object.entries(fields).every(([name, field]) => !Predicate.isObject(field) || Option.match(Record.get(value, name), {
+          onNone: () => field["optional"] === true,
+          onSome: (given) => fitsSerializedValidator(field["fieldType"], given),
+        }))
     }
     default:
       return true
   }
 }
 
-const providesResource = (entry: ActiveConnection, provider: string, resourceType: string): boolean =>
-  entry.types.some((t) => t.provider === provider && t.type === resourceType)
+const provides = (connection: ActiveConnection, provider: string, resourceType: string): boolean =>
+  connection.types.some((offered) => offered.provider === provider && offered.type === resourceType)
 
-const matchSpecifier = (
-  connections: ReadonlyArray<ActiveConnection>,
-  specifier: string,
-): ActiveConnection | null => {
-  const parsed = parseConnectionSpecifier(specifier)
-  if (parsed === null) return null
-  if (parsed.kind === "mount") {
-    return (
-      connections.find(
-        (entry) =>
-          entry.connector.mount === parsed.mount && entry.componentConnection === parsed.componentConnection,
-      ) ?? null
+const findBySpecifier = (connections: ReadonlyArray<ActiveConnection>, specifier: string): Option.Option<ActiveConnection> =>
+  Option.flatMap(parseConnectionSpecifier(specifier), (named) => Array.findFirst(connections, ({ connector, componentConnection, id }) =>
+    named.kind === "mount"
+      ? connector.mount === named.mount && componentConnection === named.componentConnection
+      : (connector.identity.system.toLowerCase() === named.connector.toLowerCase() || connector.mount === named.connector) &&
+        (id === named.id || componentConnection === named.id)))
+
+interface ResolvedConnection {
+  readonly connection: ActiveConnection
+  readonly source: DeploySetupConnection["source"]
+}
+
+/**
+ * The connection a resource is reached through, or why there is none:
+ * - the one its `connector` names, `<connector>.<connectionId>` or `<mount>:<componentConnection>`;
+ * - otherwise the organization's default for the provider (`connectorProviderDefaults`), while that is active;
+ * - otherwise the only active connection providing `<provider>.<resourceType>`. Of several, none is chosen.
+ */
+const resolveConnection = (
+  connections: Connections,
+  resource: { readonly provider: string; readonly resourceType: string; readonly maybeConnector: Option.Option<string> },
+): Result.Result<ResolvedConnection, string> => {
+  const { provider, resourceType, maybeConnector } = resource
+  if (Option.isSome(maybeConnector)) {
+    const connector = maybeConnector.value
+    return pipe(
+      findBySpecifier(connections.active, connector),
+      Result.fromOption(() => `Connection ${connector} is not an active connection of this organization.`),
+      Result.filterOrFail((connection) => provides(connection, provider, resourceType), () => `Connection ${connector} does not provide ${provider}.${resourceType}.`),
+      Result.map((connection) => ({ connection, source: "explicit" })),
     )
   }
-  const lowerConnector = parsed.connector.toLowerCase()
-  return (
-    connections.find(
-      (entry) =>
-        (entry.connector.identity.system.toLowerCase() === lowerConnector ||
-          entry.connector.mount === parsed.connector) &&
-        (entry.id === parsed.id || entry.componentConnection === parsed.id),
-    ) ?? null
+  const candidates = connections.active.filter((connection) => provides(connection, provider, resourceType))
+  const maybeDefault = Option.flatMap(Option.fromUndefinedOr(connections.defaults.get(provider)), (configured) =>
+    Array.findFirst(candidates, ({ connectionId }) => connectionId === configured))
+  if (Option.isNone(maybeDefault) && candidates.length > 1) {
+    return Result.fail(`Multiple active connections provide ${provider}.${resourceType}; configure a default for ${provider} or declare an explicit connector reference.`)
+  }
+  return pipe(
+    Option.orElse(maybeDefault, () => Array.head(candidates)),
+    Result.fromOption(() => `No active connection provides ${provider}.${resourceType} for this organization.`),
+    Result.map((connection) => ({ connection, source: "default" })),
   )
 }
 
-type ConnectionResolution =
-  | { readonly status: "resolved"; readonly connection: ActiveConnection; readonly source: "explicit" | "default" }
-  | { readonly status: "refused"; readonly reason: string }
-
 /**
- * Resolves a resource's bound connector connection:
- * - Explicit `<connector>.<connectionId>` (or `<mount>:<componentConnection>`) when declared;
- * - Otherwise the organization's configured `connectorProviderDefaults` entry for `<provider>` if active;
- * - Otherwise the unique active connection providing `<provider>.<resourceType>`.
- * Fails closed when zero connections match or when multiple connections exist without a configured default.
+ * The connection a linked resource is reached through. One it names has to be there and provide it. Where it names none,
+ * the resource may be of a provider the organization has no connection for, or can't tell apart, and is passed on without.
  */
-const resolveResourceConnection = (input: {
-  readonly connections: ReadonlyArray<ActiveConnection>
-  readonly configuredDefaults: ReadonlyMap<string, string>
-  readonly provider: string
-  readonly resourceType: string
-  readonly connector?: string | undefined
-}): ConnectionResolution => {
-  const { connections, configuredDefaults, provider, resourceType, connector } = input
-  if (connector !== undefined) {
-    const matched = matchSpecifier(connections, connector)
-    if (matched === null) {
-      return { status: "refused", reason: `Connection ${connector} is not an active connection of this organization.` }
-    }
-    if (!providesResource(matched, provider, resourceType)) {
-      return { status: "refused", reason: `Connection ${connector} does not provide ${provider}.${resourceType}.` }
-    }
-    return { status: "resolved", connection: matched, source: "explicit" }
-  }
-
-  const configuredId = configuredDefaults.get(provider)
-  if (configuredId !== undefined) {
-    const configuredMatch = connections.find(
-      (entry) => entry.connectionId === configuredId && providesResource(entry, provider, resourceType),
-    )
-    if (configuredMatch !== undefined) {
-      return { status: "resolved", connection: configuredMatch, source: "default" }
-    }
-  }
-
-  const candidates = connections.filter((entry) => providesResource(entry, provider, resourceType))
-  if (candidates.length === 0) {
-    return {
-      status: "refused",
-      reason: `No active connection provides ${provider}.${resourceType} for this organization.`,
-    }
-  }
-  if (candidates.length > 1) {
-    return {
-      status: "refused",
-      reason: `Multiple active connections provide ${provider}.${resourceType}; configure a default for ${provider} or declare an explicit connector reference.`,
-    }
-  }
-  return { status: "resolved", connection: candidates[0]!, source: "default" }
+const resolveLinkedConnection = (
+  connections: Connections,
+  linked: DeploySetupLinkedResourceInput,
+): Result.Result<Option.Option<ActiveConnection>, string> => {
+  const maybeConnector = Option.fromUndefinedOr(linked.connector)
+  const resolved = Result.map(resolveConnection(connections, { ...linked, maybeConnector }), ({ connection }) => connection)
+  return Option.isSome(maybeConnector) ? Result.map(resolved, Option.some) : Result.succeed(Result.getSuccess(resolved))
 }
 
-/**
- * Resolves the concrete `system` name for a linked resource when a bound connector is available.
- * Explicit `connector` references on a linked resource fail closed if unresolved or mismatched;
- * omitted `connector` references derive `system` from the organization's default or unique connection when present.
- */
-const resolveLinkedSystem = (input: {
-  readonly connections: ReadonlyArray<ActiveConnection>
-  readonly configuredDefaults: ReadonlyMap<string, string>
-  readonly linked: DeploySetupLinkedResourceInput
-}): { readonly ok: true; readonly system: string | undefined } | { readonly ok: false; readonly reason: string } => {
-  const { connections, configuredDefaults, linked } = input
-  if (linked.connector !== undefined) {
-    const resolved = resolveResourceConnection({
-      connections,
-      configuredDefaults,
+/** One resource of the deploy, as setup reads it. */
+interface SetupEntry {
+  readonly identity: { readonly name: string; readonly provider: string; readonly resourceType: string; readonly id: string }
+  readonly maybeConnector: Option.Option<string>
+  readonly dependsOn: ReadonlyArray<string>
+  readonly maybeSetup: Option.Option<{
+    readonly resources: Readonly<Record<string, DeploySetupLinkedResourceInput>>
+    readonly args: Readonly<Record<string, unknown>>
+  }>
+}
+
+const readEntry = ({ name, provider, resourceType, id, connector, dependsOn, setup }: DeploySetupResourceInput): SetupEntry => ({
+  identity: { name, provider, resourceType, id },
+  maybeConnector: Option.fromUndefinedOr(connector),
+  dependsOn: Option.getOrElse(Option.fromUndefinedOr(dependsOn), () => []),
+  maybeSetup: Option.map(Option.fromUndefinedOr(setup), ({ resources, args }) => ({
+    resources: Option.getOrElse(Option.fromUndefinedOr(resources), () => ({})),
+    args: Option.getOrElse(Option.fromUndefinedOr(args), () => ({})),
+  })),
+})
+
+/** A connector's `setup` with all it takes, checked, and the one permission it needs on the resource. */
+interface SetupCall {
+  readonly module: string
+  readonly setup: ComponentFunction<"action">
+  readonly permission: string
+  readonly args: Readonly<Record<string, unknown>>
+}
+
+/** Checks a resource's `setup` against the contract its connector declares, or says what is wrong with it. Calls nothing. */
+const planSetupCall = (input: {
+  readonly components: Readonly<Record<string, object>>
+  readonly connections: Connections
+  readonly connection: ActiveConnection
+  readonly identity: SetupEntry["identity"]
+  readonly given: { readonly resources: Readonly<Record<string, DeploySetupLinkedResourceInput>>; readonly args: Readonly<Record<string, unknown>> }
+}): Result.Result<SetupCall, string> => Result.gen(function* () {
+  const { connections, connection, given } = input
+  const { system } = connection.connector.identity
+  const wanted = `${input.identity.provider}.${input.identity.resourceType}`
+  const providers = yield* Result.fromOption(connection.maybeProviders, () => `Connector ${system} does not expose connection.schema.`)
+  const { module, setup: maybeContract } = yield* pipe(
+    Array.findFirst(providers, ({ provider }) => provider === input.identity.provider),
+    Option.flatMap(({ resourceTypes }) => Array.findFirst(resourceTypes, ({ name }) => name === input.identity.resourceType)),
+    Result.fromOption(() => `Connector ${system} does not provide ${wanted}.`),
+  )
+  const contract = yield* Result.fromOption(maybeContract, () => `${wanted} does not declare a setup operation on ${system}.`)
+  if (!MODULE_NAME_PATTERN.test(module) || RESERVED_MODULES.has(module)) {
+    return yield* Result.fail(`Module "${module}" is not a callable resource module.`)
+  }
+  const setup = yield* Result.fromOption(
+    findComponentFunction<"action">(input.components, { mount: connection.connector.mount, module, name: "setup" }),
+    () => `Connector ${system} does not expose ${module}:setup for ${wanted}.`,
+  )
+
+  const resourceArguments = new Map(contract.resourceArguments.map((declared) => [declared.argument, declared]))
+  const references: Array<readonly [string, unknown]> = []
+  for (const [name, linked] of Object.entries(given.resources)) {
+    const declared = yield* Result.fromOption(Option.fromUndefinedOr(resourceArguments.get(name)), () => `Unknown setup resource argument "${name}" for ${wanted}.`)
+    if (linked.provider !== declared.provider || linked.resourceType !== declared.resourceType) {
+      return yield* Result.fail(`Setup resource argument "${name}" expects ${declared.provider}.${declared.resourceType}, got ${linked.provider}.${linked.resourceType}.`)
+    }
+    if (!isSafeResourceId(linked.id)) return yield* Result.fail(`Setup resource argument "${name}" has an invalid resource id.`)
+    const maybeLinkedConnection = yield* Result.mapError(resolveLinkedConnection(connections, linked), (reason) => `Setup resource argument "${name}": ${reason}`)
+    references.push([name, {
       provider: linked.provider,
       resourceType: linked.resourceType,
-      connector: linked.connector,
-    })
-    if (resolved.status === "refused") return { ok: false, reason: resolved.reason }
-    return { ok: true, system: resolved.connection.connector.identity.system }
+      id: linked.id,
+      ...Record.getSomes({ system: Option.map(maybeLinkedConnection, ({ connector }) => connector.identity.system) }),
+      ...Record.getSomes({ parts: Option.fromUndefinedOr(linked.parts) }),
+    }])
   }
-  const resolved = resolveResourceConnection({
-    connections,
-    configuredDefaults,
-    provider: linked.provider,
-    resourceType: linked.resourceType,
-  })
-  if (resolved.status === "resolved") {
-    return { ok: true, system: resolved.connection.connector.identity.system }
+  for (const { argument, provider, resourceType, optional } of contract.resourceArguments) {
+    if (!optional && !Object.hasOwn(given.resources, argument)) {
+      return yield* Result.fail(`Missing required setup resource argument "${argument}" (${provider}.${resourceType}) for ${wanted}.`)
+    }
   }
-  return { ok: true, system: undefined }
+
+  for (const [name, value] of Object.entries(given.args)) {
+    if (RESERVED_CALL_ARGS.has(name)) return yield* Result.fail(`Setup argument "${name}" is reserved by the organization server.`)
+    if (resourceArguments.has(name)) return yield* Result.fail(`Setup argument "${name}" is a resource argument and must be passed in setup.resources.`)
+    const { fieldType } = yield* Result.fromOption(Record.get(contract.args, name), () => `Unknown setup argument "${name}" for ${wanted}.`)
+    if (!fitsSerializedValidator(fieldType, value)) return yield* Result.fail(`Invalid value for setup argument "${name}" on ${wanted}.`)
+  }
+  for (const [name, { optional }] of Object.entries(contract.args)) {
+    if (!optional && !Object.hasOwn(given.args, name)) return yield* Result.fail(`Missing required setup argument "${name}" for ${wanted}.`)
+  }
+  return { module, setup, permission: contract.requires, args: { ...given.args, ...Object.fromEntries(references) } }
+})
+
+/** A resource's result from what its connector's `setup` answered. An answer it can't read is a refusal. */
+const readAnswer = (
+  answer: unknown,
+  answered: SetupEntry["identity"] & { readonly connection: DeploySetupConnection },
+): DeploySetupItemResult => {
+  const system = answered.connection.connector
+  const refuse = (reason: string): DeploySetupItemResult => ({ ...answered, status: "refused", reason })
+  const maybeStatus = Option.map(Schema.decodeUnknownOption(Answer)(answer), ({ status }) => status)
+  if (Option.isNone(maybeStatus)) return refuse(`Connector ${system} returned an unreadable setup result for ${answered.provider}.${answered.resourceType}.`)
+  const status = maybeStatus.value
+  const invalid = () => refuse(`Connector ${system} returned an invalid ${status} result.`)
+  switch (status) {
+    case "ready":
+      return Option.match(Schema.decodeUnknownOption(Ready)(answer), { onNone: invalid, onSome: (ready) => ({ ...answered, status, ...Record.getSomes(ready) }) })
+    case "inProgress":
+      return Option.match(Schema.decodeUnknownOption(InProgress)(answer), { onNone: invalid, onSome: (progress) => ({ ...answered, status, ...progress }) })
+    case "personNeeded":
+      return Option.match(Schema.decodeUnknownOption(PersonNeeded)(answer), { onNone: invalid, onSome: (needed) => ({ ...answered, status, ...needed }) })
+    case "passkeyApproval":
+      return Option.match(Schema.decodeUnknownOption(PasskeyApproval)(answer), {
+        onNone: invalid,
+        onSome: ({ reason, url, rpId, passkeyId }) => ({ ...answered, status, reason, url, rpId, ...Record.getSomes({ passkeyId }) }),
+      })
+    case "refused":
+      return Option.match(Schema.decodeUnknownOption(Refused)(answer), {
+        onNone: () => refuse(`Connector ${system} refused setup.`),
+        onSome: ({ reason }) => refuse(reason),
+      })
+    default:
+      return refuse(`Connector ${system} returned unknown setup status "${status}".`)
+  }
 }
 
 /**
@@ -392,451 +427,121 @@ export const deploySetupFunctions = (input: {
   readonly organization: string
   readonly installed: ReadonlyArray<InstalledConnector>
   readonly components: Readonly<Record<string, object>>
-  readonly module?: string | undefined
+  /** The Convex module exporting the connector functions, whose `_cliState` this reads. */
+  readonly module: string
 }) => {
-  const { organization } = input
-  const moduleName = input.module ?? DEFAULT_CONNECTORS_MODULE
-  const cliStateRef = makeFunctionReference<any>(`${moduleName}:_cliState`) as any
+  const { organization, installed, components, module } = input
+  const cliStateReference = makeFunctionReference<"query", DefaultFunctionArgs, unknown>(`${module}:_cliState`)
 
-  const componentOf = (mount: string): ConnectorComponentLike | undefined =>
-    input.components[mount] as ConnectorComponentLike | undefined
-
-  const readCliState = async (ctx: GenericActionCtx<GenericDataModel>): Promise<SetupCliState> => {
+  /** An organization without the CLI's tables has no aliases and no defaults. */
+  const readCliState = async (ctx: GenericActionCtx<GenericDataModel>): Promise<CliState> => {
     try {
-      const result = await ctx.runQuery(cliStateRef, {})
-      return isSetupCliState(result) ? result : { aliases: [], defaults: [] }
+      return Option.getOrElse(Schema.decodeUnknownOption(CliState)(await ctx.runQuery(cliStateReference, {})), () => NO_CLI_STATE)
     } catch {
-      return { aliases: [], defaults: [] }
+      return NO_CLI_STATE
     }
   }
 
-  const readActiveConnections = async (
-    ctx: GenericActionCtx<GenericDataModel>,
-    state: SetupCliState,
-  ): Promise<Array<ActiveConnection>> => {
-    const aliasByConnectionId = new Map(state.aliases.map((row) => [row.connectionId, row]))
+  const readProviders = async (ctx: GenericActionCtx<GenericDataModel>, mount: string): Promise<Option.Option<ProviderSchemas>> => {
+    const maybeSchema = findComponentFunction<"query">(components, { mount, module: "connection", name: "schema" })
+    if (Option.isNone(maybeSchema)) return Option.none()
+    try {
+      return Schema.decodeUnknownOption(ProviderSchemas)(await ctx.runQuery(maybeSchema.value, {}))
+    } catch {
+      return Option.none()
+    }
+  }
+
+  const readConnections = async (ctx: GenericActionCtx<GenericDataModel>): Promise<Connections> => {
+    const state = await readCliState(ctx)
+    const aliases = new Map(state.aliases.map(({ connectionId, alias }) => [connectionId, alias]))
     const active: Array<ActiveConnection> = []
-
-    for (const connector of input.installed) {
-      const component = componentOf(connector.mount)
-      if (component?.connection === undefined) continue
-
-      const types = (await ctx.runQuery(component.connection.types, {})) as ReadonlyArray<{
-        readonly provider: string
-        readonly type: string
-      }>
-      const attached = (await ctx.runQuery(component.connection.forOrganization, {
-        organization,
-      })) as ReadonlyArray<{
-        readonly connection: string
-      }>
-
-      let schemaAvailable = false
-      let providers: Array<ConnectorProviderSchema> = []
-      if (component.connection.schema !== undefined) {
-        try {
-          const rawSchema = await ctx.runQuery(component.connection.schema, {})
-          if (isProviderSchemaList(rawSchema)) {
-            schemaAvailable = true
-            providers = rawSchema
-          }
-        } catch {
-          schemaAvailable = false
-        }
-      }
-
-      for (const entry of attached) {
-        const connectionId = `${connector.mount}:${entry.connection}`
-        const aliasRow = aliasByConnectionId.get(connectionId)
-        const id = aliasRow?.alias ?? entry.connection
-        active.push({
-          connector,
-          componentConnection: entry.connection,
-          connectionId,
-          id,
-          ref: `${connector.identity.system}.${id}`,
-          types,
-          schemaAvailable,
-          providers,
-        })
+    for (const connector of installed) {
+      const { mount } = connector
+      const maybeReads = Option.all({
+        types: findComponentFunction<"query">(components, { mount, module: "connection", name: "types" }),
+        forOrganization: findComponentFunction<"query">(components, { mount, module: "connection", name: "forOrganization" }),
+      })
+      if (Option.isNone(maybeReads)) continue
+      const types = Schema.decodeUnknownSync(ProvidedTypes)(await ctx.runQuery(maybeReads.value.types, {}))
+      const attached = Schema.decodeUnknownSync(AttachedConnections)(await ctx.runQuery(maybeReads.value.forOrganization, { organization }))
+      const maybeProviders = await readProviders(ctx, mount)
+      for (const { connection } of attached) {
+        const connectionId = `${mount}:${connection}`
+        const id = Option.getOrElse(Option.fromUndefinedOr(aliases.get(connectionId)), () => connection)
+        active.push({ connector, componentConnection: connection, connectionId, id, ref: `${connector.identity.system}.${id}`, types, maybeProviders })
       }
     }
-
-    return active
+    return { active, defaults: new Map(state.defaults.map(({ provider, connectionId }) => [provider, connectionId])) }
   }
 
-  const runOne = async (
+  /**
+   * Calls a connector's `setup` as a holder made for this one call, which may do one thing to one resource while it
+   * runs and nothing afterwards. An error's text may repeat what the connector was given, so none is passed on.
+   */
+  const runSetupCall = async (
     ctx: GenericActionCtx<GenericDataModel>,
-    entry: DeploySetupResourceInput,
-    connections: ReadonlyArray<ActiveConnection>,
-    configuredDefaults: ReadonlyMap<string, string>,
-    outcomesByName: ReadonlyMap<string, DeploySetupItemResult["status"]>,
+    call: SetupCall,
+    connection: ActiveConnection,
+    answered: SetupEntry["identity"] & { readonly connection: DeploySetupConnection },
   ): Promise<DeploySetupItemResult> => {
-    const base = {
-      name: entry.name,
-      provider: entry.provider,
-      resourceType: entry.resourceType,
-      id: entry.id,
-    }
-
-    if (entry.setup === undefined) {
-      return { ...base, status: "skipped", reason: "No setup declared for this resource." }
-    }
-
-    for (const depName of entry.dependsOn ?? []) {
-      const depStatus = outcomesByName.get(depName)
-      if (depStatus === "refused") {
-        return { ...base, status: "refused", reason: `Dependency "${depName}" failed setup.` }
-      }
-    }
-
-    if (!isValidProviderName(entry.provider) || !isValidSetupResourceType(entry.resourceType)) {
-      return {
-        ...base,
-        status: "refused",
-        reason: `Invalid resource provider or type "${entry.provider}.${entry.resourceType}".`,
-      }
-    }
-    if (!isSafeResourceId(entry.id)) {
-      return { ...base, status: "refused", reason: `Invalid resource id for "${entry.name}".` }
-    }
-
-    const resolved = resolveResourceConnection({
-      connections,
-      configuredDefaults,
-      provider: entry.provider,
-      resourceType: entry.resourceType,
-      connector: entry.connector,
-    })
-    if (resolved.status === "refused") {
-      return { ...base, status: "refused", reason: resolved.reason }
-    }
-
-    const target = resolved.connection
-    const connectionMeta: DeploySetupConnection = {
-      ref: target.ref,
-      connector: target.connector.identity.system,
-      id: target.id,
-      mount: target.connector.mount,
-      connectionId: target.connectionId,
-      source: resolved.source,
-    }
-
-    if (!target.schemaAvailable) {
-      return {
-        ...base,
-        status: "refused",
-        connection: connectionMeta,
-        reason: `Connector ${target.connector.identity.system} does not expose connection.schema.`,
-      }
-    }
-
-    const providerSchema = target.providers.find((p) => p.provider === entry.provider)
-    const resourceTypeSchema = providerSchema?.resourceTypes.find((rt) => rt.name === entry.resourceType)
-    if (resourceTypeSchema === undefined) {
-      return {
-        ...base,
-        status: "refused",
-        connection: connectionMeta,
-        reason: `Connector ${target.connector.identity.system} does not provide ${entry.provider}.${entry.resourceType}.`,
-      }
-    }
-
-    const setupSchema = resourceTypeSchema.setup
-    if (setupSchema === undefined) {
-      return {
-        ...base,
-        status: "refused",
-        connection: connectionMeta,
-        reason: `${entry.provider}.${entry.resourceType} does not declare a setup operation on ${target.connector.identity.system}.`,
-      }
-    }
-
-    if (
-      !MODULE_NAME_PATTERN.test(resourceTypeSchema.module) ||
-      RESERVED_MODULES.has(resourceTypeSchema.module)
-    ) {
-      return {
-        ...base,
-        status: "refused",
-        connection: connectionMeta,
-        reason: `Module "${resourceTypeSchema.module}" is not a callable resource module.`,
-      }
-    }
-
-    const component = componentOf(target.connector.mount)
-    const moduleObject = component?.[resourceTypeSchema.module]
-    const setupReference = isRecord(moduleObject) ? moduleObject["setup"] : undefined
-    if (setupReference === undefined) {
-      return {
-        ...base,
-        status: "refused",
-        connection: connectionMeta,
-        reason: `Connector ${target.connector.identity.system} does not expose ${resourceTypeSchema.module}:setup for ${entry.provider}.${entry.resourceType}.`,
-      }
-    }
-
-    // Validate and resolve linked cross-resource arguments against `setupSchema.resourceArguments`.
-    const declaredResourceArgs = new Map(setupSchema.resourceArguments.map((arg) => [arg.argument, arg]))
-    const providedResources = entry.setup.resources ?? {}
-    const resolvedResourceRefs: Record<string, unknown> = {}
-
-    for (const [argName, linked] of Object.entries(providedResources)) {
-      const declared = declaredResourceArgs.get(argName)
-      if (declared === undefined) {
-        return {
-          ...base,
-          status: "refused",
-          connection: connectionMeta,
-          reason: `Unknown setup resource argument "${argName}" for ${entry.provider}.${entry.resourceType}.`,
-        }
-      }
-      if (linked.provider !== declared.provider || linked.resourceType !== declared.resourceType) {
-        return {
-          ...base,
-          status: "refused",
-          connection: connectionMeta,
-          reason: `Setup resource argument "${argName}" expects ${declared.provider}.${declared.resourceType}, got ${linked.provider}.${linked.resourceType}.`,
-        }
-      }
-      if (!isSafeResourceId(linked.id)) {
-        return {
-          ...base,
-          status: "refused",
-          connection: connectionMeta,
-          reason: `Setup resource argument "${argName}" has an invalid resource id.`,
-        }
-      }
-      const linkedSystem = resolveLinkedSystem({ connections, configuredDefaults, linked })
-      if (!linkedSystem.ok) {
-        return {
-          ...base,
-          status: "refused",
-          connection: connectionMeta,
-          reason: `Setup resource argument "${argName}": ${linkedSystem.reason}`,
-        }
-      }
-      resolvedResourceRefs[argName] = {
-        provider: linked.provider,
-        resourceType: linked.resourceType,
-        id: linked.id,
-        ...(linkedSystem.system === undefined ? {} : { system: linkedSystem.system }),
-        ...(linked.parts === undefined ? {} : { parts: linked.parts }),
-      }
-    }
-
-    for (const declared of setupSchema.resourceArguments) {
-      if (!declared.optional && !Object.hasOwn(resolvedResourceRefs, declared.argument)) {
-        return {
-          ...base,
-          status: "refused",
-          connection: connectionMeta,
-          reason: `Missing required setup resource argument "${declared.argument}" (${declared.provider}.${declared.resourceType}) for ${entry.provider}.${entry.resourceType}.`,
-        }
-      }
-    }
-
-    // Validate extra non-resource arguments against `setupSchema.args`.
-    const providedArgs = entry.setup.args ?? {}
-    const validatedArgs: Record<string, unknown> = {}
-    for (const [argName, argValue] of Object.entries(providedArgs)) {
-      if (RESERVED_CALL_ARGS.has(argName)) {
-        return {
-          ...base,
-          status: "refused",
-          connection: connectionMeta,
-          reason: `Setup argument "${argName}" is reserved by the organization server.`,
-        }
-      }
-      if (declaredResourceArgs.has(argName)) {
-        return {
-          ...base,
-          status: "refused",
-          connection: connectionMeta,
-          reason: `Setup argument "${argName}" is a resource argument and must be passed in setup.resources.`,
-        }
-      }
-      const fieldDef = Object.hasOwn(setupSchema.args, argName) ? setupSchema.args[argName] : undefined
-      if (fieldDef === undefined) {
-        return {
-          ...base,
-          status: "refused",
-          connection: connectionMeta,
-          reason: `Unknown setup argument "${argName}" for ${entry.provider}.${entry.resourceType}.`,
-        }
-      }
-      if (argValue === undefined) {
-        if (!fieldDef.optional) {
-          return {
-            ...base,
-            status: "refused",
-            connection: connectionMeta,
-            reason: `Missing required setup argument "${argName}" for ${entry.provider}.${entry.resourceType}.`,
-          }
-        }
-        continue
-      }
-      if (!matchesSerializedValidator(fieldDef.fieldType, argValue)) {
-        return {
-          ...base,
-          status: "refused",
-          connection: connectionMeta,
-          reason: `Invalid value for setup argument "${argName}" on ${entry.provider}.${entry.resourceType}.`,
-        }
-      }
-      validatedArgs[argName] = argValue
-    }
-
-    for (const [argName, fieldDef] of Object.entries(setupSchema.args)) {
-      if (!fieldDef.optional && !Object.hasOwn(validatedArgs, argName)) {
-        return {
-          ...base,
-          status: "refused",
-          connection: connectionMeta,
-          reason: `Missing required setup argument "${argName}" for ${entry.provider}.${entry.resourceType}.`,
-        }
-      }
-    }
-
-    // Grant a single-resource ephemeral permission for the duration of the `setup` call and always revoke it in `finally`.
+    const { resourceType, id } = answered
     const holder = `organization:deploy-setup:${crypto.randomUUID()}`
-    const allowMutation = component?.connection?.allow
-    let granted = false
+    const maybeAllow = findComponentFunction<"mutation">(components, { mount: connection.connector.mount, module: "connection", name: "allow" })
+    const allowOnly = async (grants: ReadonlyArray<{ readonly resourceType: string; readonly instance: string; readonly permission: string }>) => {
+      if (Option.isSome(maybeAllow)) await ctx.runMutation(maybeAllow.value, { organization, connection: connection.componentConnection, holder, grants })
+    }
     try {
-      if (allowMutation !== undefined) {
-        await ctx.runMutation(allowMutation, {
-          organization,
-          connection: target.componentConnection,
-          holder,
-          grants: [
-            {
-              resourceType: entry.resourceType,
-              instance: entry.id,
-              permission: setupSchema.requires,
-            },
-          ],
-        })
-        granted = true
-      }
-
-      const reply: unknown = await ctx.runAction(setupReference as any, {
-        ...validatedArgs,
-        ...resolvedResourceRefs,
-        connection: target.componentConnection,
-        caller: { organization, holder },
-        id: entry.id,
-      })
-
-      if (!isRecord(reply) || typeof reply["status"] !== "string") {
-        return {
-          ...base,
-          status: "refused",
-          connection: connectionMeta,
-          reason: `Connector ${target.connector.identity.system} returned an unreadable setup result for ${entry.provider}.${entry.resourceType}.`,
+      await allowOnly([{ resourceType, instance: id, permission: call.permission }])
+      try {
+        return readAnswer(await ctx.runAction(call.setup, {
+          ...call.args, connection: connection.componentConnection, caller: { organization, holder }, id,
+        }), answered)
+      } finally {
+        try {
+          await allowOnly([])
+        } catch {
+          // The holder's name is used by nothing else, so a grant left behind is never used, and the outcome stands.
         }
-      }
-
-      switch (reply["status"]) {
-        case "ready":
-          return {
-            ...base,
-            status: "ready",
-            connection: connectionMeta,
-            ...(reply["resource"] === undefined ? {} : { resource: reply["resource"] }),
-          }
-        case "inProgress":
-          if (typeof reply["retryAfterSeconds"] !== "number" || !Number.isFinite(reply["retryAfterSeconds"])) {
-            return {
-              ...base,
-              status: "refused",
-              connection: connectionMeta,
-              reason: `Connector ${target.connector.identity.system} returned an invalid inProgress result.`,
-            }
-          }
-          return {
-            ...base,
-            status: "inProgress",
-            connection: connectionMeta,
-            retryAfterSeconds: reply["retryAfterSeconds"],
-          }
-        case "personNeeded":
-          if (typeof reply["reason"] !== "string" || typeof reply["url"] !== "string") {
-            return {
-              ...base,
-              status: "refused",
-              connection: connectionMeta,
-              reason: `Connector ${target.connector.identity.system} returned an invalid personNeeded result.`,
-            }
-          }
-          return {
-            ...base,
-            status: "personNeeded",
-            connection: connectionMeta,
-            reason: reply["reason"],
-            url: reply["url"],
-          }
-        case "passkeyApproval":
-          if (
-            typeof reply["reason"] !== "string" ||
-            typeof reply["url"] !== "string" ||
-            typeof reply["rpId"] !== "string" ||
-            (reply["passkeyId"] !== undefined && typeof reply["passkeyId"] !== "string")
-          ) {
-            return {
-              ...base,
-              status: "refused",
-              connection: connectionMeta,
-              reason: `Connector ${target.connector.identity.system} returned an invalid passkeyApproval result.`,
-            }
-          }
-          return {
-            ...base,
-            status: "passkeyApproval",
-            connection: connectionMeta,
-            reason: reply["reason"],
-            url: reply["url"],
-            rpId: reply["rpId"],
-            ...(reply["passkeyId"] === undefined ? {} : { passkeyId: reply["passkeyId"] }),
-          }
-        case "refused":
-          return {
-            ...base,
-            status: "refused",
-            connection: connectionMeta,
-            reason:
-              typeof reply["reason"] === "string" && reply["reason"].length > 0
-                ? reply["reason"]
-                : `Connector ${target.connector.identity.system} refused setup.`,
-          }
-        default:
-          return {
-            ...base,
-            status: "refused",
-            connection: connectionMeta,
-            reason: `Connector ${target.connector.identity.system} returned unknown setup status "${reply["status"]}".`,
-          }
       }
     } catch {
-      return {
-        ...base,
-        status: "refused",
-        connection: connectionMeta,
-        reason: `Running ${resourceTypeSchema.module}:setup on ${target.connector.identity.system} failed.`,
-      }
-    } finally {
-      if (granted && allowMutation !== undefined) {
-        try {
-          await ctx.runMutation(allowMutation, {
-            organization,
-            connection: target.componentConnection,
-            holder,
-            grants: [],
-          })
-        } catch {
-          // Best-effort cleanup; never mask the primary setup outcome.
-        }
-      }
+      return { ...answered, status: "refused", reason: `Running ${call.module}:setup on ${answered.connection.connector} failed.` }
     }
+  }
+
+  const setUp = async (
+    ctx: GenericActionCtx<GenericDataModel>,
+    entry: SetupEntry,
+    connections: Connections,
+    refusedNames: ReadonlySet<string>,
+  ): Promise<DeploySetupItemResult> => {
+    const { identity } = entry
+    const refuse = (reason: string): DeploySetupItemResult => ({ ...identity, status: "refused", reason })
+    if (Option.isNone(entry.maybeSetup)) return { ...identity, status: "skipped", reason: "No setup declared for this resource." }
+    const maybeRefusedDependency = Array.findFirst(entry.dependsOn, (name) => refusedNames.has(name))
+    if (Option.isSome(maybeRefusedDependency)) return refuse(`Dependency "${maybeRefusedDependency.value}" failed setup.`)
+    if (!isValidProviderName(identity.provider) || !isValidSetupResourceType(identity.resourceType)) {
+      return refuse(`Invalid resource provider or type "${identity.provider}.${identity.resourceType}".`)
+    }
+    if (!isSafeResourceId(identity.id)) return refuse(`Invalid resource id for "${identity.name}".`)
+
+    const resolved = resolveConnection(connections, { ...identity, maybeConnector: entry.maybeConnector })
+    if (Result.isFailure(resolved)) return refuse(resolved.failure)
+    const { connection, source } = resolved.success
+    const answered = {
+      ...identity,
+      connection: {
+        ref: connection.ref,
+        connector: connection.connector.identity.system,
+        id: connection.id,
+        mount: connection.connector.mount,
+        connectionId: connection.connectionId,
+        source,
+      },
+    }
+    const call = planSetupCall({ components, connections, connection, identity, given: entry.maybeSetup.value })
+    if (Result.isFailure(call)) return { ...answered, status: "refused", reason: call.failure }
+    return await runSetupCall(ctx, call.success, connection, answered)
   }
 
   return {
@@ -844,40 +549,23 @@ export const deploySetupFunctions = (input: {
      * Runs deploy-time `setup` operations for wired organization resources in caller-supplied topological order.
      * Strictly internal: callable only with the deployment's admin/deploy key during organization deploy.
      */
-    runDeploySetup: internalActionGeneric({
+    runDeploySetup: internalAction({
       args: {
         resources: v.array(deploySetupResourceValidator),
       },
       returns: deploySetupReportValidator,
-      handler: async (ctx, args): Promise<DeploySetupReport> => {
-        if (args.resources.length === 0) {
-          return { status: "ready", results: [] }
-        }
-        const state = await readCliState(ctx)
-        const connections = await readActiveConnections(ctx, state)
-        const configuredDefaults = new Map(state.defaults.map((row) => [row.provider, row.connectionId]))
-        const outcomesByName = new Map<string, DeploySetupItemResult["status"]>()
+      handler: async (ctx, { resources }): Promise<DeploySetupReport> => {
+        if (resources.length === 0) return { status: "ready", results: [] }
+        const connections = await readConnections(ctx)
+        const refusedNames = new Set<string>()
         const results: Array<DeploySetupItemResult> = []
-
-        for (const entry of args.resources) {
-          const itemResult = await runOne(ctx, entry, connections, configuredDefaults, outcomesByName)
-          outcomesByName.set(entry.name, itemResult.status)
-          results.push(itemResult)
+        for (const resource of resources) {
+          const result = await setUp(ctx, readEntry(resource), connections, refusedNames)
+          if (result.status === "refused") refusedNames.add(result.name)
+          results.push(result)
         }
-
-        const hasRefused = results.some((item) => item.status === "refused")
-        const hasAttention = results.some(
-          (item) =>
-            item.status === "inProgress" ||
-            item.status === "personNeeded" ||
-            item.status === "passkeyApproval",
-        )
-        const status: DeploySetupReport["status"] = hasRefused
-          ? "refused"
-          : hasAttention
-            ? "attention"
-            : "ready"
-        return { status, results }
+        if (refusedNames.size > 0) return { status: "refused", results }
+        return { status: results.every(({ status }) => status === "ready" || status === "skipped") ? "ready" : "attention", results }
       },
     }),
   }

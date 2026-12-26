@@ -633,8 +633,9 @@ export const cliFunctions = (input: {
     snapshot: CatalogSnapshot,
     specifier: string,
   ): ActiveConnectionEntry | null => {
-    const parsed = parseConnectionSpecifier(specifier)
-    if (parsed === null) return null
+    const maybeParsed = parseConnectionSpecifier(specifier)
+    if (Option.isNone(maybeParsed)) return null
+    const parsed = maybeParsed.value
     if (parsed.kind === "mount") {
       return (
         snapshot.activeConnections.find(

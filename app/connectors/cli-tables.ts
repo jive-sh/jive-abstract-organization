@@ -1,5 +1,6 @@
-import { defineSchema, defineTable, type DataModelFromSchemaDefinition } from "convex/server"
+import { defineTable, type DataModelFromSchemaDefinition, type SchemaDefinition } from "convex/server"
 import { v, type Infer } from "convex/values"
+import { Option } from "effect"
 
 /** Default Convex module name exporting `connectorFunctions` (matches `src/template/src/convex/connectors.ts`). */
 export const DEFAULT_CONNECTORS_MODULE = "connectors"
@@ -135,8 +136,7 @@ export const connectorCliTables = {
     .index("by_org_connector_alias", ["organization", "connector", "alias"]),
 }
 
-const connectorCliSchema = defineSchema(connectorCliTables)
-export type ConnectorCliDataModel = DataModelFromSchemaDefinition<typeof connectorCliSchema>
+export type ConnectorCliDataModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof connectorCliTables, true>>
 
 const CONNECTOR_SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/
 const ALIAS_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
@@ -164,25 +164,17 @@ export interface ParsedMountConnection {
 
 /**
  * Parses either a CLI v2 `<connector>.<id>` reference or a legacy `<mount>:<componentConnection>` connection ID.
- * Returns null if the input does not match either shape.
+ * None if the input has neither shape.
  */
-export const parseConnectionSpecifier = (value: string): ParsedConnectionRef | ParsedMountConnection | null => {
+export const parseConnectionSpecifier = (value: string): Option.Option<ParsedConnectionRef | ParsedMountConnection> => {
+  if (/\s/.test(value)) return Option.none()
   const colon = value.indexOf(":")
   if (colon > 0 && colon < value.length - 1 && !value.includes(":", colon + 1)) {
-    const mount = value.slice(0, colon)
-    const componentConnection = value.slice(colon + 1)
-    if (mount.length > 0 && componentConnection.length > 0 && !/\s/.test(value)) {
-      return { kind: "mount", mount, componentConnection }
-    }
-    return null
+    return Option.some({ kind: "mount", mount: value.slice(0, colon), componentConnection: value.slice(colon + 1) })
   }
   const dot = value.indexOf(".")
   if (dot > 0 && dot < value.length - 1 && !value.includes(".", dot + 1)) {
-    const connector = value.slice(0, dot)
-    const id = value.slice(dot + 1)
-    if (connector.length > 0 && id.length > 0 && !/\s/.test(value)) {
-      return { kind: "alias", connector, id }
-    }
+    return Option.some({ kind: "alias", connector: value.slice(0, dot), id: value.slice(dot + 1) })
   }
-  return null
+  return Option.none()
 }

@@ -14,6 +14,7 @@ import { pipelineIdentitiesOf } from "../ci-gate/claims"
 import { CI_NPM_PROVISION_PATH, npmProvision } from "./npm-provision"
 import { passkeyConnectorFunctions } from "./passkey"
 import { resourceFunctionOf } from "./resource-function"
+import { DEFAULT_CONNECTORS_MODULE } from "./cli-tables"
 import { deploySetupFunctions } from "./setup"
 import { signInFunctions } from "./sign-in"
 
@@ -122,7 +123,7 @@ export const connectorFunctions = (input: {
       organization,
       installed: input.installed,
       components: input.components,
-      ...(input.module === undefined ? {} : { module: input.module }),
+      module: input.module ?? DEFAULT_CONNECTORS_MODULE,
     }),
     ...cli.functions,
     /**

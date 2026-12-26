@@ -1,0 +1,435 @@
+import { describe, expect, test } from "bun:test"
+import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server"
+import { v } from "convex/values"
+import { convexTest } from "convex-test"
+import { Array, Option, Record, Schema } from "effect"
+import { connectorCliTables } from "../app/connectors/cli-tables"
+import { connectorFunctions } from "../app/connectors/functions"
+import type { InstalledConnector } from "../app/connectors/inventory"
+import type { DeploySetupReport, DeploySetupResourceInput } from "../app/connectors/setup"
+
+/**
+ * What `connectors:runDeploySetup` asks of a connector and answers the deploy, as the deployment's admin runs it. The
+ * functions are the organization's own; each connector is a component made here, which records what it is asked to do.
+ */
+const ORGANIZATION = "jive-sh"
+
+/** What a connector says a resource type's `setup` takes, as its `connection.schema` answers it. */
+const PACKAGE_SETUP = {
+  requires: "publish",
+  resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }],
+  args: {
+    access: { fieldType: { type: "union", value: [{ type: "literal", value: "public" }, { type: "literal", value: "restricted" }] }, optional: true },
+    workflowFile: { fieldType: { type: "string" }, optional: true },
+  },
+  returns: { type: "any" },
+}
+const TARGET_SETUP = {
+  requires: "manage",
+  resourceArguments: [{ argument: "upstream", provider: "custom-service", resourceType: "target", optional: true }],
+  args: { region: { fieldType: { type: "string" }, optional: false } },
+  returns: { type: "any" },
+}
+
+interface FakeConnector {
+  readonly mount: string
+  readonly system: string
+  readonly provider: string
+  readonly resourceType: string
+  /** The component module of the resource type, which exports `setup`. */
+  readonly module: string
+  /** What the resource type says of its `setup`: none for one without. */
+  readonly maybeSetup: Option.Option<object>
+  /** Whether the connector was built with `connection.schema`. */
+  readonly saysItsSchema: boolean
+  readonly connections: ReadonlyArray<string>
+}
+const GITHUB: FakeConnector = {
+  mount: "github", system: "github", provider: "git-host", resourceType: "repository", module: "repositories", maybeSetup: Option.none(), saysItsSchema: true, connections: ["gh-1"],
+}
+const NPM: FakeConnector = {
+  mount: "packageRegistryNpm", system: "npm", provider: "package-registry", resourceType: "package", module: "packages", maybeSetup: Option.some(PACKAGE_SETUP), saysItsSchema: true, connections: ["npm-1"],
+}
+const VENDOR: FakeConnector = {
+  mount: "customVendor", system: "acme-cloud", provider: "custom-service", resourceType: "target", module: "targets", maybeSetup: Option.some(TARGET_SETUP), saysItsSchema: true, connections: ["acme-1"],
+}
+
+/** One call a connector got while the deploy set resources up. */
+interface Call {
+  readonly mount: string
+  readonly name: "allow" | "setup"
+  readonly args: Readonly<Record<string, unknown>>
+}
+const idOf = ({ args }: Call): unknown => args["id"]
+const COMPONENTS: Readonly<Record<string, object>> = componentsGeneric()
+const SERVER = {
+  connectors: [GITHUB, NPM, VENDOR],
+  components: COMPONENTS,
+  /** The names people gave connections, as `connect` stores them. */
+  aliases: [
+    { connector: "github", mount: "github", alias: "default", connectionId: "github:gh-1" },
+    { connector: "npm", mount: "packageRegistryNpm", alias: "default", connectionId: "packageRegistryNpm:npm-1" },
+    { connector: "acme-cloud", mount: "customVendor", alias: "default", connectionId: "customVendor:acme-1" },
+  ],
+  defaults: Array.empty<{ readonly provider: string; readonly connectionId: string }>(),
+  /** What a connector does when it is called: `setup`'s answer, or the error it throws. An answer to `allow` is dropped. */
+  answer: (call: Call): unknown => ({ status: "ready", resource: { id: idOf(call) } }),
+}
+
+const installedOf = ({ mount, system }: FakeConnector): InstalledConnector => ({
+  mount, identity: { system, name: system, reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" } },
+})
+const OPERATIONS = { create: "manage", get: "manage", list: "manage", update: "manage", remove: "manage" }
+const schemaOf = ({ provider, resourceType, module, maybeSetup }: FakeConnector) => [{
+  provider,
+  resourceTypes: [{
+    name: resourceType, module, label: resourceType, description: resourceType, permissions: ["manage", "publish"], requires: OPERATIONS,
+    spec: {}, resource: {}, changes: {}, parent: {}, operations: [], ...Record.getSomes({ setup: maybeSetup }),
+  }],
+}]
+
+const start = async (server: typeof SERVER) => {
+  const calls: Array<Call> = []
+  const answer = (call: Call): unknown => {
+    calls.push(call)
+    return server.answer(call)
+  }
+  const connectors = connectorFunctions({ organization: ORGANIZATION, installed: server.connectors.map(installedOf), components: server.components })
+  const app = convexTest(defineSchema(connectorCliTables), {
+    "./convex/_generated/api.ts": () => Promise.resolve({}),
+    "./convex/connectors.ts": () => Promise.resolve(connectors),
+  })
+  for (const connector of server.connectors) {
+    const { mount, module, provider, resourceType } = connector
+    const connection = {
+      types: queryGeneric({ args: {}, handler: () => [{ provider, type: resourceType }] }),
+      forOrganization: queryGeneric({
+        args: { organization: v.string() },
+        handler: (_ctx, { organization }) => organization === ORGANIZATION ? connector.connections.map((id) => ({ connection: id })) : [],
+      }),
+      allow: mutationGeneric((_ctx, args: Readonly<Record<string, unknown>>) => { answer({ mount, name: "allow", args }) }),
+      ...(connector.saysItsSchema ? { schema: queryGeneric({ args: {}, handler: () => schemaOf(connector) }) } : {}),
+    }
+    app.registerComponent(mount, defineSchema({}), {
+      [`./${mount}/_generated/api.ts`]: () => Promise.resolve({}),
+      [`./${mount}/connection.ts`]: () => Promise.resolve(connection),
+      ...(module === "connection" ? {} : { [`./${mount}/${module}.ts`]: () => Promise.resolve({
+        setup: actionGeneric((_ctx, args: Readonly<Record<string, unknown>>) => answer({ mount, name: "setup", args })),
+      }) }),
+    })
+  }
+  await app.run(async ({ db }) => {
+    for (const alias of server.aliases) await db.insert("connectorConnectionAliases", { ...alias, organization: ORGANIZATION, createdAt: 0 })
+    for (const one of server.defaults) await db.insert("connectorProviderDefaults", { ...one, organization: ORGANIZATION, updatedAt: 0 })
+  })
+  const reference = makeFunctionReference<"action", { readonly resources: ReadonlyArray<DeploySetupResourceInput> }, DeploySetupReport>("connectors:runDeploySetup")
+  const setUp = (...resources: ReadonlyArray<DeploySetupResourceInput>) => app.action(reference, { resources })
+  return { connectors, calls, setUp }
+}
+
+const repository = { provider: "git-host", resourceType: "repository", id: "jive-sh/jive" }
+const packageNamed = (id: string) => ({ name: id, provider: "package-registry", resourceType: "package", id })
+const PACKAGE = { ...packageNamed("@jive-sh/jive"), setup: { resources: { repository } } }
+const target = (id: string) => ({ name: id, provider: "custom-service", resourceType: "target", id, setup: { args: { region: "us-east" } } })
+/** Each result as one line: why it was refused or skipped, or the state it is in. */
+const outcomes = ({ results }: DeploySetupReport) => results.map((one) => one.status === "refused" || one.status === "skipped" ? `${one.status}: ${one.reason}` : one.status)
+const named = (calls: ReadonlyArray<Call>, name: Call["name"]) => calls.filter((call) => call.name === name)
+/** A server whose one connector declares this about its targets' `setup`. */
+const withContract = (contract: object, module = "targets") => ({ ...SERVER, connectors: [{ ...VENDOR, module, maybeSetup: Option.some({ ...TARGET_SETUP, args: {}, ...contract }) }] })
+const ONE = { name: "one", provider: "custom-service", resourceType: "target", id: "one" }
+const NULL = Option.getOrNull(Option.none())
+
+describe("what a connector is asked", () => {
+  test("only the deployment's admin can run it", async () => {
+    const { connectors } = await start(SERVER)
+    const flags = new Map(Object.entries(connectors.runDeploySetup))
+    expect(flags.get("isInternal")).toBe(true)
+    expect(flags.get("isPublic")).not.toBe(true)
+    expect(Object.keys(connectors.ci).filter((path) => path.toLowerCase().includes("setup"))).toEqual([])
+  })
+
+  test("its setup, as a holder that may do that one thing to that one resource while it runs", async () => {
+    const { setUp, calls } = await start(SERVER)
+    const report = await setUp({ ...PACKAGE, setup: { resources: { repository: { ...repository, parts: { owner: "jive-sh" } } }, args: { access: "public", workflowFile: "pipeline.yml" } } })
+    expect(report).toEqual({ status: "ready", results: [{
+      ...packageNamed("@jive-sh/jive"),
+      status: "ready",
+      connection: { ref: "npm.default", connector: "npm", id: "default", mount: "packageRegistryNpm", connectionId: "packageRegistryNpm:npm-1", source: "default" },
+      resource: { id: "@jive-sh/jive" },
+    }] })
+    const holder = expect.stringMatching(/^organization:deploy-setup:[0-9a-f-]{36}$/)
+    const allowed = (grants: ReadonlyArray<object>): Call => ({ mount: "packageRegistryNpm", name: "allow", args: { organization: ORGANIZATION, connection: "npm-1", holder, grants } })
+    expect(calls).toEqual([
+      allowed([{ resourceType: "package", instance: "@jive-sh/jive", permission: "publish" }]),
+      { mount: "packageRegistryNpm", name: "setup", args: {
+        connection: "npm-1", caller: { organization: ORGANIZATION, holder }, id: "@jive-sh/jive",
+        repository: { ...repository, system: "github", parts: { owner: "jive-sh" } }, access: "public", workflowFile: "pipeline.yml",
+      } },
+      allowed([]),
+    ])
+    const holders = calls.map(({ name, args }) => name === "setup" ? Schema.decodeUnknownSync(Schema.Struct({ holder: Schema.String }))(args["caller"]).holder : args["holder"])
+    expect(new Set(holders).size).toBe(1)
+  })
+
+  test("nothing for no resources", async () => {
+    const { setUp, calls } = await start(SERVER)
+    expect(await setUp()).toEqual({ status: "ready", results: [] })
+    expect(calls).toEqual([])
+  })
+
+  test("nothing when it can't give the holder its grant", async () => {
+    const { setUp, calls } = await start({ ...SERVER, answer: ({ name }) => { if (name === "allow") throw new Error("no") } })
+    expect(outcomes(await setUp(target("one")))).toEqual(["refused: Running targets:setup on acme-cloud failed."])
+    expect(named(calls, "setup")).toEqual([])
+  })
+
+  test("to end the grant when its setup fails, and the error's text goes no further", async () => {
+    const { setUp, calls } = await start({ ...SERVER, answer: ({ name }) => { if (name === "setup") throw new Error("secret-credential") } })
+    const report = await setUp(target("one"))
+    expect(outcomes(report)).toEqual(["refused: Running targets:setup on acme-cloud failed."])
+    expect(JSON.stringify(report)).not.toContain("secret-credential")
+    expect(named(calls, "allow").map(({ args }) => args["grants"])).toEqual([[{ resourceType: "target", instance: "one", permission: "manage" }], []])
+  })
+
+  test("to end the grant, whose failure leaves the setup's outcome as it is", async () => {
+    const { setUp } = await start({ ...SERVER, answer: ({ name, args }) => {
+      if (name === "allow" && JSON.stringify(args["grants"]) === "[]") throw new Error("no")
+      return { status: "ready" }
+    } })
+    const report = await setUp(target("one"))
+    expect(report.status).toBe("ready")
+    expect(outcomes(report)).toEqual(["ready"])
+  })
+})
+
+describe("which connection is used", () => {
+  const twoOfNpm = {
+    ...SERVER,
+    connectors: [GITHUB, { ...NPM, connections: ["npm-1", "npm-2"] }],
+    aliases: [
+      { connector: "npm", mount: "packageRegistryNpm", alias: "first", connectionId: "packageRegistryNpm:npm-1" },
+      { connector: "npm", mount: "packageRegistryNpm", alias: "second", connectionId: "packageRegistryNpm:npm-2" },
+    ],
+  }
+  const secondNpm = { ref: "npm.second", connector: "npm", id: "second", mount: "packageRegistryNpm", connectionId: "packageRegistryNpm:npm-2" }
+
+  test.each([
+    { connector: "npm.second" }, { connector: "NPM.second" }, { connector: "npm.npm-2" }, { connector: "packageRegistryNpm.second" }, { connector: "packageRegistryNpm:npm-2" },
+  ])("the one the resource names, $connector", async ({ connector }) => {
+    const { setUp, calls } = await start(twoOfNpm)
+    expect((await setUp({ ...PACKAGE, connector })).results).toMatchObject([{ status: "ready", connection: { ...secondNpm, source: "explicit" } }])
+    expect(named(calls, "setup").map(({ args }) => args["connection"])).toEqual(["npm-2"])
+  })
+
+  test("the provider's default, where the resource names none", async () => {
+    const { setUp } = await start({ ...twoOfNpm, defaults: [{ provider: "package-registry", connectionId: "packageRegistryNpm:npm-2" }] })
+    expect((await setUp(PACKAGE)).results).toMatchObject([{ status: "ready", connection: { ...secondNpm, source: "default" } }])
+  })
+
+  test("none of several, with no default", async () => {
+    const { setUp, calls } = await start(twoOfNpm)
+    expect(outcomes(await setUp(PACKAGE))).toEqual([
+      "refused: Multiple active connections provide package-registry.package; configure a default for package-registry or declare an explicit connector reference.",
+    ])
+    expect(calls).toEqual([])
+  })
+
+  test.each([
+    { name: "has ended", connectionId: "packageRegistryNpm:gone" },
+    { name: "doesn't provide the resource", connectionId: "github:gh-1" },
+  ])("the only one there is, when the default $name", async ({ connectionId }) => {
+    const { setUp } = await start({ ...SERVER, defaults: [{ provider: "package-registry", connectionId }] })
+    expect((await setUp(PACKAGE)).results).toMatchObject([{ status: "ready", connection: { connectionId: "packageRegistryNpm:npm-1", source: "default" } }])
+  })
+
+  test.each([
+    { connector: "github.default", reason: "Connection github.default does not provide package-registry.package." },
+    { connector: "npm.gone", reason: "Connection npm.gone is not an active connection of this organization." },
+    { connector: "github.default more", reason: "Connection github.default more is not an active connection of this organization." },
+    { connector: "npm", reason: "Connection npm is not an active connection of this organization." },
+  ])("never $connector for a package", async ({ connector, reason }) => {
+    const { setUp, calls } = await start(SERVER)
+    expect(outcomes(await setUp({ ...PACKAGE, connector }))).toEqual([`refused: ${reason}`])
+    expect(calls).toEqual([])
+  })
+
+  test("none, where the organization has no connection for the provider", async () => {
+    const { setUp } = await start({ ...SERVER, connectors: [GITHUB, NPM, { ...VENDOR, connections: [] }] })
+    expect(outcomes(await setUp(target("one")))).toEqual(["refused: No active connection provides custom-service.target for this organization."])
+  })
+})
+
+describe("the resources a setup links", () => {
+  test("name their system where a connection tells it, and no system where none does", async () => {
+    const { setUp, calls } = await start({ ...SERVER, connectors: [{ ...GITHUB, connections: [] }, NPM] })
+    expect(outcomes(await setUp(PACKAGE))).toEqual(["ready"])
+    expect(named(calls, "setup").map(({ args }) => args["repository"])).toEqual([repository])
+  })
+
+  test("are refused when the connection they name isn't there", async () => {
+    const { setUp, calls } = await start({ ...SERVER, connectors: [{ ...GITHUB, connections: [] }, NPM] })
+    expect(outcomes(await setUp({ ...PACKAGE, setup: { resources: { repository: { ...repository, connector: "github.default" } } } }))).toEqual([
+      "refused: Setup resource argument \"repository\": Connection github.default is not an active connection of this organization.",
+    ])
+    expect(calls).toEqual([])
+  })
+
+  const linking = (resources: Readonly<Record<string, typeof repository>>) => ({ ...PACKAGE, setup: { resources } })
+  test.each([
+    { name: "one it needs is missing", resource: linking({}), reason: "Missing required setup resource argument \"repository\" (git-host.repository) for package-registry.package." },
+    { name: "one isn't in the contract", resource: linking({ repository, other: repository }), reason: "Unknown setup resource argument \"other\" for package-registry.package." },
+    {
+      name: "one is of another kind", resource: linking({ repository: { provider: "package-registry", resourceType: "package", id: "@jive-sh/other" } }),
+      reason: "Setup resource argument \"repository\" expects git-host.repository, got package-registry.package.",
+    },
+    { name: "one's id has a space around it", resource: linking({ repository: { ...repository, id: "jive-sh/jive " } }), reason: "Setup resource argument \"repository\" has an invalid resource id." },
+  ])("are refused when $name", async ({ resource, reason }) => {
+    const { setUp, calls } = await start(SERVER)
+    expect(outcomes(await setUp(resource))).toEqual([`refused: ${reason}`])
+    expect(calls).toEqual([])
+  })
+})
+
+describe("what is never run", () => {
+  test.each([
+    { name: "a resource with an id that isn't one", resource: { ...target("one"), name: "bad", id: "one\u0000" }, reason: "Invalid resource id for \"bad\"." },
+    { name: "a resource with a blank id", resource: { ...target("one"), name: "bad", id: " " }, reason: "Invalid resource id for \"bad\"." },
+    { name: "a provider of another form", resource: { ...target("one"), provider: "Custom service" }, reason: "Invalid resource provider or type \"Custom service.target\"." },
+    { name: "a type of another form", resource: { ...target("one"), resourceType: "constructor" }, reason: "Invalid resource provider or type \"custom-service.constructor\"." },
+    { name: "a resource whose type has no setup", resource: { ...repository, name: "bad", setup: {} }, reason: "git-host.repository does not declare a setup operation on github." },
+  ])("$name", async ({ resource, reason }) => {
+    const { setUp, calls } = await start(SERVER)
+    expect(outcomes(await setUp(resource))).toEqual([`refused: ${reason}`])
+    expect(calls).toEqual([])
+  })
+
+  test("a resource that declares no setup, which is no failure", async () => {
+    const { setUp, calls } = await start(SERVER)
+    expect(await setUp({ ...repository, name: "source" })).toEqual({
+      status: "ready", results: [{ ...repository, name: "source", status: "skipped", reason: "No setup declared for this resource." }],
+    })
+    expect(calls).toEqual([])
+  })
+
+  test.each([
+    { name: "authorized in a way this server doesn't know", contract: { authorizeAt: "elsewhere" } },
+    { name: "that needs no permission", contract: { requires: "" } },
+    { name: "that lists no resources", contract: { resourceArguments: "none" } },
+  ])("a setup $name", async ({ contract }) => {
+    const { setUp, calls } = await start(withContract(contract))
+    expect(outcomes(await setUp({ ...ONE, setup: {} }))).toEqual(["refused: Connector acme-cloud does not expose connection.schema."])
+    expect(calls).toEqual([])
+  })
+
+  test("a setup of a connector that doesn't say what it takes", async () => {
+    const { setUp, calls } = await start({ ...SERVER, connectors: [{ ...VENDOR, saysItsSchema: false }] })
+    expect(outcomes(await setUp(target("one")))).toEqual(["refused: Connector acme-cloud does not expose connection.schema."])
+    expect(calls).toEqual([])
+  })
+
+  test.each([{ module: "connection" }, { module: "deviceSignIn" }, { module: "passkeyReference" }, { module: "_targets" }])("a setup in the module $module", async ({ module }) => {
+    const { setUp, calls } = await start(withContract({}, module))
+    expect(outcomes(await setUp({ ...ONE, setup: {} }))).toEqual([`refused: Module "${module}" is not a callable resource module.`])
+    expect(calls).toEqual([])
+  })
+
+  test("a setup the app's components don't have", async () => {
+    // Convex's own components answer every name, so only an app that lists its components' functions can tell.
+    const { connection } = Option.getOrThrow(Option.fromUndefinedOr(componentsGeneric()["customVendor"]))
+    const { setUp, calls } = await start({ ...SERVER, connectors: [VENDOR], components: { customVendor: { connection, targets: {} } } })
+    expect(outcomes(await setUp(target("one")))).toEqual(["refused: Connector acme-cloud does not expose targets:setup for custom-service.target."])
+    expect(calls).toEqual([])
+  })
+
+  test("a resource after one it depends on was refused, while the others go on", async () => {
+    const { setUp, calls } = await start({ ...SERVER, answer: (call) => idOf(call) === "upstream" ? { status: "refused", reason: "No." } : { status: "ready" } })
+    const report = await setUp(target("upstream"), { ...target("downstream"), dependsOn: ["upstream"] }, { ...target("last"), dependsOn: ["downstream"] }, target("unrelated"))
+    expect(report.status).toBe("refused")
+    expect(outcomes(report)).toEqual(["refused: No.", "refused: Dependency \"upstream\" failed setup.", "refused: Dependency \"downstream\" failed setup.", "ready"])
+    expect(named(calls, "setup").map(idOf)).toEqual(["upstream", "unrelated"])
+  })
+})
+
+describe("the arguments a manifest gives", () => {
+  test.each([
+    { name: "one the contract needs is missing", args: {}, reason: "Missing required setup argument \"region\" for custom-service.target." },
+    { name: "one isn't in the contract", args: { region: "x", zone: "y" }, reason: "Unknown setup argument \"zone\" for custom-service.target." },
+    { name: "one is of another type", args: { region: 1 }, reason: "Invalid value for setup argument \"region\" on custom-service.target." },
+    { name: "one is a resource the setup links", args: { region: "x", upstream: "y" }, reason: "Setup argument \"upstream\" is a resource argument and must be passed in setup.resources." },
+  ])("are refused when $name", async ({ args, reason }) => {
+    const { setUp, calls } = await start(SERVER)
+    expect(outcomes(await setUp({ ...target("one"), setup: { args } }))).toEqual([`refused: ${reason}`])
+    expect(calls).toEqual([])
+  })
+
+  test.each([{ name: "caller" }, { name: "connection" }, { name: "id" }, { name: "constructor" }])("never stand in for the server's own $name, even in a contract that takes one", async ({ name }) => {
+    const { setUp, calls } = await start(withContract({ args: { [name]: { fieldType: { type: "any" }, optional: true } } }))
+    expect(outcomes(await setUp({ ...ONE, setup: { args: { [name]: "x" } } }))).toEqual([`refused: Setup argument "${name}" is reserved by the organization server.`])
+    expect(calls).toEqual([])
+  })
+
+  const text = { type: "string" }
+  const PORT = { type: "object", value: { port: { fieldType: { type: "number" }, optional: false }, host: { fieldType: text, optional: true } } }
+  test.each([
+    { type: "null", fieldType: { type: "null" }, fits: [NULL], unfit: [0, "", false] },
+    { type: "boolean", fieldType: { type: "boolean" }, fits: [true, false], unfit: [0, "true", NULL] },
+    { type: "string", fieldType: text, fits: ["", "x"], unfit: [1, NULL, ["x"]] },
+    { type: "id", fieldType: { type: "id", tableName: "x" }, fits: ["x"], unfit: [1] },
+    { type: "number", fieldType: { type: "number" }, fits: [0, 1.5], unfit: ["1", NULL, Infinity, NaN, 1n] },
+    { type: "bigint", fieldType: { type: "bigint" }, fits: [1n], unfit: [1, "1"] },
+    { type: "literal", fieldType: { type: "literal", value: "a" }, fits: ["a"], unfit: ["b", NULL] },
+    { type: "array", fieldType: { type: "array", value: text }, fits: [[], ["a"]], unfit: [["a", 1], "a", { 0: "a" }] },
+    { type: "union", fieldType: { type: "union", value: [text, { type: "null" }] }, fits: ["a", NULL], unfit: [1] },
+    { type: "record", fieldType: { type: "record", keys: text, values: { fieldType: text, optional: false } }, fits: [{}, { a: "b" }], unfit: [{ a: 1 }, ["b"], NULL] },
+    { type: "object", fieldType: PORT, fits: [{ port: 1 }, { port: 1, host: "x" }], unfit: [{}, { port: "1" }, { port: 1, host: 2 }, { port: 1, other: 2 }, [1], NULL] },
+    { type: "any", fieldType: { type: "any" }, fits: [NULL, 1, { a: [] }], unfit: [] },
+    { type: "a kind it doesn't know", fieldType: { type: "date" }, fits: [NULL, 1], unfit: [] },
+  ])("fit the contract's type: $type", async ({ fieldType, fits, unfit }) => {
+    const { setUp, calls } = await start(withContract({ args: { value: { fieldType, optional: false } } }))
+    const giving = (value: unknown, index: number) => ({ ...ONE, name: `${index}`, setup: { args: { value } } })
+    expect(outcomes(await setUp(...fits.map(giving)))).toEqual(fits.map(() => "ready"))
+    expect(named(calls, "setup").map(({ args }) => args["value"])).toEqual([...fits])
+    expect(outcomes(await setUp(...unfit.map(giving)))).toEqual(unfit.map(() => "refused: Invalid value for setup argument \"value\" on custom-service.target."))
+  })
+})
+
+describe("what a connector answers", () => {
+  const invalid = (status: string) => `refused: Connector acme-cloud returned an invalid ${status} result.`
+  const unreadable = "refused: Connector acme-cloud returned an unreadable setup result for custom-service.target."
+  const approval = { status: "passkeyApproval", reason: "Approve", url: "https://example.test/passkey", rpId: "example.test" }
+  const answers: ReadonlyArray<{ readonly answer: object; readonly report: string; readonly said: object }> = [
+    { answer: { status: "ready" }, report: "ready", said: { status: "ready" } },
+    { answer: { status: "ready", resource: { id: 1 }, more: 1 }, report: "ready", said: { status: "ready", resource: { id: 1 } } },
+    { answer: { status: "inProgress", retryAfterSeconds: 30 }, report: "attention", said: { status: "inProgress", retryAfterSeconds: 30 } },
+    { answer: { status: "personNeeded", reason: "Confirm", url: "https://example.test" }, report: "attention", said: { status: "personNeeded", reason: "Confirm", url: "https://example.test" } },
+    { answer: approval, report: "attention", said: approval },
+    { answer: { ...approval, passkeyId: "pk-1" }, report: "attention", said: { ...approval, passkeyId: "pk-1" } },
+    { answer: { status: "refused", reason: "No." }, report: "refused", said: { status: "refused", reason: "No." } },
+    { answer: { status: "refused", reason: "" }, report: "refused", said: { status: "refused", reason: "Connector acme-cloud refused setup." } },
+  ]
+  test.each([...answers])("goes on to the deploy: $answer", async ({ answer, report, said }) => {
+    const { setUp } = await start({ ...SERVER, answer: () => answer })
+    const connection = { ref: "acme-cloud.default", connector: "acme-cloud", id: "default", mount: "customVendor", connectionId: "customVendor:acme-1", source: "default" }
+    expect<unknown>(await setUp({ ...ONE, setup: { args: { region: "x" } } })).toEqual({ status: report, results: [{ ...ONE, connection, ...said }] })
+  })
+
+  test.each([
+    { answer: NULL, outcome: unreadable },
+    { answer: "ready", outcome: unreadable },
+    { answer: { resource: { id: 1 } }, outcome: unreadable },
+    { answer: { status: "done" }, outcome: "refused: Connector acme-cloud returned unknown setup status \"done\"." },
+    { answer: { status: "inProgress" }, outcome: invalid("inProgress") },
+    { answer: { status: "inProgress", retryAfterSeconds: Infinity }, outcome: invalid("inProgress") },
+    { answer: { status: "personNeeded", reason: "Confirm" }, outcome: invalid("personNeeded") },
+    { answer: { status: "personNeeded", url: "https://example.test" }, outcome: invalid("personNeeded") },
+    { answer: { status: "personNeeded", reason: "Confirm", url: 1 }, outcome: invalid("personNeeded") },
+    { answer: { status: "passkeyApproval", reason: "Approve", url: "https://example.test" }, outcome: invalid("passkeyApproval") },
+    { answer: { ...approval, rpId: 1 }, outcome: invalid("passkeyApproval") },
+    { answer: { ...approval, passkeyId: 1 }, outcome: invalid("passkeyApproval") },
+  ])("is a refusal when the deploy couldn't read it: $answer", async ({ answer, outcome }) => {
+    const { setUp } = await start({ ...SERVER, answer: () => answer })
+    const report = await setUp(target("one"))
+    expect(report.status).toBe("refused")
+    expect(outcomes(report)).toEqual([outcome])
+  })
+})

@@ -1136,5 +1136,7 @@ Upgrading to 0.39.0: `keyFunctions` takes only `organization`. An organization t
 Upgrading to 0.40.0: `organizationHttpBase` takes only the address Jive recorded. For an origin someone names, call
 `namedHttpBase`.
 
+Upgrading to 0.41.0: `deploySetupFunctions` takes the `module` that exports the connector functions.
+
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.
