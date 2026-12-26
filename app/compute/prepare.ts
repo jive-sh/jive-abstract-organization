@@ -12,7 +12,7 @@ interface Migration extends Pick<ConnectionApi<string>, "forOrganization" | "exp
 /** A failed deploy may still refresh old workers, but cannot start a machine with partially migrated permissions. */
 export async function requireActiveCompute(db: GenericDatabaseReader<GenericDataModel>, organization: string, mount: string, workerScopedPool?: string) {
   const state = await db.query("computePreparation").unique()
-  if (!state?.active || state.organization !== organization || state.mount !== mount || state.workerScopedPool !== workerScopedPool) throw new Error("Compute deployment is not active")
+  if (!state?.["active"] || state["organization"] !== organization || state["mount"] !== mount || state["workerScopedPool"] !== workerScopedPool) throw new Error("Compute deployment is not active")
 }
 
 /** Migrate metadata in one transaction. Sealed credentials never leave the mutation or reach deployment logs. */

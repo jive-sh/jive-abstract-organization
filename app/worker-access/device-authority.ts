@@ -20,7 +20,7 @@ export const deviceWorkerAuthority = (
 ): ManagedWorkerAuthority<Proof> => ({
   async authorize({ organization, purpose, proof }) {
     const identity = await identityOf()
-    if (identity === null || identity.issuer !== WORKER_ISSUER || identity.organization !== organization) return null
+    if (identity === null || identity["issuer"] !== WORKER_ISSUER || identity["organization"] !== organization) return null
     const { subject, role, device, deviceName, devicePublicKey, deviceExpiresAt } = identity
     const time = now()
     if (typeof subject !== "string" || role !== "owner" || typeof device !== "string" || typeof deviceName !== "string"

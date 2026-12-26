@@ -29,7 +29,7 @@ export function boundArguments(input: {
   const instance = binding.instance
   if (!instance || instance === "*" || Object.hasOwn(Object.prototype, operation)) return null
   if (input.modelInstance !== undefined) {
-    if (input.model !== undefined && (args.model !== input.model || Object.hasOwn(args, "id"))) return null
+    if (input.model !== undefined && (args["model"] !== input.model || Object.hasOwn(args, "id"))) return null
     return binding.provider === "agentic" && binding.type === "generative-inference" && input.modelInstance === instance &&
       input.module === "inference" && operation === "generate" && permissions.includes("generate") ? { ...args, id: instance } : null
   }
@@ -47,18 +47,18 @@ export function boundArguments(input: {
   const id = parsed.id
   const sameInstance = (value: unknown) => typeof value === "string" && type.id.parse(value)?.id === id
   const permits = (permission: string) => type.permissions.includes(permission) && permissions.includes(permission)
-  if (args.id !== undefined && !sameInstance(args.id)) return null
+  if (args["id"] !== undefined && !sameInstance(args["id"])) return null
   if (operation === "list") return null // A list needs an all-instances grant.
   if (operation === "create" || operation === "update" || operation === "remove" || operation === "get") {
     if (!permits(type.requires[operation]) || Object.hasOwn(type.operations, operation)) return null
     if (operation === "create") {
-      if (type.createdIn.id !== type.id || !args.spec || typeof args.spec !== "object" || type.createdIn.read(args.spec)?.id !== id) return null
-      return { spec: args.spec }
+      if (type.createdIn.id !== type.id || !args["spec"] || typeof args["spec"] !== "object" || type.createdIn.read(args["spec"])?.id !== id) return null
+      return { spec: args["spec"] }
     }
     if (operation === "update") {
-      if (!args.changes || typeof args.changes !== "object") return null
-      const after = type.idAfter(parsed, args.changes)
-      return after === "unchanged" || after?.id === id ? { id, changes: args.changes } : null
+      if (!args["changes"] || typeof args["changes"] !== "object") return null
+      const after = type.idAfter(parsed, args["changes"])
+      return after === "unchanged" || after?.id === id ? { id, changes: args["changes"] } : null
     }
     return Object.keys(args).every((key) => key === "id") ? { id } : null
   }

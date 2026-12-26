@@ -44,7 +44,7 @@ export const pipelineArchives = (module: string) => {
 
   return {
     issue: async (ctx: GenericActionCtx<GenericDataModel>, owner: ArchiveOwner) => {
-      const site = process.env.CONVEX_SITE_URL
+      const site = process.env["CONVEX_SITE_URL"]
       if (!site) throw new Error("CONVEX_SITE_URL is required for Pages uploads")
       const url = new URL(PAGES_UPLOAD_PATH, site)
       const secret = crypto.randomUUID() + crypto.randomUUID()

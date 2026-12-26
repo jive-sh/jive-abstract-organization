@@ -455,8 +455,8 @@ export const dependencyFunctions = (input: {
     acceptLockResult: internalMutationGeneric({
       args: { claims: v.record(v.string(), v.string()), result: lockResult },
       handler: async (ctx, { claims, result }) => {
-        if (!isLockResult(result) || !/^\d+$/.test(claims.run_id ?? "")) return { status: "refused" }
-        const row = await lookupRun(ctx, claims.run_id!)
+        if (!isLockResult(result) || !/^\d+$/.test(claims["run_id"] ?? "")) return { status: "refused" }
+        const row = await lookupRun(ctx, claims["run_id"]!)
         if (row === null) return { status: "unbound" }
         if (row.expiresAt <= Date.now() || row.result !== undefined || !matchesLockRun(row, claims, result)) return { status: "refused" }
         await ctx.db.patch(row._id, { result })

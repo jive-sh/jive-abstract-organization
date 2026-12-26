@@ -33,30 +33,30 @@ const hash = /^[0-9a-f]{64}$/
 const version = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
 
 export function isLockDispatch(value: Record<string, unknown>): value is Record<string, unknown> & LockDispatch {
-  return typeof value.package === "string" && value.package.length <= 214 &&
-    /^jive-(?:connector|agentic-workflow)-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value.package) &&
-    typeof value.version === "string" && value.version.length <= 128 && version.test(value.version) &&
-    typeof value.expectedHead === "string" && oid.test(value.expectedHead)
+  return typeof value["package"] === "string" && value["package"].length <= 214 &&
+    /^jive-(?:connector|agentic-workflow)-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value["package"]) &&
+    typeof value["version"] === "string" && value["version"].length <= 128 && version.test(value["version"]) &&
+    typeof value["expectedHead"] === "string" && oid.test(value["expectedHead"])
 }
 
 export function isLockResult(value: Record<string, unknown>): value is Record<string, unknown> & LockResult {
   if (Object.keys(value).length !== 8 || !isLockDispatch(value) ||
-      typeof value.manifestSha256 !== "string" || !hash.test(value.manifestSha256) ||
-      typeof value.baseLockSha256 !== "string" || !hash.test(value.baseLockSha256) ||
-      typeof value.manifest !== "string" || value.manifest.length === 0 || value.manifest.length > ARTIFACT_LIMIT ||
-      typeof value.lockfile !== "string" || value.lockfile.length === 0 || value.lockfile.length > LOCK_LIMIT ||
-      typeof value.config !== "object" || value.config === null || Array.isArray(value.config)) return false
+      typeof value["manifestSha256"] !== "string" || !hash.test(value["manifestSha256"]) ||
+      typeof value["baseLockSha256"] !== "string" || !hash.test(value["baseLockSha256"]) ||
+      typeof value["manifest"] !== "string" || value["manifest"].length === 0 || value["manifest"].length > ARTIFACT_LIMIT ||
+      typeof value["lockfile"] !== "string" || value["lockfile"].length === 0 || value["lockfile"].length > LOCK_LIMIT ||
+      typeof value["config"] !== "object" || value["config"] === null || Array.isArray(value["config"])) return false
   const kind = kindNamed(value.package)
   if (kind === undefined) return false
   const paths = kind.files
-  const files = Object.entries(value.config)
+  const files = Object.entries(value["config"])
   if (files.length !== paths.length) return false
-  let size = utf8.encode(value.manifest).length
+  let size = utf8.encode(value["manifest"]).length
   for (const [path, text] of files) {
     if (!paths.includes(path) || typeof text !== "string" || text.length === 0 || text.length > ARTIFACT_LIMIT) return false
     size += utf8.encode(text).length
   }
-  const lockSize = utf8.encode(value.lockfile).length
+  const lockSize = utf8.encode(value["lockfile"]).length
   return size <= ARTIFACT_LIMIT && lockSize <= LOCK_LIMIT && size + lockSize <= TOTAL_LIMIT
 }
 
@@ -69,12 +69,12 @@ export async function sha256(text: string): Promise<string> {
 export function matchesLockRun(run: LockRun, claims: Record<string, unknown>, result: LockResult): boolean {
   const { source, dispatch, runId } = run
   const ref = `refs/heads/${source.branch}`
-  return runId !== null && claims.run_id === runId && claims.run_attempt === "1" &&
-    claims.repository_id === source.immutableId && claims.repository_owner_id === source.ownerImmutableId &&
-    typeof claims.repository === "string" && claims.repository.toLowerCase() === source.id &&
-    claims.workflow_ref === `${claims.repository}/.github/workflows/pipeline.yml@${ref}` &&
-    claims.job_workflow_ref === PREPARATION_WORKFLOW && claims.ref === ref &&
-    claims.event_name === "workflow_dispatch" && claims.runner_environment === "github-hosted" &&
-    claims.sha === dispatch.expectedHead &&
+  return runId !== null && claims["run_id"] === runId && claims["run_attempt"] === "1" &&
+    claims["repository_id"] === source.immutableId && claims["repository_owner_id"] === source.ownerImmutableId &&
+    typeof claims["repository"] === "string" && claims["repository"].toLowerCase() === source.id &&
+    claims["workflow_ref"] === `${claims["repository"]}/.github/workflows/pipeline.yml@${ref}` &&
+    claims["job_workflow_ref"] === PREPARATION_WORKFLOW && claims["ref"] === ref &&
+    claims["event_name"] === "workflow_dispatch" && claims["runner_environment"] === "github-hosted" &&
+    claims["sha"] === dispatch.expectedHead &&
     result.package === dispatch.package && result.version === dispatch.version && result.expectedHead === dispatch.expectedHead
 }

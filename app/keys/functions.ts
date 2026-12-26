@@ -253,7 +253,7 @@ export const keyFunctions = (input: KeyFunctionsInput) => {
           organization,
           rpId: args.rpId,
           allowMember: true,
-          workerPasskeyRpIds: input.workerPasskeyRpIds,
+          ...(input.workerPasskeyRpIds === undefined ? {} : { workerPasskeyRpIds: input.workerPasskeyRpIds }),
         })
         if (caller.kind === "worker" && caller.isCompute) {
           const live = await isLiveComputeLaunch(ctx.db, organization, caller.worker.device, caller.worker.workflows)
@@ -298,7 +298,7 @@ export const keyFunctions = (input: KeyFunctionsInput) => {
           organization,
           rpId: args.rpId,
           allowMember: false,
-          workerPasskeyRpIds: input.workerPasskeyRpIds,
+          ...(input.workerPasskeyRpIds === undefined ? {} : { workerPasskeyRpIds: input.workerPasskeyRpIds }),
         })
         refuseInvalidRpId(args.rpId)
         refuseInvalidCredentialId(args.credentialId)

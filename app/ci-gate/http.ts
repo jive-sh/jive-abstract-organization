@@ -20,27 +20,27 @@ const verify = async (header: string | null, organization: string, identities: R
   const [encodedHeader, encodedBody, signature] = token.split(".") as [string, string, string]
   try {
     const protectedHeader = jsonObject(encodedHeader)
-    if (protectedHeader === null || protectedHeader.alg !== "RS256" || protectedHeader.crit !== undefined ||
-      typeof protectedHeader.kid !== "string" || !identifier.test(protectedHeader.kid)) return null
+    if (protectedHeader === null || protectedHeader["alg"] !== "RS256" || protectedHeader["crit"] !== undefined ||
+      typeof protectedHeader["kid"] !== "string" || !identifier.test(protectedHeader["kid"])) return null
     const claims = jsonObject(encodedBody)
     const seconds = now / 1000
-    const pipelineIdentity = identities.find(({ issuer }) => issuer === claims?.iss)
-    if (claims === null || pipelineIdentity === undefined || claims.aud !== organizationAudience(organization) ||
-      typeof claims.sub !== "string" || claims.sub.length === 0 ||
-      typeof claims.exp !== "number" || !Number.isFinite(claims.exp) || claims.exp <= seconds ||
-      typeof claims.iat !== "number" || !Number.isFinite(claims.iat) || claims.iat > seconds ||
-      (claims.nbf !== undefined && (typeof claims.nbf !== "number" || !Number.isFinite(claims.nbf) || claims.nbf > seconds))) return null
+    const pipelineIdentity = identities.find(({ issuer }) => issuer === claims?.["iss"])
+    if (claims === null || pipelineIdentity === undefined || claims["aud"] !== organizationAudience(organization) ||
+      typeof claims["sub"] !== "string" || claims["sub"].length === 0 ||
+      typeof claims["exp"] !== "number" || !Number.isFinite(claims["exp"]) || claims["exp"] <= seconds ||
+      typeof claims["iat"] !== "number" || !Number.isFinite(claims["iat"]) || claims["iat"] > seconds ||
+      (claims["nbf"] !== undefined && (typeof claims["nbf"] !== "number" || !Number.isFinite(claims["nbf"]) || claims["nbf"] > seconds))) return null
     const response = await fetch(jwksOverride ?? pipelineIdentity.jwksUrl, { redirect: "error", signal: AbortSignal.timeout(5_000) })
     if (!response.ok) return null
     const { keys } = await response.json() as { keys?: unknown }
     if (!Array.isArray(keys)) return null
-    const matching = keys.filter((key) => key?.kid === protectedHeader.kid && key.kty === "RSA" &&
+    const matching = keys.filter((key) => key?.kid === protectedHeader["kid"] && key.kty === "RSA" &&
       (key.alg === undefined || key.alg === "RS256") && (key.use === undefined || key.use === "sig"))
     if (matching.length !== 1) return null
     const key = await crypto.subtle.importKey("jwk", matching[0], { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"])
     const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, decode(signature), new TextEncoder().encode(encodedHeader + "." + encodedBody))
-    if (!valid || claims.exp <= Date.now() / 1000) return null
-    return { ...claims, issuer: pipelineIdentity.issuer, subject: claims.sub, tokenIdentifier: pipelineIdentity.issuer + "|" + claims.sub }
+    if (!valid || claims["exp"] <= Date.now() / 1000) return null
+    return { ...claims, issuer: pipelineIdentity.issuer, subject: claims["sub"], tokenIdentifier: pipelineIdentity.issuer + "|" + claims["sub"] }
   } catch {
     return null
   }

@@ -26,7 +26,7 @@ export function provisionResource(organization: string, inventory: ConnectorInve
       const current = await ctx.runAction(filesystems.get, { ...access, id: args.instance })
       const create = () => {
         const { parts } = type.id.parse(args.instance)!
-        const spec = { pool: parts.pool!, name: parts.name!, sizeGib: args.sizeGib, region: args.region }
+        const spec = { pool: parts["pool"]!, name: parts["name"]!, sizeGib: args.sizeGib, region: args.region }
         if (!account.permissions.includes(type.requires.create) || type.createdIn.id !== type.id ||
             type.createdIn.read(spec)?.id !== args.instance) {
           throw new Error("The connector does not support creating this filesystem")

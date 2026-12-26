@@ -78,9 +78,24 @@ export const connectorFunctions = (input: {
   }
 
   const functions = {
-    ...signInFunctions({ organization, installed: input.installed, components: input.components, repositoryAccounts: input.repositoryAccounts, installBlocked: input.installBlocked }),
-    ...connectionMoveFunctions({ installed: input.installed, components: input.components, repositoryAccounts: input.repositoryAccounts }),
-    ...passkeyConnectorFunctions({ organization, installed: input.installed, components: input.components, keysModule: input.keysModule }),
+    ...signInFunctions({
+      organization,
+      installed: input.installed,
+      components: input.components,
+      ...(input.repositoryAccounts === undefined ? {} : { repositoryAccounts: input.repositoryAccounts }),
+      ...(input.installBlocked === undefined ? {} : { installBlocked: input.installBlocked }),
+    }),
+    ...connectionMoveFunctions({
+      installed: input.installed,
+      components: input.components,
+      ...(input.repositoryAccounts === undefined ? {} : { repositoryAccounts: input.repositoryAccounts }),
+    }),
+    ...passkeyConnectorFunctions({
+      organization,
+      installed: input.installed,
+      components: input.components,
+      ...(input.keysModule === undefined ? {} : { keysModule: input.keysModule }),
+    }),
     /**
      * Every connection of the organization's installed connectors, with the provider and type pairs its connector
      * provides: what a workflow's resource may be bound to. Internal: the deploy and the organization's own functions
@@ -245,7 +260,7 @@ export const connectorFunctions = (input: {
         grant: (value) => {
           const grant = objectOf(value)
           return grant !== null && Object.keys(grant).length === 3 &&
-            [grant.resourceType, grant.instance, grant.permission].every(ciArguments.string)
+            [grant["resourceType"], grant["instance"], grant["permission"]].every(ciArguments.string)
         },
       }),
     },
