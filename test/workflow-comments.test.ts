@@ -1,420 +1,399 @@
-import { beforeEach, describe, expect, test } from "bun:test"
-import { fileURLToPath } from "node:url"
+import { describe, expect, test } from "bun:test"
+import { computeLauncherTables } from "@jive-sh/workflow-platform"
+import { defineSchema, internalMutationGeneric, internalQueryGeneric, makeFunctionReference, type GenericSchema, type SchemaDefinition } from "convex/server"
+import { ConvexError, type GenericId } from "convex/values"
 import { convexTest } from "convex-test"
-import { makeFunctionReference } from "convex/server"
-import { WORKER_ISSUER } from "../app/worker-access/claims"
-import schema from "./comments/convex/schema"
-import schemaWithProposals from "./comments/convex/schema-with-proposals"
-import { commentAnswering, reviewing } from "./comments/definitions"
+import { Option, Record, Schema } from "effect"
+import { fileURLToPath } from "node:url"
+import { commentTables, workflowCommentFunctions, type WorkflowVersion } from "../app/comments"
+import { workerTables, WORKER_ISSUER } from "../app/worker-access"
+import { proposalTables } from "../app/workflows/proposals"
+import endToEndSchema from "./comments/convex/schema"
+import { reviewing } from "./comments/definitions"
+import { workflowReferences } from "./workflow-references"
 
 /**
- * The workflow comments under convex-test, through the workflow platform's real component: members comment, reply,
- * react and edit; a comment or 👍 makes a task in `commentAnswering`, which a worker takes with `workers:take`, and that
- * run then reads and writes the comments as an agent.
+ * The comments on a workflow's diagram, as members and as the runs that answer them reach them: over their own tables, and
+ * workflow functions that are made here and record what they are asked. The last test goes through the platform's real component.
  */
-const platformComponent = fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url))
-const componentModules: Record<string, () => Promise<any>> = Object.fromEntries(
-  [...new Bun.Glob("**/*.ts").scanSync(platformComponent)]
-    .filter((path) => !path.endsWith(".test.ts"))
-    .map((path) => [`./component/${path}`, () => import(platformComponent + path)]),
-)
-const platformSchema = (await import(platformComponent + "schema.ts")).default
-const appModules: Record<string, () => Promise<any>> = {
-  "./convex/_generated/api.ts": async () => ({}),
-  "./convex/schema.ts": () => import("./comments/convex/schema"),
-  "./convex/workflows.ts": () => import("./comments/convex/workflows"),
-  "./convex/workers.ts": () => import("./comments/convex/workers"),
-  "./convex/workflowComments.ts": () => import("./comments/convex/workflowComments"),
-  "./convex/unansweredComments.ts": () => import("./comments/convex/unansweredComments"),
+const ORGANIZATION = "acme"
+const NULL = Option.getOrNull(Option.none())
+const author = { issuer: WORKER_ISSUER, subject: "account-author", organization: ORGANIZATION, role: "member" }
+const reader = { ...author, subject: "account-reader", role: "owner" }
+const worker = { issuer: WORKER_ISSUER, subject: "account-author", organization: ORGANIZATION, purpose: "work", device: "d1", deviceName: "machine", workflows: ["answering", "other"] }
+
+const listing = { graph: { steps: [{ id: "answer", access: { services: ["AgentRunner", "WorkflowComments"] } }, { id: "tally", access: { services: ["AgentRunner"] } }, { id: "plain" }] } }
+/** The runs this machine took, by name, and one another took. */
+const RUNS = {
+  answering: { workflow: "answering", step: "answer", device: "d1" }, tallying: { workflow: "answering", step: "tally", device: "d1" }, plain: { workflow: "answering", step: "plain", device: "d1" },
+  gone: { workflow: "answering", step: "removed", device: "d1" }, other: { workflow: "other", step: "answer", device: "d1" }, theirs: { workflow: "answering", step: "answer", device: "d2" },
 }
-
-const fn = {
-  list: makeFunctionReference<"query">("workflowComments:list"),
-  add: makeFunctionReference<"mutation">("workflowComments:add"),
-  react: makeFunctionReference<"mutation">("workflowComments:react"),
-  edit: makeFunctionReference<"mutation">("workflowComments:edit"),
-  commentGet: makeFunctionReference<"query">("workflowComments:commentGet"),
-  commentReact: makeFunctionReference<"mutation">("workflowComments:commentReact"),
-  commentReply: makeFunctionReference<"mutation">("workflowComments:commentReply"),
-  commentEdit: makeFunctionReference<"mutation">("workflowComments:commentEdit"),
-  unansweredAdd: makeFunctionReference<"mutation">("unansweredComments:add"),
-  unansweredReact: makeFunctionReference<"mutation">("unansweredComments:react"),
-  unansweredGet: makeFunctionReference<"query">("unansweredComments:commentGet"),
-  take: makeFunctionReference<"mutation">("workers:take"),
-  createTask: makeFunctionReference<"mutation">("workflows:createTask"),
-  workflow: makeFunctionReference<"query">("workflows:workflow"),
+interface Server {
+  readonly maybeAnsweredBy: Option.Option<string>
+  readonly keepsProposals: boolean
+  /** What each workflow registered. One that isn't here is not installed. */
+  readonly registered: Readonly<Record<string, unknown>>
+  readonly createTask: () => string
 }
+const SERVER: Server = { maybeAnsweredBy: Option.some("answering"), keepsProposals: false, registered: { answering: listing, other: listing }, createTask: () => "made" }
 
-const person = (account: string, role = "member", organization = "acme") => ({ issuer: WORKER_ISSUER, subject: account, organization, role })
-const worker = (workflows: Array<string>, device = "device-1", purpose = "work") => ({
-  issuer: WORKER_ISSUER, subject: device, organization: "acme", purpose, device, deviceName: `machine ${device}`, workflows,
-})
-
-const current = { kind: "current" as const }
-const proposal = { kind: "proposal" as const, ref: "pull/12" }
-
-let t: ReturnType<typeof convexTest>
-
-const setUp = async (withSchema: typeof schema) => {
-  t = convexTest(withSchema, appModules)
-  for (const name of ["commentAnswering", "reviewing"]) t.registerComponent(name, platformSchema, componentModules)
-  await t.action(makeFunctionReference<"action">("workflows:register"), {})
-  await t.finishAllScheduledFunctions(() => {})
-}
-
-const alex = () => t.withIdentity(person("account-alex"))
-const sam = () => t.withIdentity(person("account-sam", "owner"))
-const answerer = (device = "device-1") => t.withIdentity(worker(["commentAnswering"], device))
-
-/** Alex's comment on `step:verify` of the current `skillRefinement`, or a reply in `conversation`. */
-const comment = async (text: string, extra: Record<string, unknown> = {}): Promise<string> =>
-  (await alex().mutation(fn.add, { workflow: "skillRefinement", version: current, element: "step:verify", text, ...extra })).comment
-
-/** The next task a worker takes at `step` of `commentAnswering`: its run and fields, or null when none waits. */
-const takeAt = async (step: "answer" | "tally", device = "device-1"): Promise<{ readonly run: string; readonly task: { readonly fields: any } } | null> =>
-  answerer(device).mutation(fn.take, { steps: [{ workflow: "commentAnswering", step }], leaseMs: 60_000 })
-
-/** A run of the `answer` step, which lists the comments, made from a fresh comment. */
-const answeringRun = async (device = "device-1"): Promise<string> => {
-  await comment("a comment that starts a run")
-  return (await takeAt("answer", device))!.run
-}
-
-const tagOf = async (call: Promise<unknown>): Promise<string> => {
-  try {
-    await call
-  } catch (error) {
-    return (error as { data?: { tag?: string } }).data?.tag ?? String(error)
+const start = async (server: Server) => {
+  const tasks: Array<unknown> = []
+  const functions = workflowCommentFunctions({
+    organization: ORGANIZATION, workflows: workflowReferences, maybeAnsweredBy: server.maybeAnsweredBy,
+    linkOf: ({ organization, workflow, version, element, comment }) => [organization, workflow, version.kind === "current" ? "current" : version.ref, element, comment].join(" "),
+  })
+  const tables: GenericSchema = { ...commentTables, ...workerTables, ...computeLauncherTables, ...(server.keepsProposals ? proposalTables : {}) }
+  const app = convexTest(defineSchema(tables), {
+    "./convex/_generated/api.ts": () => Promise.resolve({}),
+    "./convex/comments.ts": () => Promise.resolve(functions),
+    "./convex/workflows.ts": () => Promise.resolve({
+      createTask: internalMutationGeneric((_ctx, args: Readonly<Record<string, unknown>>) => { tasks.push(args); return server.createTask() }),
+      workflow: internalQueryGeneric((_ctx, { workflow }: { readonly workflow: string }) => Option.getOrThrowWith(Record.get(server.registered, workflow), () =>
+        new ConvexError({ tag: "WorkflowNotRegistered", message: `workflow ${workflow} is not installed in this organization` }))),
+    }),
+  })
+  await app.run(async ({ db }) => { for (const [run, row] of Object.entries(RUNS)) await db.insert("workerRuns", { run, task: "t1", takenAt: 0, ...row }) })
+  /** The functions as one caller reaches them: with their token, or with none. */
+  const as = (maybeIdentity: Option.Option<object>) => {
+    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) })
+    return (name: string, args: object): Promise<unknown> => name === "list" || name === "commentGet"
+      ? caller.query(makeFunctionReference<"query">(`comments:${name}`), { ...args })
+      : caller.mutation(makeFunctionReference<"mutation">(`comments:${name}`), { ...args })
   }
-  return "allowed"
+  const byAuthor = as(Option.some(author))
+  /** Adds the author's comment on one step, and answers its id. */
+  const add = async (text: string, more: object = {}, by = byAuthor): Promise<string> => idOf(await by("add", { ...PLACE, text, ...more }))
+  const rowsOf = async (table: "workflowComments" | "workflowCommentReactions"): Promise<ReadonlyArray<object>> =>
+    (await app.run(({ db }) => db.query(table).collect())).map((row) => Object.fromEntries(Object.entries(row).filter(([name]) => !["_id", "_creationTime"].includes(name))))
+  return { app, tasks, as, byAuthor, byReader: as(Option.some(reader)), byWorker: as(Option.some(worker)), add, rowsOf }
 }
+const Added = Schema.Struct({ comment: Schema.String })
+const idOf = (answer: unknown): string => Schema.decodeUnknownSync(Added)(answer).comment
+const CURRENT: WorkflowVersion = { kind: "current" }
+const PROPOSED: WorkflowVersion = { kind: "proposal", ref: "pull/12" }
+const PLACE = { workflow: "drawn", version: CURRENT, element: "step:verify" }
+const AT = expect.any(Number)
 
-const rows = (table: "workflowComments" | "workflowCommentReactions") => t.run(async (ctx) => ctx.db.query(table).collect())
+const refusal = (tag: string, message: string) => ({ data: { tag, message: expect.stringContaining(message) } })
+const refused = (message: string) => refusal("CommentRefused", message)
+const THUMBS_UP = "👍"
+const person = (account: string) => ({ kind: "person", account })
+const byAuthorKind = person("account-author")
+const byReaderKind = person("account-reader")
 
-describe("a member", () => {
-  beforeEach(() => setUp(schema))
+describe("a member's functions", () => {
+  const CALLS = [
+    { name: "list", args: { workflow: "drawn", version: CURRENT } }, { name: "add", args: { ...PLACE, text: "x" } }, { name: "react", args: { emoji: THUMBS_UP, on: true } }, { name: "edit", args: { text: "changed" } },
+  ]
+  const STRANGERS = [
+    { caller: "no token", maybeIdentity: Option.none() }, { caller: "a worker's token", maybeIdentity: Option.some(worker) }, { caller: "another organization's member", maybeIdentity: Option.some({ ...author, organization: "other" }) },
+    { caller: "a person with no role here", maybeIdentity: Option.some({ ...author, role: "viewer" }) }, { caller: "another issuer", maybeIdentity: Option.some({ ...author, issuer: "https://evil.test" }) },
+  ]
+  test.each(CALLS.flatMap((call) => STRANGERS.map((stranger) => ({ ...call, ...stranger }))))("$name refuses $caller", async ({ name, args, maybeIdentity }) => {
+    const { add, as, rowsOf } = await start(SERVER)
+    const comment = await add("root")
+    await expect(as(maybeIdentity)(name, name === "react" || name === "edit" ? { ...args, comment } : args)).rejects.toMatchObject(refusal("CommentAccessRefused", "Only a member of this organization"))
+    expect([(await rowsOf("workflowComments")).length, await rowsOf("workflowCommentReactions")]).toEqual([1, []])
+  })
+})
 
-  test("adds a comment, which makes a task at the answering workflow's task event in the same call", async () => {
-    const id = await comment("Should verify run before drafting?")
-    const taken = await takeAt("answer")
-    expect(taken?.task.fields).toEqual({ source: "workflow-diagram", comment: id, event: "comment" })
-    expect(await takeAt("tally")).toBeNull()
-    expect(await takeAt("answer")).toBeNull()
+describe("adding a comment", () => {
+  test("stores it, and makes a task of the workflow that answers", async () => {
+    const { add, rowsOf, tasks } = await start(SERVER)
+    const comment = await add("Should verify run before drafting?")
+    expect(await rowsOf("workflowComments")).toEqual([{ ...PLACE, conversation: NULL, author: byAuthorKind, text: "Should verify run before drafting?", createdAt: AT }])
+    expect(tasks).toEqual([{ workflow: "answering", event: "task", fields: { source: "workflow-diagram", comment, event: "comment" } }])
   })
 
-  test("lists each element's conversations on one version, each root first with its replies and reactions, oldest first", async () => {
-    const first = await comment("first on verify")
-    const second = await comment("second on verify")
-    const onLine = (await alex().mutation(fn.add, { workflow: "skillRefinement", version: current, element: "line:verify-done", text: "on a line" })).comment
-    const reply = (await sam().mutation(fn.add, { workflow: "skillRefinement", version: current, element: "step:verify", conversation: first, text: "a reply" })).comment
-    await alex().mutation(fn.add, { workflow: "skillRefinement", version: proposal, element: "step:verify", text: "on the proposal" })
-    await alex().mutation(fn.add, { workflow: "otherWorkflow", version: current, element: "step:verify", text: "on another workflow" })
-    await sam().mutation(fn.react, { comment: first, emoji: "🎉", on: true })
+  test("stores nothing when its task can't be made", async () => {
+    const { add, rowsOf } = await start({ ...SERVER, createTask: () => { throw new Error("no task") } })
+    await expect(add("x")).rejects.toThrow("no task")
+    expect(await rowsOf("workflowComments")).toEqual([])
+  })
 
-    const listed = await alex().query(fn.list, { workflow: "skillRefinement", version: current })
-    expect(listed.map((element: any) => ({ element: element.element, conversations: element.conversations.map((c: any) => ({ conversation: c.conversation, comments: c.comments.map((one: any) => one.id) })) }))).toEqual([
-      { element: "step:verify", conversations: [{ conversation: first, comments: [first, reply] }, { conversation: second, comments: [second] }] },
-      { element: "line:verify-done", conversations: [{ conversation: onLine, comments: [onLine] }] },
+  test("replies to a conversation's first comment, on the same workflow, version and element", async () => {
+    const { add, rowsOf } = await start(SERVER)
+    const root = await add("root")
+    const reply = await add("reply", { conversation: root })
+    await expect(add("x", { conversation: reply })).rejects.toMatchObject(refused("a reply names its conversation's first comment"))
+    for (const elsewhere of [{ element: "step:draft" }, { version: PROPOSED }, { workflow: "another" }]) {
+      await expect(add("x", { conversation: root, ...elsewhere })).rejects.toMatchObject(refused("a reply is on the same workflow, version and element as its conversation"))
+    }
+    const proposed = await add("on a proposal", { version: PROPOSED })
+    await expect(add("x", { version: { kind: "proposal", ref: "pull/13" }, conversation: proposed })).rejects.toMatchObject(refused("a reply is on the same"))
+    await add("reply on the proposal", { version: PROPOSED, conversation: proposed })
+    expect(await rowsOf("workflowComments")).toHaveLength(4)
+  })
+
+  const LONG_ID = "a".repeat(195)
+  test.each(["step:verify", "decision:approved?", "event:feedback", "line:verify-done", "end:waiting on a person", `step:${LONG_ID}`])("is on an element of a diagram: %s", async (element) => {
+    expect((await (await start(SERVER)).add("x", { element })).length).toBeGreaterThan(0)
+  })
+
+  const outside = "isn't an element of a workflow's diagram"
+  test.each([
+    { name: "an unknown kind of element", more: { element: "task:verify" }, message: outside }, { name: "a step with no id", more: { element: "step:" }, message: outside }, { name: "an id with a space", more: { element: "step:verify draft" }, message: outside },
+    { name: "an end with no state", more: { element: "end:" }, message: outside }, { name: "no kind of element", more: { element: "verify" }, message: outside }, { name: "a key over 200 characters", more: { element: `step:${LONG_ID}a` }, message: outside },
+    { name: "a workflow without a name", more: { workflow: "" }, message: "a workflow's name is 1 to 200 characters" }, { name: "a workflow's name over 200 characters", more: { workflow: "w".repeat(201) }, message: "a workflow's name is 1 to 200 characters" },
+    { name: "a proposal without a ref", more: { version: { kind: "proposal", ref: "" } }, message: "a proposal's ref is 1 to 200 characters" }, { name: "a ref over 200 characters", more: { version: { kind: "proposal", ref: "r".repeat(201) } }, message: "a proposal's ref is 1 to 200 characters" },
+    { name: "no text", more: { text: "" }, message: "a comment has text" }, { name: "blank text", more: { text: "  \n " }, message: "a comment has text" }, { name: "over 8000 characters", more: { text: "a".repeat(8001) }, message: "a comment is at most 8000 characters" },
+  ])("is refused with $name", async ({ more, message }) => {
+    const { add, rowsOf, tasks } = await start(SERVER)
+    await expect(add("x", more)).rejects.toMatchObject(refused(message))
+    expect([await rowsOf("workflowComments"), tasks]).toEqual([[], []])
+  })
+
+  test("takes 8000 characters as a person counts them, and names of 200", async () => {
+    const { add } = await start(SERVER)
+    await add(THUMBS_UP.repeat(8000), { workflow: "w".repeat(200), version: { kind: "proposal", ref: "r".repeat(200) } })
+  })
+})
+
+test("a member lists each element's conversations on one version, each with its first comment, replies and reactions, oldest first", async () => {
+  const { add, byAuthor, byReader } = await start(SERVER)
+  const first = await add("first")
+  const second = await add("second")
+  const onLine = await add("on a line", { element: "line:verify-done" })
+  const reply = await add("a reply", { conversation: first }, byReader)
+  const later = await add("another reply", { conversation: first })
+  await add("on the proposal", { version: PROPOSED })
+  await add("on another workflow", { workflow: "another" })
+  await byReader("react", { comment: first, emoji: "🎉", on: true })
+  await byAuthor("react", { comment: first, emoji: "👀", on: true })
+  await byAuthor("edit", { comment: later, text: "changed" })
+  const view = (id: string, account: string, text: string, more: object = {}) => ({ id, author: person(account), text, createdAt: AT, reactions: [], ...more })
+  expect(await byReader("list", { workflow: "drawn", version: CURRENT })).toEqual([
+    { element: "step:verify", conversations: [
+      { conversation: first, comments: [
+        view(first, "account-author", "first", { reactions: [{ emoji: "🎉", by: byReaderKind }, { emoji: "👀", by: byAuthorKind }] }), view(reply, "account-reader", "a reply"),
+        view(later, "account-author", "changed", { editedAt: AT }),
+      ] },
+      { conversation: second, comments: [view(second, "account-author", "second")] },
+    ] },
+    { element: "line:verify-done", conversations: [{ conversation: onLine, comments: [view(onLine, "account-author", "on a line")] }] },
+  ])
+  expect(await byReader("list", { workflow: "drawn", version: PROPOSED })).toMatchObject([{ conversations: [{ comments: [{ text: "on the proposal" }] }] }])
+  expect(await byReader("list", { workflow: "drawn", version: { kind: "proposal", ref: "pull/13" } })).toEqual([])
+})
+
+describe("a member's reaction", () => {
+  test("goes on once and comes off once", async () => {
+    const { add, byAuthor, rowsOf } = await start(SERVER)
+    const comment = await add("a plan")
+    const react = (emoji: string, on: boolean) => byAuthor("react", { comment, emoji, on })
+    expect(await react("🎉", true)).toEqual(NULL)
+    await react("🎉", true)
+    expect(await rowsOf("workflowCommentReactions")).toEqual([{ comment, emoji: "🎉", by: byAuthorKind, createdAt: AT }])
+    await react("👀", false)
+    await react("🎉", false)
+    await react("🎉", false)
+    expect(await rowsOf("workflowCommentReactions")).toEqual([])
+  })
+
+  test("makes a task when it is a 👍 newly put on, with a skin tone or without", async () => {
+    const { add, byAuthor, tasks } = await start(SERVER)
+    const comment = await add("a plan")
+    tasks.length = 0
+    const task = { workflow: "answering", event: "task", fields: { source: "workflow-diagram", comment, event: "reaction" } }
+    for (const [emoji, on, count] of [["🎉", true, 0], [THUMBS_UP, true, 1], [THUMBS_UP, true, 1], [THUMBS_UP, false, 1], ["👍🏽", true, 2], ["👍👍", true, 2], [THUMBS_UP, true, 3]] as const) {
+      await byAuthor("react", { comment, emoji, on })
+      expect(tasks).toHaveLength(count)
+    }
+    expect(tasks).toEqual([task, task, task])
+  })
+
+  test("is one emoji of up to 16 characters, on a comment that is there", async () => {
+    const { add, app, byAuthor, rowsOf } = await start(SERVER)
+    const comment = await add("x")
+    for (const emoji of ["", " ", THUMBS_UP.repeat(17)]) await expect(byAuthor("react", { comment, emoji, on: true })).rejects.toMatchObject(refused("a reaction is one emoji of at most 16 characters"))
+    await byAuthor("react", { comment, emoji: THUMBS_UP.repeat(16), on: true })
+    await app.run(async ({ db }) => { for (const { _id } of await db.query("workflowComments").collect()) await db.delete(_id) })
+    await expect(byAuthor("react", { comment, emoji: "🎉", on: true })).rejects.toMatchObject(refusal("CommentNotFound", "there is no such comment"))
+    expect(await rowsOf("workflowCommentReactions")).toHaveLength(1)
+  })
+
+  test("comes off alone: another person's and an agent's with the same emoji stay", async () => {
+    const { add, byAuthor, byReader, byWorker, rowsOf } = await start(SERVER)
+    const comment = await add("x")
+    await byReader("react", { comment, emoji: "👀", on: true })
+    await byWorker("commentReact", { run: "answering", comment, agent: "account-author", emoji: "👀", on: true })
+    await byAuthor("react", { comment, emoji: "👀", on: true })
+    await byAuthor("react", { comment, emoji: "👀", on: false })
+    expect(await rowsOf("workflowCommentReactions")).toMatchObject([{ by: byReaderKind }, { by: { kind: "agent", agent: "account-author" } }])
+  })
+})
+
+test("a member edits their own comment, and no other's or an agent's", async () => {
+  const { add, byAuthor, byReader, byWorker, rowsOf } = await start(SERVER)
+  const comment = await add("before")
+  const reply = idOf(await byWorker("commentReply", { run: "answering", conversation: comment, agent: "account-author", text: "done", key: "k" }))
+  await expect(byReader("edit", { comment, text: "their words" })).rejects.toMatchObject(refused("only a comment's author may edit it"))
+  await expect(byAuthor("edit", { comment: reply, text: "rewritten" })).rejects.toMatchObject(refused("only a comment's author may edit it"))
+  await expect(byAuthor("edit", { comment, text: " " })).rejects.toMatchObject(refused("a comment has text"))
+  expect(await byAuthor("edit", { comment, text: "after" })).toEqual(NULL)
+  expect(await rowsOf("workflowComments")).toMatchObject([{ text: "after", editedAt: AT }, { text: "done" }])
+})
+
+describe("a run that answers comments", () => {
+  const CALLS = [
+    { name: "commentGet", args: {} }, { name: "commentReact", args: { agent: "helper", emoji: "👀", on: true } }, { name: "commentReply", args: { agent: "helper", text: "x", key: "k" } }, { name: "commentEdit", args: { text: "x" } },
+  ]
+  const OUTSIDE = [
+    { run: "theirs", why: "another machine's", tag: "RunNotYours", message: "that run isn't this device's" }, { run: "nobody's", why: "one no machine took", tag: "RunNotYours", message: "that run isn't this device's" },
+    { run: "other", why: "one of another workflow", tag: "WorkerRefused", message: "only runs of the workflow that answers comments may use them, and other isn't it" },
+    { run: "tallying", why: "one of a step that doesn't list the comments", tag: "WorkerRefused", message: "step tally of answering doesn't list WorkflowComments in its access" },
+    { run: "plain", why: "one of a step that lists nothing", tag: "WorkerRefused", message: "step plain of answering doesn't list" }, { run: "gone", why: "one of a step the workflow no longer has", tag: "WorkerRefused", message: "step removed of answering doesn't list" },
+  ]
+  const target = (name: string, comment: string) => name === "commentReply" ? { conversation: comment } : { comment }
+  test.each(CALLS.flatMap((call) => OUTSIDE.map((outside) => ({ ...call, ...outside }))))("is never $why: $name refuses it", async ({ name, args, run, tag, message }) => {
+    const { add, byWorker, rowsOf } = await start(SERVER)
+    const comment = await add("x")
+    await expect(byWorker(name, { ...args, ...target(name, comment), run })).rejects.toMatchObject(refusal(tag, message))
+    expect([(await rowsOf("workflowComments")).length, await rowsOf("workflowCommentReactions")]).toEqual([1, []])
+  })
+
+  test.each(CALLS)("is asked for by a worker's token to work, which $name checks", async ({ name, args }) => {
+    const { add, as } = await start(SERVER)
+    const comment = await add("x")
+    for (const identity of [{ ...worker, purpose: "intake" }, { ...worker, organization: "other" }, author]) {
+      await expect(as(Option.some(identity))(name, { ...args, ...target(name, comment), run: "answering" })).rejects.toMatchObject(refusal("WorkerRefused", "This worker's token doesn't allow this."))
+    }
+  })
+
+  test("reads a comment with its place, its link and its whole conversation, first comment first", async () => {
+    const { add, byReader, byWorker } = await start(SERVER)
+    const root = await add("root")
+    const reply = await add("a reply", { conversation: root })
+    await add("another conversation")
+    await byReader("react", { comment: reply, emoji: THUMBS_UP, on: true })
+    const view = (id: string, text: string, reactions: ReadonlyArray<object>) => ({ id, author: byAuthorKind, text, createdAt: AT, reactions })
+    const [first, second] = [view(root, "root", []), view(reply, "a reply", [{ emoji: THUMBS_UP, by: byReaderKind }])]
+    const place = (comment: string) => ({ ...PLACE, link: `acme drawn current step:verify ${comment}`, graph: NULL })
+    expect(await byWorker("commentGet", { run: "answering", comment: reply })).toEqual({ place: place(reply), conversation: root, comment: second, comments: [first, second] })
+    expect(await byWorker("commentGet", { run: "answering", comment: root })).toEqual({ place: place(root), conversation: root, comment: first, comments: [first, second] })
+  })
+
+  type App = Awaited<ReturnType<typeof start>>["app"]
+  const graphOn = async (server: Server, more: object, seed: (app: App) => Promise<void> = () => Promise.resolve()) => {
+    const { app, add, byWorker } = await start(server)
+    await seed(app)
+    const answer = await byWorker("commentGet", { run: "answering", comment: await add("x", more) })
+    return Schema.decodeUnknownSync(Schema.Struct({ place: Schema.Struct({ graph: Schema.Unknown }) }))(answer).place.graph
+  }
+  test("reads the graph of the version the comment is on, or none where there is none", async () => {
+    expect(await graphOn(SERVER, { workflow: "answering" })).toEqual(listing.graph)
+    expect(await graphOn({ ...SERVER, registered: { ...SERVER.registered, drawn: NULL } }, {})).toEqual(NULL)
+    expect(await graphOn(SERVER, { version: PROPOSED })).toEqual(NULL)
+    const proposals = async (app: App) => {
+      for (const [workflow, ref, name] of [["drawn", "pull/12", "first"], ["another", "pull/13", "second"]] as const) {
+        await app.run(({ db }) => db.insert("workflowProposals", { workflow, ref, title: ref, source: "a test", graph: { ...reviewing.graph, name }, createdAt: 1, updatedAt: 1 }))
+      }
+    }
+    const keeping = { ...SERVER, keepsProposals: true }
+    expect(await graphOn(keeping, { version: PROPOSED }, proposals)).toEqual({ ...reviewing.graph, name: "first" })
+    expect(await graphOn(keeping, { version: { kind: "proposal", ref: "pull/13" } }, proposals)).toEqual(NULL)
+  })
+
+  test("fails when the graph can't be read for another reason", async () => {
+    const failing = { ...SERVER.registered, get drawn(): unknown { throw new Error("no answer") } }
+    await expect(graphOn({ ...SERVER, registered: failing }, {})).rejects.toThrow("no answer")
+  })
+
+  test("replies once for each key of a conversation, and makes no task", async () => {
+    const { add, byWorker, rowsOf, tasks } = await start(SERVER)
+    const conversation = await add("root")
+    const elsewhere = await add("another", { element: "step:draft", version: PROPOSED })
+    tasks.length = 0
+    const reply = (more: object) => byWorker("commentReply", { run: "answering", conversation, agent: "helper", text: "**Plan**", key: "plan-1", ...more })
+    const first = await reply({})
+    expect(first).toEqual({ comment: expect.any(String), created: true })
+    expect(await reply({ text: "another text", agent: "another" })).toEqual({ comment: idOf(first), created: false })
+    expect(await reply({ key: "done-1", text: "Done" })).toMatchObject({ created: true })
+    expect(await reply({ conversation: elsewhere })).toMatchObject({ created: true })
+    const agent = { kind: "agent", agent: "helper", workflow: "answering", run: "answering" }
+    expect((await rowsOf("workflowComments")).slice(2)).toEqual([
+      { ...PLACE, conversation, author: agent, text: "**Plan**", createdAt: AT, key: "plan-1" }, { ...PLACE, conversation, author: agent, text: "Done", createdAt: AT, key: "done-1" },
+      { ...PLACE, element: "step:draft", version: PROPOSED, conversation: elsewhere, author: agent, text: "**Plan**", createdAt: AT, key: "plan-1" },
     ])
-    expect(listed[0].conversations[0].comments[0]).toMatchObject({ author: { kind: "person", account: "account-alex" }, text: "first on verify", reactions: [{ emoji: "🎉", by: { kind: "person", account: "account-sam" } }] })
-    expect(listed[0].conversations[0].comments[0].editedAt).toBeUndefined()
-
-    const onProposal = await alex().query(fn.list, { workflow: "skillRefinement", version: proposal })
-    expect(onProposal.map((element: any) => element.conversations[0].comments[0].text)).toEqual(["on the proposal"])
-    expect(await alex().query(fn.list, { workflow: "skillRefinement", version: { kind: "proposal", ref: "pull/13" } })).toEqual([])
+    expect(tasks).toEqual([])
+    await expect(reply({ conversation: idOf(first), key: "k" })).rejects.toMatchObject(refused("a reply names its conversation's first comment"))
   })
 
-  test("replies only to a conversation's root on the same workflow, version and element", async () => {
-    const root = await comment("root")
-    const reply = await comment("reply", { conversation: root })
-    expect(await tagOf(comment("a reply to a reply", { conversation: reply }))).toBe("CommentRefused")
-    expect(await tagOf(alex().mutation(fn.add, { workflow: "skillRefinement", version: current, element: "step:draft", conversation: root, text: "x" }))).toBe("CommentRefused")
-    expect(await tagOf(alex().mutation(fn.add, { workflow: "skillRefinement", version: proposal, element: "step:verify", conversation: root, text: "x" }))).toBe("CommentRefused")
-    expect(await tagOf(alex().mutation(fn.add, { workflow: "otherWorkflow", version: current, element: "step:verify", conversation: root, text: "x" }))).toBe("CommentRefused")
-    expect((await rows("workflowComments")).length).toBe(2)
-  })
-
+  const named = "an agent's name is lowercase letters, digits and hyphens"
   test.each([
-    { name: "an unknown kind", element: "task:verify" },
-    { name: "a step with no id", element: "step:" },
-    { name: "an id with a space", element: "step:verify draft" },
-    { name: "an end with no state", element: "end:" },
-    { name: "no kind", element: "verify" },
-    { name: "a key over 200 characters", element: `step:${"a".repeat(196)}` },
-  ])("is refused a comment on $name", async ({ element }) => {
-    expect(await tagOf(alex().mutation(fn.add, { workflow: "skillRefinement", version: current, element, text: "x" }))).toBe("CommentRefused")
-    expect(await rows("workflowComments")).toEqual([])
-    expect(await takeAt("answer")).toBeNull()
+    { name: "a capital in the agent's name", more: { agent: "Helper" }, message: named }, { name: "a digit first", more: { agent: "9lives" }, message: named }, { name: "an agent's name over 64 characters", more: { agent: "a".repeat(65) }, message: named },
+    { name: "no key", more: { key: "" }, message: "a reply's key is 1 to 200 characters" }, { name: "a key over 200 characters", more: { key: "k".repeat(201) }, message: "a reply's key is 1 to 200 characters" },
+    { name: "no text", more: { text: " " }, message: "a comment has text" }, { name: "text over 8000 characters", more: { text: "x".repeat(8001) }, message: "a comment is at most 8000 characters" },
+  ])("is refused a reply with $name", async ({ more, message }) => {
+    const { add, byWorker, rowsOf } = await start(SERVER)
+    const call = { run: "answering", conversation: await add("root"), agent: "helper", text: "x", key: "k" }
+    await expect(byWorker("commentReply", { ...call, ...more })).rejects.toMatchObject(refused(message))
+    expect(await rowsOf("workflowComments")).toHaveLength(1)
+    expect(await byWorker("commentReply", { ...call, agent: "a".repeat(64), key: "k".repeat(200), text: "x".repeat(8000) })).toMatchObject({ created: true })
   })
 
-  test.each([
-    { name: "a step", element: "step:verify" },
-    { name: "a decision", element: "decision:approved?" },
-    { name: "an event", element: "event:feedback" },
-    { name: "a line", element: "line:verify-done" },
-    { name: "an end state with a space", element: "end:waiting on alex" },
-    { name: "a key of exactly 200 characters", element: `step:${"a".repeat(195)}` },
-  ])("comments on $name", async ({ element }) => {
-    expect(await tagOf(alex().mutation(fn.add, { workflow: "skillRefinement", version: current, element, text: "x" }))).toBe("allowed")
+  test("reacts as an agent, once, and a 👍 from it makes no task", async () => {
+    const { add, byReader, byWorker, rowsOf, tasks } = await start(SERVER)
+    const comment = await add("x")
+    tasks.length = 0
+    await byReader("react", { comment, emoji: "👀", on: true })
+    const react = (emoji: string, on: boolean, agent = "helper") => byWorker("commentReact", { run: "answering", comment, agent, emoji, on })
+    for (const on of [true, true]) expect(await react("👀", on)).toEqual(NULL)
+    await react(THUMBS_UP, true)
+    await react("👀", true, "another")
+    await react("👀", false)
+    expect(await rowsOf("workflowCommentReactions")).toMatchObject([{ emoji: "👀", by: byReaderKind }, { emoji: THUMBS_UP, by: { kind: "agent", agent: "helper" } }, { emoji: "👀", by: { kind: "agent", agent: "another" } }])
+    expect(tasks).toEqual([])
+    await expect(react("👀", true, "Helper")).rejects.toMatchObject(refused(named))
+    await expect(react("x".repeat(17), true)).rejects.toMatchObject(refused("a reaction is one emoji"))
   })
 
-  test("is refused an empty or blank comment and one over 8000 characters, and adds one of exactly 8000 emoji", async () => {
-    expect(await tagOf(comment(""))).toBe("CommentRefused")
-    expect(await tagOf(comment("  \n "))).toBe("CommentRefused")
-    expect(await tagOf(comment("a".repeat(8001)))).toBe("CommentRefused")
-    expect(await tagOf(comment("👍".repeat(8000)))).toBe("allowed")
-  })
-
-  test.each([
-    { name: "no token", identity: null },
-    { name: "a worker's token", identity: worker(["commentAnswering"]) },
-    { name: "another organization's member", identity: person("account-alex", "member", "other") },
-    { name: "a person with no role here", identity: person("account-alex", "viewer") },
-  ])("is not $name: every member function refuses it", async ({ identity }) => {
-    const root = await comment("root")
-    const caller = identity === null ? t : t.withIdentity(identity)
-    expect(await tagOf(caller.query(fn.list, { workflow: "skillRefinement", version: current }))).toBe("CommentAccessRefused")
-    expect(await tagOf(caller.mutation(fn.add, { workflow: "skillRefinement", version: current, element: "step:verify", text: "x" }))).toBe("CommentAccessRefused")
-    expect(await tagOf(caller.mutation(fn.react, { comment: root, emoji: "👍", on: true }))).toBe("CommentAccessRefused")
-    expect(await tagOf(caller.mutation(fn.edit, { comment: root, text: "changed" }))).toBe("CommentAccessRefused")
-  })
-
-  test("puts a 👍 on once, which makes one reaction task; on again, off when it isn't on, and off change nothing more", async () => {
-    const id = await comment("a plan")
-    await takeAt("answer")
-    await alex().mutation(fn.react, { comment: id, emoji: "👍", on: true })
-    expect((await takeAt("answer"))?.task.fields).toEqual({ source: "workflow-diagram", comment: id, event: "reaction" })
-    await alex().mutation(fn.react, { comment: id, emoji: "👍", on: true })
-    expect(await takeAt("answer")).toBeNull()
-    expect((await rows("workflowCommentReactions")).length).toBe(1)
-    await alex().mutation(fn.react, { comment: id, emoji: "🎉", on: false })
-    await alex().mutation(fn.react, { comment: id, emoji: "👍", on: false })
-    await alex().mutation(fn.react, { comment: id, emoji: "👍", on: false })
-    expect(await rows("workflowCommentReactions")).toEqual([])
-    expect(await takeAt("answer")).toBeNull()
-    await alex().mutation(fn.react, { comment: id, emoji: "👍", on: true })
-    expect((await takeAt("answer"))?.task.fields.event).toBe("reaction")
-  })
-
-  test("makes a task for a 👍 with a skin tone, and none for another emoji", async () => {
-    const id = await comment("a plan")
-    await takeAt("answer")
-    await alex().mutation(fn.react, { comment: id, emoji: "🎉", on: true })
-    expect(await takeAt("answer")).toBeNull()
-    await alex().mutation(fn.react, { comment: id, emoji: "👍🏽", on: true })
-    expect((await takeAt("answer"))?.task.fields.event).toBe("reaction")
-  })
-
-  test("is refused a reaction that is blank or over 16 characters, or on no comment", async () => {
-    const id = await comment("x")
-    expect(await tagOf(alex().mutation(fn.react, { comment: id, emoji: " ", on: true }))).toBe("CommentRefused")
-    expect(await tagOf(alex().mutation(fn.react, { comment: id, emoji: "👍".repeat(17), on: true }))).toBe("CommentRefused")
-    const gone = await comment("deleted next")
-    await t.run(async (ctx) => ctx.db.delete(gone as any))
-    expect(await tagOf(alex().mutation(fn.react, { comment: gone, emoji: "👍", on: true }))).toBe("CommentNotFound")
-  })
-
-  test("takes off only their own reaction: another person's and an agent's with the same emoji stay", async () => {
-    const id = await comment("x")
-    const run = (await takeAt("answer"))!.run
-    await sam().mutation(fn.react, { comment: id, emoji: "👀", on: true })
-    await answerer().mutation(fn.commentReact, { run, comment: id, agent: "clanker", emoji: "👀", on: true })
-    await alex().mutation(fn.react, { comment: id, emoji: "👀", on: true })
-    await alex().mutation(fn.react, { comment: id, emoji: "👀", on: false })
-    expect((await rows("workflowCommentReactions")).map((row: any) => row.by)).toEqual([{ kind: "person", account: "account-sam" }, { kind: "agent", agent: "clanker" }])
-  })
-
-  test("edits only their own comment, which records when", async () => {
-    const id = await comment("before")
-    expect(await tagOf(sam().mutation(fn.edit, { comment: id, text: "sam's words" }))).toBe("CommentRefused")
-    expect(await tagOf(alex().mutation(fn.edit, { comment: id, text: "" }))).toBe("CommentRefused")
-    await alex().mutation(fn.edit, { comment: id, text: "after" })
-    const [row] = (await rows("workflowComments")) as any[]
-    expect(row.text).toBe("after")
-    expect(typeof row.editedAt).toBe("number")
-  })
-
-  test("may not edit an agent's reply", async () => {
-    const root = await comment("root")
-    const run = (await takeAt("answer"))!.run
-    const { comment: reply } = await answerer().mutation(fn.commentReply, { run, conversation: root, agent: "clanker", text: "🤖: done", key: "reply-1" })
-    expect(await tagOf(alex().mutation(fn.edit, { comment: reply, text: "rewritten" }))).toBe("CommentRefused")
+  test("edits only what an agent of its own workflow posted", async () => {
+    const { app, add, byWorker, rowsOf } = await start(SERVER)
+    const conversation = await add("root")
+    const edit = (comment: string, text = "Done in 3 minutes") => byWorker("commentEdit", { run: "answering", comment, text })
+    const own = idOf(await byWorker("commentReply", { run: "answering", conversation, agent: "helper", text: "On it.", key: "k" }))
+    expect(await edit(own)).toEqual(NULL)
+    await expect(edit(own, "")).rejects.toMatchObject(refused("a comment has text"))
+    await expect(edit(conversation)).rejects.toMatchObject(refused("a run edits only comments its own workflow's agents posted"))
+    const another: GenericId<"workflowComments"> = await app.run(async ({ db }) => await db.insert("workflowComments", {
+      ...PLACE, conversation: NULL, author: { kind: "agent", agent: "helper", workflow: "other", run: "other" }, text: "from another workflow", createdAt: 1,
+    }))
+    await expect(edit(another)).rejects.toMatchObject(refused("a run edits only comments its own workflow's agents posted"))
+    expect(await rowsOf("workflowComments")).toMatchObject([{ text: "root" }, { text: "Done in 3 minutes", editedAt: AT }, { text: "from another workflow" }])
   })
 })
 
-describe("an organization that names no workflow to answer comments", () => {
-  beforeEach(() => setUp(schema))
-
-  test("stores a comment and a 👍, and makes no task", async () => {
-    const { comment: id } = await alex().mutation(fn.unansweredAdd, { workflow: "skillRefinement", version: current, element: "step:verify", text: "x" })
-    await alex().mutation(fn.unansweredReact, { comment: id, emoji: "👍", on: true })
-    expect((await rows("workflowComments")).length).toBe(1)
-    expect((await rows("workflowCommentReactions")).length).toBe(1)
-    expect(await takeAt("answer")).toBeNull()
-    expect(await takeAt("tally")).toBeNull()
-  })
-
-  test("lets no run read the comments", async () => {
-    const run = await answeringRun()
-    const id = await comment("x")
-    expect(await tagOf(answerer().query(fn.unansweredGet, { run, comment: id }))).toBe("WorkerRefused")
-  })
+test("an organization that names no workflow to answer comments stores them and makes no task, and no run reads them", async () => {
+  const { add, byAuthor, byWorker, rowsOf, tasks } = await start({ ...SERVER, maybeAnsweredBy: Option.none() })
+  const comment = await add("x")
+  await byAuthor("react", { comment, emoji: THUMBS_UP, on: true })
+  expect([(await rowsOf("workflowComments")).length, (await rowsOf("workflowCommentReactions")).length, tasks]).toEqual([1, 1, []])
+  await expect(byWorker("commentGet", { run: "answering", comment })).rejects.toMatchObject(refusal("WorkerRefused", "only runs of the workflow that answers comments may use them"))
 })
 
-describe("a run of the answering workflow", () => {
-  beforeEach(() => setUp(schema))
-
-  test("reads a comment's conversation root first, with where it is, its version's graph, a link and the reactions", async () => {
-    const root = await comment("root")
-    const run = (await takeAt("answer"))!.run
-    const reply = await comment("a member's reply", { conversation: root })
-    await sam().mutation(fn.react, { comment: reply, emoji: "👍", on: true })
-    const answer = await answerer().query(fn.commentGet, { run, comment: reply })
-    const registered = await t.query(fn.workflow, { workflow: "commentAnswering" })
-    expect(answer).toEqual({
-      place: {
-        workflow: "skillRefinement",
-        version: current,
-        element: "step:verify",
-        link: `https://jive.sh/acme/workflows/skillRefinement?version=current&element=step:verify&comment=${reply}`,
-        graph: null,
-      },
-      conversation: root,
-      comment: { id: reply, author: { kind: "person", account: "account-alex" }, text: "a member's reply", createdAt: expect.any(Number), reactions: [{ emoji: "👍", by: { kind: "person", account: "account-sam" } }] },
-      comments: [
-        { id: root, author: { kind: "person", account: "account-alex" }, text: "root", createdAt: expect.any(Number), reactions: [] },
-        { id: reply, author: { kind: "person", account: "account-alex" }, text: "a member's reply", createdAt: expect.any(Number), reactions: [{ emoji: "👍", by: { kind: "person", account: "account-sam" } }] },
-      ],
-    })
-    const onInstalled = (await alex().mutation(fn.add, { workflow: "commentAnswering", version: current, element: "step:answer", text: "on an installed workflow" })).comment
-    expect((await answerer().query(fn.commentGet, { run, comment: onInstalled })).place.graph).toEqual(registered.graph)
+test("over the platform's real component, a worker takes a comment's task, and that run reads the comment and replies", async () => {
+  const platform = fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url))
+  const paths = [...new Bun.Glob("**/*.ts").scanSync(platform)].filter((path) => !path.endsWith(".test.ts"))
+  const modules = Object.fromEntries(paths.map((path) => [`./component/${path}`, () => import(platform + path)]))
+  const { default: schema }: { readonly default: SchemaDefinition<GenericSchema, boolean> } = await import(`${platform}schema.ts`)
+  const app = convexTest(endToEndSchema, {
+    "./convex/_generated/api.ts": () => Promise.resolve({}), "./convex/workflows.ts": () => import("./comments/convex/workflows"), "./convex/workers.ts": () => import("./comments/convex/workers"),
+    "./convex/workflowComments.ts": () => import("./comments/convex/workflowComments"),
   })
-
-  test("reads a proposal's graph as null when the organization keeps no proposals", async () => {
-    const run = await answeringRun()
-    const id = (await alex().mutation(fn.add, { workflow: "skillRefinement", version: proposal, element: "step:verify", text: "x" })).comment
-    expect((await answerer().query(fn.commentGet, { run, comment: id })).place).toMatchObject({ version: proposal, graph: null })
-  })
-
-  test("replies once per key: the same key again answers the first reply and writes nothing, and no reply makes a task", async () => {
-    const root = await comment("root")
-    const run = (await takeAt("answer"))!.run
-    const first = await answerer().mutation(fn.commentReply, { run, conversation: root, agent: "clanker", text: "🤖: **Plan**", key: "plan-1" })
-    expect(first.created).toBe(true)
-    const again = await answerer().mutation(fn.commentReply, { run, conversation: root, agent: "clanker", text: "🤖: a different text", key: "plan-1" })
-    expect(again).toEqual({ comment: first.comment, created: false })
-    const other = await answerer().mutation(fn.commentReply, { run, conversation: root, agent: "clanker", text: "🤖: Done", key: "done-1" })
-    expect(other.created).toBe(true)
-    const stored = (await rows("workflowComments")) as any[]
-    expect(stored.map((row) => row.text)).toEqual(["root", "🤖: **Plan**", "🤖: Done"])
-    expect(stored[1]).toMatchObject({
-      workflow: "skillRefinement", version: current, element: "step:verify", conversation: root, key: "plan-1",
-      author: { kind: "agent", agent: "clanker", workflow: "commentAnswering", run },
-    })
-    expect(await takeAt("answer")).toBeNull()
-  })
-
-  test("is refused a reply to a reply, and a reply's agent name, key and text outside their limits", async () => {
-    const root = await comment("root")
-    const run = (await takeAt("answer"))!.run
-    const { comment: reply } = await answerer().mutation(fn.commentReply, { run, conversation: root, agent: "clanker", text: "🤖: hi", key: "k" })
-    const call = (args: Record<string, unknown>) => tagOf(answerer().mutation(fn.commentReply, { run, conversation: root, agent: "clanker", text: "🤖: x", key: "k2", ...args }))
-    expect(await call({ conversation: reply })).toBe("CommentRefused")
-    expect(await call({ agent: "Clanker" })).toBe("CommentRefused")
-    expect(await call({ agent: "9lives" })).toBe("CommentRefused")
-    expect(await call({ agent: "a".repeat(65) })).toBe("CommentRefused")
-    expect(await call({ key: "" })).toBe("CommentRefused")
-    expect(await call({ key: "k".repeat(201) })).toBe("CommentRefused")
-    expect(await call({ text: "x".repeat(8001) })).toBe("CommentRefused")
-    expect(await call({ agent: "a".repeat(64), key: "k".repeat(200), text: "x".repeat(8000) })).toBe("allowed")
-  })
-
-  test("puts an agent's reaction on and takes it off, once each, and a 👍 from it makes no task", async () => {
-    const id = await comment("x")
-    const run = (await takeAt("answer"))!.run
-    await sam().mutation(fn.react, { comment: id, emoji: "👀", on: true })
-    for (const _ of [1, 2]) await answerer().mutation(fn.commentReact, { run, comment: id, agent: "clanker", emoji: "👀", on: true })
-    await answerer().mutation(fn.commentReact, { run, comment: id, agent: "clanker", emoji: "👍", on: true })
-    expect((await rows("workflowCommentReactions")).length).toBe(3)
-    expect(await takeAt("answer")).toBeNull()
-    for (const _ of [1, 2]) await answerer().mutation(fn.commentReact, { run, comment: id, agent: "clanker", emoji: "👀", on: false })
-    expect((await rows("workflowCommentReactions")).map((row: any) => ({ emoji: row.emoji, by: row.by }))).toEqual([
-      { emoji: "👀", by: { kind: "person", account: "account-sam" } },
-      { emoji: "👍", by: { kind: "agent", agent: "clanker" } },
-    ])
-    expect(await tagOf(answerer().mutation(fn.commentReact, { run, comment: id, agent: "clanker", emoji: "x".repeat(17), on: true }))).toBe("CommentRefused")
-  })
-
-  test("edits only a comment its own workflow's agent posted", async () => {
-    const root = await comment("root")
-    const run = (await takeAt("answer"))!.run
-    const { comment: reply } = await answerer().mutation(fn.commentReply, { run, conversation: root, agent: "clanker", text: "🤖: Plan is approved, working on it...", key: "k" })
-    await answerer().mutation(fn.commentEdit, { run, comment: reply, text: "🤖: Done in 3 minutes" })
-    const edited = (await rows("workflowComments")).find((row: any) => row._id === reply) as any
-    expect(edited.text).toBe("🤖: Done in 3 minutes")
-    expect(typeof edited.editedAt).toBe("number")
-    expect(await tagOf(answerer().mutation(fn.commentEdit, { run, comment: root, text: "rewriting alex" }))).toBe("CommentRefused")
-    const foreign = await t.run(async (ctx) =>
-      ctx.db.insert("workflowComments", {
-        workflow: "skillRefinement", version: current, element: "step:verify", conversation: root as any,
-        author: { kind: "agent", agent: "clanker", workflow: "reviewing", run: "run-elsewhere" }, text: "🤖: from another workflow", createdAt: 1, key: "foreign",
-      }),
-    )
-    expect(await tagOf(answerer().mutation(fn.commentEdit, { run, comment: foreign, text: "rewritten" }))).toBe("CommentRefused")
-  })
-})
-
-describe("a worker", () => {
-  beforeEach(() => setUp(schema))
-
-  test("is refused another device's run", async () => {
-    const run = await answeringRun("device-1")
-    const id = await comment("x")
-    expect(await tagOf(answerer("device-2").query(fn.commentGet, { run, comment: id }))).toBe("RunNotYours")
-    expect(await tagOf(answerer("device-2").mutation(fn.commentReply, { run, conversation: id, agent: "clanker", text: "🤖: x", key: "k" }))).toBe("RunNotYours")
-    expect(await tagOf(answerer().query(fn.commentGet, { run: "no-such-run", comment: id }))).toBe("RunNotYours")
-  })
-
-  test("of another workflow is refused, though its step lists the comments", async () => {
-    await t.mutation(fn.createTask, { workflow: "reviewing", fields: { name: "a review" } })
-    const reviewer = t.withIdentity(worker(["reviewing"]))
-    const { run } = await reviewer.mutation(fn.take, { steps: [{ workflow: "reviewing", step: "review" }], leaseMs: 60_000 })
-    const id = await comment("x")
-    expect(await tagOf(reviewer.query(fn.commentGet, { run, comment: id }))).toBe("WorkerRefused")
-    expect(await tagOf(reviewer.mutation(fn.commentReply, { run, conversation: id, agent: "clanker", text: "🤖: x", key: "k" }))).toBe("WorkerRefused")
-    expect(await tagOf(reviewer.mutation(fn.commentReact, { run, comment: id, agent: "clanker", emoji: "👀", on: true }))).toBe("WorkerRefused")
-  })
-
-  test("is refused for a step of the answering workflow that doesn't list the comments", async () => {
-    const id = await comment("x")
-    await t.mutation(fn.createTask, { workflow: "commentAnswering", event: "counted", fields: { source: "workflow-diagram", comment: id, event: "comment" } })
-    const { run } = (await takeAt("tally"))!
-    expect(await tagOf(answerer().query(fn.commentGet, { run, comment: id }))).toBe("WorkerRefused")
-    expect(await tagOf(answerer().mutation(fn.commentEdit, { run, comment: id, text: "x" }))).toBe("WorkerRefused")
-  })
-
-  test("whose token is for adding feedback items is refused", async () => {
-    const run = await answeringRun()
-    const id = await comment("x")
-    expect(await tagOf(t.withIdentity(worker(["commentAnswering"], "device-1", "intake")).query(fn.commentGet, { run, comment: id }))).toBe("WorkerRefused")
-  })
-})
-
-describe("a proposal's graph, where the organization keeps proposals", () => {
-  beforeEach(() => setUp(schemaWithProposals as typeof schema))
-
-  test("is the proposal row's graph, or null when no row is that workflow and ref", async () => {
-    const run = await answeringRun()
-    // Any valid graph stands in for a proposed one: `workflowProposals` checks it with the platform's `graphValidator`.
-    const graph = reviewing.graph
-    const row = (workflow: string, ref: string, proposed: unknown) => ({ workflow, ref, title: ref, source: "a test", graph: proposed, createdAt: 1, updatedAt: 1 })
-    await t.run(async (ctx) => {
-      await ctx.db.insert("workflowProposals" as any, row("skillRefinement", "pull/12", graph))
-      await ctx.db.insert("workflowProposals" as any, row("otherWorkflow", "pull/13", commentAnswering.graph))
-    })
-    const on = async (version: unknown) =>
-      (await answerer().query(fn.commentGet, { run, comment: (await alex().mutation(fn.add, { workflow: "skillRefinement", version, element: "step:verify", text: "x" })).comment })).place.graph
-    expect(await on(proposal)).toEqual(graph)
-    expect(await on({ kind: "proposal", ref: "pull/13" })).toBeNull()
-  })
+  for (const name of ["commentAnswering", "reviewing"]) app.registerComponent(name, schema, modules)
+  await app.action(makeFunctionReference<"action">("workflows:register"), {})
+  await app.finishAllScheduledFunctions(() => {})
+  const comment = idOf(await app.withIdentity(author).mutation(makeFunctionReference<"mutation">("workflowComments:add"), { ...PLACE, workflow: "commentAnswering", text: "Why this step?" }))
+  const machine = app.withIdentity({ ...worker, workflows: ["commentAnswering"] })
+  const take = async (): Promise<unknown> => await machine.mutation(makeFunctionReference<"mutation">("workers:take"), { steps: [{ workflow: "commentAnswering", step: "answer" }], leaseMs: 60_000 })
+  const taken = await take()
+  expect(taken).toMatchObject({ task: { fields: { source: "workflow-diagram", comment, event: "comment" } } })
+  const { run } = Schema.decodeUnknownSync(Schema.Struct({ run: Schema.String }))(taken)
+  const registered: unknown = await app.query(makeFunctionReference<"query">("workflows:workflow"), { workflow: "commentAnswering" })
+  const { graph } = Schema.decodeUnknownSync(Schema.Struct({ graph: Schema.Unknown }))(registered)
+  expect(await machine.query(makeFunctionReference<"query">("workflowComments:commentGet"), { run, comment })).toMatchObject({ comment: { id: comment, text: "Why this step?" }, place: { graph } })
+  expect(await machine.mutation(makeFunctionReference<"mutation">("workflowComments:commentReply"), { run, conversation: comment, agent: "helper", text: "Because.", key: "k" })).toMatchObject({ created: true })
+  expect(await take()).toEqual(NULL)
 })

@@ -8,6 +8,10 @@ const refuse = (message: string): never => {
   throw new ConvexError({ tag: "CommentRefused", message })
 }
 
+export const refuseWorkflowName = (workflow: string): void => {
+  if (workflow.length === 0 || workflow.length > 200) refuse("a workflow's name is 1 to 200 characters")
+}
+
 /** Characters as a person counts them: Unicode code points, so an emoji is one, never two UTF-16 halves. */
 const characters = (text: string): number => [...text].length
 

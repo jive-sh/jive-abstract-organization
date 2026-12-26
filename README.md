@@ -76,7 +76,7 @@ server, built from this abstract and deployed from the organization's repository
   - `workerFunctions` and `workerHttp`, the restricted interface the organization's workers use (below).
   - `dependencyFunctions({ organization, connectors, components, dependencies, module })`: Add connector and Add
     workflow, which commit a package an owner adds to the organization's own repository (below).
-  - `workflowCommentFunctions({ organization, workflows, answeredBy?, linkOf })`: comments on the elements of a
+  - `workflowCommentFunctions({ organization, workflows, maybeAnsweredBy, linkOf })`: comments on the elements of a
     workflow's diagram, which members add and a workflow answers (Workflow comments, below).
   - `keyFunctions({ organization })`: the organization's passkey (P-256) and SSH
     (Ed25519) key storage and signing APIs, plus `signOrganizationPasskey` and `signOrganizationSsh` for this server's
@@ -584,6 +584,7 @@ The app exports the member functions from a `workflowComments` module and the wo
 
 ```ts
 // src/convex/comments.ts
+import { Option } from "effect"
 import { workflowCommentFunctions } from "jive-abstract-organization/app/index.js"
 import { internal } from "./_generated/api"
 
@@ -591,7 +592,7 @@ const encode = encodeURIComponent
 export const comments = workflowCommentFunctions({
   organization: "acme",
   workflows: { createTask: internal.workflows.createTask, workflow: internal.workflows.workflow },
-  answeredBy: "commentAnswering",
+  maybeAnsweredBy: Option.some("commentAnswering"),
   linkOf: ({ organization, workflow, version, element, comment }) =>
     `https://jive.sh/organizations?name=${encode(organization)}&tab=workflows&workflow=${encode(workflow)}&version=${encode(version.kind === "current" ? "current" : version.ref)}&element=${encode(element)}&comment=${encode(comment)}`,
 })
@@ -639,7 +640,7 @@ refused with `CommentAccessRefused`: no token, a worker's token, another organiz
 
 ### The task a comment makes
 
-When `answeredBy` is set, `add` makes a task in that workflow in the same transaction as the comment, so a comment is
+When `maybeAnsweredBy` names a workflow, `add` makes a task in that workflow in the same transaction as the comment, so a comment is
 never stored without reaching it. `react` does the same when it newly puts on a 👍 (with or without a skin tone). The
 task starts at the workflow's `task` event, through `workflowFunctions`' `createTask`, with these fields:
 
@@ -649,7 +650,7 @@ task starts at the workflow's `task` event, through `workflowFunctions`' `create
 ```
 
 A 👍 put on again, a 👍 taken off, any other emoji, and anything an agent posts or reacts make no task. Agent posts
-are not new work. When `answeredBy` is not set, comments and reactions are still stored, no task is made, and no run
+are not new work. When it is `Option.none()`, comments and reactions are still stored, no task is made, and no run
 may use the worker functions.
 
 ### Worker functions
@@ -658,7 +659,7 @@ A workflow's steps call these through `@jive-sh/workflow-platform`'s `WorkflowCo
 `work` token, as one run. Each takes `run`, and it is refused unless all of these hold:
 
 - this device took the run, which is the same check `workerFunctions` makes (`RunNotYours` otherwise);
-- the run is of the `answeredBy` workflow (`WorkerRefused` otherwise);
+- the run is of the workflow `maybeAnsweredBy` names (`WorkerRefused` otherwise);
 - the run's step lists `WorkflowComments` in `access.services` in the graph the workflow registered (`WorkerRefused`
   otherwise).
 
@@ -1224,6 +1225,9 @@ Upgrading to 0.60.0: `jive-organization cicd audit` runs the shared lint, format
 1. Take `bun test` and `jive-library cicd audit` out of `jive:cicd:audit`, which would run twice, and `jive-abstract-library` out of
    `devDependencies`, which this package brings.
 2. Give a test that needs a server a name `bun test` doesn't find, such as `test/deploy.local.ts`.
+
+Upgrading to 0.62.0: `workflowCommentFunctions` takes `maybeAnsweredBy: Option.some("<workflow>")` where it took `answeredBy`. It has no
+default: an organization whose comments no workflow answers says `Option.none()`.
 
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.
