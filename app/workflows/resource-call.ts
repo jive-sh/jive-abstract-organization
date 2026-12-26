@@ -1,5 +1,5 @@
 import type { BoundResource } from "@jive-sh/workflow-platform"
-import { Option } from "effect"
+import { Array, Option, Predicate, Record } from "effect"
 import { isSafeId, type ProviderDefinition, type ResourceTypeDefinition } from "jive-abstract-connector"
 import { classifier } from "jive-resource-provider-classifier"
 import { compute } from "jive-resource-provider-compute"
@@ -7,70 +7,88 @@ import { gitHost } from "jive-resource-provider-git-host"
 import { objectStore } from "jive-resource-provider-object-store"
 import { skillFiles } from "jive-resource-provider-skill-files"
 
-const providers: readonly ProviderDefinition[] = [classifier, compute, gitHost, objectStore, skillFiles]
+const PROVIDERS: ReadonlyArray<ProviderDefinition> = [classifier, compute, gitHost, objectStore, skillFiles]
+/** The providers whose operations take data only: a bucket key and a library path are children of the bound id. */
+const WITHOUT_IDS = [classifier, objectStore, skillFiles].map(({ kind }): string => kind)
+
+const typesOf = (provider: string): Readonly<Record<string, ResourceTypeDefinition>> =>
+  Option.getOrElse(Option.map(Array.findFirst(PROVIDERS, ({ kind }) => kind === provider), ({ resourceTypes }) => resourceTypes), () => ({}))
 
 /** Git host names are case insensitive. Preserve the stored spelling on legacy rows until their next bind. */
-export function canonicalBindingId(declared: { provider: string; type: string }, instance: string): string {
-  if (declared.provider !== gitHost.kind || !Object.hasOwn(gitHost.resourceTypes, declared.type)) return instance
-  const type = gitHost.resourceTypes[declared.type as keyof typeof gitHost.resourceTypes]
-  return Option.match(type.id.parseId(instance), { onNone: () => instance, onSome: ({ id }) => id })
+export const canonicalBindingId = (declared: { readonly provider: string; readonly type: string }, instance: string): string => {
+  if (declared.provider !== gitHost.kind) return instance
+  const maybeId = Option.flatMap(Record.get(typesOf(declared.provider), declared.type), (type) => type.id.parseId(instance))
+  return Option.match(maybeId, { onNone: () => instance, onSome: ({ id }) => id })
 }
 
-/** The provider owns the mapping from operations to grants. The worker supplies only operation data. */
-export function boundArguments(input: {
+type Arguments = Readonly<Record<string, unknown>>
+
+/** What a run asks of a resource it is bound to. */
+export interface BoundCall {
   readonly binding: BoundResource
-  readonly permissions: readonly string[]
+  readonly permissions: ReadonlyArray<string>
   readonly module: string
   readonly operation: string
-  readonly args: Readonly<Record<string, unknown>>
-  readonly modelInstance?: string | undefined
-  readonly model?: string | undefined
-}) {
-  const { binding, permissions, operation, args } = input
-  const instance = binding.instance
-  if (!instance || instance === "*" || Object.hasOwn(Object.prototype, operation)) return null
-  if (input.modelInstance !== undefined) {
-    if (input.model !== undefined && (args["model"] !== input.model || Object.hasOwn(args, "id"))) return null
-    return binding.provider === "agentic" && binding.type === "generative-inference" && input.modelInstance === instance &&
-      input.module === "inference" && operation === "generate" && permissions.includes("generate") ? { ...args, id: instance } : null
-  }
-  if (input.model !== undefined && (binding.provider !== "classifier" || binding.type !== "classifier" ||
-      instance !== input.model || input.module !== "classifiers" || operation !== "classify")) return null
-  const provider = providers.find((candidate) => candidate.kind === binding.provider)
-  const catalog = provider?.resourceTypes
-  if (!catalog || !Object.hasOwn(catalog, binding.type)) return null
-  // These services take operation data only. A bucket key and a library path are children of the bound ID.
-  if ((provider === classifier || provider === objectStore || provider === skillFiles) && Object.hasOwn(args, "id")) return null
-  const type: ResourceTypeDefinition | undefined = catalog[binding.type]
-  if (!type || type.module !== input.module || Object.values(catalog).filter((one) => one.module === input.module).length !== 1) return null
-  const maybeParsed = Option.filter(type.id.parseId(instance), isSafeId)
-  if (Option.isNone(maybeParsed)) return null
+  readonly args: Arguments
+  /** The instance of the model the run took, for a call to generate, and which model that is where its step names it. */
+  readonly maybeModelInstance: Option.Option<string>
+  readonly maybeModel: Option.Option<string>
+}
+
+/** The arguments of a call on a resource type's own instance, by the provider's mapping from operations to permissions. */
+const findOwnArguments = ({ binding, permissions, operation, args }: BoundCall, type: ResourceTypeDefinition): Option.Option<Arguments> => {
+  const maybeParsed = Option.filter(type.id.parseId(binding.instance), isSafeId)
+  if (Option.isNone(maybeParsed)) return Option.none()
   const parsed = maybeParsed.value
-  const id = parsed.id
-  const sameInstance = (value: unknown) => typeof value === "string" && Option.exists(type.id.parseId(value), (named) => named.id === id)
-  const permits = (permission: string) => type.permissions.includes(permission) && permissions.includes(permission)
-  if (args["id"] !== undefined && !sameInstance(args["id"])) return null
-  if (operation === "list") return null // A list needs an all-instances grant.
+  const { id } = parsed
+  const isBound = (named: { readonly id: string }): boolean => named.id === id
+  const isSameInstance = (value: unknown): boolean => Predicate.isString(value) && Option.exists(type.id.parseId(value), isBound)
+  const permits = (permission: string): boolean => type.permissions.includes(permission) && permissions.includes(permission)
+  if (Option.exists(Option.fromUndefinedOr(args["id"]), (named) => !isSameInstance(named))) return Option.none()
+
   if (operation === "create" || operation === "update" || operation === "remove" || operation === "get") {
-    if (!permits(type.requires[operation]) || Object.hasOwn(type.operations, operation)) return null
+    if (!permits(type.requires[operation]) || Record.has(type.operations, operation)) return Option.none()
     if (operation === "create") {
-      if (type.createdIn.id !== type.id || !args["spec"] || typeof args["spec"] !== "object" || !Option.exists(type.createdIn.readId(args["spec"]), (named) => named.id === id)) return null
-      return { spec: args["spec"] }
+      const { spec } = args
+      return type.createdIn.id === type.id && Predicate.isObject(spec) && Option.exists(type.createdIn.readId(spec), isBound) ? Option.some({ spec }) : Option.none()
     }
     if (operation === "update") {
-      if (!args["changes"] || typeof args["changes"] !== "object") return null
-      const maybeAfter = type.idAfterChanges(parsed, args["changes"])
-      return maybeAfter === "unchanged" || Option.exists(maybeAfter, (after) => after.id === id) ? { id, changes: args["changes"] } : null
+      const { changes } = args
+      if (!Predicate.isObject(changes)) return Option.none()
+      const after = type.idAfterChanges(parsed, changes)
+      return after === "unchanged" || Option.exists(after, isBound) ? Option.some({ id, changes }) : Option.none()
     }
-    return Object.keys(args).every((key) => key === "id") ? { id } : null
+    return Object.keys(args).every((key) => key === "id") ? Option.some({ id }) : Option.none()
   }
-  if (!Object.hasOwn(type.operations, operation)) return null
-  const custom = type.operations[operation]
-  if (!custom || !permits(custom.requires) ||
-      Object.keys(args).some((key) => key !== "id" && !Object.hasOwn(custom.args, key))) return null
-  for (const other of custom.idArguments) {
-    if (!Object.hasOwn(args, other.argument)) continue
-    if (other.resourceType !== binding.type || !sameInstance(args[other.argument]) || !permits(other.permission)) return null
+
+  return Option.map(Option.filter(Record.get(type.operations, operation), (custom) =>
+    permits(custom.requires) && Object.keys(args).every((key) => key === "id" || Object.hasOwn(custom.args, key)) &&
+    custom.idArguments.every((other) => Option.getOrElse(Option.map(Record.get(args, other.argument), (value) =>
+      other.resourceType === binding.type && isSameInstance(value) && permits(other.permission)), () => true))), () => ({ ...args, id }))
+}
+
+/**
+ * The arguments a run's call goes to the connector with: its own, on the bound instance and nothing else. None for a call
+ * that reaches outside the binding. The provider owns the mapping from operations to grants, and the worker supplies only
+ * operation data.
+ */
+export const findBoundArguments = (call: BoundCall): Option.Option<Arguments> => {
+  const { binding, permissions, module, operation, args, maybeModelInstance, maybeModel } = call
+  const { instance, provider, type } = binding
+  if (instance === "" || instance === "*" || Object.hasOwn(Object.prototype, operation)) return Option.none()
+  if (Option.isSome(maybeModelInstance)) {
+    if (Option.exists(maybeModel, (model) => args["model"] !== model || Object.hasOwn(args, "id"))) return Option.none()
+    return provider === "agentic" && type === "generative-inference" && maybeModelInstance.value === instance &&
+      module === "inference" && operation === "generate" && permissions.includes("generate") ? Option.some({ ...args, id: instance }) : Option.none()
   }
-  return { ...args, id }
+  const isItsClassification = (model: string): boolean => provider === "classifier" && type === "classifier" && instance === model && module === "classifiers" && operation === "classify"
+  if (Option.exists(maybeModel, (model) => !isItsClassification(model))) return Option.none()
+  if (WITHOUT_IDS.includes(provider) && Object.hasOwn(args, "id")) return Option.none()
+  if (operation === "list") return Option.none() // A list needs an all-instances grant.
+  const types = typesOf(provider)
+  const isOnlyTypeOfModule = Object.values(types).filter((one) => one.module === module).length === 1
+  return Option.flatMap(
+    Option.filter(Record.get(types, type), (one) => one.module === module && isOnlyTypeOfModule),
+    (one) => findOwnArguments(call, one),
+  )
 }

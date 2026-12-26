@@ -1,4 +1,5 @@
 import { type Infer, v } from "convex/values"
+import { Option, Record } from "effect"
 import type { ModelChoice, ModelGroupKind, WorkflowGraph } from "@jive-sh/workflow-platform"
 
 export type WorkerModelResources = Readonly<Record<string, readonly string[]>>
@@ -16,19 +17,24 @@ export const modelReport = v.object({
 })
 export type ModelReport = Infer<typeof modelReport>
 
-export const deviceResources = (grants: WorkerModelResources | undefined, workflow: string) =>
-  grants && Object.hasOwn(grants, workflow) ? grants[workflow] ?? [] : []
+/** The model resources a workflow's own workers provide. */
+export const deviceResources = (grants: WorkerModelResources, workflow: string): ReadonlyArray<string> => Option.getOrElse(Record.get(grants, workflow), () => [])
+
+/** The groups of models a workflow's agents choose from, by name. */
+export const groupsOf = ({ modelGroups }: WorkflowGraph): Readonly<Record<string, Group>> => Option.getOrElse(Option.fromUndefinedOr(modelGroups), () => ({}))
+
+/** Text fit to show a person: no path, sign-in address or control character. */
+const isLabel = (label: string): boolean => label.trim().length > 0 && !/[\\/@\p{Cc}]/u.test(label)
 
 /** Match exact pairs. Worker input can narrow the installed declaration, never add an account or a model. */
-export function permittedOffers(graph: WorkflowGraph, grants: readonly string[], offers: ModelReport["offers"]) {
-  const choices = Object.values(graph.modelGroups ?? {}).flatMap(group => group.choices)
-  const safeLabel = (label: string) => label.trim().length > 0 && !/[\\/@\u0000-\u001f]/.test(label)
-  return offers.filter(offer => {
-    const { workflow, resource, model, connector, windows, plan } = offer
-    if (workflow !== graph.name || !grants.includes(resource) || !safeLabel(connector) || (plan !== undefined && !safeLabel(plan)) ||
-        !choices.some(one => one.resource === resource && one.model === model)) return false
-    if (offers.filter(one => one.workflow === workflow && one.resource === resource && one.model === model).length !== 1) return false
-    return !windows || windows.every(({ window, remainingPercent }) => safeLabel(window) &&
-      (remainingPercent === null || (remainingPercent >= 0 && remainingPercent <= 100)))
+export const permittedOffers = (graph: WorkflowGraph, grants: ReadonlyArray<string>, offers: ModelReport["offers"]): ModelReport["offers"] => {
+  const choices = Object.values(groupsOf(graph)).flatMap((group) => group.choices)
+  return offers.filter(({ workflow, resource, model, connector, windows, plan }) => {
+    const isPair = (one: { readonly resource: string; readonly model: string }) => one.resource === resource && one.model === model
+    return workflow === graph.name && grants.includes(resource) && choices.some(isPair) &&
+      offers.filter((one) => one.workflow === workflow && isPair(one)).length === 1 &&
+      isLabel(connector) && Option.getOrElse(Option.map(Option.fromUndefinedOr(plan), isLabel), () => true) &&
+      Option.getOrElse(Option.fromNullishOr(windows), () => []).every(({ window, remainingPercent }) =>
+        isLabel(window) && Option.getOrElse(Option.map(Option.fromNullOr(remainingPercent), (percent) => percent >= 0 && percent <= 100), () => true))
   })
 }

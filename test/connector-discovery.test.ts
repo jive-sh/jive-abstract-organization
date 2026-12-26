@@ -2,9 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { makeFunctionReference } from "convex/server"
 import { Option } from "effect"
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims"
+import { buildJob, deployJob, GITHUB_OWNER_ID, JOBS, member, NULL, ORGANIZATION, owner, pullRequestJob, STRANGERS } from "./callers"
 import {
-  account, alias, buildJob, chosenDefault, DATADOG, deployJob, GITHUB, GITHUB_OWNER_ID, JIRA, JOBS, MAPLE, member, NO_ROWS, NULL, ORGANIZATION, owner,
-  pullRequestJob, refusal, resourceType, SERVER, start, STRANGERS, type Connector, type Server,
+  account, alias, chosenDefault, DATADOG, GITHUB, JIRA, MAPLE, NO_ROWS, refusal, resourceType, SERVER, start, type Connector, type Server,
 } from "./connector-server"
 
 /** What the organization says of its connectors and connections (`discover`), and which connection a name means. */

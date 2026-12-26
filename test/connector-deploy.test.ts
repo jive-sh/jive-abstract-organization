@@ -3,7 +3,8 @@ import { makeFunctionReference } from "convex/server"
 import { Option } from "effect"
 import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims"
 import type { RepositoryAccounts } from "../app/connectors/repository-accounts"
-import { alias, buildJob, DATADOG, deployJob, GITHUB_OWNER_ID, JIRA, MAPLE, NO_ROWS, NULL, ORGANIZATION, refusal, SERVER, start, tokenOf, type Server } from "./connector-server"
+import { buildJob, deployJob, GITHUB_OWNER_ID, NULL, ORGANIZATION } from "./callers"
+import { alias, DATADOG, JIRA, MAPLE, NO_ROWS, refusal, SERVER, start, tokenOf, type Server } from "./connector-server"
 
 /** What the organization's own deploy asks of its connectors, what a deploy job gets of them, and how an owner ends a connection. */
 const ADDRESS = "CONVEX_SITE_URL"

@@ -2,9 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Option } from "effect"
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims"
 import type { InstalledConnector } from "../app/connectors/inventory"
+import { GITHUB_OWNER_ID, JOBS, member, NULL, ORGANIZATION, otherOwner, owner, STRANGERS } from "./callers"
 import {
-  account, alias, chosenDefault, CREDENTIAL, DATADOG, GITHUB, GITHUB_OWNER_ID, JIRA, JOBS, MAPLE, member, NO_ROWS, NULL, ORGANIZATION,
-  otherOwner, owner, refusal, SERVER, start, STARTED, STRANGERS, type Connector, type Server,
+  account, alias, chosenDefault, CREDENTIAL, DATADOG, GITHUB, JIRA, MAPLE, NO_ROWS, refusal, SERVER, start, STARTED, type Connector, type Server,
 } from "./connector-server"
 import { older } from "./github-pipeline"
 

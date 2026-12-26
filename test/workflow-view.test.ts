@@ -7,7 +7,7 @@ import { workflowAdmissionTables } from "../app/workflows/admission"
 import { proposalFunctions, proposalTables } from "../app/workflows/proposals"
 import { recordSpendingReading, spendingLimitTables, spendingReadArgs } from "../app/workflows/spending-limit"
 import { workflowViewFunctions } from "../app/workflows/view"
-import { JOBS, member, NULL, ORGANIZATION, owner, STRANGERS } from "./connector-server"
+import { JOBS, member, NULL, ORGANIZATION, owner, STRANGERS } from "./callers"
 
 /** What a member sees of the organization's workflows, and what an owner sets, over components that record what they are asked. */
 const define = (name: string) => Workflow.make({

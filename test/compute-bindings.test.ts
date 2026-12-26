@@ -273,6 +273,45 @@ test("machines start only for the installation that was prepared and activated",
   await claim()
 })
 
+test("a machine's worker is given the connector's functions only while its step still declares the machines and is bound to them", async () => {
+  const { app, prepare, definition, accounts, account } = fixture()
+  await prepare()
+  accounts.push({ ...account, connection: "replacement" })
+  const bind = makeFunctionReference<"mutation">("workflows:bindResource")
+  await app.mutation(bind, direct)
+  await app.mutation(bind, { ...project, connection, instance: share.instance })
+  await prepare(true)
+  const { workers } = components[mount] as Pick<WorkerCapability, "workers">
+  const machine = { image: "fixture", command: ["test"], cpus: 1, memoryGib: 1, network: { kind: "none" as const }, timeoutSeconds: 600, filesystems: [{ filesystem: share.instance, path: "/data", readOnly: true }] }
+  const launch = await app.run(async ({ db }) => db.insert("computeLaunches", {
+    workflow: "build", holder: "workflow:build", worker: "jive-compute-test/one", connection: "owned", resource: "machines", step: "compile", state: "running",
+    assignment: { mount, module: "build/workflows", machine },
+    receipt: { organization, pool: direct.instance, getBound: await createFunctionHandle(workers.getBound), removeBound: await createFunctionHandle(workers.removeBound) },
+    startedAt: Date.now() - 1_000, deadline: Date.now() + 600_000,
+  }))
+  const may = async () => typeof await app.mutation(makeFunctionReference<"mutation">("computeLauncher:claim"), { workflow: "build", beforeWorkerAction: { launch, operation: "getBound" } }) === "string"
+  const declared = structuredClone(workflow.graph)
+  const compile = (change: (step: (typeof declared)["steps"][number]) => (typeof declared)["steps"][number]) => ({ ...declared, steps: declared.steps.map((step) => step.id === "compile" ? change(step) : step) })
+  expect(await may()).toBe(true)
+  for (const graph of [
+    compile((step) => ({ ...step, access: { services: [], resources: ["data"] } })), compile(({ machine: _machine, ...step }) => step), { ...declared, steps: declared.steps.filter(({ id }) => id !== "compile") },
+    { ...declared, resources: { ...declared.resources, machines: { provider: "compute", type: "worker", permissions: [] } } },
+  ]) {
+    definition.graph = graph
+    expect(await may()).toBe(false)
+  }
+  definition.graph = declared
+  expect(await may()).toBe(true)
+  await app.mutation(bind, { ...direct, connection: mount + ":replacement" })
+  expect(await may()).toBe(false)
+})
+
+test("compute is made only for one installed connector of the organization", () => {
+  for (const wrong of [{ organization: "" }, { mount: "otherCompute" }, { connectors: { organization, installed: [...installation.connectors.installed, ...installation.connectors.installed] } }, { connectors: { organization: "foreign", installed: installation.connectors.installed } }]) {
+    expect(() => computeLauncherFunctions({ ...installation, ...wrong })).toThrow("Compute requires one installed connector of this organization")
+  }
+})
+
 test("a wrong organization, disabled type or wildcard cannot bind a pool", async () => {
   expect(() => computeLauncherFunctions({ ...installation, organization: "foreign" })).toThrow()
   const { app, account, grants, prepare, permissions } = fixture()
@@ -418,7 +457,7 @@ test("legacy rows retain their scope, expiry and history without a second launch
     expect(await findLiveLaunch(ctx.db, device, ["build"])).toEqual(Option.none())
     await ctx.db.patch(id, { state: "ended", deadline: Date.now() + 60_000, result: "failed", endedAt: 123, exitCode: 1 })
     expect(await findLiveLaunch(ctx.db, device, ["build"])).toEqual(Option.none())
-    expect(await machineLaunchUses.latest(ctx, { workflow: "build", resource: "machines" })).toMatchObject({ by: "machine", name: worker, at: 123 })
+    expect(await machineLaunchUses.findLatest(ctx, { workflow: "build", resource: "machines" })).toMatchObject(Option.some({ by: "machine", name: worker, at: 123 }))
   })
 })
 

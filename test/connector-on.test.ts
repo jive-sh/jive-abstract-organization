@@ -2,10 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Option } from "effect"
 import { CI_DISCOVER_PATH, CI_ON_PATH } from "../app/connectors/cli-tables"
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims"
-import {
-  alias, buildJob, chosenDefault, DATADOG, deployJob, GITHUB, GITHUB_OWNER_ID, MAPLE, member, NO_ROWS, NULL, ORGANIZATION, owner, pullRequestJob, refusal,
-  resourceType, SERVER, start, STRANGERS, tokenOf, type Connector, type Server,
-} from "./connector-server"
+import { buildJob, deployJob, GITHUB_OWNER_ID, member, NULL, ORGANIZATION, owner, pullRequestJob, STRANGERS } from "./callers"
+import { alias, chosenDefault, DATADOG, GITHUB, MAPLE, NO_ROWS, refusal, resourceType, SERVER, start, tokenOf, type Connector, type Server } from "./connector-server"
 
 /** What runs when somebody asks for an action on a provider's resource (`on`): on whose connection, and as whom. */
 beforeEach(() => {

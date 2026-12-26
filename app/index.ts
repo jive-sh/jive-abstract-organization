@@ -60,7 +60,8 @@ export { type InstalledWorkflow } from "./workflows/installed"
 export { installWorkflows } from "./workflows/install"
 export { readSpendingLimit, recordSpendingReading, spendingLimitTables } from "./workflows/spending-limit"
 export { workflowAdmissionTables } from "./workflows/admission"
-export { resourceTables, resourceUseValidator, type ResourceUse, type ResourceUseRecords } from "./workflows/resources"
+export { type ResourceUseRecords } from "./workflows/resource-uses"
+export { resourceTables, resourceUseValidator, type ResourceUse } from "./workflows/resources"
 export {
   WORKER_ISSUER, organizationAccessAudience, organizationAudience, workerOf, workerTables, workerFunctions, workerHttp,
   type Worker, type WorkerAccessInput, type WorkerHttpReferences, type WorkerPurpose, type WorkflowReferences,

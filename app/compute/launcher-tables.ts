@@ -1,7 +1,8 @@
 import type { QueryInitializer } from "convex/server"
-import { Option } from "effect"
+import { Array, Option } from "effect"
 import type { Launch, LauncherModel } from "@jive-sh/workflow-platform"
-import { type EndedResourceUse, type ResourceUseRecords, workflowHolder } from "../workflows/resources"
+import { findNewest, type ResourceUseRecords } from "../workflows/resource-uses"
+import { workflowHolder, type EndedResourceUse } from "../workflows/resources"
 
 export { workflowHolder }
 
@@ -16,9 +17,10 @@ export interface LaunchReader {
  */
 export const findLiveLaunch = async (db: LaunchReader, device: string, workflows: ReadonlyArray<string>): Promise<Option.Option<Launch>> => {
   const row = await db.query("computeLaunches").withIndex("by_worker", (q) => q.eq("worker", device.slice("compute:".length))).unique()
+  const isFor = (maybeWorkflow: Option.Option<string>, holder: string) =>
+    Option.exists(maybeWorkflow, (workflow) => workflows.length === 1 && workflows.includes(workflow) && holder === workflowHolder(workflow))
   return Option.filter(Option.fromNullOr(row), ({ workflow, holder, state, result, deadline }) =>
-    workflow !== null && workflows.length === 1 && workflows.includes(workflow) && holder === workflowHolder(workflow) &&
-    state !== "ended" && Option.isNone(Option.fromUndefinedOr(result)) && deadline > Date.now())
+    isFor(Option.fromNullOr(workflow), holder) && state !== "ended" && Option.isNone(Option.fromUndefinedOr(result)) && deadline > Date.now())
 }
 
 /** How a launched machine ended that says nothing about its resource: the launcher removed it, or it exited cleanly. */
@@ -30,15 +32,15 @@ const NEUTRAL_ENDS: ReadonlySet<string> = new Set(["removed", "succeeded"])
  * deadline, missing at the connector). A machine that worked shows in the step runs it took, so it is no use here.
  */
 export const machineLaunchUses: ResourceUseRecords = {
-  latest: async (ctx: any, input) => {
-    const rows: ReadonlyArray<any> = await ctx.db.query("computeLaunches").withIndex("by_holder", (q: any) => q.eq("holder", workflowHolder(input.workflow))).collect()
-    let latest: EndedResourceUse | null = null
-    for (const row of rows) {
-      if (row.resource !== input.resource || row.state !== "ended" || row.endedAt === undefined || NEUTRAL_ENDS.has(row.result ?? "")) continue
-      if (latest !== null && row.endedAt <= latest.at) continue
-      const exit = row.exitCode === undefined || row.exitCode === null ? "" : ` (exit ${row.exitCode})`
-      latest = { status: "failed", at: row.endedAt, by: "machine", name: row.worker, reason: `${row.result ?? "unknown"}${exit}` }
-    }
-    return latest
+  findLatest: async (ctx, { workflow, resource }) => {
+    const launches = await ctx.db.query("computeLaunches").withIndex("by_holder", (q) => q.eq("holder", workflowHolder(workflow))).collect()
+    return findNewest(launches.flatMap((launch) => {
+      if (launch.resource !== resource || launch.state !== "ended") return []
+      const maybeResult = Option.filter(Option.fromUndefinedOr(launch.result), (result) => !NEUTRAL_ENDS.has(result))
+      if (Option.isNone(maybeResult) && Option.isSome(Option.fromUndefinedOr(launch.result))) return []
+      const exit = Option.match(Option.fromNullishOr(launch.exitCode), { onNone: () => "", onSome: (code) => ` (exit ${code})` })
+      const reason = `${Option.getOrElse(maybeResult, () => "unknown")}${exit}`
+      return Array.fromOption(Option.fromUndefinedOr(launch.endedAt)).map((at): EndedResourceUse => ({ status: "failed", at, by: "machine", name: launch.worker, reason }))
+    }))
   },
 }

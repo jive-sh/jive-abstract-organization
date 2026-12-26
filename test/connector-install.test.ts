@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Option } from "effect"
-import { JOBS, member, owner, refusal, SERVER, start, STRANGERS, type Server } from "./connector-server"
+import { JOBS, member, owner, STRANGERS } from "./callers"
+import { refusal, SERVER, start, type Server } from "./connector-server"
 
 /** What connecting a connector does when the organization doesn't install it: its package is added, once, and by an owner alone. */
 const ADDED = { package: "jive-connector-sentry", version: "0.1.0", commit: "abc1234", repository: "jive-sh/organization" }

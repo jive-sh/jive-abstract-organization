@@ -122,7 +122,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         if (requirePackageVersionFor.size > 0 || input.workerModelResources) {
           const eligible = new Set(steps.map(({ workflow }) => workflow))
           for (const workflow of eligible) {
-            const grants = deviceResources(input.workerModelResources, workflow)
+            const grants = deviceResources(input.workerModelResources ?? {}, workflow)
             if (!requirePackageVersionFor.has(workflow) && !grants.length) continue
             const version = args.packageVersions?.[workflow]
             if (typeof version !== "string" || version.length === 0 ||

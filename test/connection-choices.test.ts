@@ -1,9 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Option } from "effect"
 import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims"
-import {
-  alias, chosenDefault, DATADOG, GITHUB_OWNER_ID, JOBS, MAPLE, member, NO_ROWS, ORGANIZATION, refusal, SERVER, start, STRANGERS, type Server,
-} from "./connector-server"
+import { GITHUB_OWNER_ID, JOBS, member, ORGANIZATION, STRANGERS } from "./callers"
+import { alias, chosenDefault, DATADOG, MAPLE, NO_ROWS, refusal, SERVER, start, type Server } from "./connector-server"
 
 /** The connection an owner chooses for a provider: the organization's default, and what a repository or a workflow is bound to. */
 beforeEach(() => { process.env[GITHUB_OWNER_ID_VARIABLE] = GITHUB_OWNER_ID })
