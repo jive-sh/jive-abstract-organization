@@ -1,5 +1,6 @@
-export { isLiveComputeLaunch, requireKeyPerson, requirePasskeyCaller, type AuthCtx, type KeyPersonCaller, type PasskeyCaller } from "./auth"
+export { isLiveComputeLaunch, requireKeyPerson, requirePasskeyCaller, type AuthCtx, type KeyPersonCaller, type PasskeyCaller, type WorkerPasskeyRpIds } from "./auth"
 export {
+  commentedPublicKey,
   generateCredentialId,
   generatePasskeyRootKey,
   generateSshKey,
@@ -20,13 +21,13 @@ export {
   signSshBytes,
   SSH_KEY_COMMENT,
   sshKeyBinding,
-  withKeyComment,
   type GeneratedPasskeyRootKey,
   type GeneratedSshKey,
 } from "./crypto"
 export {
   DEFAULT_KEYS_MODULE,
   keyFunctions,
+  keyFunctionsWith,
   signOrganizationPasskey,
   signOrganizationSsh,
   type KeyFunctionsInput,

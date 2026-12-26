@@ -75,6 +75,6 @@ export { ORGANIZATION_REQUIRED_RESOURCES, type OrganizationRequiredResource } fr
 export { proposalFunctions, proposalTables } from "./workflows/proposals"
 export { workflowViewFunctions } from "./workflows/view"
 export {
-  DEFAULT_KEYS_MODULE, keyFunctions, keyTables, publicPasskeyValidator, signOrganizationPasskey, signOrganizationSsh,
-  SSH_KEY_COMMENT, sshPublicKeyValidator, withKeyComment, type KeyFunctionsInput, type PublicPasskey,
+  commentedPublicKey, DEFAULT_KEYS_MODULE, keyFunctions, keyFunctionsWith, keyTables, publicPasskeyValidator, signOrganizationPasskey,
+  signOrganizationSsh, SSH_KEY_COMMENT, sshPublicKeyValidator, type KeyFunctionsInput, type PublicPasskey, type WorkerPasskeyRpIds,
 } from "./keys/index"

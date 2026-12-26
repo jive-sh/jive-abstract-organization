@@ -72,7 +72,7 @@ server, built from this abstract and deployed from the organization's repository
     workflow, which commit a package an owner adds to the organization's own repository (below).
   - `workflowCommentFunctions({ organization, workflows, answeredBy?, linkOf })`: comments on the elements of a
     workflow's diagram, which members add and a workflow answers (Workflow comments, below).
-  - `keyFunctions({ organization, module?, workerPasskeyRpIds? })`: the organization's passkey (P-256) and SSH
+  - `keyFunctions({ organization })`: the organization's passkey (P-256) and SSH
     (Ed25519) key storage and signing APIs, plus `signOrganizationPasskey` and `signOrganizationSsh` for this server's
     own actions (Organization keys, below). The app exports them from its `keys`
     module, whose internal `initialize` runs idempotently on deploy.
@@ -129,8 +129,9 @@ same-device or cross-device WebAuthn QR passkey registration without localhost p
 
 ### Functions (`keyFunctions`)
 
-`keyFunctions({ organization, module?, workerPasskeyRpIds? })` exports these functions (and `references` to its
-internal functions on `module`, `"keys"` by default):
+`keyFunctions({ organization })` exports these functions from the app's `keys` module, and `references` to its internal
+ones. `keyFunctionsWith({ organization, module, workerPasskeyRpIds })` does the same for a module of another name, or for
+an organization whose workers may use its passkeys:
 
 | Function | Kind | Who may call | What it does |
 | --- | --- | --- | --- |
@@ -152,7 +153,7 @@ Every public function reuses `organizationAuthConfig` and `callerOf` / `workerOf
   sign passkey assertions and sign SSH payloads. `member` may read public metadata (`lookupPasskey`, `listPasskeys`,
   `sshPublicKey`) and is refused passkey creation and all signing operations (`KeyAccessRefused`).
 - **Automated workers (`jive-organization:<organization>` and `jive-organization-worker:<organization>`, purpose `work`):**
-  denied by default when `workerPasskeyRpIds` is omitted. When `workerPasskeyRpIds` maps a workflow name to allowed
+  denied by `keyFunctions`, and where `workerPasskeyRpIds` is empty. When `workerPasskeyRpIds` maps a workflow name to allowed
   `rpId`s (for example `{ publishing: ["www.npmjs.com"] }`), a `work` worker whose token names that workflow may call
   `lookupPasskey` and `signPasskeyAssertion` only for those `rpId`s. Organization-signed `compute:` workers must also
   have a live launch row in `computeLaunches` for this organization (failing closed if absent, ended or expired).
@@ -165,9 +166,10 @@ Every public function reuses `organizationAuthConfig` and `callerOf` / `workerOf
   signature works. The server signs only bytes that start with the SHA-256 of the `rpId` asked for
   ([WebAuthn's authenticator data](https://www.w3.org/TR/webauthn-3/#sctn-authenticator-data)), and refuses anything else
   (`KeyInputRefused`).
-- **This server's own actions** can call `signOrganizationPasskey(ctx, { organization, rpId, credentialId?, signedBytes })`
-  or `signOrganizationSsh(ctx, { data })`. They check the passkey and the bytes, not who asks. A connector signs another
-  way, described next.
+- **This server's own actions** can call
+  `signOrganizationPasskey(ctx, { organization, module, rpId, maybeCredentialId, signedBytes })` or
+  `signOrganizationSsh(ctx, { module, data })`, with `DEFAULT_KEYS_MODULE` as the `module`. They check the passkey and the
+  bytes, not who asks. A connector signs another way, described next.
 
 ### What a connector may sign
 
@@ -1126,6 +1128,10 @@ A caller written for an earlier version doesn't compile. `PipelineCiJob` holds `
 Upgrading to 0.38.0: `organizationAuthConfig` takes only `organization` and `installed`. A fixture that gave it other
 keys calls `organizationAuthConfigWithKeys`. `workerOf` takes an `Option` of the identity, and `maybeOwnIssuer` in place
 of `ownIssuer`.
+
+Upgrading to 0.39.0: `keyFunctions` takes only `organization`. An organization that gave it a `module` or
+`workerPasskeyRpIds` calls `keyFunctionsWith` with both. `signOrganizationPasskey` and `signOrganizationSsh` name the
+`module`. `withKeyComment` is now `commentedPublicKey`, which answers an `Option`.
 
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

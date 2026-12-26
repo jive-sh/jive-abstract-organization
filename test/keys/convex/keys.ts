@@ -1,4 +1,4 @@
-import { keyFunctions } from "../../../app/keys/functions"
+import { keyFunctionsWith } from "../../../app/keys/functions"
 
 export const {
   initialize,
@@ -16,7 +16,7 @@ export const {
   _passkeyForSigning,
   _storeSshKey,
   _sshForSigning,
-} = keyFunctions({
+} = keyFunctionsWith({
   organization: "acme",
   module: "keys",
   workerPasskeyRpIds: {

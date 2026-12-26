@@ -1,13 +1,24 @@
+import type { QueryInitializer } from "convex/server"
+import { Option } from "effect"
+import type { Launch, LauncherModel } from "@jive-sh/workflow-platform"
 import { type EndedResourceUse, type ResourceUseRecords, workflowHolder } from "../workflows/resources"
 
 export { workflowHolder }
 
-/** A legacy launch has no step. It keeps the original one-workflow scope until its deadline. */
-export async function liveLaunch(db: { query: (table: "computeLaunches") => any }, device: string, workflows: ReadonlyArray<string>) {
-  const row = await db.query("computeLaunches").withIndex("by_worker", (q: any) => q.eq("worker", device.slice("compute:".length))).unique()
-  if (!row || workflows.length !== 1 || row.workflow !== workflows[0] || row.holder !== workflowHolder(row.workflow) ||
-      row.state === "ended" || row.result !== undefined || row.deadline <= Date.now()) return null
-  return row
+/** The one table a launch is read from, of whatever tables an app's schema has. */
+export interface LaunchReader {
+  query(table: "computeLaunches"): QueryInitializer<LauncherModel["computeLaunches"]>
+}
+
+/**
+ * The launch of a compute worker (`compute:<worker>`) that still runs for the one workflow its token names, or none. A
+ * legacy launch has no step. It keeps the original one-workflow scope until its deadline.
+ */
+export const findLiveLaunch = async (db: LaunchReader, device: string, workflows: ReadonlyArray<string>): Promise<Option.Option<Launch>> => {
+  const row = await db.query("computeLaunches").withIndex("by_worker", (q) => q.eq("worker", device.slice("compute:".length))).unique()
+  return Option.filter(Option.fromNullOr(row), ({ workflow, holder, state, result, deadline }) =>
+    workflow !== null && workflows.length === 1 && workflows.includes(workflow) && holder === workflowHolder(workflow) &&
+    state !== "ended" && Option.isNone(Option.fromUndefinedOr(result)) && deadline > Date.now())
 }
 
 /** How a launched machine ended that says nothing about its resource: the launcher removed it, or it exited cleanly. */

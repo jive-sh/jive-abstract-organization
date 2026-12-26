@@ -1,9 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { defineSchema, getFunctionName, makeFunctionReference } from "convex/server"
-import { convexTest } from "convex-test"
 import {
+  defineSchema, getFunctionName, makeFunctionReference, type DefaultFunctionArgs, type FunctionVisibility, type RegisteredAction,
+  type RegisteredMutation, type RegisteredQuery,
+} from "convex/server"
+import { convexTest } from "convex-test"
+import { Option, Schema, Struct } from "effect"
+import {
+  commentedPublicKey,
   DEFAULT_KEYS_MODULE,
   keyFunctions,
+  keyFunctionsWith,
   keyTables,
   openOrganizationKey,
   passkeyKeyBinding,
@@ -12,11 +18,12 @@ import {
   signOrganizationSsh,
   SSH_KEY_COMMENT,
   sshKeyBinding,
-  withKeyComment,
 } from "../app/keys/index"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
 import { workflowHolder } from "../app/compute/launcher-tables"
 import { GITHUB_ACTIONS_ISSUER } from "./github-pipeline"
+import * as keys from "./keys/convex/keys"
+import * as keysNoWorkers from "./keys/convex/keysNoWorkers"
 import schema from "./keys/convex/schema"
 
 const ORGANIZATION = "acme"
@@ -25,27 +32,38 @@ const OWN_ISSUER = "https://acme.convex.site"
 const makeConnectionKey = (version = 1): string =>
   `${version}:${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")}`
 
-const appModules: Record<string, () => Promise<any>> = {
+const appModules: Readonly<Record<string, () => Promise<unknown>>> = {
   "./convex/_generated/api.ts": async () => ({}),
-  "./convex/schema.ts": () => import("./keys/convex/schema"),
-  "./convex/keys.ts": () => import("./keys/convex/keys"),
-  "./convex/keysNoWorkers.ts": () => import("./keys/convex/keysNoWorkers"),
+  "./convex/schema.ts": async () => ({ default: schema }),
+  "./convex/keys.ts": async () => keys,
+  "./convex/keysNoWorkers.ts": async () => keysNoWorkers,
 }
 
-const refs = (moduleName: "keys" | "keysNoWorkers" = "keys") => ({
-  initialize: makeFunctionReference<"action">(`${moduleName}:initialize`),
-  createPasskey: makeFunctionReference<"action">(`${moduleName}:createPasskey`),
-  lookupPasskey: makeFunctionReference<"query">(`${moduleName}:lookupPasskey`),
-  listPasskeys: makeFunctionReference<"query">(`${moduleName}:listPasskeys`),
-  signPasskeyAssertion: makeFunctionReference<"action">(`${moduleName}:signPasskeyAssertion`),
-  sshPublicKey: makeFunctionReference<"query">(`${moduleName}:sshPublicKey`),
-  signWithSshKey: makeFunctionReference<"action">(`${moduleName}:signWithSshKey`),
-  lookupPasskeyInternal: makeFunctionReference<"query">(`${moduleName}:lookupPasskeyInternal`),
-  signSshInternal: makeFunctionReference<"action">(`${moduleName}:signSshInternal`),
-})
+const actionOf = <Args extends DefaultFunctionArgs, Answer>(name: string, _fn: RegisteredAction<FunctionVisibility, Args, Promise<Answer>>) =>
+  makeFunctionReference<"action", Args, Answer>(name)
+const mutationOf = <Args extends DefaultFunctionArgs, Answer>(name: string, _fn: RegisteredMutation<FunctionVisibility, Args, Promise<Answer>>) =>
+  makeFunctionReference<"mutation", Args, Answer>(name)
+const queryOf = <Args extends DefaultFunctionArgs, Answer>(name: string, _fn: RegisteredQuery<FunctionVisibility, Args, Promise<Answer>>) =>
+  makeFunctionReference<"query", Args, Answer>(name)
 
-const fn = refs("keys")
-const fnNoWorkers = refs("keysNoWorkers")
+const fn = {
+  initialize: actionOf("keys:initialize", keys.initialize),
+  createPasskey: actionOf("keys:createPasskey", keys.createPasskey),
+  lookupPasskey: queryOf("keys:lookupPasskey", keys.lookupPasskey),
+  listPasskeys: queryOf("keys:listPasskeys", keys.listPasskeys),
+  signPasskeyAssertion: actionOf("keys:signPasskeyAssertion", keys.signPasskeyAssertion),
+  sshPublicKey: queryOf("keys:sshPublicKey", keys.sshPublicKey),
+  signWithSshKey: actionOf("keys:signWithSshKey", keys.signWithSshKey),
+  lookupPasskeyInternal: queryOf("keys:lookupPasskeyInternal", keys.lookupPasskeyInternal),
+  signSshInternal: actionOf("keys:signSshInternal", keys.signSshInternal),
+  storePasskeyKey: mutationOf("keys:_storePasskeyKey", keys._storePasskeyKey),
+  storePasskeyCredential: mutationOf("keys:_storePasskeyCredential", keys._storePasskeyCredential),
+  storeSshKey: mutationOf("keys:_storeSshKey", keys._storeSshKey),
+}
+const fnNoWorkers = {
+  lookupPasskey: queryOf("keysNoWorkers:lookupPasskey", keysNoWorkers.lookupPasskey),
+  signPasskeyAssertion: actionOf("keysNoWorkers:signPasskeyAssertion", keysNoWorkers.signPasskeyAssertion),
+}
 
 const person = (account: string, role: string, organization = ORGANIZATION) => ({
   issuer: WORKER_ISSUER,
@@ -99,14 +117,11 @@ const githubJob = {
   iat: Math.floor(Date.now() / 1000),
 }
 
-const tagOf = async (call: Promise<unknown>): Promise<string> => {
-  try {
-    await call
-  } catch (error) {
-    return (error as { data?: { tag?: string } }).data?.tag ?? String(error)
-  }
-  return "allowed"
-}
+const Refusal = Schema.Struct({ data: Schema.Struct({ tag: Schema.String }) })
+/** The tag of the refusal a call ends in, the whole error when it is none of these functions' refusals, or `allowed`. */
+const tagOf = (call: Promise<unknown>): Promise<string> =>
+  call.then(() => "allowed", (error: unknown) =>
+    Option.match(Schema.decodeUnknownOption(Refusal)(error), { onNone: () => String(error), onSome: ({ data }) => data.tag }))
 
 /** The bytes of a WebAuthn assertion for `rpId`: its hash, the flags and counter, and the client data's hash. */
 const assertionFor = (rpId: string, text = "challenge"): ArrayBuffer => {
@@ -130,77 +145,51 @@ const verifyP256Signature = async (publicKeySpki: string, data: ArrayBuffer, sig
   return await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, signature, data)
 }
 
-/** Reads length-prefixed RFC 4251 wire strings from a buffer. */
-const readSshStrings = (buffer: Uint8Array): Array<Uint8Array> => {
+/** Reads the two length-prefixed RFC 4251 wire strings a key blob or a signature holds: the algorithm, and its bytes. */
+const readSshPair = (buffer: Uint8Array): { readonly algorithm: string; readonly value: Uint8Array<ArrayBuffer> } => {
   const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength)
-  const parts: Array<Uint8Array> = []
-  let offset = 0
-  while (offset < buffer.byteLength) {
-    const length = view.getUint32(offset)
-    offset += 4
-    parts.push(buffer.subarray(offset, offset + length))
-    offset += length
-  }
-  return parts
+  const algorithmEnd = 4 + view.getUint32(0)
+  const valueEnd = algorithmEnd + 4 + view.getUint32(algorithmEnd)
+  expect(valueEnd).toBe(buffer.byteLength)
+  return { algorithm: new TextDecoder().decode(buffer.slice(4, algorithmEnd)), value: buffer.slice(algorithmEnd + 4, valueEnd) }
 }
 
 /** Verifies RFC 8709 `ssh-ed25519` wire signature against an OpenSSH `authorized_keys` line. */
 const verifySshSignature = async (publicKeyLine: string, data: ArrayBuffer, wireSignature: ArrayBuffer): Promise<boolean> => {
-  const [alg, blobB64, comment] = publicKeyLine.split(" ")
-  expect(alg).toBe("ssh-ed25519")
-  expect(comment).toBe(SSH_KEY_COMMENT)
-  const [keyAlgBytes, rawPubKey] = readSshStrings(fromBase64(blobB64!))
-  expect(new TextDecoder().decode(keyAlgBytes)).toBe("ssh-ed25519")
-  expect(rawPubKey!.byteLength).toBe(32)
+  expect(publicKeyLine).toStartWith("ssh-ed25519 ")
+  expect(publicKeyLine).toEndWith(` ${SSH_KEY_COMMENT}`)
+  const publicKey = readSshPair(fromBase64(publicKeyLine.slice("ssh-ed25519 ".length, -(SSH_KEY_COMMENT.length + 1))))
+  expect(publicKey).toMatchObject({ algorithm: "ssh-ed25519", value: { byteLength: 32 } })
+  const signature = readSshPair(new Uint8Array(wireSignature))
+  expect(signature).toMatchObject({ algorithm: "ssh-ed25519", value: { byteLength: 64 } })
 
-  const [sigAlgBytes, rawSig] = readSshStrings(new Uint8Array(wireSignature))
-  expect(new TextDecoder().decode(sigAlgBytes)).toBe("ssh-ed25519")
-  expect(rawSig!.byteLength).toBe(64)
-
-  const key = await crypto.subtle.importKey("raw", rawPubKey!.slice(), { name: "Ed25519" }, false, ["verify"])
-  return await crypto.subtle.verify({ name: "Ed25519" }, key, rawSig!.slice(), data)
+  const key = await crypto.subtle.importKey("raw", publicKey.value, { name: "Ed25519" }, false, ["verify"])
+  return await crypto.subtle.verify({ name: "Ed25519" }, key, signature.value, data)
 }
 
-let t: ReturnType<typeof convexTest>
+const start = () => convexTest(schema, { ...appModules })
+let t = start()
 
 const owner = () => t.withIdentity(person("account-owner", "owner"))
 const member = () => t.withIdentity(person("account-member", "member"))
 
-const seedComputeLaunch = async (overrides: Partial<{
-  worker: string
-  workflow: string
-  state: "starting" | "running" | "ended"
-  result: string | undefined
-  deadline: number
-  receiptOrg: string
-}> = {}) => {
-  const workerId = overrides.worker ?? "pool/w1"
-  const workflow = overrides.workflow ?? "publishing"
-  await t.run(async (ctx) => {
-    await ctx.db.insert("computeLaunches", {
-      worker: workerId,
-      connection: "c1",
-      holder: workflowHolder(workflow),
-      workflow,
-      resource: "machines",
-      state: overrides.state ?? "running",
-      deadline: overrides.deadline ?? Date.now() + 60_000,
-      startedAt: Date.now(),
-      ...(overrides.result === undefined ? {} : { result: overrides.result }),
-      receipt: {
-        organization: overrides.receiptOrg ?? ORGANIZATION,
-        pool: "pool",
-        getBound: "handle:get",
-        removeBound: "handle:remove",
-      },
-    })
-  })
-}
+/** A launch as the platform records one for a machine of the publishing workflow that runs now. */
+const runningLaunch = (worker: string) => ({
+  worker,
+  connection: "c1",
+  holder: workflowHolder("publishing"),
+  workflow: "publishing",
+  resource: "machines",
+  state: "running" as const,
+  deadline: Date.now() + 60_000,
+  startedAt: Date.now(),
+  receipt: { organization: ORGANIZATION, pool: "pool", getBound: "handle:get", removeBound: "handle:remove" },
+})
 
 beforeEach(() => {
   process.env["CONNECTION_KEY"] = makeConnectionKey(1)
   process.env["CONVEX_SITE_URL"] = OWN_ISSUER
-  t = convexTest(schema, appModules)
+  t = start()
 })
 
 afterEach(() => {
@@ -212,7 +201,7 @@ describe("visibility and configuration", () => {
   test("public APIs are public and internal initialization, signing and storage helpers are strictly internal", () => {
     const fns = keyFunctions({ organization: ORGANIZATION })
     for (const name of ["createPasskey", "lookupPasskey", "listPasskeys", "signPasskeyAssertion", "sshPublicKey", "signWithSshKey"] as const) {
-      expect((fns[name] as any).isPublic).toBe(true)
+      expect(fns[name]).toHaveProperty("isPublic", true)
     }
     for (const name of [
       "initialize",
@@ -225,9 +214,9 @@ describe("visibility and configuration", () => {
       "_storeSshKey",
       "_sshForSigning",
     ] as const) {
-      expect((fns[name] as any).isInternal).toBe(true)
+      expect(fns[name]).toHaveProperty("isInternal", true)
     }
-    expect(Object.values(fns.references).map((ref) => getFunctionName(ref as any)).sort()).toEqual([
+    expect([fns.references.initialize, fns.references.lookupPasskeyInternal, fns.references.signSshInternal].map((reference) => getFunctionName(reference))).toEqual([
       `${DEFAULT_KEYS_MODULE}:initialize`,
       `${DEFAULT_KEYS_MODULE}:lookupPasskeyInternal`,
       `${DEFAULT_KEYS_MODULE}:signSshInternal`,
@@ -235,7 +224,7 @@ describe("visibility and configuration", () => {
   })
 
   test("refuses invalid rpId in workerPasskeyRpIds at configuration time", () => {
-    expect(() => keyFunctions({ organization: ORGANIZATION, workerPasskeyRpIds: { publishing: ["https://www.npmjs.com"] } })).toThrow()
+    expect(() => keyFunctionsWith({ organization: ORGANIZATION, module: "keys", workerPasskeyRpIds: { publishing: ["https://www.npmjs.com"] } })).toThrow()
   })
 })
 
@@ -247,7 +236,8 @@ describe("key initialization and sealing", () => {
     expect(first.created).toEqual({ passkeyKey: true, sshKey: true })
     expect(fromBase64(first.passkeyPublicKeySpki).byteLength).toBe(91)
     expect(first.sshPublicKey).toMatch(/^ssh-ed25519 [A-Za-z0-9+/=]+ jive\.sh$/)
-    expect(withKeyComment("ssh-ed25519 AAAA old@host")).toBe("ssh-ed25519 AAAA jive.sh")
+    expect(commentedPublicKey("ssh-ed25519 AAAA old@host")).toEqual(Option.some("ssh-ed25519 AAAA jive.sh"))
+    expect(commentedPublicKey("ssh-ed25519")).toEqual(Option.none())
 
     const second = await t.action(fn.initialize, {})
     expect(second).toEqual({
@@ -259,24 +249,32 @@ describe("key initialization and sealing", () => {
     // Verify private keys are stored sealed (never plaintext PKCS#8) and no public response leaks key material.
     const passkeyRows = await t.run((ctx) => ctx.db.query("organizationPasskeyKeys").collect())
     const sshRows = await t.run((ctx) => ctx.db.query("organizationSshKeys").collect())
-    expect(passkeyRows).toHaveLength(1)
-    expect(sshRows).toHaveLength(1)
-    expect(passkeyRows[0]!.sealedPrivateKey).toMatch(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/)
-    expect(sshRows[0]!.sealedPrivateKey).toMatch(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/)
-    expect(passkeyRows[0]!.keyVersion).toBe(1)
-    expect(sshRows[0]!.keyVersion).toBe(1)
+    const sealed = { sealedPrivateKey: expect.stringMatching(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/), keyVersion: 1 }
+    expect(passkeyRows).toEqual([expect.objectContaining(sealed)])
+    expect(sshRows).toEqual([expect.objectContaining(sealed)])
     expect(Object.keys(first).sort()).toEqual(["created", "passkeyPublicKeySpki", "sshPublicKey"])
   })
 
+  test("two deploys at once keep the first one's keys, and two registrations of a site its first passkey", async () => {
+    const key = { sealedPrivateKey: "sealed", keyVersion: 1 }
+    expect(await t.mutation(fn.storePasskeyKey, { ...key, publicKeySpki: "first" })).toEqual({ publicKeySpki: "first", created: true })
+    expect(await t.mutation(fn.storePasskeyKey, { ...key, publicKeySpki: "second" })).toEqual({ publicKeySpki: "first", created: false })
+    expect(await t.mutation(fn.storeSshKey, { ...key, publicKey: "first" })).toEqual({ publicKey: "first", created: true })
+    expect(await t.mutation(fn.storeSshKey, { ...key, publicKey: "second" })).toEqual({ publicKey: "first", created: false })
+    const passkey = { credentialId: "one", publicKeySpki: "first", rpId: "github.com" }
+    expect(await t.mutation(fn.storePasskeyCredential, { rpId: "github.com", credentialId: "one" })).toEqual(passkey)
+    expect(await t.mutation(fn.storePasskeyCredential, { rpId: "github.com", credentialId: "two" })).toEqual(passkey)
+  })
+
   test("sealing uses explicit context bindings so ciphertext cannot cross organizations or key purposes", async () => {
-    const key = process.env["CONNECTION_KEY"]
+    const key = Option.some(makeConnectionKey(1))
     const sealed = await sealOrganizationKey(key, "secret-pkcs8", passkeyKeyBinding("acme"))
     expect(await openOrganizationKey(key, sealed, passkeyKeyBinding("acme"))).toBe("secret-pkcs8")
     expect(await tagOf(openOrganizationKey(key, sealed, passkeyKeyBinding("other")))).toBe("KeyUnusable")
     expect(await tagOf(openOrganizationKey(key, sealed, sshKeyBinding("acme")))).toBe("KeyUnusable")
     expect(await tagOf(openOrganizationKey(key, sealed, JSON.stringify(["acme", "npm"])))).toBe("KeyUnusable")
-    expect(await tagOf(openOrganizationKey(makeConnectionKey(2), sealed, passkeyKeyBinding("acme")))).toBe("KeyUnusable")
-    expect(await tagOf(openOrganizationKey(undefined, sealed, passkeyKeyBinding("acme")))).toBe("KeyUnusable")
+    expect(await tagOf(openOrganizationKey(Option.some(makeConnectionKey(2)), sealed, passkeyKeyBinding("acme")))).toBe("KeyUnusable")
+    expect(await tagOf(openOrganizationKey(Option.none(), sealed, passkeyKeyBinding("acme")))).toBe("KeyUnusable")
   })
 
   test("missing CONNECTION_KEY refuses initialization and signing without storing unsealed material", async () => {
@@ -318,6 +316,15 @@ describe("passkey creation, lookup, listing and assertion signing", () => {
     const local = await owner().action(fn.createPasskey, { rpId: "localhost", origin: "http://localhost:3000" })
     expect(local.rpId).toBe("localhost")
     expect(local.publicKeySpki).toBe(initialized.passkeyPublicKeySpki)
+
+    // The origin is kept where one was given.
+    const rows = await t.run((ctx) => ctx.db.query("organizationPasskeys").collect())
+    const publicPart = { organization: ORGANIZATION, publicKeySpki: npm.publicKeySpki }
+    expect(rows.map(({ _id, _creationTime, createdAt, ...row }) => row)).toEqual([
+      { ...publicPart, rpId: "www.npmjs.com", credentialId: npm.credentialId, origin: "https://www.npmjs.com" },
+      { ...publicPart, rpId: "github.com", credentialId: gh.credentialId, origin: "https://sub.github.com" },
+      { ...publicPart, rpId: "localhost", credentialId: local.credentialId, origin: "http://localhost:3000" },
+    ])
 
     // Lookup and list return public metadata only.
     expect(await member().query(fn.lookupPasskey, { rpId: "www.npmjs.com" })).toEqual(npm)
@@ -429,16 +436,14 @@ describe("SSH public key and signing", () => {
   test("owner signs SSH payload and signature verifies against OpenSSH public key with jive.sh comment", async () => {
     expect(await tagOf(owner().action(fn.signWithSshKey, { data: bytes("ssh-auth-blob") }))).toBe("KeyNotInitialized")
     await t.action(fn.initialize, {})
-    const pub = await member().query(fn.sshPublicKey, {})
-    expect(pub).not.toBeNull()
-    expect(Object.keys(pub!)).toEqual(["publicKey"])
-    expect(pub!.publicKey.endsWith(` ${SSH_KEY_COMMENT}`)).toBe(true)
+    const pub = Schema.decodeUnknownSync(Schema.Struct({ publicKey: Schema.String }))(await member().query(fn.sshPublicKey, {}))
+    expect(pub).toEqual({ publicKey: expect.stringMatching(/^ssh-ed25519 [A-Za-z0-9+/=]+ jive\.sh$/) })
 
     const payload = bytes("ssh-userauth-request-payload")
     const signed = await owner().action(fn.signWithSshKey, { data: payload })
     expect(Object.keys(signed)).toEqual(["signature"])
-    expect(await verifySshSignature(pub!.publicKey, payload, signed.signature)).toBe(true)
-    expect(await verifySshSignature(pub!.publicKey, bytes("other"), signed.signature)).toBe(false)
+    expect(await verifySshSignature(pub.publicKey, payload, signed.signature)).toBe(true)
+    expect(await verifySshSignature(pub.publicKey, bytes("other"), signed.signature)).toBe(false)
   })
 
   test("refuses empty or oversized SSH signing payloads", async () => {
@@ -514,16 +519,25 @@ describe("authentication and role/scope enforcement", () => {
     await t.action(fn.initialize, {})
     const npm = await owner().action(fn.createPasskey, { rpId: "www.npmjs.com" })
     const gh = await owner().action(fn.createPasskey, { rpId: "github.com" })
-    await seedComputeLaunch({ worker: "pool/w1", workflow: "publishing", state: "running" })
-    await seedComputeLaunch({ worker: "pool/ended", workflow: "publishing", state: "ended", result: "succeeded" })
-    await seedComputeLaunch({ worker: "pool/expired", workflow: "publishing", state: "running", deadline: Date.now() - 1000 })
-    await seedComputeLaunch({ worker: "pool/other-org", workflow: "publishing", state: "running", receiptOrg: "other-org" })
+    await t.run(async (ctx) => {
+      const otherOrganization = runningLaunch("pool/other-org")
+      await ctx.db.insert("computeLaunches", runningLaunch("pool/w1"))
+      await ctx.db.insert("computeLaunches", Struct.omit(runningLaunch("pool/no-receipt"), ["receipt"]))
+      await ctx.db.insert("computeLaunches", { ...runningLaunch("pool/ended"), state: "ended", result: "succeeded" })
+      await ctx.db.insert("computeLaunches", { ...runningLaunch("pool/removed"), state: "ended" })
+      await ctx.db.insert("computeLaunches", { ...runningLaunch("pool/failing"), result: "failed" })
+      await ctx.db.insert("computeLaunches", { ...runningLaunch("pool/expired"), deadline: Date.now() - 1000 })
+      await ctx.db.insert("computeLaunches", { ...runningLaunch("pool/other-holder"), holder: workflowHolder("reviewing") })
+      await ctx.db.insert("computeLaunches", { ...otherOrganization, receipt: { ...otherOrganization.receipt, organization: "other-org" } })
+    })
 
     // Authorized Jive worker, managed worker, and live compute worker succeed on www.npmjs.com.
     for (const identity of [
       jiveWorker(["publishing"]),
       managedWorker(["publishing"]),
       computeWorker("publishing", "pool/w1"),
+      // A launch from before receipts, which named no organization.
+      computeWorker("publishing", "pool/no-receipt"),
     ]) {
       const worker = t.withIdentity(identity)
       expect(await worker.query(fn.lookupPasskey, { rpId: "www.npmjs.com" })).toEqual(npm)
@@ -550,7 +564,7 @@ describe("authentication and role/scope enforcement", () => {
     expect(await tagOf(otherWorkflow.action(fn.signPasskeyAssertion, { rpId: "www.npmjs.com", credentialId: npm.credentialId, signedBytes: bytes("a") }))).toBe("KeyAccessRefused")
 
     // Ended, expired, wrong-org-receipt, or missing compute worker launches are refused even with a valid token.
-    for (const workerId of ["pool/ended", "pool/expired", "pool/other-org", "pool/missing"]) {
+    for (const workerId of ["pool/ended", "pool/removed", "pool/failing", "pool/expired", "pool/other-holder", "pool/other-org", "pool/missing"]) {
       const deadCompute = t.withIdentity(computeWorker("publishing", workerId))
       expect(await tagOf(deadCompute.query(fn.lookupPasskey, { rpId: "www.npmjs.com" }))).toBe("KeyAccessRefused")
       expect(await tagOf(deadCompute.action(fn.signPasskeyAssertion, { rpId: "www.npmjs.com", credentialId: npm.credentialId, signedBytes: bytes("a") }))).toBe("KeyAccessRefused")
@@ -567,7 +581,7 @@ describe("authentication and role/scope enforcement", () => {
     const minimal = convexTest(minimalSchema, {
       "./convex/_generated/api.ts": async () => ({}),
       "./convex/schema.ts": async () => ({ default: minimalSchema }),
-      "./convex/keys.ts": () => import("./keys/convex/keys"),
+      "./convex/keys.ts": async () => keys,
     })
     const npm = await minimal.withIdentity(person("account-owner", "owner")).action(fn.createPasskey, { rpId: "www.npmjs.com" })
     const compute = minimal.withIdentity(computeWorker("publishing", "pool/w1"))
@@ -586,20 +600,20 @@ describe("internal org-server signing helpers (no HTTP loopback)", () => {
     expect(await t.query(fn.lookupPasskeyInternal, { rpId: "missing.example" })).toBeNull()
 
     const payload = assertionFor("www.npmjs.com", "internal")
-    const sign = (input: { readonly rpId: string; readonly credentialId?: string }) =>
-      signOrganizationPasskey({ runQuery: (ref, args) => t.query(ref, args) }, { organization: ORGANIZATION, signedBytes: payload, ...input })
-    // With omitted credentialId (resolves by rpId).
-    const signedByRp = await sign({ rpId: "www.npmjs.com" })
+    const sign = (input: { readonly rpId: string; readonly maybeCredentialId: Option.Option<string> }) =>
+      signOrganizationPasskey({ runQuery: t.query }, { organization: ORGANIZATION, module: DEFAULT_KEYS_MODULE, signedBytes: payload, ...input })
+    // With no credentialId (resolves by rpId).
+    const signedByRp = await sign({ rpId: "www.npmjs.com", maybeCredentialId: Option.none() })
     expect(signedByRp.credentialId).toBe(npm.credentialId)
     expect(signedByRp.publicKeySpki).toBe(npm.publicKeySpki)
     expect(await verifyP256Signature(npm.publicKeySpki, payload, signedByRp.signature)).toBe(true)
 
     // With explicit credentialId.
-    const signedByCred = await sign({ rpId: "www.npmjs.com", credentialId: npm.credentialId })
+    const signedByCred = await sign({ rpId: "www.npmjs.com", maybeCredentialId: Option.some(npm.credentialId) })
     expect(await verifyP256Signature(npm.publicKeySpki, payload, signedByCred.signature)).toBe(true)
 
     // Cross-rpId credentialId is still refused internally.
-    expect(await tagOf(sign({ rpId: "github.com", credentialId: npm.credentialId }))).toBe("PasskeyNotFound")
+    expect(await tagOf(sign({ rpId: "github.com", maybeCredentialId: Option.some(npm.credentialId) }))).toBe("PasskeyNotFound")
 
     // Internal SSH signing.
     const sshPayload = bytes("internal-ssh-payload")
@@ -609,8 +623,8 @@ describe("internal org-server signing helpers (no HTTP loopback)", () => {
 
     // The TypeScript helper dispatches to keys:signSshInternal.
     const viaSshHelper = await signOrganizationSsh(
-      { runAction: (ref, args) => t.action(ref, args) },
-      { data: sshPayload },
+      { runAction: t.action },
+      { module: DEFAULT_KEYS_MODULE, data: sshPayload },
     )
     expect(await verifySshSignature(viaSshHelper.publicKey, sshPayload, viaSshHelper.signature)).toBe(true)
   })

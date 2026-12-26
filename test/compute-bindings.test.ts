@@ -7,9 +7,9 @@ import { AgentRunner, computeLauncherTables, TaskSchema, Workflow, type WorkerCa
 import { convexTest } from "convex-test"
 import { actionGeneric, componentsGeneric, createFunctionHandle, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server"
 import { v } from "convex/values"
-import { Effect, Exit, Schema } from "effect"
+import { Effect, Exit, Option, Schema } from "effect"
 import { computeLauncherFunctions } from "../app/compute/integration"
-import { liveLaunch, machineLaunchUses } from "../app/compute/launcher-tables"
+import { findLiveLaunch, machineLaunchUses } from "../app/compute/launcher-tables"
 import { workflowFunctions } from "../app/workflows/functions"
 import { spendingLimitTables } from "../app/workflows/spending-limit"
 import { workflowAdmissionTables } from "../app/workflows/admission"
@@ -386,13 +386,13 @@ test("legacy rows retain their scope, expiry and history without a second launch
       worker, connection: "owned", holder: "workflow:build", workflow: "build", resource: "machines",
       state: "running", startedAt: Date.now(), deadline: Date.now() + 60_000,
     })
-    expect(await liveLaunch(ctx.db, device, ["build"])).not.toBeNull()
-    expect(await liveLaunch(ctx.db, device, ["other"])).toBeNull()
-    expect(await liveLaunch(ctx.db, device, ["build", "other"])).toBeNull()
+    expect(Option.isSome(await findLiveLaunch(ctx.db, device, ["build"]))).toBe(true)
+    expect(await findLiveLaunch(ctx.db, device, ["other"])).toEqual(Option.none())
+    expect(await findLiveLaunch(ctx.db, device, ["build", "other"])).toEqual(Option.none())
     await ctx.db.patch(id, { deadline: Date.now() - 1 })
-    expect(await liveLaunch(ctx.db, device, ["build"])).toBeNull()
+    expect(await findLiveLaunch(ctx.db, device, ["build"])).toEqual(Option.none())
     await ctx.db.patch(id, { state: "ended", deadline: Date.now() + 60_000, result: "failed", endedAt: 123, exitCode: 1 })
-    expect(await liveLaunch(ctx.db, device, ["build"])).toBeNull()
+    expect(await findLiveLaunch(ctx.db, device, ["build"])).toEqual(Option.none())
     expect(await machineLaunchUses.latest(ctx, { workflow: "build", resource: "machines" })).toMatchObject({ by: "machine", name: worker, at: 123 })
   })
 })

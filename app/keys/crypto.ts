@@ -1,5 +1,5 @@
 import { ConvexError } from "convex/values"
-import { Option } from "effect"
+import { Array, Option } from "effect"
 import { openCredential, sealCredential, type SealedCredential } from "jive-abstract-connector"
 
 /**
@@ -26,6 +26,8 @@ const MAX_CREDENTIAL_ID_LENGTH = 1024
 
 /** Strict lowercase ASCII domain name for WebAuthn `rpId` (no scheme, port, path, whitespace or IPv4 literal). */
 const RP_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/
+/** Whitespace, DEL, or anything before the space in ASCII. */
+const WHITESPACE_OR_CONTROL = /[\s\u007f]|[^\u0020-\uffff]/
 const CREDENTIAL_ID_PATTERN = /^[A-Za-z0-9_-]{1,1024}$/
 
 const refuseInput = (message: string): never => {
@@ -78,22 +80,22 @@ export const sshKeyBinding = (organization: string): string =>
 
 /** Seals a private key under the server's `CONNECTION_KEY`, bound to `binding`. Never logs or echoes plaintext. */
 export const sealOrganizationKey = async (
-  connectionKey: string | undefined,
+  maybeConnectionKey: Option.Option<string>,
   privateKeyPkcs8: string,
   binding: string,
 ): Promise<SealedCredential> => {
-  const result = await sealCredential(Option.fromUndefinedOr(connectionKey), privateKeyPkcs8, binding)
+  const result = await sealCredential(maybeConnectionKey, privateKeyPkcs8, binding)
   if (typeof result === "string") return refuseUnusable(`this server's CONNECTION_KEY can't seal organization keys (${result})`)
   return result
 }
 
 /** Opens a sealed private key under `CONNECTION_KEY` and `binding`, failing closed on any mismatch or corruption. */
 export const openOrganizationKey = async (
-  connectionKey: string | undefined,
+  maybeConnectionKey: Option.Option<string>,
   sealed: SealedCredential,
   binding: string,
 ): Promise<string> => {
-  const result = await openCredential(Option.fromUndefinedOr(connectionKey), sealed, binding)
+  const result = await openCredential(maybeConnectionKey, sealed, binding)
   if (typeof result === "string") return refuseUnusable(`this server's CONNECTION_KEY can't open the organization key (${result})`)
   return result.plaintext
 }
@@ -128,7 +130,7 @@ export const refuseInvalidOrigin = (origin: string, rpId: string): void => {
 /** Refuses an optional WebAuthn `challenge` that is empty, oversized or contains whitespace/control characters. */
 export const refuseInvalidChallenge = (challenge: string | ArrayBuffer): void => {
   if (typeof challenge === "string") {
-    if (challenge.length === 0 || challenge.length > MAX_CHALLENGE_LENGTH || /[\s\u0000-\u001f\u007f]/.test(challenge)) {
+    if (challenge.length === 0 || challenge.length > MAX_CHALLENGE_LENGTH || WHITESPACE_OR_CONTROL.test(challenge)) {
       refuseInput(`challenge must be 1 to ${MAX_CHALLENGE_LENGTH} non-whitespace characters.`)
     }
     return
@@ -214,10 +216,10 @@ const openSshPublicKey = (rawPublicKey: Uint8Array): string => {
   return `${SSH_ALGORITHM} ${toBase64(blob)} ${SSH_KEY_COMMENT}`
 }
 
-/** Normalizes an OpenSSH public key line to carry `SSH_KEY_COMMENT`, or null when malformed. */
-export const withKeyComment = (publicKey: string): string | null => {
-  const [algorithm, blob] = publicKey.trim().split(/\s+/)
-  return algorithm === undefined || blob === undefined ? null : `${algorithm} ${blob} ${SSH_KEY_COMMENT}`
+/** An OpenSSH public key line with `SSH_KEY_COMMENT` in place of its own comment, or none when it isn't one. */
+export const commentedPublicKey = (publicKey: string): Option.Option<string> => {
+  const parts = publicKey.trim().split(/\s+/)
+  return Option.map(Option.all([Array.get(parts, 0), Array.get(parts, 1)]), ([algorithm, blob]) => `${algorithm} ${blob} ${SSH_KEY_COMMENT}`)
 }
 
 export interface GeneratedSshKey {

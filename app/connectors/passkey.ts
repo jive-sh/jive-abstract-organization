@@ -174,7 +174,7 @@ export const passkeyConnectorFunctions = (input: {
           throw passkeySiteRefused(`${connector.identity.name} doesn't declare ${rpId} as a site it uses the organization's passkey on.`)
         }
         const signed = await signOrganizationPasskey(ctx, {
-          organization, module: keysModule, rpId, signedBytes, ...(credentialId === undefined ? {} : { credentialId }),
+          organization, module: keysModule, rpId, signedBytes, maybeCredentialId: Option.fromUndefinedOr(credentialId),
         })
         return { credentialId: signed.credentialId, signature: signed.signature }
       },
