@@ -119,7 +119,7 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
   }
   if (withModel) input.connectors.installed.push({ ...PLAIN, mount: "generator", identity: { system: "generator", name: "Generator", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } } })
   const launcher = computeLauncherFunctions(input)
-  const workflows = workflowFunctions({ ...input, workflowNames: ["build"] })
+  const workflows = workflowFunctions({ ...input, workflowNames: ["build"], workerModelResources: {}, otherUses: [] })
   const workers = workerFunctions({
     ...WORKER_ACCESS_DEFAULTS, organization, module: "workers", maybeWorkerScopedPool: Option.some(input.workerScopedPool), requirePackageVersionFor: [], workflows: workflowReferences,
   })

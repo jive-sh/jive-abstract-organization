@@ -1,20 +1,16 @@
 import { expect, test } from "bun:test"
-import { fileURLToPath } from "node:url"
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
 import { convexTest } from "convex-test"
-import { componentsGeneric, internalQueryGeneric, makeFunctionReference, type GenericSchema, type SchemaDefinition } from "convex/server"
+import { componentsGeneric, internalQueryGeneric, makeFunctionReference } from "convex/server"
 import { v } from "convex/values"
 import { Option, Schema } from "effect"
 import { WORKER_ACCESS_DEFAULTS, workerFunctions, WORKER_ISSUER, type WorkerAccessInput } from "../app/worker-access"
 import { workflowFunctions } from "../app/workflows/functions"
 import schema from "./comments/convex/schema"
 import { commentAnswering, reviewing } from "./comments/definitions"
+import { platformModules, platformSchema } from "./platform-component"
 import { workflowReferences } from "./workflow-references"
 
-const path = fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url))
-const modules = Object.fromEntries([...new Bun.Glob("**/*.ts").scanSync(path)]
-  .filter((file) => !file.endsWith(".test.ts")).map((file) => [`./component/${file}`, () => import(path + file)]))
-const { default: platformSchema }: { readonly default: SchemaDefinition<GenericSchema, boolean> } = await import(path + "schema.ts")
 const source = { name: "review-package", version: "1.0.0" }
 const review = { workflow: reviewing.name, step: "review" }
 const tally = { workflow: commentAnswering.name, step: "tally" }
@@ -34,7 +30,7 @@ async function fixture(requirePackageVersionFor = [review.workflow]) {
   }
   const workflows = workflowFunctions({
     workflowNames: identity.workflows, workflows: [{ ...reviewing, package: Option.some(source) }, commentAnswering],
-    components: componentsGeneric(), connectors: { organization: identity.organization, installed: [] },
+    components: componentsGeneric(), connectors: { organization: identity.organization, installed: [] }, workerModelResources: {}, otherUses: [],
   })
   const app = convexTest(schema, {
     "./convex/_generated/api.ts": async () => ({}),
@@ -51,8 +47,8 @@ async function fixture(requirePackageVersionFor = [review.workflow]) {
       }),
     }),
   })
-  const component = app.registerComponent<ComponentApi>(review.workflow, platformSchema, modules)
-  const comments = app.registerComponent<ComponentApi>(tally.workflow, platformSchema, modules)
+  const component = app.registerComponent<ComponentApi>(review.workflow, platformSchema, platformModules)
+  const comments = app.registerComponent<ComponentApi>(tally.workflow, platformSchema, platformModules)
   await app.action(makeFunctionReference<"action">("workflows:register"), {})
   await app.finishAllScheduledFunctions(() => {})
   const task = await app.mutation(create, { workflow: review.workflow, fields: { name: "queued" } })

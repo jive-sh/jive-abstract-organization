@@ -28,8 +28,8 @@ interface Reading {
   readonly shown: ActivityModelBinding
 }
 
-const isGeneration = ({ provider, type }: Pick<BoundResource, "provider" | "type">): boolean => provider === "agentic" && type === "generative-inference"
-const isClassifier = ({ provider, type }: Pick<BoundResource, "provider" | "type">): boolean => provider === "classifier" && type === "classifier"
+export const isGeneration = ({ provider, type }: Pick<BoundResource, "provider" | "type">): boolean => provider === "agentic" && type === "generative-inference"
+export const isClassifier = ({ provider, type }: Pick<BoundResource, "provider" | "type">): boolean => provider === "classifier" && type === "classifier"
 const keyOf = ({ resource, model }: ModelChoice): string => JSON.stringify([resource, model])
 
 /**

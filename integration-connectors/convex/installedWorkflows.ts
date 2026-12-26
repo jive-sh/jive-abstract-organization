@@ -1,4 +1,4 @@
-import type { Workflow } from "@jive-sh/workflow-platform"
+import type { OrganizationWorkflow } from "../../app/index"
 
 /** The fixture runs no workflow, as an organization's `installedWorkflows.ts` lists none. */
-export const workflows: ReadonlyArray<Workflow.WorkflowDefinition<any, any>> = []
+export const workflows: ReadonlyArray<OrganizationWorkflow> = []

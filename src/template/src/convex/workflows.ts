@@ -53,4 +53,12 @@ export const {
   sweepSubWorkflowTasks,
   resourceOfRun,
   callResource,
-} = workflowFunctions({ workflowNames, workflows, components: componentsGeneric(), connectors: { organization, installed: connectors } });
+} = workflowFunctions({
+  workflowNames,
+  workflows,
+  components: componentsGeneric(),
+  connectors: { organization, installed: connectors },
+  // The models a workflow's own workers bring, by its name, and where machines launched for a workflow are recorded: none yet.
+  workerModelResources: {},
+  otherUses: [],
+});

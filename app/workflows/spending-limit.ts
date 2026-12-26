@@ -1,4 +1,4 @@
-import { type DataModelFromSchemaDefinition, defineTable, type GenericMutationCtx, type GenericQueryCtx, type SchemaDefinition } from "convex/server"
+import { type DataModelFromSchemaDefinition, defineTable, type GenericDatabaseReader, type GenericMutationCtx, type SchemaDefinition } from "convex/server"
 import { v } from "convex/values"
 import { Option } from "effect"
 import { SpendingLimit } from "@jive-sh/workflow-platform"
@@ -19,7 +19,10 @@ export const spendingLimitTables = {
 }
 
 export type SpendingModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof spendingLimitTables, true>>
-type Reads = Pick<GenericQueryCtx<SpendingModel>, "db">
+/** Only `query` of the database, so a server with more tables than this one gives its own. */
+interface Reads {
+  readonly db: Pick<GenericDatabaseReader<SpendingModel>, "query">
+}
 type Writes = Pick<GenericMutationCtx<SpendingModel>, "db">
 
 /** A reading to record: how much is spent, or why the read failed. */

@@ -9,5 +9,7 @@ export const {
   workflowNames: ["answerQuestion", "delegate", "askEach", "timed", "timedWithResource"],
   workflows: [answerQuestion, delegate, askEach, timed, timedWithResource],
   components: componentsGeneric(),
+  workerModelResources: {},
+  otherUses: [],
   connectors: { organization: "acme", installed: [] },
 })

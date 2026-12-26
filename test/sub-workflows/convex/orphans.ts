@@ -7,5 +7,7 @@ export const { register } = workflowFunctions({
   workflowNames: ["delegateToMissing"],
   workflows: [delegateToMissing],
   components: componentsGeneric(),
+  workerModelResources: {},
+  otherUses: [],
   connectors: { organization: "acme", installed: [] },
 })

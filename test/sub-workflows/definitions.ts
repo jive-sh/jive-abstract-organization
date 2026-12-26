@@ -1,4 +1,4 @@
-import { Schema } from "effect"
+import { Option, Record, Schema } from "effect"
 import { TaskSchema, Workflow } from "@jive-sh/workflow-platform"
 
 /**
@@ -11,11 +11,11 @@ const done = function* () {
   return { endState: "done" as const }
 }
 
-const timerWorkflow = (name: string, resources?: { readonly source: { readonly provider: string; readonly type: string } }) =>
+const timerWorkflow = (name: string, maybeResources: Option.Option<{ readonly source: { readonly provider: string; readonly type: string } }>) =>
   Workflow.make({
     name,
     task: TaskSchema.make({ fields: Schema.Struct({}) }),
-    ...(resources === undefined ? {} : { resources }),
+    ...Record.getSomes({ resources: maybeResources }),
     endStates: ["done"],
     budgets: { agents: 0, cpu: 1 },
     events: { tick: { kind: "timer", everyMs: 900_000 } },
@@ -23,8 +23,8 @@ const timerWorkflow = (name: string, resources?: { readonly source: { readonly p
     lines: [{ from: { event: "tick" }, to: { step: "work" } }, { from: { step: "work", endState: "done" }, to: { end: "done" } }],
   })
 
-export const timed = timerWorkflow("timed")
-export const timedWithResource = timerWorkflow("timedWithResource", { source: { provider: "git-host", type: "repository" } })
+export const timed = timerWorkflow("timed", Option.none())
+export const timedWithResource = timerWorkflow("timedWithResource", Option.some({ source: { provider: "git-host", type: "repository" } }))
 
 export const answerQuestion = Workflow.make({
   name: "answerQuestion",

@@ -48,7 +48,7 @@ const start = async (compute: Compute) => {
   const connector: InstalledConnector = { ...PLAIN, mount, identity: { system: "digitalocean", name: "DigitalOcean", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" } } }
   const input = { workflows: [], components: componentsGeneric(), connectors: { organization: ORGANIZATION, installed: [connector] } }
   const launcher = computeLauncherFunctions({ ...input, organization: ORGANIZATION, mount, module: "computeLauncher", workerModule: "workers", ...Record.getSomes({ workerScopedPool: compute.maybePool }) })
-  const workflows = workflowFunctions({ ...input, workflowNames: [] })
+  const workflows = workflowFunctions({ ...input, workflowNames: [], workerModelResources: {}, otherUses: [] })
   const app = convexTest(defineSchema({ ...computeLauncherTables, ...resourceTables }), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
     "./convex/computeLauncher.ts": () => Promise.resolve(launcher),

@@ -7,5 +7,7 @@ export const { register, registerOne, createTask, take, complete, fail, heartbea
   workflowNames: ["commentAnswering", "reviewing"],
   workflows: [commentAnswering, reviewing],
   components: componentsGeneric(),
+  workerModelResources: {},
+  otherUses: [],
   connectors: { organization: "acme", installed: [] },
 })

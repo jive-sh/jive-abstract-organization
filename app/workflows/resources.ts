@@ -1,4 +1,4 @@
-import { defineTable, type DataModelFromSchemaDefinition, type GenericMutationCtx, type GenericQueryCtx, type SchemaDefinition } from "convex/server"
+import { defineTable, type DataModelFromSchemaDefinition, type GenericDatabaseReader, type GenericMutationCtx, type GenericQueryCtx, type SchemaDefinition } from "convex/server"
 import { v, type Infer } from "convex/values"
 import { boundResourceValidator, resourceDeclarationValidator, type BoundResource, type computeLauncherTables } from "@jive-sh/workflow-platform"
 import type { InventoryReader, InventoryWriter } from "../connectors/inventory"
@@ -68,7 +68,8 @@ export type ResourceRequirementWithUse = Infer<typeof resourceRequirementWithUse
 export type ResourceRequirement = Extract<ResourceRequirementWithUse, { status: "unbound" }> | Omit<Extract<ResourceRequirementWithUse, { status: "bound" }>, "use">
 
 export type ResourceDataModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof resourceTables & typeof computeLauncherTables, true>>
-export type Reads = Pick<GenericQueryCtx<ResourceDataModel>, "db" | "runQuery"> & InventoryReader
+/** What the resources are read through. Only `query` of the database, so a server with more tables than these gives its own. */
+export type Reads = Pick<GenericQueryCtx<ResourceDataModel>, "runQuery"> & InventoryReader & { readonly db: Pick<GenericDatabaseReader<ResourceDataModel>, "query"> }
 export type Writes = Pick<GenericMutationCtx<ResourceDataModel>, "db" | "runQuery"> & InventoryReader & InventoryWriter
 /** What a step's resources are bound to, by the names it declares them under. */
 export type Bindings = Readonly<Record<string, BoundResource>>

@@ -1,19 +1,19 @@
 import { expect, test } from "bun:test"
-import { fileURLToPath } from "node:url"
-import { convexTest } from "convex-test"
+import { AgentRunner, TaskSchema, Workflow } from "@jive-sh/workflow-platform"
 import { componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server"
 import { v } from "convex/values"
-import { Schema } from "effect"
-import { AgentRunner, TaskSchema, Workflow } from "@jive-sh/workflow-platform"
+import { convexTest } from "convex-test"
+import { Array, Option, Schema } from "effect"
 import { workflowAdmissionTables } from "../app/workflows/admission"
 import { workflowFunctions } from "../app/workflows/functions"
 import { resourceTables } from "../app/workflows/resources"
 import { spendingLimitTables } from "../app/workflows/spending-limit"
-import { legacyAgent } from "./legacy-agent"
+import { NULL } from "./callers"
 import { PLAIN } from "./github-pipeline"
+import { platformModules, platformSchema } from "./platform-component"
 
 const model = { provider: "agentic", type: "generative-inference", permissions: ["generate"] }
-const thinking = legacyAgent(Workflow.make({
+const authored = Workflow.make({
   name: "thinking", task: TaskSchema.make({ fields: Schema.Struct({}) }),
   budgets: { agents: 3, cpu: 0 }, endStates: ["done"],
   events: { arrive: { kind: "task" } },
@@ -23,63 +23,64 @@ const thinking = legacyAgent(Workflow.make({
     run: function* () { return { endState: "done" as const } },
   }) }),
   lines: [{ from: { event: "arrive" }, to: { step: "think" } }, { from: { step: "think", endState: "done" }, to: { end: "done" } }],
-}))
+})
+/** An agent's step without a group of models, as a graph registered before there were groups. Platform 4 asks a newly made one for its group. */
+const thinking = { ...authored, graph: { ...authored.graph, steps: authored.graph.steps.map((step) => ({ ...step, kind: "agent" as const })) } }
 
-test("competing takes of three queued tasks use two installed models and resume the waiting task on release", async () => {
-  const path = fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url))
-  const modules = Object.fromEntries([...new Bun.Glob("**/*.ts").scanSync(path)]
-    .filter((file) => !file.endsWith(".test.ts")).map((file) => [`./component/${file}`, () => import(path + file)]))
-  const t = convexTest(defineSchema({ ...resourceTables, ...workflowAdmissionTables, ...spendingLimitTables }), {
-    "./convex/_generated/api.ts": async () => ({}),
-    "./convex/workflows.ts": async () => workflowFunctions({
-      workflowNames: ["thinking"], workflows: [thinking], components: componentsGeneric(),
-      connectors: { organization: "acme", installed: [{ ...PLAIN, mount: "generator", identity: { system: "generator", name: "Generator", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } }] },
-    }),
+const Run = Schema.Struct({ run: Schema.String, modelResource: Schema.String })
+const Counts = Schema.Struct({ steps: Schema.Unknown })
+
+test("three workers that ask at once for three waiting tasks use the two models installed, and the third task goes on once one is free", async () => {
+  const instances = ["account-one", "account-two"]
+  const app = convexTest(defineSchema({ ...resourceTables, ...workflowAdmissionTables, ...spendingLimitTables }), {
+    "./convex/_generated/api.ts": () => Promise.resolve({}),
+    "./convex/workflows.ts": () => Promise.resolve(workflowFunctions({
+      workflowNames: ["thinking"], workflows: [thinking], components: componentsGeneric(), workerModelResources: {}, otherUses: [],
+      connectors: { organization: "acme", installed: [{ ...PLAIN, mount: "generator", identity: { system: "generator", name: "Generator", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" } } }] },
+    })),
   })
-  t.registerComponent("thinking", (await import(path + "schema.ts")).default, modules)
-  const ids = ["account-one", "account-two"]
-  t.registerComponent("generator", defineSchema({}), {
-    "./connector/_generated/api.ts": async () => ({}),
-    "./connector/connection.ts": async () => ({
+  app.registerComponent("thinking", platformSchema, platformModules)
+  app.registerComponent("generator", defineSchema({}), {
+    "./connector/_generated/api.ts": () => Promise.resolve({}),
+    "./connector/connection.ts": () => Promise.resolve({
       types: queryGeneric({ args: {}, handler: () => [model] }),
       forOrganization: queryGeneric({ args: { organization: v.string() }, handler: (_ctx, { organization }) => organization === "acme" ? [{ connection: "installed" }] : [] }),
-      allow: mutationGeneric({ args: { connection: v.string(), organization: v.string(), holder: v.string(), grants: v.array(v.any()) }, handler: () => null }),
+      allow: mutationGeneric({ args: { connection: v.string(), organization: v.string(), holder: v.string(), grants: v.array(v.any()) }, handler: () => NULL }),
     }),
-    "./connector/inference.ts": async () => ({
+    "./connector/inference.ts": () => Promise.resolve({
       capacity: queryGeneric({
         args: { id: v.string(), connection: v.string(), caller: v.object({ holder: v.string(), organization: v.string() }) },
-        handler: (_ctx, { id, connection, caller }) => ({ available: ids.includes(id) && connection === "installed" && caller.holder === "workflow:thinking" && caller.organization === "acme" }),
+        handler: (_ctx, { id, connection, caller }) => ({ available: instances.includes(id) && connection === "installed" && caller.holder === "workflow:thinking" && caller.organization === "acme" }),
       }),
     }),
   })
 
   const workflow = thinking.name
-  const mutation = (name: string) => makeFunctionReference<"mutation">(`workflows:${name}`)
-  const query = (name: string) => makeFunctionReference<"query">(`workflows:${name}`)
-  await t.action(makeFunctionReference<"action">("workflows:register"), {})
-  for (const [i, resource] of ["primary", "backup"].entries()) {
-    await t.mutation(mutation("bindResource"), { workflow, resource, connection: "generator:installed", instance: ids[i] })
-  }
-  const tasks = []
-  for (let i = 0; i < 3; i++) tasks.push(await t.mutation(mutation("createTask"), { workflow, fields: {} }))
-  const take = (worker: string) => t.mutation(mutation("take"), { worker, steps: [{ workflow, step: "think" }], modelPriority: true, leaseMs: 60_000 })
-  const finish = (run: string) => t.mutation(mutation("complete"), { workflow, run, endState: "done" })
-  const counts = () => t.query(query("counts"), { workflow })
+  const change = (name: string, args: object): Promise<unknown> => app.mutation(makeFunctionReference<"mutation">(`workflows:${name}`), { workflow, ...args })
+  const read = (name: string, args: object): Promise<unknown> => app.query(makeFunctionReference<"query">(`workflows:${name}`), { workflow, ...args })
+  await app.action(makeFunctionReference<"action">("workflows:register"), {})
+  for (const [index, resource] of ["primary", "backup"].entries()) await change("bindResource", { resource, connection: "generator:installed", instance: instances[index] })
+  const tasks: Array<unknown> = []
+  for (const _ of [1, 2, 3]) tasks.push(await change("createTask", { fields: {} }))
+  const take = (worker: string): Promise<unknown> => app.mutation(makeFunctionReference<"mutation">("workflows:take"), { worker, steps: [{ workflow, step: "think" }], modelPriority: true, leaseMs: 60_000 })
+  const finish = (run: string) => change("complete", { run, endState: "done" })
+  const stepsOf = async () => Schema.decodeUnknownSync(Counts)(await read("counts", {})).steps
 
   const takes = await Promise.all(["worker-a", "worker-b", "worker-c"].map(take))
-  const primary = takes.find((taken) => taken?.modelResource === "primary")
-  const backup = takes.find((taken) => taken?.modelResource === "backup")
-  expect(takes.filter((taken) => taken === null)).toHaveLength(1)
-  expect(primary).toMatchObject({ task: { id: tasks[0] }, resources: { primary: { instance: ids[0] } } })
-  expect(backup).toMatchObject({ task: { id: tasks[1] }, resources: { backup: { instance: ids[1] } } })
-  expect((await counts()).steps).toEqual([{ step: "think", modelPriority: ids, tasks: 2, blockedReason: "Waiting for model account capacity" }])
-  expect((await t.query(query("task"), { workflow, task: tasks[2] })).stepRuns).toEqual([])
+  const using = (resource: string) => Option.getOrThrow(Array.findFirst(takes, (taken) => Option.exists(Schema.decodeUnknownOption(Run)(taken), ({ modelResource }) => modelResource === resource)))
+  const [primary, backup] = [using("primary"), using("backup")]
+  expect(takes.filter((taken) => Option.isNone(Schema.decodeUnknownOption(Run)(taken)))).toEqual([NULL])
+  expect(primary).toMatchObject({ task: { id: tasks[0] }, resources: { primary: { instance: "account-one" } } })
+  expect(backup).toMatchObject({ task: { id: tasks[1] }, resources: { backup: { instance: "account-two" } } })
+  expect(await stepsOf()).toEqual([{ step: "think", modelPriority: instances, tasks: 2, blockedReason: "Waiting for model account capacity" }])
+  expect(await read("task", { task: tasks[2] })).toMatchObject({ stepRuns: [] })
 
-  await finish(backup.run)
+  const runOf = (taken: unknown): string => Schema.decodeUnknownSync(Run)(taken).run
+  await finish(runOf(backup))
   const resumed = await take("worker-c")
   expect(resumed).toMatchObject({ modelResource: "backup", task: { id: tasks[2] } })
-  expect((await counts()).steps).toEqual([{ step: "think", modelPriority: ids, tasks: 2 }])
-  await finish(primary.run)
-  await finish(resumed.run)
-  for (const task of tasks) expect((await t.query(query("task"), { workflow, task })).endedAs).toBe("done")
+  expect(await stepsOf()).toEqual([{ step: "think", modelPriority: instances, tasks: 2 }])
+  await finish(runOf(primary))
+  await finish(runOf(resumed))
+  for (const task of tasks) expect(await read("task", { task })).toMatchObject({ endedAs: "done" })
 })

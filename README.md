@@ -54,7 +54,7 @@ server, built from this abstract and deployed from the organization's repository
     `removeFilesystem` over the organization's compute connector. Existing apps can also export `createVolume` and
     `removeVolume` as aliases. The HTTP action `workerReport` is routed by `http.ts` at
     `workerReportPath` (`/connectors/compute/digitalocean/worker-report` for DigitalOcean).
-  - `workflowFunctions({ workflowNames, workflows, components, connectors, otherUses? })`: the internal functions over
+  - `workflowFunctions({ workflowNames, workflows, components, connectors, workerModelResources, otherUses })`: the internal functions over
     the workflows (registering, budgets, tasks, binding resources, giving out work, and handing a task to the workflow a
     sub-workflow step names; Sub-workflows, below), and `requirements`, what a member reads of each workflow's resources.
     `workflowNames` is the list `installWorkflows` is given (`installed.ts`), and `workflows` holds the definitions
@@ -62,7 +62,8 @@ server, built from this abstract and deployed from the organization's repository
     `workflowNames` are refused (`WorkflowListsDiffer`), so the components and the functions over them never disagree.
     The app exports them from its `workflows` module, whose `register` the deploy runs. Registration stores the source package
     from the workflow definition, when present, and `workflowView:list` returns the recorded package. `otherUses` adds records of uses of
-    the resources beside the workflows' own step runs: `[machineLaunchUses]` with the compute launcher.
+    the resources beside the workflows' own step runs: `[machineLaunchUses]` with the compute launcher, or `[]`. `workerModelResources` names
+    the models each workflow's own workers bring (Managed workers, below): `{}` where every model is a connector's.
     To migrate one review, set `review` on that definition in `installedWorkflows.ts`. Supply the step ID and its four
     BPMN outcome names (`revision`, `approval`, `rejection`, `failure`). Registration passes the settings only to that
     workflow. Remove the property and register again to return existing tasks to ordinary graph routing.
@@ -1239,6 +1240,9 @@ internal `connectors:runDeploySetup` action). In this order:
    connector) and move libraries to `jive-abstract-library` 0.21.0 or later.
 2. Remove `npmProvisionOnUnprotectedRef` from the organization's `package.json`, `src/convex/http.ts`, and
    `src/convex/connectors.ts` if present.
+
+Upgrading to 0.64.0: `workflowFunctions` always takes `workerModelResources` and `otherUses`. An organization that left them out adds
+`workerModelResources: {}` and `otherUses: []` in `src/convex/workflows.ts`.
 
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

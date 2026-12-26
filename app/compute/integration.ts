@@ -2,7 +2,7 @@ import { computeLauncherFunctions as platformFunctions, type ComputeLauncherInpu
 import { Option, Predicate, Record } from "effect"
 import { findSigningKey, ownIssuerOfServer, signWorkerToken } from "../worker-access/organization-tokens"
 import { permissionsOf, resourcesOfStep } from "../workflows/declarations"
-import { workflowInstallation, type WorkflowInstallation } from "../workflows/functions"
+import { workflowInstallation, type WorkflowInstallation } from "../workflows/installation"
 import { workflowHolder } from "../workflows/resources"
 import { readSpendingLimit } from "../workflows/spending-limit"
 import { prepareCompute, requireActiveCompute } from "./prepare"
@@ -22,7 +22,7 @@ export const computeLauncherFunctions = (input: ComputeInstallation) => {
     throw new Error("Compute requires one installed connector of this organization")
   }
   const scope = { organization, mount, maybeWorkerScopedPool: Option.fromUndefinedOr(input.workerScopedPool) }
-  const { declarations, resources, models } = workflowInstallation({ ...input, workflowNames: workflows.map(({ name }) => name) })
+  const { declarations, resources, models } = workflowInstallation({ components, connectors, workflows, workflowNames: workflows.map(({ name }) => name), workerModelResources: {}, otherUses: [] })
 
   /** What a machine's worker may be given: the compute connector's bound functions, as the workflow, while its step still declares and is bound to them. */
   const findWorkerCapability = async (...[ctx, request]: Parameters<Capabilities["workerCapability"]>): Promise<Option.Option<WorkerCapability>> => {

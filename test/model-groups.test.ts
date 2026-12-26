@@ -1,41 +1,41 @@
-import { expect, setSystemTime, test } from "bun:test"
-import { fileURLToPath } from "node:url"
-import { convexTest } from "convex-test"
-import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server"
-import { v } from "convex/values"
-import { Option, Schema } from "effect"
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test"
 import { AgentRunner, TaskSchema, Workflow } from "@jive-sh/workflow-platform"
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
-import { WORKER_ACCESS_DEFAULTS, workerFunctions, workerTables, WORKER_ISSUER } from "../app/worker-access"
-import { workflowReferences } from "./workflow-references"
+import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server"
+import { v } from "convex/values"
+import { convexTest } from "convex-test"
+import { Array, Option, Schema } from "effect"
+import { WORKER_ACCESS_DEFAULTS, workerFunctions, WORKER_ISSUER, workerTables } from "../app/worker-access"
 import { workflowAdmissionTables } from "../app/workflows/admission"
 import { workflowFunctions } from "../app/workflows/functions"
 import type { WorkerModelResources } from "../app/workflows/model-offers"
 import { resourceTables } from "../app/workflows/resources"
 import { spendingLimitTables } from "../app/workflows/spending-limit"
 import { workflowViewFunctions } from "../app/workflows/view"
+import { NULL } from "./callers"
 import { PLAIN } from "./github-pipeline"
+import { platformModules, platformSchema } from "./platform-component"
+import { signAsServer } from "./worker-server"
+import { workflowReferences } from "./workflow-references"
 
+/** The models a workflow's groups name, over the platform's real component: what a member sees of them, what a worker's run takes and what it may ask. */
 const workflow = "editing"
 const organization = "acme"
 const source = { name: "editing-workflow", version: "2.0.0" }
 const generator = { provider: "agentic", type: "generative-inference", permissions: ["generate"] } as const
 const classifier = { provider: "classifier", type: "classifier", permissions: ["classify"] } as const
-const choices = [{ resource: "primary", model: "opus" }, { resource: "backup", model: "opus" }] as const
-const judge = { resource: "judge", model: "jev-latest" } as const
+const PRIMARY = { resource: "primary", model: "opus" } as const
+const BACKUP = { resource: "backup", model: "opus" } as const
+const JUDGE = { resource: "judge", model: "jev-latest" } as const
 const task = TaskSchema.make({ fields: Schema.Struct({}) })
 const body = { endStates: ["done"], run: function* () { return { endState: "done" as const } } } as const
-const definition = (local: boolean) => Workflow.make({
+const definition = (isLocal: boolean) => Workflow.make({
   name: workflow, package: source, task, endStates: ["done"], budgets: { agents: 3, cpu: 1 },
   resources: { backup: generator, primary: generator, judge: classifier },
-  modelGroups: {
-    writing: { kind: "agent", choices },
-    checking: { kind: "decision", choices: [judge] },
-    rewriting: { kind: "agent", choices },
-  },
+  modelGroups: { writing: { kind: "agent", choices: [PRIMARY, BACKUP] }, checking: { kind: "decision", choices: [JUDGE] }, rewriting: { kind: "agent", choices: [PRIMARY, BACKUP] } },
   events: { arrive: { kind: "task" }, check: { kind: "request" }, tick: { kind: "timer", everyMs: 300_000 } },
-  steps: step => ({
-    write: step.agent({ ...body, modelGroup: "writing", access: { services: [AgentRunner.AgentRunner], resources: local ? ["judge"] : [] } }),
+  steps: (step) => ({
+    write: step.agent({ ...body, modelGroup: "writing", access: { services: [AgentRunner.AgentRunner], resources: isLocal ? ["judge"] : [] } }),
     check: step.code({ ...body, modelGroup: "checking", activity: { kind: "decision", title: "Check", description: "Check the text" } }),
     timer: step.code(body),
   }),
@@ -45,282 +45,285 @@ const definition = (local: boolean) => Workflow.make({
     { from: { event: "tick" }, to: { step: "timer" } }, { from: { step: "timer", endState: "done" }, to: { end: "done" } },
   ],
 })
-const path = fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url))
-const modules = Object.fromEntries([...new Bun.Glob("**/*.ts").scanSync(path)]
-  .filter(file => !file.endsWith(".test.ts")).map(file => [`./component/${file}`, () => import(path + file)]))
-const mutation = (name: string) => makeFunctionReference<"mutation">(`workflows:${name}`)
-const workerTake = makeFunctionReference<"mutation">("workers:take")
-const offer = (step = "write", version = source.version) => ({
-  steps: [{ workflow, step }], modelGroups: true, packageVersions: { [workflow]: version }, leaseMs: 60_000,
-})
 const identity = { issuer: WORKER_ISSUER, subject: "owner", device: "device", deviceName: "machine", organization, purpose: "work", workflows: [workflow] }
-const runtime = makeFunctionReference<"query">("workflowView:activityRuntime")
-
+const offer = (step = "write", version = source.version) => ({ steps: [{ workflow, step }], modelGroups: true, packageVersions: { [workflow]: version }, leaseMs: 60_000 })
 const resetsAt = Date.UTC(2100, 0, 1)
 
-async function fixture(local = false) {
-  const installed = local ? [] : [{ ...PLAIN, mount: "provider", identity: { system: "fixture", name: "Fixture", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } }, modelGroups: true }]
-  const workflows = [definition(local)]
-  const workerModelResources: WorkerModelResources = local ? { [workflow]: ["primary", "backup", "judge"] } : {}
+const Group = Schema.Struct({ active: Schema.Unknown, choices: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)) })
+const Activity = Schema.Struct({ modelGroups: Schema.Struct({ writing: Group, checking: Group, rewriting: Group }) })
+const Taken = Schema.Struct({ run: Schema.String, task: Schema.Struct({ id: Schema.String }) })
+const takenOf = Schema.decodeUnknownSync(Taken)
+const refused = expect.objectContaining({ status: "refused" })
+
+const start = async (isLocal: boolean) => {
+  const installed = isLocal ? [] : [{ ...PLAIN, mount: "provider", identity: { system: "fixture", name: "Fixture", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } }, modelGroups: true }]
+  const workflows = [definition(isLocal)]
+  const workerModelResources: WorkerModelResources = isLocal ? { [workflow]: ["primary", "backup", "judge"] } : {}
   const components = componentsGeneric()
   const app = convexTest(defineSchema({ ...workerTables, ...resourceTables, ...spendingLimitTables, ...workflowAdmissionTables }), {
-    "./convex/_generated/api.ts": async () => ({}),
-    "./convex/workflows.ts": async () => workflowFunctions({
-      workflowNames: [workflow], workflows, components, workerModelResources, connectors: { organization, installed },
-    }),
-    "./convex/workflowView.ts": async () => workflowViewFunctions({ organization, workflows, components }),
-    "./convex/workers.ts": async () => workerFunctions({
-      ...WORKER_ACCESS_DEFAULTS, organization, module: "workers", workerModelResources, maybeWorkerScopedPool: Option.none(), requirePackageVersionFor: [],
-      workflows: workflowReferences,
-    }),
+    "./convex/_generated/api.ts": () => Promise.resolve({}),
+    "./convex/workflows.ts": () => Promise.resolve(workflowFunctions({ workflowNames: [workflow], workflows, components, workerModelResources, connectors: { organization, installed }, otherUses: [] })),
+    "./convex/workflowView.ts": () => Promise.resolve(workflowViewFunctions({ organization, workflows, components })),
+    "./convex/workers.ts": () => Promise.resolve(workerFunctions({
+      ...WORKER_ACCESS_DEFAULTS, organization, module: "workers", workerModelResources, maybeWorkerScopedPool: Option.none(), requirePackageVersionFor: [], workflows: workflowReferences,
+    })),
   })
-  const component = app.registerComponent<ComponentApi>(workflow, (await import(path + "schema.ts")).default, modules)
-  const capacity = new Map<string, boolean>([["one", true], ["two", true], ["three", true]])
-  const probes: string[] = []
-  const calls: string[] = []
+  const component = app.registerComponent<ComponentApi>(workflow, platformSchema, platformModules)
+  const capacity = new Map([["one", true], ["two", true], ["three", true]])
+  const probes: Array<string> = []
+  const calls: Array<string> = []
   const args = { connection: v.string(), caller: v.object({ organization: v.string(), holder: v.string() }), id: v.string() }
+  /** The first account has used up its week, the second says nothing of its allowance, and the third has the classifier. */
+  const windowsOf = new Map<string, unknown>([["one", [{ window: "Weekly", remainingPercent: 0, resetsAt, private: "never return me" }]], ["two", NULL], ["three", []]])
   const read = queryGeneric({
     args: { ...args, model: v.string() },
-    handler: (_, { connection, id, caller, model }) => {
+    handler: (_ctx, { connection, id, caller, model }) => {
       probes.push(connection)
-      if (!capacity.has(connection) || caller.organization !== organization || caller.holder !== "workflow:editing" ||
-          (connection === "three" ? id !== judge.model || model !== id : model !== "opus" || id !== "account")) return null
-      return {
-        available: capacity.get(connection), secret: "never return me",
-        ...(connection === "one" ? { plan: "Claude Max" } : {}),
-        windows: connection === "one" ? [{ window: "Weekly", remainingPercent: 0, resetsAt, private: "never return me" }]
-          : connection === "two" ? null : [],
-      }
+      const isAllowed = capacity.has(connection) && caller.organization === organization && caller.holder === "workflow:editing"
+      if (!isAllowed || (connection === "three" ? id !== JUDGE.model || model !== id : model !== "opus" || id !== "account")) return NULL
+      return { available: capacity.get(connection), secret: "never return me", ...(connection === "one" ? { plan: "Claude Max" } : {}), windows: windowsOf.get(connection) }
     },
   })
-  if (!local) app.registerComponent("provider", defineSchema({}), {
-    "./provider/_generated/api.ts": async () => ({}),
-    "./provider/connection.ts": async () => ({
+  if (!isLocal) app.registerComponent("provider", defineSchema({}), {
+    "./provider/_generated/api.ts": () => Promise.resolve({}),
+    "./provider/connection.ts": () => Promise.resolve({
       types: queryGeneric({ args: {}, handler: () => [generator, classifier] }),
-      forOrganization: queryGeneric({ args: { organization: v.string() }, handler: (_, input) =>
-        input.organization === organization ? ["one", "two", "three"].map(connection => ({ connection })) : [] }),
-      allow: mutationGeneric({ args: { connection: v.string(), organization: v.string(), holder: v.string(), grants: v.array(v.any()) }, handler: () => null }),
+      forOrganization: queryGeneric({ args: { organization: v.string() }, handler: (_ctx, input) => input.organization === organization ? ["one", "two", "three"].map((connection) => ({ connection })) : [] }),
+      allow: mutationGeneric({ args: { connection: v.string(), organization: v.string(), holder: v.string(), grants: v.array(v.any()) }, handler: () => NULL }),
     }),
-    "./provider/inference.ts": async () => ({
-      capacity: read,
-      generate: actionGeneric({ args: { ...args, model: v.string() }, handler: (_, input) => {
-        calls.push(input.connection)
-        return input.model
-      } }),
+    "./provider/inference.ts": () => Promise.resolve({
+      capacity: read, generate: actionGeneric({ args: { ...args, model: v.string() }, handler: (_ctx, input) => { calls.push(input.connection); return input.model } }),
     }),
-    "./provider/classifiers.ts": async () => ({
-      capacity: read,
-      classify: actionGeneric({ args: { ...args, state: v.any(), questions: v.any() }, handler: (_, input) => {
-        calls.push(input.connection)
-        return input.id
-      } }),
+    "./provider/classifiers.ts": () => Promise.resolve({
+      capacity: read, classify: actionGeneric({ args: { ...args, state: v.any(), questions: v.any() }, handler: (_ctx, input) => { calls.push(input.connection); return input.id } }),
     }),
   })
+  const change = (name: string, more: object): Promise<unknown> => app.mutation(makeFunctionReference<"mutation">(`workflows:${name}`), { workflow, ...more })
   await app.action(makeFunctionReference<"action">("workflows:register"), {})
-  const bind = (resource: string, connection: string, instance = "account") =>
-    app.mutation(mutation("bindResource"), { workflow, resource, connection: "provider:" + connection, instance })
-  const create = (event = "arrive") => app.mutation(mutation("createTask"), { workflow, event, fields: {} })
-  const worker = app.withIdentity(identity)
-  const member = (subject = "owner") => app.withIdentity({ issuer: WORKER_ISSUER, organization, role: "member", subject })
-  const activity = (subject?: string) => member(subject).query(runtime, { workflow, asOf: Date.now() })
-  const take = (step = "write") => worker.mutation(workerTake, offer(step))
-  const invoke = (run: string, resource: string, data: object, decision = false) =>
-    worker.action(makeFunctionReference<"action">("workers:resourceCall"), {
-      run, resource, module: decision ? "classifiers" : "inference", function: decision ? "classify" : "generate", args: data,
-    })
-  return { app, component, capacity, probes, calls, bind, create, worker, member, activity, take, invoke }
+  const bind = (resource: string, connection: string, instance = "account") => change("bindResource", { resource, connection: `provider:${connection}`, instance })
+  const create = (event = "arrive") => change("createTask", { event, fields: {} })
+  const finish = (run: string) => change("complete", { run, endState: "done" })
+  /** What one member reads. */
+  const asMember = (subject: string) => (name: string, more: object = {}): Promise<unknown> =>
+    app.withIdentity({ issuer: WORKER_ISSUER, organization, role: "member", subject }).query(makeFunctionReference<"query">(name), { workflow, ...more })
+  const member = asMember("owner")
+  const activity = (read = member) => read("workflowView:activityRuntime", { asOf: Date.now() })
+  const groups = async () => Schema.decodeUnknownSync(Activity)(await activity()).modelGroups
+  /** A worker's takes, and its run's calls on a resource. */
+  const worker = (who: object) => {
+    const caller = app.withIdentity({ ...identity, ...who })
+    return {
+      take: (request: object = offer()): Promise<unknown> => caller.mutation(makeFunctionReference<"mutation">("workers:take"), { ...request }),
+      call: (run: string, resource: string, data: object, isDecision = false): Promise<unknown> => caller.action(makeFunctionReference<"action">("workers:resourceCall"), {
+        run, resource, module: isDecision ? "classifiers" : "inference", function: isDecision ? "classify" : "generate", args: data,
+      }),
+    }
+  }
+  const rowsOf = (table: "modelRunClaims" | "workerModelReports") => app.run(({ db }) => db.query(table).collect())
+  return { app, component, capacity, probes, calls, change, bind, create, finish, asMember, member, activity, groups, worker, rowsOf, ...worker({}) }
 }
 
-test("member readings and claims agree on fallback, recovery, busy accounts and exact model enforcement", async () => {
-  const f = await fixture()
+const first = (choices: ReadonlyArray<object>) => Option.getOrThrow(Array.head(choices))
+
+test("what a member sees and what a run takes agree on the next model, on accounts in use, and on the very model a run may ask", async () => {
+  const f = await start(false)
   await f.bind("backup", "two")
   await f.create()
-  expect((await f.activity()).modelGroups.writing.active).toBe(1)
+  expect((await f.groups()).writing.active).toBe(1)
   await f.bind("primary", "one")
   f.capacity.set("one", false)
   f.probes.length = 0
-  const { modelGroups } = await f.activity()
-  expect(modelGroups.writing).toEqual(modelGroups.rewriting)
-  expect(modelGroups.writing).toMatchObject({ active: 1, choices: [
+  const shown = await f.activity()
+  const { writing, rewriting } = Schema.decodeUnknownSync(Activity)(shown).modelGroups
+  expect(writing).toEqual(rewriting)
+  expect(writing).toMatchObject({ active: 1, choices: [
     { name: "opus", connector: "Fixture", subscription: { id: 0, plan: "Claude Max" }, windows: [{ window: "Weekly", remainingPercent: 0, resetsAt }] },
-    { name: "opus", connector: "Fixture", subscription: { id: 1 }, windows: null },
+    { name: "opus", connector: "Fixture", subscription: { id: 1 }, windows: NULL },
   ] })
-  expect(f.probes.sort()).toEqual(["one", "two"])
-  expect(JSON.stringify(modelGroups)).not.toMatch(/provider:|never return me|primary|backup|account/)
-  expect(await f.app.run(ctx => ctx.db.query("modelRunClaims").collect())).toEqual([])
-  await expect(f.worker.query(runtime, { workflow, asOf: Date.now() })).rejects.toThrow()
-  expect(await f.worker.mutation(workerTake, { ...offer(), modelGroups: false, modelPriority: true })).toBeNull()
+  expect(f.probes.toSorted()).toEqual(["one", "two"])
+  expect(JSON.stringify(Schema.decodeUnknownSync(Schema.Struct({ modelGroups: Schema.Unknown }))(shown))).not.toMatch(/provider:|never return me|primary|backup|account/)
+  expect(await f.rowsOf("modelRunClaims")).toEqual([])
+  await expect(f.app.withIdentity(identity).query(makeFunctionReference<"query">("workflowView:activityRuntime"), { workflow, asOf: Date.now() })).rejects.toThrow()
+
+  expect(await f.take({ ...offer(), modelGroups: false, modelPriority: true })).toEqual(NULL)
   const taken = await f.take()
-  expect(taken.modelChoice).toEqual({ ...choices[1], connector: "Fixture" })
-  expect((await f.activity()).modelGroups.writing.active).toBeNull()
+  const { run, task: { id } } = takenOf(taken)
+  expect(taken).toMatchObject({ modelChoice: { ...BACKUP, connector: "Fixture" } })
+  expect((await f.groups()).writing.active).toEqual(NULL)
   f.capacity.set("one", true)
-  expect((await f.activity()).modelGroups.writing.active).toBe(0)
-  for (const data of [{}, { model: "other" }, { model: "opus", id: "account" }]) {
-    expect(await f.invoke(taken.run, "backup", data)).toMatchObject({ status: "refused" })
-  }
-  expect(await f.invoke(taken.run, "primary", { model: "opus" })).toMatchObject({ status: "refused" })
-  expect(await f.invoke(taken.run, "backup", { model: "opus" })).toBe("opus")
+  expect((await f.groups()).writing.active).toBe(0)
+  for (const data of [{}, { model: "other" }, { model: "opus", id: "account" }]) expect(await f.call(run, "backup", data)).toEqual(refused)
+  expect(await f.call(run, "primary", { model: "opus" })).toEqual(refused)
+  expect(await f.call(run, "backup", { model: "opus" })).toBe("opus")
   f.capacity.delete("two")
-  expect(await f.invoke(taken.run, "backup", { model: "opus" })).toMatchObject({ status: "refused" })
-  expect((await f.activity()).modelGroups.writing.choices[1].connector).toBeUndefined()
+  expect(await f.call(run, "backup", { model: "opus" })).toEqual(refused)
+  expect((await f.groups()).writing.choices[1]).not.toHaveProperty("connector")
   await f.bind("backup", "one")
-  expect(await f.invoke(taken.run, "backup", { model: "opus" })).toMatchObject({ status: "refused" })
+  expect(await f.call(run, "backup", { model: "opus" })).toEqual(refused)
   expect(f.calls).toEqual(["two"])
-  const history = await f.member().query(makeFunctionReference<"query">("workflowView:task"), { workflow, task: taken.task.id })
-  expect(history.stepRuns[0].modelChoice).toEqual({ model: "opus", connector: "Fixture" })
-  await f.app.mutation(mutation("complete"), { workflow, run: taken.run, endState: "done" })
-  const requirements = await f.member().query(makeFunctionReference<"query">("workflows:requirements"), { workflow })
+
+  const history = Schema.decodeUnknownSync(Schema.Struct({ stepRuns: Schema.Array(Schema.Struct({ modelChoice: Schema.Unknown })) }))(await f.member("workflowView:task", { task: id }))
+  expect(history.stepRuns).toEqual([{ modelChoice: { model: "opus", connector: "Fixture" } }])
+  await f.finish(run)
+  const requirements = await f.member("workflows:requirements")
   expect(requirements).toContainEqual(expect.objectContaining({ name: "primary", use: { status: "unused" } }))
   expect(requirements).toContainEqual(expect.objectContaining({ name: "backup", use: expect.objectContaining({ status: "worked" }) }))
 })
 
-test("one member query attributes use across steps to the selected writer and classifier", async () => {
-  const f = await fixture()
+test("one read of a member tells each step's use of the model its run took", async () => {
+  const f = await start(false)
   await f.bind("primary", "one")
   await f.bind("backup", "two")
-  await f.bind("judge", "three", judge.model)
-  const requirements = makeFunctionReference<"query">("workflows:requirements")
-  await expect(f.worker.query(requirements, { workflow })).rejects.toThrow("WorkflowAccessRefused")
+  await f.bind("judge", "three", JUDGE.model)
+  await expect(f.app.withIdentity(identity).query(makeFunctionReference<"query">("workflows:requirements"), { workflow })).rejects.toThrow("WorkflowAccessRefused")
   for (const [event, step] of [["arrive", "write"], ["check", "check"]] as const) {
     await f.create(event)
-    const taken = await f.take(step)
-    await f.app.mutation(mutation("complete"), { workflow, run: taken.run, endState: "done" })
+    await f.finish(takenOf(await f.take(offer(step))).run)
   }
-  const rows = await f.member().query(requirements, { workflow })
+  const rows = await f.member("workflows:requirements")
   expect(rows).toContainEqual(expect.objectContaining({ name: "primary", use: expect.objectContaining({ status: "worked", step: "write" }) }))
   expect(rows).toContainEqual(expect.objectContaining({ name: "backup", use: { status: "unused" } }))
   expect(rows).toContainEqual(expect.objectContaining({ name: "judge", use: expect.objectContaining({ status: "worked", step: "check" }) }))
   expect(JSON.stringify(rows)).not.toContain("modelChoice")
 })
 
-test("an expired grouped lease releases its account and cannot invoke the model before scheduler cleanup", async () => {
-  const f = await fixture()
-  await f.bind("primary", "one")
-  await f.create()
-  const taken = await f.take()
-  try {
-    setSystemTime(Date.now() + 61_000)
-    expect((await f.activity()).modelGroups.writing.active).toBe(0)
-    expect(await f.invoke(taken.run, "primary", { model: "opus" })).toMatchObject({ status: "refused" })
+describe("a run whose lease ran out", () => {
+  beforeEach(() => { setSystemTime(new Date(1_800_000_000_000)) })
+  afterEach(() => { setSystemTime() })
+
+  test("leaves its account free and may no longer ask the model, before the platform has cleaned up", async () => {
+    const f = await start(false)
+    await f.bind("primary", "one")
+    await f.create()
+    const { run } = takenOf(await f.take())
+    setSystemTime(new Date(1_800_000_061_000))
+    expect((await f.groups()).writing.active).toBe(0)
+    expect(await f.call(run, "primary", { model: "opus" })).toEqual(refused)
     expect(f.calls).toEqual([])
-  } finally {
-    setSystemTime()
-  }
+  })
 })
 
-test("a classifier requires the declared ID and a fresh grant, and callers cannot override either", async () => {
-  const f = await fixture()
+test("a classifier is the very model that is named, by a grant of this run, and a call can name no other", async () => {
+  const f = await start(false)
   await f.create("check")
   await f.bind("judge", "three", "wrong")
-  expect(await f.take("check")).toBeNull()
-  await f.bind("judge", "three", judge.model)
-  const taken = await f.take("check")
-  expect(taken.modelChoice).toEqual({ ...judge, connector: "Fixture" })
-  expect((await f.activity()).modelGroups.checking.choices[0].windows).toEqual([])
+  expect(await f.take(offer("check"))).toEqual(NULL)
+  await f.bind("judge", "three", JUDGE.model)
+  const taken = await f.take(offer("check"))
+  const { run } = takenOf(taken)
+  expect(taken).toMatchObject({ modelChoice: { ...JUDGE, connector: "Fixture" } })
+  expect(first((await f.groups()).checking.choices)).toMatchObject({ windows: [] })
   const data = { state: {}, questions: {} }
-  for (const override of [{ model: "other" }, { id: judge.model }, { caller: {} }]) {
-    expect(await f.invoke(taken.run, "judge", { ...data, ...override }, true)).toMatchObject({ status: "refused" })
-  }
-  expect(await f.invoke(taken.run, "judge", data, true)).toBe(judge.model)
-  await f.app.mutation(mutation("complete"), { workflow, run: taken.run, endState: "done" })
+  for (const other of [{ model: "other" }, { id: JUDGE.model }, { caller: {} }]) expect(await f.call(run, "judge", { ...data, ...other }, true)).toEqual(refused)
+  expect(await f.call(run, "judge", data, true)).toBe(JUDGE.model)
+  await f.finish(run)
   await f.create("check")
-  expect((await f.take("check")).modelChoice).toEqual(taken.modelChoice)
-  expect(await f.invoke(taken.run, "judge", data, true)).toMatchObject({ status: "refused" })
+  expect(await f.take(offer("check"))).toMatchObject({ modelChoice: { ...JUDGE, connector: "Fixture" } })
+  expect(await f.call(run, "judge", data, true)).toEqual(refused)
   expect(f.calls).toEqual(["three"])
 })
 
-test("two resources bound to one account report one subscription", async () => {
-  const f = await fixture()
+test("two models on one account are one subscription", async () => {
+  const f = await start(false)
   await f.bind("primary", "one")
   await f.bind("backup", "one")
-  const { modelGroups } = await f.activity()
-  expect(modelGroups.writing.choices.map((choice: { subscription: object }) => choice.subscription))
-    .toEqual([{ id: 0, plan: "Claude Max" }, { id: 0, plan: "Claude Max" }])
-  expect(JSON.stringify(modelGroups)).not.toMatch(/provider:|connection|account/)
+  const { writing } = await f.groups()
+  expect(writing.choices.map(({ subscription }) => subscription)).toEqual([{ id: 0, plan: "Claude Max" }, { id: 0, plan: "Claude Max" }])
+  expect(JSON.stringify(await f.groups())).not.toMatch(/provider:|connection|account/)
 })
 
-const localOffers = [
-  { workflow, ...choices[1], connector: "Writer B", available: true, windows: null },
-  { workflow, ...choices[0], connector: "Writer A", available: true, plan: "Claude Max", windows: [{ window: "Weekly", remainingPercent: 65, resetsAt }, { window: "5-hour", remainingPercent: 10 }] },
-  { workflow, ...judge, connector: "Judge", available: true, windows: [] },
-]
+describe("models a member's own machine brings", () => {
+  signAsServer()
+  const managed = { issuer: "https://acme.convex.site", workerKind: "managed" }
+  const windows = [{ window: "Weekly", remainingPercent: 65, resetsAt }, { window: "5-hour", remainingPercent: 10 }]
+  const offers = [
+    { workflow, ...BACKUP, connector: "Writer B", available: true, windows: NULL }, { workflow, ...PRIMARY, connector: "Writer A", available: true, plan: "Claude Max", windows },
+    { workflow, ...JUDGE, connector: "Judge", available: true, windows: [] },
+  ]
+  const request = { ...offer(), modelOffers: offers }
 
-test("only current managed offers grant the local writer and its required classifier, with private expiring telemetry", async () => {
-  const original = process.env.CONVEX_SITE_URL
-  const issuer = "https://fixture.convex.site"
-  process.env.CONVEX_SITE_URL = issuer
-  try {
-    const f = await fixture(true)
-    const managed = f.app.withIdentity({ ...identity, issuer, workerKind: "managed" })
-    const request = { ...offer(), modelOffers: localOffers }
+  test("are taken only from a token this server signed, for the version that is registered, with the classifier the step needs", async () => {
+    const f = await start(true)
+    const { take } = f.worker(managed)
     await f.create()
-    expect(await f.worker.mutation(workerTake, request)).toBeNull()
-    expect(await f.app.run(ctx => ctx.db.query("workerModelReports").collect())).toEqual([])
-    await expect(f.app.withIdentity({ ...identity, issuer, workerKind: "managed", workflows: ["elsewhere"] })
-      .mutation(workerTake, request)).rejects.toThrow()
-    await expect(managed.mutation(workerTake, { ...request, steps: [{ workflow, step: "write", drainOnly: true }] })).rejects.toThrow()
-    expect(await managed.mutation(workerTake, { ...request, packageVersions: { [workflow]: "1.0.0" } })).toBeNull()
+    expect(await f.take(request)).toEqual(NULL)
+    expect(await f.rowsOf("workerModelReports")).toEqual([])
+    await expect(f.worker({ ...managed, workflows: ["elsewhere"] }).take(request)).rejects.toThrow()
+    await expect(take({ ...request, steps: [{ workflow, step: "write", drainOnly: true }] })).rejects.toThrow()
+    expect(await take({ ...request, packageVersions: { [workflow]: "1.0.0" } })).toEqual(NULL)
     for (const modelOffers of [
-      [], localOffers.slice(0, 2), localOffers.slice(2),
-      localOffers.map(one => ({ ...one, available: one.resource !== "judge" })),
-      localOffers.map(one => ({ ...one, model: "unlisted" })),
-      localOffers.map(one => ({ ...one, connector: "/private/account" })),
-      localOffers.map(one => ({ ...one, plan: "person@example.org" })),
-    ]) expect(await managed.mutation(workerTake, { ...request, modelOffers })).toBeNull()
-    const taken = await managed.mutation(workerTake, request)
-    expect(taken.modelChoice).toEqual({ ...choices[0], connector: "Writer A" })
-    expect(taken.resources).toEqual({
-      primary: { provider: "agentic", type: "generative-inference", connection: "worker", instance: "opus" },
-      judge: { provider: "classifier", type: "classifier", connection: "worker", instance: judge.model },
-    })
-    expect(await managed.action(makeFunctionReference<"action">("workers:resourceCall"), {
-      run: taken.run, resource: "primary", module: "inference", function: "generate", args: { model: "opus" },
-    })).toMatchObject({ status: "refused" })
-    expect((await f.activity()).modelGroups.writing).toMatchObject({ active: 1, choices: [
-      { connector: "Writer A", subscription: { id: 0, plan: "Claude Max" }, windows: localOffers[1]!.windows },
-      { connector: "Writer B", subscription: { id: 1 }, windows: null },
-    ] })
-    expect(JSON.stringify(await f.activity("another"))).not.toContain("Writer A")
-    await f.app.run(async ctx => {
-      const report = await ctx.db.query("workerModelReports").unique()
-      await ctx.db.patch(report!._id, { expiresAt: 0 })
-    })
-    expect((await f.activity()).modelGroups.writing.active).toBeNull()
+      [], offers.slice(0, 2), offers.slice(2), offers.map((one) => ({ ...one, available: one.resource !== "judge" })), offers.map((one) => ({ ...one, model: "unlisted" })),
+      offers.map((one) => ({ ...one, connector: "/private/account" })), offers.map((one) => ({ ...one, plan: "person@example.org" })),
+    ]) expect(await take({ ...request, modelOffers })).toEqual(NULL)
+    const taken = await take(request)
+    expect(taken).toMatchObject({ modelChoice: { ...PRIMARY, connector: "Writer A" }, resources: {
+      primary: { provider: "agentic", type: "generative-inference", connection: "worker", instance: "opus" }, judge: { provider: "classifier", type: "classifier", connection: "worker", instance: JUDGE.model },
+    } })
+    expect(await f.worker(managed).call(takenOf(taken).run, "primary", { model: "opus" })).toEqual(refused)
+  })
+
+  test("are shown to that member alone, for as long as the report counts, and keep no other task from a worker", async () => {
+    const f = await start(true)
+    const { take } = f.worker(managed)
     await f.create()
-    expect(await managed.mutation(workerTake, offer())).toBeNull()
+    await take(request)
+    expect((await f.groups()).writing).toMatchObject({ active: 1, choices: [
+      { connector: "Writer A", subscription: { id: 0, plan: "Claude Max" }, windows }, { connector: "Writer B", subscription: { id: 1 }, windows: NULL },
+    ] })
+    expect(JSON.stringify(await f.activity(f.asMember("another")))).not.toContain("Writer A")
+    const change = (row: object) => f.app.run(async ({ db }) => { for (const { _id } of await db.query("workerModelReports").collect()) await db.patch(_id, row) })
+    await change({ version: "1.0.0" })
+    expect((await f.groups()).writing.active).toEqual(NULL)
+    await change({ version: source.version })
+    expect((await f.groups()).writing.active).toBe(1)
+    await change({ expiresAt: 0 })
+    expect((await f.groups()).writing.active).toEqual(NULL)
+    await f.create()
+    expect(await take(offer())).toEqual(NULL)
     const { generation } = await f.app.query(f.component.tasks.migrationOwner, { workflow })
-    await f.app.mutation(mutation("timerTurnDue"), { workflow, event: "tick", generation })
-    expect(await managed.mutation(workerTake, { ...offer("timer"), modelGroups: false })).toMatchObject({ step: "timer" })
-  } finally {
-    if (original === undefined) delete process.env.CONVEX_SITE_URL
-    else process.env.CONVEX_SITE_URL = original
-  }
+    await f.change("timerTurnDue", { event: "tick", generation })
+    expect(await take({ ...offer("timer"), modelGroups: false })).toMatchObject({ step: "timer" })
+  })
+
+  test("are read by nobody but a member", async () => {
+    const f = await start(true)
+    const read = (who: object) => f.app.withIdentity(who).query(makeFunctionReference<"query">("workflows:modelGroups"), { workflow })
+    const person = { issuer: WORKER_ISSUER, organization, role: "member", subject: "owner" }
+    expect(await read(person)).toMatchObject({ writing: { active: NULL } })
+    for (const stranger of [{ ...person, organization: "other" }, identity]) await expect(read(stranger)).rejects.toThrow("WorkflowAccessRefused")
+  })
+
+  test("are shown to nobody while another version of the workflow, its package or its graph is registered", async () => {
+    const { graph } = definition(true)
+    for (const registered of [{ graph, package: { ...source, version: "1.0.0" } }, { graph, package: { ...source, name: "another" } }, { graph }, { graph: { ...graph, description: "another" }, package: source }]) {
+      const f = await start(true)
+      expect(await f.member("workflows:modelGroups")).not.toEqual(NULL)
+      await f.app.mutation(f.component.workflows.register, registered)
+      expect(await f.member("workflows:modelGroups")).toEqual(NULL)
+    }
+  })
 })
 
-test("while registration is held only the old package can drain non-entry work, with no new grants", async () => {
-  const f = await fixture(true)
+test("until the new version is registered, only the old one's worker goes on with what has begun, with no model of the new", async () => {
+  const f = await start(true)
   const previous = { ...source, version: "1.0.0" }
   const old = Workflow.make({
     name: workflow, package: previous, task, endStates: ["done"], budgets: { agents: 3, cpu: 1 },
     events: { arrive: { kind: "task" } },
-    steps: step => ({ write: step.code(body), check: step.code(body) }),
-    lines: [
-      { from: { event: "arrive" }, to: { step: "write" } },
-      { from: { step: "write", endState: "done" }, to: { step: "check" } },
-      { from: { step: "check", endState: "done" }, to: { end: "done" } },
-    ],
+    steps: (step) => ({ write: step.code(body), check: step.code(body) }),
+    lines: [{ from: { event: "arrive" }, to: { step: "write" } }, { from: { step: "write", endState: "done" }, to: { step: "check" } }, { from: { step: "check", endState: "done" }, to: { end: "done" } }],
   })
   await f.app.mutation(f.component.workflows.register, { graph: old.graph, package: previous })
   await f.create()
   await f.create()
-  const first = await f.app.mutation(f.component.worker.take, { worker: "existing", leaseMs: 60_000, steps: [{ workflow, step: "write" }] })
-  await f.app.mutation(f.component.worker.complete, { workflow, run: first!.run, endState: "done" })
-  const legacy = (step: string) => f.worker.mutation(workerTake, { ...offer(step, previous.version), modelGroups: false })
-  expect(await legacy("write")).toBeNull()
-  expect(await f.worker.mutation(workerTake, { ...offer("check"), modelOffers: localOffers })).toBeNull()
+  const begun = takenOf(await f.app.mutation(f.component.worker.take, { worker: "existing", leaseMs: 60_000, steps: [{ workflow, step: "write" }] }))
+  await f.app.mutation(f.component.worker.complete, { workflow, run: begun.run, endState: "done" })
+  const legacy = (step: string) => f.take({ ...offer(step, previous.version), modelGroups: false })
+  expect(await legacy("write")).toEqual(NULL)
+  expect(await f.take({ ...offer("check"), modelOffers: [{ workflow, ...JUDGE, connector: "Judge", available: true }] })).toEqual(NULL)
   const resumed = await legacy("check")
-  expect(resumed.task.id).toBe(first!.task.id)
-  expect(resumed.resources).toBeUndefined()
-  expect(resumed.modelChoice).toBeUndefined()
-  expect(await f.app.run(ctx => ctx.db.query("modelRunClaims").collect())).toEqual([])
+  expect(takenOf(resumed).task.id).toBe(begun.task.id)
+  expect(resumed).not.toHaveProperty("resources")
+  expect(resumed).not.toHaveProperty("modelChoice")
+  expect(await f.rowsOf("modelRunClaims")).toEqual([])
 })

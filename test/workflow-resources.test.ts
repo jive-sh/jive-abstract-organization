@@ -1,145 +1,16 @@
 import { describe, expect, test } from "bun:test"
-import { AgentRunner, computeLauncherTables, TaskSchema, Workflow } from "@jive-sh/workflow-platform"
-import { componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server"
-import { convexTest } from "convex-test"
 import { Array, Option, Record, Schema } from "effect"
-import type { InstalledConnector } from "../app/connectors/inventory"
-import { workflowAdmissionTables } from "../app/workflows/admission"
-import { workflowFunctions } from "../app/workflows/functions"
 import { permittedOffers, type ModelReport } from "../app/workflows/model-offers"
-import { resourceTables } from "../app/workflows/resources"
-import { spendingLimitTables } from "../app/workflows/spending-limit"
 import { NULL, ORGANIZATION } from "./callers"
-import { PLAIN } from "./github-pipeline"
+import { BOUND, OPUS, RESOURCES, review, SERVER, start, type Server } from "./workflow-server"
 
-/**
- * What the organization binds its workflows' resources to, what that grants, and which model a run may take: over a
- * workflow and three connectors whose answers are made here and whose calls are recorded.
- */
+/** What the organization binds its workflows' resources to, what that grants, and which model a run may take. */
 const SHARE = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 const OTHER_SHARE = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
-const base = Workflow.make({
-  name: "review", package: { name: "review-workflow", version: "1.0.0" },
-  task: TaskSchema.make({ fields: Schema.Struct({}) }), endStates: ["done"], budgets: { agents: 1, cpu: 1 }, events: { arrive: { kind: "task" } },
-  steps: (step) => ({
-    write: step.code({ endStates: ["done"], run: function* () { return { endState: "done" as const } } }),
-    check: step.code({ endStates: ["done"], run: function* () { return { endState: "done" as const } } }),
-  }),
-  lines: [{ from: { event: "arrive" }, to: { step: "write" } }, { from: { step: "write", endState: "done" }, to: { step: "check" } }, { from: { step: "check", endState: "done" }, to: { end: "done" } }],
-})
-type Resources = Readonly<Record<string, { readonly provider: string; readonly type: string; readonly permissions: ReadonlyArray<string> }>>
-const RESOURCES: Resources = {
-  machines: { provider: "compute", type: "worker", permissions: ["run"] },
-  data: { provider: "compute", type: "filesystem", permissions: ["mount", "administer"] },
-  code: { provider: "git-host", type: "repository", permissions: ["read", "write-source"] },
-  opus: { provider: "agentic", type: "generative-inference", permissions: ["generate"] },
-  spare: { provider: "agentic", type: "generative-inference", permissions: ["generate"] },
-  judge: { provider: "classifier", type: "classifier", permissions: ["classify"] },
-}
 const WRITER = { writer: { kind: "agent" as const, choices: [{ resource: "opus", model: "big" }, { resource: "spare", model: "small" }] } }
 const JUDGING = { judging: { kind: "decision" as const, choices: [{ resource: "judge", model: "jev" }] } }
-
-const bound = (resource: keyof typeof RESOURCES, connection: string, instance: string, more: object = {}) => {
-  const { provider, type } = Option.getOrThrow(Record.get(RESOURCES, resource))
-  return { workflow: "review", resource, provider, type, connection, instance, ...more }
-}
-const BOUND = {
-  machines: bound("machines", "compute:c1", "pool"), data: bound("data", "compute:c1", "pool/data"), code: bound("code", "github:g1", "acme/app"),
-  opus: bound("opus", "models:a1", "one"), spare: bound("spare", "models:a1", "two"), judge: bound("judge", "models:a1", "jev"),
-}
-interface Server {
-  readonly resources: Resources
-  /** What the first step uses: resources, and one of a group's models. The second uses nothing. */
-  readonly lists: ReadonlyArray<string>
-  readonly maybeGroup: Option.Option<string>
-  readonly groups: object
-  readonly bindings: ReadonlyArray<object>
-  readonly computeSystem: string
-  readonly preparation: ReadonlyArray<object>
-  readonly launches: ReadonlyArray<object>
-  /** The runs the workflow's component knows, by id, and the newest runs of every step. */
-  readonly runs: Readonly<Record<string, object>>
-  readonly recent: ReadonlyArray<object>
-  readonly claims: ReadonlyArray<object>
-  /** What a connector says of an instance's capacity. */
-  readonly capacity: (instance: string) => object
-  readonly provides: ReadonlyArray<{ readonly provider: string; readonly type: string }>
-  readonly workerModels: ReadonlyArray<string>
-}
-const SERVER: Server = {
-  resources: RESOURCES, lists: Object.keys(RESOURCES), maybeGroup: Option.none(), groups: {}, bindings: Object.values(BOUND), computeSystem: "digitalocean",
-  preparation: [{ organization: ORGANIZATION, mount: "compute", active: true, workerScopedPool: "pool" }], launches: [], runs: {}, recent: [], claims: [],
-  capacity: () => ({ available: true }), provides: [{ provider: "agentic", type: "generative-inference" }, { provider: "classifier", type: "classifier" }], workerModels: [],
-}
 /** A server whose first step's agent takes one of the writer's models. */
 const WRITING: Server = { ...SERVER, maybeGroup: Option.some("writer"), groups: { ...WRITER, ...JUDGING }, lists: ["opus", "spare"] }
-
-const connector = (mount: string, system: string): InstalledConnector => ({
-  ...PLAIN, mount, identity: { system, name: `The ${system}`, reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" } }, modelGroups: mount === "models",
-})
-const start = async (server: Server) => {
-  const calls: Array<{ readonly name: string; readonly args: unknown }> = []
-  const graph = {
-    ...base.graph, resources: Record.map(server.resources, (declared) => ({ ...declared, permissions: [...declared.permissions] })), modelGroups: { ...server.groups },
-    steps: base.graph.steps.map((step) => step.id === "write" && Option.isSome(server.maybeGroup)
-      ? { ...step, kind: "agent" as const, modelGroup: server.maybeGroup.value, access: { services: [AgentRunner.AgentRunner.key], resources: [...server.lists] } }
-      : { ...step, access: { services: [], resources: step.id === "write" ? [...server.lists] : [] } }),
-  }
-  const workflows = workflowFunctions({
-    workflowNames: ["review"], workflows: [{ ...base, graph }], components: componentsGeneric(), workerModelResources: { review: [...server.workerModels] },
-    connectors: { organization: ORGANIZATION, installed: [connector("compute", server.computeSystem), connector("github", "github"), connector("models", "claude")] },
-  })
-  const app = convexTest(defineSchema({ ...resourceTables, ...computeLauncherTables, ...spendingLimitTables, ...workflowAdmissionTables }), {
-    "./convex/_generated/api.ts": () => Promise.resolve({}), "./convex/workflows.ts": () => Promise.resolve(workflows),
-  })
-  const recording = (name: string, answer: (args: Readonly<Record<string, unknown>>) => unknown) => (_ctx: unknown, args: Readonly<Record<string, unknown>>) => { calls.push({ name, args }); return answer(args) }
-  const answering = (answer: (args: Readonly<Record<string, unknown>>) => unknown) => (_ctx: unknown, args: Readonly<Record<string, unknown>>) => answer(args)
-  app.registerComponent("review", defineSchema({}), {
-    "./review/_generated/api.ts": () => Promise.resolve({}),
-    "./review/worker.ts": () => Promise.resolve({
-      runOf: queryGeneric(answering(({ run }) => Option.getOrElse(Record.get(server.runs, String(run)), () => NULL))),
-      oldestTakeable: mutationGeneric(answering(() => 1)),
-      take: mutationGeneric(recording("take", ({ steps }) => {
-        const [step] = Schema.decodeUnknownSync(Schema.Array(Schema.Record(Schema.String, Schema.Unknown)))(steps)
-        return { run: "new", task: { id: "t1" }, ...step }
-      })),
-    }),
-    "./review/workflows.ts": () => Promise.resolve({
-      get: queryGeneric(answering(() => ({ graph, version: "v", budgets: {}, package: { name: "review-workflow", version: "1.0.0" } }))),
-      register: mutationGeneric(answering(() => NULL)),
-    }),
-    "./review/steps.ts": () => Promise.resolve({ recentRuns: queryGeneric(answering(({ step }) => step === "write" ? [...server.recent] : [])) }),
-  })
-  const accounts = (mount: string, types: ReadonlyArray<object>, ...connections: ReadonlyArray<string>) => ({
-    [`./${mount}/_generated/api.ts`]: () => Promise.resolve({}),
-    [`./${mount}/connection.ts`]: () => Promise.resolve({
-      types: queryGeneric({ args: {}, handler: () => [...types] }),
-      forOrganization: queryGeneric(answering(({ organization }) => organization === ORGANIZATION
-        ? connections.map((connection) => ({ connection, account: { id: "team", name: "Team" }, resources: ["worker", "filesystem"].map((resourceType) => ({ provider: "compute", resourceType })) })) : [])),
-      allow: mutationGeneric(recording("allow", () => NULL)),
-    }),
-  })
-  app.registerComponent("compute", defineSchema({}), accounts("compute", [{ provider: "compute", type: "worker", permissions: ["run"] }, { provider: "compute", type: "filesystem", permissions: ["mount", "administer"] }], "c1", "c2"))
-  app.registerComponent("github", defineSchema({}), accounts("github", [{ provider: "git-host", type: "repository" }], "g1", "g2"))
-  const capacity = answering(({ id }) => server.capacity(String(id)))
-  app.registerComponent("models", defineSchema({}), {
-    ...accounts("models", server.provides, "a1", "a2"),
-    "./models/inference.ts": () => Promise.resolve({ capacity: queryGeneric(capacity) }), "./models/classifiers.ts": () => Promise.resolve({ capacity: queryGeneric(capacity) }),
-  })
-  await app.run(async ({ db }) => {
-    for (const row of server.bindings) await db.insert("resourceBindings", { ...BOUND.code, ...row })
-    for (const row of server.preparation) await db.insert("computePreparation", { organization: ORGANIZATION, mount: "compute", active: true, ...row })
-    for (const row of server.claims) await db.insert("modelRunClaims", { workflow: "review", run: "r1", resource: "opus", connection: "models:a1", instance: "one", binding: OPUS, ...row })
-    for (const row of server.launches) await db.insert("computeLaunches", { worker: "pool/w1", workflow: "review", holder: "workflow:review", connection: "c1", resource: "machines", state: "running", startedAt: 0, deadline: 0, ...row })
-  })
-  const read = (name: string, args: object = {}): Promise<unknown> => app.query(makeFunctionReference<"query">(`workflows:${name}`), { ...args })
-  const change = (name: string, args: object = {}): Promise<unknown> => app.mutation(makeFunctionReference<"mutation">(`workflows:${name}`), { ...args })
-  const rows = async () => (await app.run(({ db }) => db.query("resourceBindings").collect())).map(({ _id, _creationTime, ...row }) => row)
-  const grantsOn = (connection: string) => Option.map(Array.findLast(calls, ({ name, args }) => name === "allow" && isOn(connection, args)), ({ args }) => args)
-  return { app, calls, read, change, rows, grantsOn }
-}
-const isOn = (connection: string, args: unknown): boolean => Option.exists(Schema.decodeUnknownOption(Schema.Struct({ connection: Schema.String }))(args), (one) => one.connection === connection)
-const OPUS = { connection: "models:a1", provider: "agentic", type: "generative-inference", instance: "one" }
 const grant = (resourceType: string, instance: string, permission: string, more: object = {}) => ({ resourceType, instance, permission, ...more })
 const given = (...grants: ReadonlyArray<object>) => Option.some(expect.objectContaining({ organization: ORGANIZATION, holder: "workflow:review", grants }))
 const refused = (tag: string, message: string) => ({ data: { tag, message: expect.stringContaining(message) } })
@@ -190,6 +61,22 @@ describe("a binding", () => {
     expect(await useOf({ ...WRITING, recent: chosen }, "opus")).toEqual(Option.some({ status: "worked", at: 6, step: "write", endState: "done" }))
     expect(await useOf({ ...WRITING, recent: chosen }, "spare")).toEqual(Option.some({ status: "worked", at: 7, step: "write", endState: "done" }))
   })
+
+  test("says how the machines last ended, where one did after the step last worked", async () => {
+    const recent = [{ run: "r", status: "ended", endedAt: 7, endState: "done" }]
+    const useOf = async (...launches: ReadonlyArray<object>) => Option.map(await stateOf({ ...SERVER, recent, launches }, "machines"), ({ use }) => use)
+    const worked = Option.some({ status: "worked", at: 7, step: "write", endState: "done" })
+    const ended = (more: object) => ({ state: "ended", endedAt: 8, result: "failed", ...more })
+    for (const other of [ended({ endedAt: 5 }), { state: "running" }, ended({ result: "removed" }), ended({ result: "succeeded", exitCode: 0 }), ended({ resource: "data" }), ended({ workflow: "tally", holder: "workflow:tally" })]) expect(await useOf(other)).toEqual(worked)
+    expect(await useOf(ended({ result: "not started: the connection was refused", exitCode: NULL }))).toEqual(Option.some({ status: "failed", at: 8, by: "machine", name: "pool/w1", reason: "not started: the connection was refused" }))
+    expect(await useOf(ended({}), ended({ worker: "pool/w2", endedAt: 9, result: "timedOut", exitCode: 137 }))).toEqual(Option.some({ status: "failed", at: 9, by: "machine", name: "pool/w2", reason: "timedOut (exit 137)" }))
+  })
+
+  test("looks for that among the ten newest runs of a step", async () => {
+    const running = Array.makeBy(10, (index) => ({ run: String(index), status: "running" }))
+    const { read } = await start({ ...SERVER, recent: [...running, { run: "r", status: "ended", endedAt: 1, endState: "done" }] })
+    expect(await read("resourceRequirements", { workflow: "review" })).toContainEqual(expect.objectContaining({ name: "code", use: { status: "unused" } }))
+  })
 })
 
 describe("binding a resource", () => {
@@ -237,6 +124,8 @@ describe("binding a resource", () => {
     { name: "a workflow that isn't installed", args: { ...machines, workflow: "gone" }, tag: "WorkflowNotRegistered", message: "workflow gone is not installed" },
     { name: "a resource it doesn't declare", args: { ...machines, resource: "gone" }, tag: "ResourceNotDeclared", message: "review declares no resource gone" },
     { name: "a connection that isn't the organization's", args: { ...machines, connection: "compute:c9" }, tag: "ConnectionNotTheOrganizations", message: "compute:c9 is not one of the organization's connections" },
+    { name: "a connection of no connector", args: { ...machines, connection: "gitlab:c1" }, tag: "ConnectionNotTheOrganizations", message: "gitlab:c1 is not one" }, { name: "a connector without a connection", args: { ...machines, connection: "compute:" }, tag: "ConnectionNotTheOrganizations", message: "compute: is not one" },
+    { name: "a connection without a connector", args: { ...machines, connection: ":c1" }, tag: "ConnectionNotTheOrganizations", message: ":c1 is not one" }, { name: "a connector by its mount alone", args: { ...machines, connection: "compute" }, tag: "ConnectionNotTheOrganizations", message: "compute is not one" },
     { name: "a connection of another type", args: { ...machines, connection: "github:g1" }, tag: "ResourceTypeMismatch", message: "github:g1 (github) provides git-host repository" },
     { name: "every instance", args: { ...machines, instance: "*" }, tag: "ResourceInstanceInvalid", message: "never to every one" }, { name: "no instance", args: { ...machines, instance: " " }, tag: "ResourceInstanceInvalid", message: "never to none" },
     { name: "another pool", args: { ...machines, instance: "other" }, tag: "ResourceInstanceInvalid", message: "unavailable on this connection" },
@@ -415,7 +304,7 @@ test("a member sees one allowance for the models on one account, and which of th
 })
 
 describe("the models a worker offers", () => {
-  const graph = { ...base.graph, modelGroups: { ...WRITER } }
+  const graph = { ...review.graph, modelGroups: { ...WRITER } }
   const offer = { workflow: "review", resource: "opus", model: "big", connector: "Codex", available: true }
   const full = { ...offer, plan: "Max", windows: [{ window: "Weekly", remainingPercent: 0 }, { window: "Daily", remainingPercent: 100 }, { window: "Unknown", remainingPercent: NULL }] }
 

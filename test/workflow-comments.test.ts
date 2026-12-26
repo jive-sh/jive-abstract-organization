@@ -1,15 +1,15 @@
 import { describe, expect, test } from "bun:test"
 import { computeLauncherTables } from "@jive-sh/workflow-platform"
-import { defineSchema, internalMutationGeneric, internalQueryGeneric, makeFunctionReference, type GenericSchema, type SchemaDefinition } from "convex/server"
+import { defineSchema, internalMutationGeneric, internalQueryGeneric, makeFunctionReference, type GenericSchema } from "convex/server"
 import { ConvexError, type GenericId } from "convex/values"
 import { convexTest } from "convex-test"
 import { Option, Record, Schema } from "effect"
-import { fileURLToPath } from "node:url"
 import { commentTables, workflowCommentFunctions, type WorkflowVersion } from "../app/comments"
 import { workerTables, WORKER_ISSUER } from "../app/worker-access"
 import { proposalTables } from "../app/workflows/proposals"
 import endToEndSchema from "./comments/convex/schema"
 import { reviewing } from "./comments/definitions"
+import { platformModules, platformSchema } from "./platform-component"
 import { workflowReferences } from "./workflow-references"
 
 /**
@@ -374,15 +374,11 @@ test("an organization that names no workflow to answer comments stores them and 
 })
 
 test("over the platform's real component, a worker takes a comment's task, and that run reads the comment and replies", async () => {
-  const platform = fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url))
-  const paths = [...new Bun.Glob("**/*.ts").scanSync(platform)].filter((path) => !path.endsWith(".test.ts"))
-  const modules = Object.fromEntries(paths.map((path) => [`./component/${path}`, () => import(platform + path)]))
-  const { default: schema }: { readonly default: SchemaDefinition<GenericSchema, boolean> } = await import(`${platform}schema.ts`)
   const app = convexTest(endToEndSchema, {
     "./convex/_generated/api.ts": () => Promise.resolve({}), "./convex/workflows.ts": () => import("./comments/convex/workflows"), "./convex/workers.ts": () => import("./comments/convex/workers"),
     "./convex/workflowComments.ts": () => import("./comments/convex/workflowComments"),
   })
-  for (const name of ["commentAnswering", "reviewing"]) app.registerComponent(name, schema, modules)
+  for (const name of ["commentAnswering", "reviewing"]) app.registerComponent(name, platformSchema, platformModules)
   await app.action(makeFunctionReference<"action">("workflows:register"), {})
   await app.finishAllScheduledFunctions(() => {})
   const comment = idOf(await app.withIdentity(author).mutation(makeFunctionReference<"mutation">("workflowComments:add"), { ...PLACE, workflow: "commentAnswering", text: "Why this step?" }))
