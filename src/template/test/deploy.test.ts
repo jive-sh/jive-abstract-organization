@@ -4,7 +4,7 @@ import { BunServices } from "@effect/platform-bun"
 import { Effect, pipe, Redacted } from "effect"
 import { ChildProcessSpawner } from "effect/process"
 import { makeFunctionReference } from "convex/server"
-import { ConvexCliDeployer } from "jive-abstract-organization"
+import { ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS } from "jive-abstract-organization"
 import { newClient, url } from "./harness"
 
 // A real deploy runs the Convex CLI twice on a machine that queues commands behind a CPU limit.
@@ -27,7 +27,7 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
             cwd: fileURLToPath(new URL("..", import.meta.url)),
             base: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" },
           })
-          yield* Effect.gen(() => deployer.deploy({ hosting: "selfHosted", url, adminKey: Redacted.make(config.adminKey) }, { organization: "example-jive-organization", githubOwner: { id: "1", login: "example-gh" }, bindings: [] }))
+          yield* Effect.gen(() => deployer.deploy({ hosting: "selfHosted", url, adminKey: Redacted.make(config.adminKey) }, { ...DEPLOY_SETUP_DEFAULTS, organization: "example-jive-organization", githubOwner: { id: "1", login: "example-gh" } }))
         }),
         Effect.provide(BunServices.layer),
       ),

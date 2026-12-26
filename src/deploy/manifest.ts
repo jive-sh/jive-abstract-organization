@@ -1,18 +1,18 @@
-import { Schema } from "effect"
+import { Effect, Schema } from "effect"
 import {
   consistentResources,
   ManifestBinding,
   NamedResource,
-  ResourceBinding,
   resolveDeploySetupPlan,
+  type BoundResource,
   type ComputeNamedResource,
   type DeploySetupLinkedResource,
   type DeploySetupResource,
   type OrgNamedResource,
 } from "./named-resources"
-export type ResourceBinding = typeof ResourceBinding.Type & { readonly provider?: string; readonly type?: string }
 export {
   resolveDeploySetupPlan,
+  type BoundResource,
   type ComputeNamedResource,
   type DeploySetupLinkedResource,
   type DeploySetupResource,
@@ -31,6 +31,9 @@ const ConnectFromVariable = Schema.Struct({
 })
 export type ConnectFromVariable = typeof ConnectFromVariable.Type
 
+/** A list of the manifest, empty when it is left out. */
+const listOf = <Item extends Schema.Constraint>(item: Item) => Schema.Array(item).pipe(Schema.withDecodingDefaultKey(Effect.succeed([])))
+
 /**
  * The part of an organization package's `package.json` its deploy hooks read: `jive.organization.name`, the Jive
  * organization whose Convex server the package deploys. Whether that server is managed by Jive or self-hosted is the
@@ -40,10 +43,10 @@ export const OrganizationManifest = Schema.Struct({
   jive: Schema.Struct({
     organization: Schema.Struct({
       name: Schema.String,
-      npmProvisionOnUnprotectedRef: Schema.optionalKey(Schema.Boolean),
-      namedResources: Schema.optionalKey(Schema.Array(NamedResource)),
-      resources: Schema.optionalKey(Schema.Array(ManifestBinding)),
-      connect: Schema.optionalKey(Schema.Array(ConnectFromVariable)),
+      npmProvisionOnUnprotectedRef: Schema.OptionFromOptionalKey(Schema.Boolean),
+      namedResources: listOf(NamedResource),
+      resources: listOf(ManifestBinding),
+      connect: listOf(ConnectFromVariable),
     }).check(Schema.makeFilter(consistentResources, { expected: "unique resource names, instances and workflow bindings with matching provider and type" })),
   }),
 })

@@ -1,15 +1,14 @@
-import { isComputeNamedResource, type DeploySetupResource, type NamedResource } from "./named-resources"
+import { encodeBoundResource, encodeDeploySetup, isComputeNamedResource, type BoundResource, type DeploySetupResource, type NamedResource } from "./named-resources"
 import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE, sourceRepositoryOf } from "../shared/source-repository"
 import { ConvexHttpClient } from "convex/browser"
 import { makeFunctionReference } from "convex/server"
-import { Context, Data, Effect, Option, pipe, Redacted, Result, Schema } from "effect"
+import { Array, Context, Data, Effect, Option, pipe, Predicate, Redacted, Result, Schema } from "effect"
 import type { ChildProcessSpawner } from "effect/process"
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared/organization-ci"
 import { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../shared/worker-signing-key"
 import { WORKFLOW_FUNCTIONS_MODULE } from "../shared/organization-workflows"
 import { runCommand } from "./command"
 import { type DeploymentAccess, moveConnections } from "./connection-moves"
-import type { ResourceBinding } from "./manifest"
 
 export class DeployFailed extends Data.TaggedError("DeployFailed")<{ readonly url: string; readonly cause: unknown }> {
   override get message() {
@@ -38,15 +37,25 @@ export interface DeploySetup {
    * shared GitHub sign-in reaches it, by its login.
    */
   readonly githubOwner: { readonly id: string; readonly login: string }
-  /** The immutable source repository that Add connector and Add workflow operate on. */
-  readonly source?: { readonly name: string; readonly id: string } | undefined
-  /** The workflow resources the manifest binds, applied after the push. */
-  readonly namedResources?: ReadonlyArray<NamedResource> | undefined
+  /** The immutable source repository that Add connector and Add workflow operate on. None leaves what the server recorded. */
+  readonly maybeSource: Option.Option<{ readonly name: string; readonly id: string }>
+  /** The resources the manifest names, of which the compute ones are provisioned after the push. */
+  readonly namedResources: ReadonlyArray<NamedResource>
   /** Topologically ordered generic named resources declaring deploy-time `setup`, invoked via `connectors:runDeploySetup`. */
-  readonly setupResources?: ReadonlyArray<DeploySetupResource> | undefined
-  readonly bindings: ReadonlyArray<ResourceBinding>
+  readonly setupResources: ReadonlyArray<DeploySetupResource>
+  /** The workflow resources the manifest binds, applied after the push. */
+  readonly bindings: ReadonlyArray<BoundResource>
   /** The connectors connected from the job's pipeline variables, each with the variable's value, after the push. */
-  readonly connect?: ReadonlyArray<{ readonly mount: string; readonly reach: ReadonlyArray<string>; readonly value: Redacted.Redacted<string> }>
+  readonly connect: ReadonlyArray<{ readonly mount: string; readonly reach: ReadonlyArray<string>; readonly value: Redacted.Redacted<string> }>
+}
+
+/** A deploy that sets up nothing the manifest could ask for. A caller spreads it before what it does set up. */
+export const DEPLOY_SETUP_DEFAULTS: Omit<DeploySetup, "organization" | "githubOwner"> = {
+  maybeSource: Option.none(),
+  namedResources: [],
+  setupResources: [],
+  bindings: [],
+  connect: [],
 }
 
 export interface IConvexDeployer {
@@ -105,7 +114,7 @@ const DeploySetupItemResultSchema = Schema.Union([
     reason: Schema.String,
     url: Schema.String,
     rpId: Schema.String,
-    passkeyId: Schema.optionalKey(Schema.String),
+    passkeyId: Schema.OptionFromOptionalKey(Schema.String),
   }),
   Schema.Struct({
     name: Schema.String,
@@ -153,35 +162,47 @@ const requiredMoveExports = [
   { identifier: "connectors.js:importMovedConnection", functionType: "Action" },
   { identifier: "connectors.js:allowMovedConnection", functionType: "Mutation" },
   { identifier: `${WORKFLOW_FUNCTIONS_MODULE}.js:moveBindings`, functionType: "Mutation" },
-]
+] as const
 
 // Convex's CLI requests one extra document and silently truncates JSONL output at this limit.
 const migrationTableReadLimit = 1_000
 
-/** A Convex HTTP client acting as the deployment's admin, which may run any function, a component's internal ones included. */
+/** The admin half of ConvexHttpClient, marked internal: `convex run --component` calls `function` the same way. */
+interface AdminHalf {
+  setAdminAuth(key: string): void
+  /** `componentPath` is undefined for the app itself. */
+  function(name: string, componentPath: unknown, args: Readonly<Record<string, unknown>>): Promise<unknown>
+}
+const hasAdminHalf = (client: ConvexHttpClient): client is ConvexHttpClient & AdminHalf =>
+  Predicate.hasProperty(client, "setAdminAuth") && Predicate.isFunction(client.setAdminAuth) && Predicate.hasProperty(client, "function") && Predicate.isFunction(client.function)
+
+/** A Convex HTTP client acting as the deployment's admin. A redirect would carry the key elsewhere, so none is followed. */
 export const adminClient = (input: { readonly url: string; readonly key: Redacted.Redacted<string> }) => {
   const client = new ConvexHttpClient(input.url, {
     logger: false,
     fetch: Object.assign(
-      (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => fetch(url, { ...init, redirect: "error" }),
+      (...[url, ...options]: Parameters<typeof fetch>) =>
+        fetch(url, { ...pipe(Array.getSomes(options.map(Option.fromUndefinedOr)), Array.head, Option.getOrElse(() => ({}))), redirect: "error" }),
       { preconnect: fetch.preconnect },
     ),
   })
-  // Both are the admin half of ConvexHttpClient, marked internal: `convex run --component` calls `function` the same way.
-  const admin = client as unknown as ConvexHttpClient & {
-    setAdminAuth(key: string): void
-    function(name: string, componentPath: string | undefined, args: Record<string, unknown>): Promise<unknown>
-  }
-  admin.setAdminAuth(Redacted.value(input.key))
-  return admin
+  if (!hasAdminHalf(client)) throw new Error("this version of convex has no admin client")
+  client.setAdminAuth(Redacted.value(input.key))
+  return client
 }
+
+/** Runs any function of the app, or of the component at `maybeComponent`, internal ones included, as the deployment's admin. */
+const runAsAdmin = (
+  input: { readonly url: string; readonly key: Redacted.Redacted<string> },
+  call: { readonly maybeComponent: Option.Option<string>; readonly name: string; readonly args: Readonly<Record<string, unknown>> },
+): Promise<unknown> => adminClient(input).function(call.name, Option.getOrUndefined(call.maybeComponent), call.args)
 
 /** A deployment without the plan export cannot opt in to connector migration. */
 const confirmMigrationPlanAbsent = (input: { readonly url: string; readonly key: Redacted.Redacted<string> }) =>
   Effect.tryPromise({
     try: async () => {
       try {
-        await adminClient(input).function("connectors:connectionMovePlan", undefined, {})
+        await runAsAdmin(input, { maybeComponent: Option.none(), name: "connectors:connectionMovePlan", args: {} })
       } catch (error) {
         if (error instanceof Error && /(?:^|\n)Could not find function for 'connectors:connectionMovePlan'\./.test(error.message)) return false
         throw error
@@ -257,8 +278,11 @@ export class ConvexCliDeployer implements IConvexDeployer {
         }
         return yield* Effect.try({ try: () => lines.map((line): unknown => JSON.parse(line)), catch: () => new Error(`${component}'s ${table} isn't JSON lines`) })
       },
-      *call({ component, name, args }) {
-        return yield* Effect.tryPromise({ try: () => adminClient({ url: target.url, key }).function(name, component === "" ? undefined : component, args), catch: () => new Error(`${component === "" ? "" : `${component}'s `}${name} failed`) })
+      *call({ maybeComponent, name, args }) {
+        return yield* Effect.tryPromise({
+          try: () => runAsAdmin({ url: target.url, key }, { maybeComponent, name, args }),
+          catch: () => new Error(`${Option.match(maybeComponent, { onNone: () => "", onSome: (component) => `${component}'s ` })}${name} failed`),
+        })
       },
     }
     // Convex errors can echo a value even when it was passed through stdin.
@@ -277,14 +301,14 @@ export class ConvexCliDeployer implements IConvexDeployer {
       if (!names.includes(WORKER_SIGNING_KEY_VARIABLE)) yield* setVariable(WORKER_SIGNING_KEY_VARIABLE, Redacted.make(yield* Effect.promise(newWorkerSigningKey)))
       yield* setVariable(GITHUB_OWNER_ID_VARIABLE, Redacted.make(setup.githubOwner.id))
       yield* setVariable(GITHUB_OWNER_LOGIN_VARIABLE, Redacted.make(setup.githubOwner.login))
-      if (setup.source !== undefined) {
+      if (Option.isSome(setup.maybeSource)) {
         const source = sourceRepositoryOf({
-          [SOURCE_REPOSITORY_VARIABLE]: setup.source.name,
-          [SOURCE_REPOSITORY_ID_VARIABLE]: setup.source.id,
+          [SOURCE_REPOSITORY_VARIABLE]: setup.maybeSource.value.name,
+          [SOURCE_REPOSITORY_ID_VARIABLE]: setup.maybeSource.value.id,
           [GITHUB_OWNER_ID_VARIABLE]: setup.githubOwner.id,
         })
         if (Result.isFailure(source)) return yield* Effect.fail(new Error(source.failure))
-        if (source.success.id.split("/")[0] !== setup.githubOwner.login.toLowerCase()) {
+        if (!source.success.id.startsWith(`${setup.githubOwner.login.toLowerCase()}/`)) {
           return yield* Effect.fail(new Error("The source repository does not belong to the deploy's GitHub owner."))
         }
         yield* setVariable(SOURCE_REPOSITORY_VARIABLE, Redacted.make(source.success.id))
@@ -294,31 +318,23 @@ export class ConvexCliDeployer implements IConvexDeployer {
       const { stdout } = yield* convex(["run", "connectors:serverEnvironment", "{}"])
       const variables = yield* Schema.decodeUnknownEffect(ServerEnvironment)(stdout.trim())
       for (const variable of variables) yield* setVariable(variable.name, Redacted.make(variable.value))
-      for (const one of setup.connect ?? []) yield* connectFromVariable({ url: target.url, key: target.hosting === "managed" ? target.deployKey : target.adminKey, ...one })
+      for (const one of setup.connect) yield* connectFromVariable({ url: target.url, key, ...one })
       const functions = yield* pipe(
         convex(["function-spec"]),
         Effect.flatMap(({ stdout }) => Schema.decodeUnknownEffect(FunctionSpec)(stdout)),
-        Effect.map((spec) => spec.functions),
+        Effect.map((spec) => spec.functions.flatMap((fn) => fn.functionType === "HttpAction" ? [] : [fn])),
         Effect.catch(() => pipe(confirmMigrationPlanAbsent({ url: target.url, key }), Effect.as([]))),
       )
-      const prepare = functions.find((fn) => "identifier" in fn && fn.identifier === "computeLauncher.js:prepare")
-      const initializesKeys = functions.some((fn) =>
-        "identifier" in fn && fn.identifier === "keys.js:initialize" && fn.functionType === "Action" && fn.visibility.kind === "internal",
-      )
-      if (initializesKeys) yield* convex(["run", "keys:initialize", "{}"])
-      const configuresPasskeySigners = functions.some((fn) =>
-        "identifier" in fn && fn.identifier === "connectors.js:configurePasskeySigners" && fn.functionType === "Action" && fn.visibility.kind === "internal",
-      )
-      if (configuresPasskeySigners) yield* convex(["run", "connectors:configurePasskeySigners", "{}"])
-      const setupResources = setup.setupResources ?? []
-      if (setupResources.length > 0) {
-        const supportsDeploySetup = functions.some((fn) =>
-          "identifier" in fn && fn.identifier === "connectors.js:runDeploySetup" && fn.functionType === "Action" && fn.visibility.kind === "internal",
-        )
-        if (!supportsDeploySetup) {
+      const exportsInternal = (wanted: { readonly identifier: string; readonly functionType: "Query" | "Mutation" | "Action" }) =>
+        functions.some((fn) => fn.identifier === wanted.identifier && fn.functionType === wanted.functionType && fn.visibility.kind === "internal")
+      const prepares = functions.some((fn) => fn.identifier === "computeLauncher.js:prepare")
+      if (exportsInternal({ identifier: "keys.js:initialize", functionType: "Action" })) yield* convex(["run", "keys:initialize", "{}"])
+      if (exportsInternal({ identifier: "connectors.js:configurePasskeySigners", functionType: "Action" })) yield* convex(["run", "connectors:configurePasskeySigners", "{}"])
+      if (setup.setupResources.length > 0) {
+        if (!exportsInternal({ identifier: "connectors.js:runDeploySetup", functionType: "Action" })) {
           return yield* Effect.fail(new Error("Export connectors:runDeploySetup as an internal Action before declaring manifest resource setup."))
         }
-        const setupReply = yield* convex(["run", "connectors:runDeploySetup", JSON.stringify({ resources: setupResources })])
+        const setupReply = yield* convex(["run", "connectors:runDeploySetup", yield* encodeDeploySetup({ resources: setup.setupResources })])
         const report = yield* pipe(
           Schema.decodeUnknownEffect(DeploySetupReportSchema)(setupReply.stdout.trim()),
           Effect.mapError(() => new Error("connectors:runDeploySetup returned an unreadable deploy setup report.")),
@@ -340,18 +356,17 @@ export class ConvexCliDeployer implements IConvexDeployer {
           return yield* Effect.fail(new Error(`Deploy resource setup refused: ${refusedDetails}`))
         }
       }
-      const computeNamedResources = (setup.namedResources ?? []).filter(isComputeNamedResource)
-      const compute = computeNamedResources.length > 0 || setup.bindings.some((binding) => binding.provider === "compute" || binding.immutableId !== undefined)
-      if (prepare || compute) {
-        for (const [name, type] of computeExports) {
-          if (!functions.some((fn) => "identifier" in fn && fn.identifier === `computeLauncher.js:${name}` &&
-              fn.functionType === type && fn.visibility.kind === "internal")) {
-            return yield* Effect.fail(new Error(`Export computeLauncher:${name} as an internal ${type} before binding compute.`))
+      const computeNamedResources = setup.namedResources.filter(isComputeNamedResource)
+      const compute = computeNamedResources.length > 0 || setup.bindings.some((binding) => Option.contains(binding.provider, "compute") || Option.isSome(binding.immutableId))
+      if (prepares || compute) {
+        for (const [name, functionType] of computeExports) {
+          if (!exportsInternal({ identifier: `computeLauncher.js:${name}`, functionType })) {
+            return yield* Effect.fail(new Error(`Export computeLauncher:${name} as an internal ${functionType} before binding compute.`))
           }
         }
       }
-      if (prepare) {
-        const provision = computeNamedResources.filter((entry) => entry.create).map(({ connection, instance }) => ({ connection, instance }))
+      if (prepares) {
+        const provision = computeNamedResources.filter((entry) => Option.isSome(entry.create)).map(({ connection, instance }) => ({ connection, instance }))
         yield* convex(["run", "computeLauncher:prepare", JSON.stringify({
           organization: setup.organization, ...(provision.length > 0 ? { provision } : {}),
         })])
@@ -361,24 +376,21 @@ export class ConvexCliDeployer implements IConvexDeployer {
       let bindingsMayBeMixed = false
       const heldSteps = Effect.gen(function* () {
         for (const entry of computeNamedResources) {
-          if (!entry.create) continue
-          if (!setup.source) return yield* Effect.fail(new Error("Provisioning requires the deploy repository."))
+          if (Option.isNone(entry.create)) continue
+          if (Option.isNone(setup.maybeSource)) return yield* Effect.fail(new Error("Provisioning requires the deploy repository."))
           yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:provisionResource`, JSON.stringify({
-            organization: setup.organization, repository: setup.source.id, connection: entry.connection, instance: entry.instance, ...entry.create,
+            organization: setup.organization, repository: setup.maybeSource.value.id, connection: entry.connection, instance: entry.instance, ...entry.create.value,
           })])
         }
         bindingsMayBeMixed = setup.bindings.length > 1
-        for (const binding of setup.bindings) yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:bindResource`, JSON.stringify(binding)])
+        for (const binding of setup.bindings) yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:bindResource`, yield* encodeBoundResource(binding)])
         bindingsMayBeMixed = false
         // Organizations opt in by exporting the complete migration API. Older organizations still register normally.
-        const supportsMoves = requiredMoveExports.every((required) => functions.some(
-          (fn) => "identifier" in fn && fn.identifier === required.identifier && fn.functionType === required.functionType && fn.visibility.kind === "internal",
-        ))
         // Apply the manifest's bindings first so the migration can move bindings that still name a replaced connector.
-        if (supportsMoves) yield* moveConnections({ organization: setup.organization, access: deploymentAccess })
+        if (requiredMoveExports.every(exportsInternal)) yield* moveConnections({ organization: setup.organization, access: deploymentAccess })
         yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:register`, "{}"])
       })
-      if (!prepare) return yield* heldSteps
+      if (!prepares) return yield* heldSteps
       const activate = convex(["run", "computeLauncher:prepare", JSON.stringify({ organization: setup.organization, activate: true })])
       // A failure reopens starts unless the bindings may be mixed. Before the first bind and after the last one returns,
       // a machine can reach only what it could before this deploy or after it succeeds: the migration commits whole, each

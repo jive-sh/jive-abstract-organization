@@ -1,10 +1,8 @@
-import type { DeploySetupResource, NamedResource } from "./named-resources"
-import { Effect, type Redacted } from "effect"
+import { Effect } from "effect"
 import { organizationAudience } from "../shared/organization-ci"
-import { ConvexDeployer, type DeploymentTarget } from "./convex-deployer"
+import { ConvexDeployer, type DeploymentTarget, type DeploySetup } from "./convex-deployer"
 import { DeploymentProvisioner } from "./deployment-provisioner"
 import { GitHubActionsIdTokens } from "./github-actions-id-token"
-import type { ResourceBinding } from "./manifest"
 import { NoConvexServer, OrganizationDirectory } from "./organization-directory"
 import { OrganizationServer } from "./organization-server"
 
@@ -26,16 +24,8 @@ export interface Deployed {
  * resources and registers the workflows. Then it calls the server through the CI gate with this job's own ID token, so a
  * deploy whose gate refuses the organization's own deploy job fails.
  */
-export const deploy = function* (input: {
-  readonly organization: string
-  readonly source?: { readonly name: string; readonly id: string } | undefined
-  readonly githubOwner: { readonly id: string; readonly login: string }
-  readonly namedResources?: ReadonlyArray<NamedResource> | undefined
-  readonly setupResources?: ReadonlyArray<DeploySetupResource> | undefined
-  readonly bindings?: ReadonlyArray<ResourceBinding> | undefined
-  readonly connect?: ReadonlyArray<{ readonly mount: string; readonly reach: ReadonlyArray<string>; readonly value: Redacted.Redacted<string> }> | undefined
-}): Effect.fn.Return<Deployed, unknown, DeploymentProvisioner | ConvexDeployer | OrganizationDirectory | OrganizationServer | GitHubActionsIdTokens> {
-  const { organization } = input
+export const deploy = function* (setup: DeploySetup): Effect.fn.Return<Deployed, unknown, DeploymentProvisioner | ConvexDeployer | OrganizationDirectory | OrganizationServer | GitHubActionsIdTokens> {
+  const { organization } = setup
   const directory = yield* OrganizationDirectory
   const provisioner = yield* DeploymentProvisioner
   const target = yield* provisioner.provision(organization)
@@ -44,7 +34,7 @@ export const deploy = function* (input: {
     return yield* Effect.fail(new NoConvexServer({ organization, cause: "the recorded server changed while preparing the deploy" }))
   }
   const deployer = yield* ConvexDeployer
-  yield* deployer.deploy(target, { organization, githubOwner: input.githubOwner, ...(input.source === undefined ? {} : { source: input.source }), ...(input.namedResources ? { namedResources: input.namedResources } : {}), ...(input.setupResources ? { setupResources: input.setupResources } : {}), bindings: input.bindings ?? [], connect: input.connect ?? [] })
+  yield* deployer.deploy(target, setup)
   const idTokens = yield* GitHubActionsIdTokens
   const idToken = yield* idTokens.idToken(organizationAudience(organization))
   const server = yield* OrganizationServer

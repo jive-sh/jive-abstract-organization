@@ -15,7 +15,7 @@ import { spendingLimitTables } from "../app/workflows/spending-limit"
 import { workflowAdmissionTables } from "../app/workflows/admission"
 import { resourceTables } from "../app/workflows/resources"
 import { decodeOrganizationManifest } from "../src/deploy/manifest"
-import { resolveBindings } from "../src/deploy/named-resources"
+import { BoundResource, type ManifestResources, resolveBindings } from "../src/deploy/named-resources"
 
 const platformComponent = fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url))
 const modules = Object.fromEntries([...new Bun.Glob("**/*.ts").scanSync(platformComponent)]
@@ -36,9 +36,12 @@ const decode = (namedResources: unknown[], resources: unknown[]) => decodeOrgani
   jive: { organization: { name: organization, namedResources, resources } },
 }))
 
+/** The bindings as the deploy sends them. */
+const sentBindings = (resources: ManifestResources) => resolveBindings(resources).map((one) => Schema.encodeSync(BoundResource)(one))
+
 test("deployment resolves exact names and keeps direct bindings", async () => {
   const manifest = await Effect.runPromise(decode([share], [direct, { ...project, ...target }]))
-  expect(resolveBindings(manifest.jive.organization)).toEqual([direct, {
+  expect(sentBindings(manifest.jive.organization)).toEqual([direct, {
     ...project, provider: "compute", type: "filesystem", connection, instance: share.instance,
   }])
   for (const change of [
@@ -50,15 +53,18 @@ test("deployment resolves exact names and keeps direct bindings", async () => {
     [{ ...share, type: "worker", instance: "jive-compute-test" }], [{ ...share, organization: "elsewhere" }]]) {
     expect(Exit.isFailure(await Effect.runPromiseExit(decode(entries, [])))).toBe(true)
   }
+  // One resource of a workflow is bound once, whichever form each binding has.
+  expect(Exit.isFailure(await Effect.runPromiseExit(decode([share], [direct, direct])))).toBe(true)
+  expect(Exit.isFailure(await Effect.runPromiseExit(decode([share], [{ ...project, ...target }, { ...project, connection, instance: share.instance }])))).toBe(true)
 })
 
 test("the organization manifest preserves a mount pin on either binding form", async () => {
   const expected = { ...project, connection, instance: share.instance, immutableId: shareA }
   const { create: _, ...existing } = share
   const named = await Effect.runPromise(decode([existing], [{ ...project, ...target, immutableId: shareA }]))
-  expect(resolveBindings(named.jive.organization)).toEqual([{ ...expected, provider: "compute", type: "filesystem" }])
+  expect(sentBindings(named.jive.organization)).toEqual([{ ...expected, provider: "compute", type: "filesystem" }])
   const direct = await Effect.runPromise(decode([], [expected]))
-  expect(resolveBindings(direct.jive.organization)).toEqual([expected])
+  expect(sentBindings(direct.jive.organization)).toEqual([expected])
 })
 
 test("pinned manifest bindings identify existing shares", async () => {
@@ -568,7 +574,7 @@ for (const source of ["direct", "named", "unbind"] as const) {
     ]))
     const move = () => source === "unbind"
       ? app.mutation(makeFunctionReference<"mutation">("workflows:unbindResource"), { workflow: "build", resource: "machines" })
-      : app.mutation(bind, source === "direct" ? { ...direct, connection: next } : resolveBindings(manifest.jive.organization)[0]!)
+      : app.mutation(bind, source === "direct" ? { ...direct, connection: next } : sentBindings(manifest.jive.organization)[0]!)
     const old = () => grants.findLast((one) => one.connection === "owned" && one.holder === holder)?.grants
     const refresh = async () => {
       await app.mutation(makeFunctionReference<"mutation">("computeLauncher:claim"), { workflow: "build", refreshOnly: true })

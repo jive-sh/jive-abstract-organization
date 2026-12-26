@@ -1,4 +1,4 @@
-import { Schema } from "effect"
+import { Array, Option, pipe, Predicate, Record, Schema } from "effect"
 import { validComputeInstance, validDigitalOceanShareId } from "../shared/compute-instance"
 
 /** The surrounding package allows unrelated keys. Resource declarations must not discard a misspelled field. */
@@ -52,8 +52,8 @@ const InlineResourceTarget = exact({
   provider: ProviderKind,
   resourceType: ResourceTypeName,
   id: ResourceId,
-  connector: Schema.optionalKey(ConnectorRef),
-  parts: Schema.optionalKey(
+  connector: Schema.OptionFromOptionalKey(ConnectorRef),
+  parts: Schema.OptionFromOptionalKey(
     Schema.Record(Schema.String, Schema.String).check(
       Schema.makeFilter((record) => Object.keys(record).every((key) => key.length > 0 && !UNSAFE_PROPERTY_NAMES.has(key))),
     ),
@@ -87,17 +87,16 @@ const SetupArgsMap = Schema.Record(Schema.String, Schema.Unknown).check(
 )
 
 const ResourceSetupConfig = exact({
-  resources: Schema.optionalKey(SetupResourcesMap),
-  args: Schema.optionalKey(SetupArgsMap),
+  resources: Schema.OptionFromOptionalKey(SetupResourcesMap),
+  args: Schema.OptionFromOptionalKey(SetupArgsMap),
 }).check(
   Schema.makeFilter((setup) => {
-    if (setup.resources === undefined || setup.args === undefined) return true
-    for (const key of Object.keys(setup.args)) {
-      if (Object.hasOwn(setup.resources, key)) {
-        return `setup.args key "${key}" collides with setup.resources.${key}`
-      }
-    }
-    return true
+    const resources = Option.getOrElse(setup.resources, () => ({}))
+    const args = Option.getOrElse(setup.args, () => ({}))
+    return Option.match(Array.findFirst(Object.keys(args), (key) => Object.hasOwn(resources, key)), {
+      onNone: () => true,
+      onSome: (key) => `setup.args key "${key}" collides with setup.resources.${key}`,
+    })
   }),
 )
 export type ResourceSetupConfig = typeof ResourceSetupConfig.Type
@@ -113,8 +112,8 @@ export const OrgNamedResource = exact({
   provider: ProviderKind,
   resourceType: ResourceTypeName,
   id: ResourceId,
-  connector: Schema.optionalKey(ConnectorRef),
-  setup: Schema.optionalKey(ResourceSetupConfig),
+  connector: Schema.OptionFromOptionalKey(ConnectorRef),
+  setup: Schema.OptionFromOptionalKey(ResourceSetupConfig),
 })
 export type OrgNamedResource = typeof OrgNamedResource.Type
 
@@ -126,19 +125,20 @@ const target = {
   type: Schema.Literals(["worker", "filesystem"]),
 }
 const address = { connection: Schema.NonEmptyString, instance: Schema.NonEmptyString }
-const binding = { ...local, immutableId: Schema.optionalKey(Schema.String.check(Schema.makeFilter(validDigitalOceanShareId))) }
+const binding = { ...local, immutableId: Schema.OptionFromOptionalKey(Schema.String.check(Schema.makeFilter(validDigitalOceanShareId))) }
 export const ResourceBinding = exact({ ...binding, ...address })
+const isResourceBinding = Schema.is(ResourceBinding)
 export const ManifestBinding = Schema.Union([ResourceBinding, exact({ ...binding, ...target })])
 export const ComputeNamedResource = exact({
   ...target,
   ...address,
-  create: Schema.optionalKey(exact({
+  create: Schema.OptionFromOptionalKey(exact({
     sizeGib: Schema.Int.check(Schema.isGreaterThan(0)),
     region: Schema.NonEmptyString,
   })),
 }).check(Schema.makeFilter((entry) =>
   /^[A-Za-z][A-Za-z0-9_]*:[^:\s\p{Cc}\p{Cf}]+$/u.test(entry.connection) &&
-  (entry.type === "filesystem" || !entry.create) && validComputeInstance(entry.type, entry.instance),
+  (entry.type === "filesystem" || Option.isNone(entry.create)) && validComputeInstance(entry.type, entry.instance),
 ))
 export type ComputeNamedResource = typeof ComputeNamedResource.Type
 
@@ -151,80 +151,82 @@ export const isComputeNamedResource = (entry: NamedResource): entry is ComputeNa
 export const isOrgNamedResource = (entry: NamedResource): entry is OrgNamedResource =>
   "resourceType" in entry && "id" in entry
 
-export interface DeploySetupLinkedResource {
-  readonly provider: string
-  readonly resourceType: string
-  readonly id: string
-  readonly connector?: string
-  readonly parts?: Readonly<Record<string, string>>
-}
+/** A resource another one's setup acts on, as `connectors:runDeploySetup` takes it. */
+const DeploySetupLinkedResource = Schema.Struct({
+  provider: Schema.String,
+  resourceType: Schema.String,
+  id: Schema.String,
+  connector: Schema.OptionFromOptionalKey(Schema.String),
+  parts: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.String)),
+})
+export type DeploySetupLinkedResource = typeof DeploySetupLinkedResource.Type
 
-export interface DeploySetupResource {
-  readonly name: string
-  readonly provider: string
-  readonly resourceType: string
-  readonly id: string
-  readonly connector?: string
-  readonly dependsOn: ReadonlyArray<string>
-  readonly setup: {
-    readonly resources: Readonly<Record<string, DeploySetupLinkedResource>>
-    readonly args: Readonly<Record<string, unknown>>
-  }
-}
+/** One resource whose setup the deploy runs, as `connectors:runDeploySetup` takes it. */
+export const DeploySetupResource = Schema.Struct({
+  name: Schema.String,
+  provider: Schema.String,
+  resourceType: Schema.String,
+  id: Schema.String,
+  connector: Schema.OptionFromOptionalKey(Schema.String),
+  dependsOn: Schema.Array(Schema.String),
+  setup: Schema.Struct({
+    resources: Schema.Record(Schema.String, DeploySetupLinkedResource),
+    args: Schema.Record(Schema.String, Schema.Unknown),
+  }),
+})
+export type DeploySetupResource = typeof DeploySetupResource.Type
 
-interface Resources {
-  readonly namedResources?: readonly NamedResource[]
-  readonly resources?: readonly (typeof ManifestBinding.Type)[]
+/** The argument of `connectors:runDeploySetup`, as JSON: a field a resource lacks is left out. */
+export const encodeDeploySetup = Schema.encodeEffect(Schema.fromJsonString(Schema.Struct({ resources: Schema.Array(DeploySetupResource) })))
+
+/** One workflow resource and the connection and instance it is bound to, as `workflows:bindResource` takes it. */
+export const BoundResource = Schema.Struct({
+  workflow: Schema.String,
+  resource: Schema.String,
+  immutableId: Schema.OptionFromOptionalKey(Schema.String),
+  /** The kind of resource, for a binding the manifest makes by a compute resource's name. */
+  provider: Schema.OptionFromOptionalKey(Schema.String),
+  type: Schema.OptionFromOptionalKey(Schema.String),
+  connection: Schema.String,
+  instance: Schema.String,
+})
+export type BoundResource = typeof BoundResource.Type
+
+/** The argument of `workflows:bindResource`, as JSON: a field a binding lacks is left out. */
+export const encodeBoundResource = Schema.encodeEffect(Schema.fromJsonString(BoundResource))
+
+/** The resources of a manifest: each list is empty where the manifest leaves it out. */
+export interface ManifestResources {
+  readonly namedResources: ReadonlyArray<NamedResource>
+  readonly resources: ReadonlyArray<typeof ManifestBinding.Type>
 }
 
 /** A legacy compute name resolves to exactly one registration. A workflow's local name never publishes a CLI resource. */
-function registration(entries: readonly ComputeNamedResource[], targetEntry: Pick<ComputeNamedResource, "provider" | "type" | "name">) {
-  return entries.find((entry) => entry.provider === targetEntry.provider && entry.name === targetEntry.name && entry.type === targetEntry.type)
-}
+const findRegistration = (entries: ReadonlyArray<ComputeNamedResource>, wanted: Pick<ComputeNamedResource, "provider" | "type" | "name">) =>
+  Array.findFirst(entries, (entry) => entry.provider === wanted.provider && entry.name === wanted.name && entry.type === wanted.type)
+
+/** The resources an org resource's `setup` names, by argument: none for one that declares no setup, or names none in it. */
+const setupResourcesOf = (entry: NamedResource): Readonly<Record<string, SetupResourceTarget>> =>
+  isOrgNamedResource(entry) ? pipe(entry.setup, Option.flatMap(({ resources }) => resources), Option.getOrElse(() => ({}))) : {}
 
 /** Collects named resource references made by an org resource's `setup.resources` in declaration order. */
-function namedDependenciesOf(entry: NamedResource): ReadonlyArray<string> {
-  if (!isOrgNamedResource(entry) || entry.setup?.resources === undefined) return []
-  const deps: Array<string> = []
-  for (const targetRef of Object.values(entry.setup.resources)) {
-    if (typeof targetRef === "string" && !deps.includes(targetRef)) deps.push(targetRef)
-  }
-  return deps
-}
+const namedDependenciesOf = (entry: NamedResource): ReadonlyArray<string> => [...new Set(Object.values(setupResourcesOf(entry)).filter(Predicate.isString))]
 
 /** Detects dependency cycles among named resources and returns the first cycle path if one exists. */
-function findDependencyCycle(entries: readonly NamedResource[]): ReadonlyArray<string> | null {
+const findDependencyCycle = (entries: ReadonlyArray<NamedResource>): Option.Option<ReadonlyArray<string>> => {
   const byName = new Map(entries.map((entry) => [entry.name, entry]))
-  const state = new Map<string, "visiting" | "visited">()
-  const stack: Array<string> = []
+  const visited = new Set<string>()
 
-  const visit = (name: string): ReadonlyArray<string> | null => {
-    const current = state.get(name)
-    if (current === "visited") return null
-    if (current === "visiting") {
-      const start = stack.indexOf(name)
-      return [...stack.slice(start), name]
-    }
-    state.set(name, "visiting")
-    stack.push(name)
-    const entry = byName.get(name)
-    if (entry !== undefined) {
-      for (const dep of namedDependenciesOf(entry)) {
-        if (!byName.has(dep)) continue
-        const cycle = visit(dep)
-        if (cycle !== null) return cycle
-      }
-    }
-    stack.pop()
-    state.set(name, "visited")
-    return null
+  /** `path` is the chain of names that led here, so a name already on it closes a cycle. */
+  const visit = (name: string, path: ReadonlyArray<string>): Option.Option<ReadonlyArray<string>> => {
+    if (path.includes(name)) return Option.some([...path.slice(path.indexOf(name)), name])
+    const maybeEntry = Option.fromUndefinedOr(byName.get(name))
+    if (visited.has(name) || Option.isNone(maybeEntry)) return Option.none()
+    const maybeCycle = Option.firstSomeOf(namedDependenciesOf(maybeEntry.value).map((dependency) => visit(dependency, [...path, name])))
+    visited.add(name)
+    return maybeCycle
   }
-
-  for (const entry of entries) {
-    const cycle = visit(entry.name)
-    if (cycle !== null) return cycle
-  }
-  return null
+  return Option.firstSomeOf(entries.map(({ name }) => visit(name, [])))
 }
 
 /**
@@ -234,16 +236,16 @@ function findDependencyCycle(entries: readonly NamedResource[]): ReadonlyArray<s
  * - Every named `setup.resources` reference resolves to a declared resource key;
  * - No dependency cycles across wired resources.
  */
-export function consistentResources({ namedResources = [], resources = [] }: Resources): true | string {
-  const byName = new Map<string, NamedResource>()
+export function consistentResources({ namedResources, resources }: ManifestResources): true | string {
+  const names = new Set<string>()
   const computeEntries: Array<ComputeNamedResource> = []
   const computeInstances = new Set<string>()
 
   for (const entry of namedResources) {
-    if (byName.has(entry.name)) {
+    if (names.has(entry.name)) {
       return `Duplicate named resource key "${entry.name}".`
     }
-    byName.set(entry.name, entry)
+    names.add(entry.name)
     if (isComputeNamedResource(entry)) {
       const instanceKey = JSON.stringify([entry.connection, entry.type, entry.instance])
       if (computeInstances.has(instanceKey)) {
@@ -255,31 +257,31 @@ export function consistentResources({ namedResources = [], resources = [] }: Res
   }
 
   for (const entry of namedResources) {
-    if (!isOrgNamedResource(entry) || entry.setup?.resources === undefined) continue
-    for (const [argName, targetRef] of Object.entries(entry.setup.resources)) {
-      if (typeof targetRef === "string" && !byName.has(targetRef)) {
+    for (const [argName, targetRef] of Object.entries(setupResourcesOf(entry))) {
+      if (typeof targetRef === "string" && !names.has(targetRef)) {
         return `Resource "${entry.name}" references unknown resource "${targetRef}" in setup.resources.${argName}.`
       }
     }
   }
 
-  const cycle = findDependencyCycle(namedResources)
-  if (cycle !== null) {
-    return `Resource wiring contains a dependency cycle: ${cycle.join(" -> ")}.`
+  const maybeCycle = findDependencyCycle(namedResources)
+  if (Option.isSome(maybeCycle)) {
+    return `Resource wiring contains a dependency cycle: ${maybeCycle.value.join(" -> ")}.`
   }
 
   const bound = new Set<string>()
   for (const bindingEntry of resources) {
     const key = JSON.stringify([bindingEntry.workflow, bindingEntry.resource])
     if (bound.has(key)) return `Duplicate workflow binding for ${bindingEntry.workflow}.${bindingEntry.resource}.`
-    if (Schema.is(ResourceBinding)(bindingEntry)) {
-      if (bindingEntry.immutableId !== undefined && computeEntries.some((entry) =>
-        entry.create && entry.connection === bindingEntry.connection && entry.instance === bindingEntry.instance,
+    const pinned = Option.isSome(bindingEntry.immutableId)
+    if (isResourceBinding(bindingEntry)) {
+      if (pinned && computeEntries.some((entry) =>
+        Option.isSome(entry.create) && entry.connection === bindingEntry.connection && entry.instance === bindingEntry.instance,
       )) return `Pinned workflow binding ${bindingEntry.workflow}.${bindingEntry.resource} cannot reference a resource with create.`
     } else {
-      const entry = registration(computeEntries, bindingEntry)
-      if (!entry) return `Workflow binding ${bindingEntry.workflow}.${bindingEntry.resource} references unknown compute resource "${bindingEntry.name}".`
-      if (bindingEntry.immutableId !== undefined && (entry.type !== "filesystem" || entry.create)) {
+      const maybeEntry = findRegistration(computeEntries, bindingEntry)
+      if (Option.isNone(maybeEntry)) return `Workflow binding ${bindingEntry.workflow}.${bindingEntry.resource} references unknown compute resource "${bindingEntry.name}".`
+      if (pinned && (maybeEntry.value.type !== "filesystem" || Option.isSome(maybeEntry.value.create))) {
         return `Pinned workflow binding ${bindingEntry.workflow}.${bindingEntry.resource} must reference an existing filesystem without create.`
       }
     }
@@ -289,18 +291,16 @@ export function consistentResources({ namedResources = [], resources = [] }: Res
   return true
 }
 
-export function resolveBindings({ namedResources = [], resources = [] }: Resources) {
+export function resolveBindings({ namedResources, resources }: ManifestResources): ReadonlyArray<BoundResource> {
   const computeEntries = namedResources.filter(isComputeNamedResource)
   return resources.map((bindingEntry) => {
     const { workflow, resource, immutableId } = bindingEntry
-    const localBinding = { workflow, resource, ...(immutableId === undefined ? {} : { immutableId }) }
-    if (Schema.is(ResourceBinding)(bindingEntry)) {
-      return { ...localBinding, connection: bindingEntry.connection, instance: bindingEntry.instance }
+    if (isResourceBinding(bindingEntry)) {
+      return { workflow, resource, immutableId, provider: Option.none(), type: Option.none(), connection: bindingEntry.connection, instance: bindingEntry.instance }
     }
-    const entry = registration(computeEntries, bindingEntry)
-    if (!entry) throw new Error("Missing named compute resource")
     const { provider, type } = bindingEntry
-    return { ...localBinding, provider, type, connection: entry.connection, instance: entry.instance }
+    const { connection, instance } = Option.getOrThrowWith(findRegistration(computeEntries, bindingEntry), () => new Error("Missing named compute resource"))
+    return { workflow, resource, immutableId, provider: Option.some(provider), type: Option.some(type), connection, instance }
   })
 }
 
@@ -309,80 +309,50 @@ export function resolveBindings({ namedResources = [], resources = [] }: Resourc
  * Dependencies are placed before dependents while preserving manifest declaration order among independent entries.
  * Returns an empty array when no resource declares `setup`.
  */
-export function resolveDeploySetupPlan({ namedResources = [] }: Pick<Resources, "namedResources">): ReadonlyArray<DeploySetupResource> {
-  const check = consistentResources({ namedResources })
+export function resolveDeploySetupPlan({ namedResources }: Pick<ManifestResources, "namedResources">): ReadonlyArray<DeploySetupResource> {
+  const check = consistentResources({ namedResources, resources: [] })
   if (check !== true) throw new Error(check)
 
   const byName = new Map(namedResources.map((entry) => [entry.name, entry]))
-  const setupEntries = namedResources.filter(
-    (entry): entry is OrgNamedResource & { readonly setup: ResourceSetupConfig } =>
-      isOrgNamedResource(entry) && entry.setup !== undefined,
-  )
-  if (setupEntries.length === 0) return []
-
-  const setupNames = new Set(setupEntries.map((entry) => entry.name))
-  const ordered: Array<OrgNamedResource & { readonly setup: ResourceSetupConfig }> = []
-  const visited = new Set<string>()
-
-  const visit = (entry: OrgNamedResource & { readonly setup: ResourceSetupConfig }) => {
-    if (visited.has(entry.name)) return
-    visited.add(entry.name)
-    for (const depName of namedDependenciesOf(entry)) {
-      const depEntry = byName.get(depName)
-      if (depEntry !== undefined && isOrgNamedResource(depEntry) && depEntry.setup !== undefined) {
-        visit(depEntry as OrgNamedResource & { readonly setup: ResourceSetupConfig })
-      }
-    }
-    ordered.push(entry)
+  const setups = new Map(namedResources.flatMap((entry) =>
+    isOrgNamedResource(entry) ? Array.fromOption(entry.setup).map((setup) => [entry.name, { entry, setup }] as const) : []))
+  // A set keeps the order in which each name first joined it.
+  const ordered = new Set<string>()
+  const visiting = new Set<string>()
+  const visit = (name: string): void => {
+    if (visiting.has(name)) return
+    visiting.add(name)
+    for (const dependency of dependenciesWithSetup(name)) visit(dependency)
+    ordered.add(name)
   }
-
-  for (const entry of setupEntries) visit(entry)
+  const dependenciesWithSetup = (name: string): ReadonlyArray<string> =>
+    Array.fromOption(Option.fromUndefinedOr(byName.get(name))).flatMap(namedDependenciesOf).filter((dependency) => setups.has(dependency))
+  for (const name of setups.keys()) visit(name)
 
   const resolveLinked = (targetRef: SetupResourceTarget): DeploySetupLinkedResource => {
     if (typeof targetRef !== "string") {
-      return {
-        provider: targetRef.provider,
-        resourceType: targetRef.resourceType,
-        id: targetRef.id,
-        ...(targetRef.connector === undefined ? {} : { connector: targetRef.connector }),
-        ...(targetRef.parts === undefined ? {} : { parts: targetRef.parts }),
-      }
+      const { provider, resourceType, id, connector, parts } = targetRef
+      return { provider, resourceType, id, connector, parts }
     }
-    const referenced = byName.get(targetRef)
-    if (referenced === undefined) throw new Error(`Unknown referenced resource "${targetRef}"`)
+    const referenced = Option.getOrThrowWith(Option.fromUndefinedOr(byName.get(targetRef)), () => new Error(`Unknown referenced resource "${targetRef}"`))
     if (isOrgNamedResource(referenced)) {
-      return {
-        provider: referenced.provider,
-        resourceType: referenced.resourceType,
-        id: referenced.id,
-        ...(referenced.connector === undefined ? {} : { connector: referenced.connector }),
-      }
+      const { provider, resourceType, id, connector } = referenced
+      return { provider, resourceType, id, connector, parts: Option.none() }
     }
-    return {
-      provider: referenced.provider,
-      resourceType: referenced.type,
-      id: referenced.instance,
-      connector: referenced.connection,
-    }
+    const { provider, type, instance, connection } = referenced
+    return { provider, resourceType: type, id: instance, connector: Option.some(connection), parts: Option.none() }
   }
 
-  return ordered.map((entry) => {
-    const resolvedResources: Record<string, DeploySetupLinkedResource> = {}
-    for (const [argName, targetRef] of Object.entries(entry.setup.resources ?? {})) {
-      resolvedResources[argName] = resolveLinked(targetRef)
-    }
-    const dependsOn = namedDependenciesOf(entry).filter((depName) => setupNames.has(depName))
-    return {
-      name: entry.name,
-      provider: entry.provider,
-      resourceType: entry.resourceType,
-      id: entry.id,
-      ...(entry.connector === undefined ? {} : { connector: entry.connector }),
-      dependsOn,
-      setup: {
-        resources: resolvedResources,
-        args: entry.setup.args ?? {},
-      },
-    }
-  })
+  return Array.getSomes([...ordered].map((name) => Option.fromUndefinedOr(setups.get(name)))).map(({ entry, setup }) => ({
+    name: entry.name,
+    provider: entry.provider,
+    resourceType: entry.resourceType,
+    id: entry.id,
+    connector: entry.connector,
+    dependsOn: dependenciesWithSetup(entry.name),
+    setup: {
+      resources: Record.map(Option.getOrElse(setup.resources, () => ({})), resolveLinked),
+      args: Option.getOrElse(setup.args, () => ({})),
+    },
+  }))
 }

@@ -8,7 +8,7 @@ import { makeFunctionReference } from "convex/server"
 import { Effect, Option, pipe, Redacted } from "effect"
 import { ChildProcessSpawner } from "effect/process"
 import { sealCredential } from "jive-abstract-connector"
-import { adminClient, ConvexCliDeployer } from "../src/deploy/convex-deployer"
+import { adminClient, ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS } from "../src/deploy/convex-deployer"
 
 /**
  * An organization's connectors and its CI gate on a real Convex backend, local and anonymous, on ports of its own
@@ -100,7 +100,7 @@ const runAdmin = (fn: string, args: Record<string, unknown>, component?: string)
 
 const deploy = () => Effect.runPromise(pipe(Effect.gen(function* () {
   const deployer = new ConvexCliDeployer({ spawner: yield* ChildProcessSpawner.ChildProcessSpawner, convex: convexCli, cwd: directory, base: { PATH: environment.PATH, HOME: home } })
-  yield* Effect.gen(() => deployer.deploy({ hosting: "selfHosted", url, adminKey: Redacted.make(adminKey) }, { organization: ORGANIZATION, githubOwner: { id: OWNER_ID, login: "fixture-gh" }, bindings: [] }))
+  yield* Effect.gen(() => deployer.deploy({ hosting: "selfHosted", url, adminKey: Redacted.make(adminKey) }, { ...DEPLOY_SETUP_DEFAULTS, organization: ORGANIZATION, githubOwner: { id: OWNER_ID, login: "fixture-gh" } }))
 }), Effect.provide(BunServices.layer)))
 
 beforeAll(async () => {

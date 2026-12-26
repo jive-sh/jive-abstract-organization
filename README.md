@@ -1138,5 +1138,9 @@ Upgrading to 0.40.0: `organizationHttpBase` takes only the address Jive recorded
 
 Upgrading to 0.41.0: `deploySetupFunctions` takes the `module` that exports the connector functions.
 
+Upgrading to 0.42.0: `ConvexCliDeployer.deploy` takes every part of a `DeploySetup`. A test that deploys spreads
+`DEPLOY_SETUP_DEFAULTS` before the `organization` and `githubOwner` it gives. `maybeSource`, an `Option`, is in place of
+`source`.
+
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

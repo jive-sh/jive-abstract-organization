@@ -10,13 +10,15 @@ import { Option } from "effect"
  */
 const scratch = resolve(import.meta.dir, "../.home/hook-output-test")
 const withManifest = resolve(scratch, "with-manifest")
+const withConnector = resolve(scratch, "with-connector")
 const withoutOrganization = resolve(scratch, "without-organization")
 const withoutManifest = resolve(scratch, "without-manifest")
 
 beforeAll(() => {
   rmSync(scratch, { recursive: true, force: true })
-  for (const directory of [withManifest, withoutOrganization, withoutManifest]) mkdirSync(directory, { recursive: true })
+  for (const directory of [withManifest, withConnector, withoutOrganization, withoutManifest]) mkdirSync(directory, { recursive: true })
   writeFileSync(resolve(withManifest, "package.json"), JSON.stringify({ jive: { organization: { name: "acme" } } }))
+  writeFileSync(resolve(withConnector, "package.json"), JSON.stringify({ jive: { organization: { name: "acme", connect: [{ mount: "packageRegistryNpm", variable: "REGISTRY_TOKEN", reach: ["*"] }] } } }))
   writeFileSync(resolve(withoutOrganization, "package.json"), JSON.stringify({ jive: {} }))
 })
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
@@ -76,6 +78,28 @@ test("deploy's failure outside GitHub Actions is on stderr", async () => {
   expect(result.exitCode).not.toBe(0)
   expect(result.stdout).toBe("")
   expect(result.stderr).toContain("GitHub Actions must identify the source repository")
+})
+
+/** What GitHub sets in a deploy job of acme's own repository. */
+const DEPLOY_JOB = { GITHUB_REPOSITORY: "acme-gh/app", GITHUB_REPOSITORY_ID: "42", GITHUB_REPOSITORY_OWNER: "acme-gh", GITHUB_REPOSITORY_OWNER_ID: "1001" }
+
+test.each([
+  { missing: "GITHUB_REPOSITORY", said: "GitHub Actions must identify the source repository" },
+  { missing: "GITHUB_REPOSITORY_ID", said: "GitHub Actions must identify the source repository" },
+  { missing: "GITHUB_REPOSITORY_OWNER", said: "the deploy runs only in a GitHub Actions job, which names its repository's owner" },
+  { missing: "GITHUB_REPOSITORY_OWNER_ID", said: "the deploy runs only in a GitHub Actions job, which names its repository's owner" },
+])("a deploy without $missing stops before it asks for a server", async ({ missing, said }) => {
+  const env = Object.fromEntries(Object.entries(DEPLOY_JOB).filter(([name]) => name !== missing))
+  const result = await runHook({ hook: "deploy", cwd: withManifest, env })
+  expect(result.exitCode).not.toBe(0)
+  expect(result.stderr).toContain(said)
+})
+
+const UNSET: ReadonlyArray<{ readonly given: string; readonly env: Readonly<Record<string, string>> }> = [{ given: "no value", env: {} }, { given: "an empty value", env: { REGISTRY_TOKEN: "" } }]
+test.each([...UNSET])("a deploy stops when a connector's variable has $given", async ({ env }) => {
+  const result = await runHook({ hook: "deploy", cwd: withConnector, env: { ...DEPLOY_JOB, ...env } })
+  expect(result.exitCode).not.toBe(0)
+  expect(result.stderr).toContain("the deploy job has no REGISTRY_TOKEN, which connects packageRegistryNpm")
 })
 
 test("an unknown hook's usage error is on stderr", async () => {

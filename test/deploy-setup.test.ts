@@ -1,12 +1,18 @@
 import { describe, expect, test } from "bun:test"
 import { BunServices } from "@effect/platform-bun"
-import { Cause, Effect, Exit, Layer, Logger, pipe, Redacted, Stream } from "effect"
+import { Cause, Effect, Exit, Layer, Logger, pipe, Redacted, Schema } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
-import { ConvexCliDeployer, type DeploySetup } from "../src/deploy/convex-deployer"
+import { ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS, type DeploySetup } from "../src/deploy/convex-deployer"
 import { decodeOrganizationManifest, resolveDeploySetupPlan } from "../src/deploy/manifest"
-import { isComputeNamedResource, isOrgNamedResource, resolveBindings } from "../src/deploy/named-resources"
+import {
+  BoundResource, DeploySetupResource, isComputeNamedResource, isOrgNamedResource, type ManifestResources, NamedResource, resolveBindings,
+} from "../src/deploy/named-resources"
 
 const ORGANIZATION = "jive-sh"
+
+/** The setup plan and the bindings as the deploy sends them. */
+const sentPlan = (resources: ManifestResources) => Schema.encodeSync(Schema.Array(DeploySetupResource))(resolveDeploySetupPlan(resources))
+const sentBindings = (resources: ManifestResources) => Schema.encodeSync(Schema.Array(BoundResource))(resolveBindings(resources))
 
 const decodeManifest = (organization: Record<string, unknown>) =>
   decodeOrganizationManifest(JSON.stringify({ jive: { organization: { name: ORGANIZATION, ...organization } } }))
@@ -60,11 +66,11 @@ describe("generic organization manifest resource wiring and static validation", 
       }),
     )
 
-    const entries = manifest.jive.organization.namedResources ?? []
+    const entries = manifest.jive.organization.namedResources
     expect(entries).toHaveLength(3)
     expect(entries.every(isOrgNamedResource)).toBe(true)
 
-    const plan = resolveDeploySetupPlan(manifest.jive.organization)
+    const plan = sentPlan(manifest.jive.organization)
     expect(plan).toEqual([
       {
         name: "jive-pkg",
@@ -139,10 +145,10 @@ describe("generic organization manifest resource wiring and static validation", 
       }),
     )
 
-    const entries = manifest.jive.organization.namedResources ?? []
+    const entries = manifest.jive.organization.namedResources
     expect(entries.filter(isComputeNamedResource)).toHaveLength(1)
     expect(entries.filter(isOrgNamedResource)).toHaveLength(1)
-    expect(resolveBindings(manifest.jive.organization)).toEqual([
+    expect(sentBindings(manifest.jive.organization)).toEqual([
       {
         workflow: "computeCheck",
         resource: "machines",
@@ -226,6 +232,23 @@ describe("generic organization manifest resource wiring and static validation", 
           },
           { ...validRepo, name: "shared" },
         ],
+      },
+      {
+        label: "one compute instance under two names",
+        namedResources: [
+          { provider: "compute", name: "one", type: "worker", connection: "computeDigitalOcean:owned", instance: "jive-compute-test" },
+          { provider: "compute", name: "two", type: "worker", connection: "computeDigitalOcean:owned", instance: "jive-compute-test" },
+        ],
+      },
+      { label: "resource id with a space around it", namedResources: [{ ...validRepo, id: "jive-sh/jive " }] },
+      { label: "resource id with a control character", namedResources: [{ ...validRepo, id: "jive-sh/\u0000jive" }] },
+      {
+        label: "linked resource with a part named like an object's own property",
+        namedResources: [{ name: "pkg", provider: "package-registry", resourceType: "package", id: "@jive-sh/jive", setup: { resources: { repository: { provider: "git-host", resourceType: "repository", id: "jive-sh/jive", parts: { constructor: "x" } } } } }],
+      },
+      {
+        label: "linked resource in place of the caller the server names",
+        namedResources: [validRepo, { name: "pkg", provider: "package-registry", resourceType: "package", id: "@jive-sh/jive", setup: { resources: { caller: "repo" } } }],
       },
       {
         label: "connector missing dot",
@@ -340,13 +363,15 @@ describe("generic organization manifest resource wiring and static validation", 
 })
 
 describe("ConvexCliDeployer deploy-time setup integration", () => {
-  const runDeployer = async (input: {
-    readonly namedResources?: DeploySetup["namedResources"]
-    readonly setupResources?: DeploySetup["setupResources"]
-    readonly functionSpec?: string
-    readonly setupReply?: string
-  }) => {
-    const calls: Array<{ readonly args: ReadonlyArray<unknown> }> = []
+  const exportsOf = (kind: "internal" | "public", ...identifiers: ReadonlyArray<string>) =>
+    JSON.stringify({ functions: identifiers.map((identifier) => ({ identifier, functionType: "Action", visibility: { kind } })) })
+  const DEPLOY = {
+    setup: { ...DEPLOY_SETUP_DEFAULTS, organization: ORGANIZATION, githubOwner: { id: "1001", login: "jive-sh" } } satisfies DeploySetup,
+    functionSpec: exportsOf("internal", "keys.js:initialize", "connectors.js:configurePasskeySigners", "connectors.js:runDeploySetup"),
+    setupReply: JSON.stringify({ status: "ready", results: [] }),
+  }
+  const runDeployer = async (input: { readonly setup: DeploySetup; readonly functionSpec: string; readonly setupReply: string }) => {
+    const calls: Array<{ readonly args: ReadonlyArray<string> }> = []
     const warnings: Array<string> = []
     const testLogger = Logger.make(({ logLevel, message }) => {
       if (logLevel === "Warn") warnings.push(String(message))
@@ -359,33 +384,17 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
           const spawner = ChildProcessSpawner.make((command) =>
             Effect.gen(function* () {
               if (command._tag !== "StandardCommand") throw new Error("expected StandardCommand")
-              calls.push({ args: command.args })
+              calls.push({ args: command.args.map(String) })
               let answer = ""
               if (command.args[0] === "env" && command.args[1] === "list") {
                 answer = "CONNECTION_KEY\nWORKER_SIGNING_KEY\n"
               }
               if (command.args[1] === "connectors:serverEnvironment") answer = "[]"
               if (command.args[0] === "function-spec") {
-                answer =
-                  input.functionSpec ??
-                  JSON.stringify({
-                    functions: [
-                      { identifier: "keys.js:initialize", functionType: "Action", visibility: { kind: "internal" } },
-                      {
-                        identifier: "connectors.js:configurePasskeySigners",
-                        functionType: "Action",
-                        visibility: { kind: "internal" },
-                      },
-                      {
-                        identifier: "connectors.js:runDeploySetup",
-                        functionType: "Action",
-                        visibility: { kind: "internal" },
-                      },
-                    ],
-                  })
+                answer = input.functionSpec
               }
               if (command.args[1] === "connectors:runDeploySetup") {
-                answer = input.setupReply ?? JSON.stringify({ status: "ready", results: [] })
+                answer = input.setupReply
               }
               return yield* realSpawner.spawn(
                 ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]),
@@ -401,13 +410,7 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
           yield* Effect.gen(() =>
             deployer.deploy(
               { hosting: "managed", url: "https://configured.convex.cloud", deployKey: Redacted.make("test-only") },
-              {
-                organization: ORGANIZATION,
-                githubOwner: { id: "1001", login: "jive-sh" },
-                bindings: [],
-                namedResources: input.namedResources,
-                setupResources: input.setupResources,
-              },
+              input.setup,
             ),
           )
         }),
@@ -417,7 +420,8 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
     return { calls, exit, warnings }
   }
 
-  const sampleSetupResources = [
+  /** One resource's setup, as the deploy sends it. */
+  const sent = [
     {
       name: "jive-pkg",
       provider: "package-registry",
@@ -431,15 +435,14 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
         args: { access: "public", workflowFile: "pipeline.yml", environment: "latest" },
       },
     },
-  ] as const
+  ]
+  const WITH_SETUP = { ...DEPLOY, setup: { ...DEPLOY.setup, setupResources: Schema.decodeSync(Schema.Array(DeploySetupResource))(sent) } }
 
   test("no-op when no setupResources are declared, and generic namedResources do not trigger computeLauncher requirements", async () => {
     const { calls, exit } = await runDeployer({
-      namedResources: [
-        { name: "jive-repo", provider: "git-host", resourceType: "repository", id: "jive-sh/jive" },
-      ],
-      setupResources: [],
-      functionSpec: JSON.stringify({ functions: [] }),
+      ...DEPLOY,
+      setup: { ...DEPLOY.setup, namedResources: [Schema.decodeSync(NamedResource)({ name: "jive-repo", provider: "git-host", resourceType: "repository", id: "jive-sh/jive" })] },
+      functionSpec: exportsOf("internal"),
     })
     expect(Exit.isSuccess(exit)).toBe(true)
     expect(calls.some(({ args }) => args[1] === "connectors:runDeploySetup")).toBe(false)
@@ -451,7 +454,7 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
 
   test("invokes connectors:runDeploySetup after keys:initialize and configurePasskeySigners and before workflows:register", async () => {
     const { calls, exit } = await runDeployer({
-      setupResources: sampleSetupResources,
+      ...WITH_SETUP,
       setupReply: JSON.stringify({
         status: "ready",
         results: [
@@ -474,13 +477,12 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
       "connectors:runDeploySetup",
       "workflows:register",
     ])
-    const setupCall = calls.find(({ args }) => args[1] === "connectors:runDeploySetup")
-    expect(setupCall?.args[2]).toBe(JSON.stringify({ resources: sampleSetupResources }))
+    expect(calls.filter(({ args }) => args[1] === "connectors:runDeploySetup").flatMap(({ args }) => args.slice(2)).join()).toBe(JSON.stringify({ resources: sent }))
   })
 
   test("logs clear warnings and completes deploy on attention statuses (inProgress, personNeeded, passkeyApproval)", async () => {
     const { exit, warnings } = await runDeployer({
-      setupResources: sampleSetupResources,
+      ...WITH_SETUP,
       setupReply: JSON.stringify({
         status: "attention",
         results: [
@@ -503,7 +505,7 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
 
   test("fails closed with clear per-resource diagnostics when connectors:runDeploySetup returns refused", async () => {
     const { calls, exit } = await runDeployer({
-      setupResources: sampleSetupResources,
+      ...WITH_SETUP,
       setupReply: JSON.stringify({
         status: "refused",
         results: [
@@ -530,8 +532,8 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
 
   test("fails closed when connectors:runDeploySetup is not exported as an internal Action", async () => {
     const missing = await runDeployer({
-      setupResources: sampleSetupResources,
-      functionSpec: JSON.stringify({ functions: [] }),
+      ...WITH_SETUP,
+      functionSpec: exportsOf("internal"),
     })
     expect(Exit.isFailure(missing.exit)).toBe(true)
     if (Exit.isFailure(missing.exit)) {
@@ -539,12 +541,8 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
     }
 
     const publicExport = await runDeployer({
-      setupResources: sampleSetupResources,
-      functionSpec: JSON.stringify({
-        functions: [
-          { identifier: "connectors.js:runDeploySetup", functionType: "Action", visibility: { kind: "public" } },
-        ],
-      }),
+      ...WITH_SETUP,
+      functionSpec: exportsOf("public", "connectors.js:runDeploySetup"),
     })
     expect(Exit.isFailure(publicExport.exit)).toBe(true)
   })
