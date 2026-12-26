@@ -17,7 +17,7 @@ const EXCEPTIONS: Readonly<Record<string, string>> = {
 }
 
 /** The systems Jive has connectors for. A comparison with any other name is caught by what it is compared with. */
-const PROVIDERS = ["github", "npm", "cloudflare", "digitalocean", "convex", "jira", "maple", "typesafe", "skill-sync"]
+const PROVIDERS = ["github", "npm", "cloudflare", "digitalocean", "convex", "jira", "maple", "typesafe"]
 const isProvider = (text: string) => PROVIDERS.includes(text.toLowerCase())
 /** `jira` for `JIRA_OAUTH_CLIENT_ID`: a setting only one connector reads. */
 const isProviderSetting = (name: string) => PROVIDERS.some((provider) => name.startsWith(`${provider.replace("-", "_").toUpperCase()}_`))

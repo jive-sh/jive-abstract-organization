@@ -268,26 +268,6 @@
     "exports": {}
   },
   {
-    "name": "jive-connector-skill-sync",
-    "version": "0.3.0",
-    "dependencies": {
-      "effect": "4.1.7",
-      "jive-abstract-connector": "0.14.0",
-      "jive-resource-provider-skill-files": "0.2.0"
-    },
-    "jive": {
-      "connector": {
-        "identity": "skillSyncIdentity",
-        "component": "skillFilesSkillSync",
-        "environment": [
-          "CONNECTION_KEY",
-          "SKILL_SYNC_API_URL"
-        ]
-      }
-    },
-    "exports": {}
-  },
-  {
     "name": "jive-connector-static-site-host-github-pages",
     "version": "0.2.2",
     "dependencies": {

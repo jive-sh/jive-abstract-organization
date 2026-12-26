@@ -56,7 +56,7 @@ function EMPTIED(): SourceFiles {
 test("the packages that can be added are the connectors of the redesign and every workflow", () => {
   expect(ADDABLE.map(({ name }) => name)).toEqual([
     ...["command-doc-maintenance", "comment-answering", "compute-check", "skill-refinement"].map((name) => `jive-agentic-workflow-${name}`),
-    ...["cloudflare", "convex", "digitalocean", "github", "jira", "maple", "npm", "skill-sync", "typesafe"].map((name) => `jive-connector-${name}`),
+    ...["cloudflare", "convex", "digitalocean", "github", "jira", "maple", "npm", "typesafe"].map((name) => `jive-connector-${name}`),
   ])
 })
 
