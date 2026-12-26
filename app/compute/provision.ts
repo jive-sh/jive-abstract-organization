@@ -4,7 +4,7 @@ import { Result } from "effect"
 import { sourceRepositoryOf } from "../../src/shared/source-repository"
 import { validComputeInstance } from "../../src/shared/compute-instance"
 import type { ConnectorInventory } from "../connectors/inventory"
-import { compute, type ComputeComponentApi } from "jive-abstract-resource-provider-compute"
+import { compute, type ComputeComponentApi } from "jive-resource-provider-compute"
 
 /** Deploy can use only the source repository's existing grants. Provisioning never replaces a grant or resizes a share. */
 export function provisionResource(organization: string, inventory: ConnectorInventory, components: Readonly<Record<string, object>>) {

@@ -69,7 +69,7 @@ interface GitHostConnection {
 
 /**
  * What this module calls on a connector whose connections provide git-host repositories (jive-connector-github's): the
- * connection functions every connector has, and the repository operations of `jive-abstract-resource-provider-git-host`.
+ * connection functions every connector has, and the repository operations of `jive-resource-provider-git-host`.
  */
 interface GitHostComponent {
   readonly connection: {

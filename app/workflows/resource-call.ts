@@ -1,10 +1,10 @@
 import type { BoundResource } from "@jive-sh/workflow-platform"
 import { isSafeId, type ProviderDefinition, type ResourceTypeDefinition } from "jive-abstract-connector"
-import { classifier } from "jive-abstract-resource-provider-classifier"
-import { compute } from "jive-abstract-resource-provider-compute"
-import { gitHost } from "jive-abstract-resource-provider-git-host"
-import { objectStore } from "jive-abstract-resource-provider-object-store"
-import { skillFiles } from "jive-abstract-resource-provider-skill-files"
+import { classifier } from "jive-resource-provider-classifier"
+import { compute } from "jive-resource-provider-compute"
+import { gitHost } from "jive-resource-provider-git-host"
+import { objectStore } from "jive-resource-provider-object-store"
+import { skillFiles } from "jive-resource-provider-skill-files"
 
 const providers: readonly ProviderDefinition[] = [classifier, compute, gitHost, objectStore, skillFiles]
 

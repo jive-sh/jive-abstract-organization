@@ -1,4 +1,4 @@
-import { compute } from "jive-abstract-resource-provider-compute"
+import { compute } from "jive-resource-provider-compute"
 import { isSafeId } from "jive-abstract-connector"
 
 /** A worker binding names its creation pool. A filesystem binding names the share itself. */

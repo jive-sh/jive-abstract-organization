@@ -3,7 +3,7 @@ import type { FunctionReference } from "convex/server"
 import type { ActivityModelBinding, BoundResource } from "@jive-sh/workflow-platform"
 import { v, type Infer } from "convex/values"
 import type { ConnectorIdentity } from "jive-abstract-connector"
-import type { GitHostPipelineIdentity } from "jive-abstract-resource-provider-git-host"
+import type { GitHostPipelineIdentity } from "jive-resource-provider-git-host"
 
 /**
  * One connector the organization installs: the name its component is mounted under, and the connector package's own

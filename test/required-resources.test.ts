@@ -1,5 +1,5 @@
 import { describe, expect, mock, test } from "bun:test"
-import { gitHost } from "jive-abstract-resource-provider-git-host"
+import { gitHost } from "jive-resource-provider-git-host"
 import { githubIdentity } from "jive-connector-github"
 import { requiredRepositoryFunctions } from "../app/connectors/required-repositories"
 import { ORGANIZATION_REQUIRED_RESOURCES } from "../app/required-resources"

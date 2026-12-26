@@ -1,6 +1,6 @@
 import { actionGeneric, type GenericActionCtx, type GenericDataModel } from "convex/server"
 import { v } from "convex/values"
-import type { GitHostComponentApi } from "jive-abstract-resource-provider-git-host"
+import type { GitHostComponentApi } from "jive-resource-provider-git-host"
 import { DEFAULT_BRANCH_REF, pipelineIdentitiesOf } from "../ci-gate/claims"
 import { ORGANIZATION_REQUIRED_RESOURCES } from "../required-resources"
 import { callerOfCall } from "./caller"

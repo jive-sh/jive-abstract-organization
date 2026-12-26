@@ -1,4 +1,4 @@
-import type { GitHostPipelineIdentity } from "jive-abstract-resource-provider-git-host"
+import type { GitHostPipelineIdentity } from "jive-resource-provider-git-host"
 import { GITHUB_OWNER_ID_VARIABLE } from "../../src/shared/organization-ci"
 import type { InstalledConnector } from "../connectors/inventory"
 
