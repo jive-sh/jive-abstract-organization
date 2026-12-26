@@ -857,10 +857,10 @@ its code still gets no machine. When the hold itself fails, nothing is activated
 scheduler. Repeated activation keeps one scheduled wake. The platform keeps checking live workers for
 completion and removal even when queues are empty. A legacy token can still heartbeat and finish the
 run that device already took. It cannot take another one. For a scoped connector, pass its trusted pool name
-as `workerScopedPool` to both `computeLauncherFunctions` and `workerFunctions`. Keep the same value in the
+to `computeLauncherFunctions` as `workerScopedPool` and to `workerFunctions` as `maybeWorkerScopedPool`, an `Option`. Keep the same value in the
 connector's `WORKER_SCOPED_POOL` setting. For the isolated test pool, set
 `env: { ...existingEnv, WORKER_SCOPED_POOL: "jive-compute-test" }` on the `computeDigitalOcean` component and
-pass `workerScopedPool: "jive-compute-test"` to both factories. Use only that pool and filesystem IDs beginning
+pass `workerScopedPool: "jive-compute-test"` and `maybeWorkerScopedPool: Option.some("jive-compute-test")`. Use only that pool and filesystem IDs beginning
 with `jive-compute-test/`. Confirm exactly one organization-visible connection to the selected team and
 match its ID to the manifest. Workers outside that pool must finish under their original configuration.
 Scoped cleanup excludes untagged orphans without a matching worker record.
@@ -908,7 +908,7 @@ definition is refused. Model generation separately requires the run's admitted m
 
 Every refusal before the connector answers `{ status: "refused", reason }`, the same shape a connector refuses with.
 The app exports `resourceCall` from its `workers` module and `resourceOfRun` and `callResource` from its `workflows`
-module, and passes `callResource` in `WorkerAccessInput.workflows`. Without it, `resourceCall` refuses every call.
+module, and passes the second in `WorkerAccessInput.workflows` as `maybeCallResource`. With none, `resourceCall` refuses every call.
 
 ## Worker access
 
@@ -923,9 +923,22 @@ optional `outside` (`@jive-sh/workflow-platform` 2.5.0, an outside service faile
 place, waits for the service's `retryAt` and counts no try. Files travel through
 authenticated HTTP routes, never public storage URLs. Feedback deduplicates by device and item id, refuses changed text
 and rate-limits each device. Tokens last ten minutes; issuing them and managing their keys belong to Jive's server.
-`feedback` is optional: without it, no feedback item is taken. The worker functions of the workflow comments (above)
-let a worker in by the same token and run checks (`workerChecks`), and only for runs of the workflow that answers
-comments.
+The worker functions of the workflow comments (above) let a worker in by the same token and run checks (`workerChecks`),
+and only for runs of the workflow that answers comments.
+
+An organization spreads `WORKER_ACCESS_DEFAULTS` first: with it alone, no feedback item is taken (`maybeFeedback`) and a
+worker's machine offers no models of its own (`workerModelResources`). Two settings have no default, since a worker may
+do more without them, so every organization says which it means:
+
+```ts
+const access: WorkerAccessInput = {
+  ...WORKER_ACCESS_DEFAULTS, organization, module: "workers", workflows,
+  // The one pool compute workers may belong to, or `Option.none()` for any.
+  maybeWorkerScopedPool: Option.some("jive-compute-test"),
+  // The workflows a worker must report the registered package version for, or `[]` for none.
+  requirePackageVersionFor: ["reviewing"],
+}
+```
 
 To keep older workers from taking incompatible steps during an upgrade, pass the workflow names to
 `workerFunctions` in `requirePackageVersionFor`. For example, with `requirePackageVersionFor: ["reviewing"]`,
@@ -952,7 +965,7 @@ the launcher has recorded the machine as ended or removed, whatever its expiry s
 
 `managedWorkerIssuer` prepares grants for long-lived workers using that same deployment key. It signs one purpose
 and its server-configured workflow list. The token expires at the deadline returned by the device authority or after
-ten minutes, whichever comes first. The issuer calls `ManagedWorkerAuthority.authorize` with the same proof before
+ten minutes, whichever comes first. The issuer calls `ManagedWorkerAuthority.findAuthorization` with the same proof before
 and after signing, then compares the account, membership, device, device key, expiry and issuer key.
 `managedWorkerTokenHttp` supplies an authority based on the three-minute device-bound Jive access token. The
 machine signs the organization, purpose, time and access-token digest. The grant cannot outlive that access token.
@@ -1174,6 +1187,13 @@ plus `CONNECTION_KEY` with no hardcoded connector variables in `jive-abstract-or
 2. Define `const components = { ... }` with each mount's `{ component, manifest, env }` (keeping only static overrides
    such as `REQUIRE_ACCOUNT_ACTIVATION: "true"` or `WORKER_SCOPED_POOL` in `env`, dropping manual `app.env.*` entries).
 3. Pass `defineApp({ env: connectorAppEnv(components) })` and `installConnectors({ app, installed: connectors, components })`.
+
+Upgrading to 0.59.0: `workerFunctions` and `workerHttp` take an `Option` for what may be absent. In `workers.ts`:
+1. Spread the defaults first, then say the two settings that have none, since a worker may do more without them:
+   `workerFunctions({ ...WORKER_ACCESS_DEFAULTS, maybeWorkerScopedPool: Option.some("<pool>"), requirePackageVersionFor: [], … })`.
+   `maybeWorkerScopedPool` was `workerScopedPool`. It is `Option.none()` where compute workers of any pool may take tasks.
+2. `feedback` becomes `maybeFeedback: Option.some({ … })`, and `callResource` in `workflows` becomes `maybeCallResource: Option.some(…)`.
+3. `workers:take` answers a known type, or null, where its type was `any`.
 
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

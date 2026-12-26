@@ -2,18 +2,19 @@ import { expect, test } from "bun:test"
 import { fileURLToPath } from "node:url"
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
 import { convexTest } from "convex-test"
-import { componentsGeneric, internalQueryGeneric, makeFunctionReference } from "convex/server"
+import { componentsGeneric, internalQueryGeneric, makeFunctionReference, type GenericSchema, type SchemaDefinition } from "convex/server"
 import { v } from "convex/values"
-import { Option } from "effect"
-import { workerFunctions, WORKER_ISSUER, type WorkflowReferences } from "../app/worker-access"
+import { Option, Schema } from "effect"
+import { WORKER_ACCESS_DEFAULTS, workerFunctions, WORKER_ISSUER, type WorkerAccessInput } from "../app/worker-access"
 import { workflowFunctions } from "../app/workflows/functions"
 import schema from "./comments/convex/schema"
 import { commentAnswering, reviewing } from "./comments/definitions"
+import { workflowReferences } from "./workflow-references"
 
 const path = fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/component/", import.meta.url))
 const modules = Object.fromEntries([...new Bun.Glob("**/*.ts").scanSync(path)]
   .filter((file) => !file.endsWith(".test.ts")).map((file) => [`./component/${file}`, () => import(path + file)]))
-const platformSchema = (await import(path + "schema.ts")).default
+const { default: platformSchema }: { readonly default: SchemaDefinition<GenericSchema, boolean> } = await import(path + "schema.ts")
 const source = { name: "review-package", version: "1.0.0" }
 const review = { workflow: reviewing.name, step: "review" }
 const tally = { workflow: commentAnswering.name, step: "tally" }
@@ -28,9 +29,8 @@ const identity = {
 
 async function fixture(requirePackageVersionFor = [review.workflow]) {
   const reads: string[] = []
-  const config = {
-    organization: identity.organization, module: "workers", requirePackageVersionFor,
-    workflows: new Proxy({} as WorkflowReferences, { get: (_, name) => makeFunctionReference<"mutation">(`workflows:${String(name)}`) }),
+  const access: WorkerAccessInput = {
+    ...WORKER_ACCESS_DEFAULTS, organization: identity.organization, module: "workers", requirePackageVersionFor, maybeWorkerScopedPool: Option.none(), workflows: workflowReferences,
   }
   const workflows = workflowFunctions({
     workflowNames: identity.workflows, workflows: [{ ...reviewing, package: Option.some(source) }, commentAnswering],
@@ -38,7 +38,7 @@ async function fixture(requirePackageVersionFor = [review.workflow]) {
   })
   const app = convexTest(schema, {
     "./convex/_generated/api.ts": async () => ({}),
-    "./convex/workers.ts": async () => workerFunctions(config),
+    "./convex/workers.ts": async () => workerFunctions(access),
     "./convex/workflows.ts": async () => ({
       ...workflows,
       registered: workflows.workflow,
@@ -63,17 +63,18 @@ async function fixture(requirePackageVersionFor = [review.workflow]) {
 
 test("only the exact registered package version can start a run, and a refusal leaves the task queued", async () => {
   const { app, worker, task, runs } = await fixture()
-  const registered = await app.query(makeFunctionReference<"query">("workflows:workflow"), { workflow: review.workflow })
+  const registered = Schema.decodeUnknownSync(Schema.Struct({ version: Schema.String, package: Schema.Unknown }))(await app.query(makeFunctionReference<"query">("workflows:workflow"), { workflow: review.workflow }))
   expect(registered.package).toEqual(source)
   expect(await worker.mutation(take, offer)).toBeNull()
   for (const packageVersions of [{}, { [source.name]: source.version }, { reviewing: registered.version }, { reviewing: "0.9.0" }, { reviewing: "1.0.1" }]) {
     expect(await worker.mutation(take, { ...offer, packageVersions })).toBeNull()
   }
   expect(await runs()).toEqual([])
-  expect((await app.query(makeFunctionReference<"query">("workflows:task"), { workflow: review.workflow, task })).stepRuns).toEqual([])
-  const taken = await worker.mutation(take, { ...offer, packageVersions: exact, worker: "someone-else" })
+  expect(await app.query(makeFunctionReference<"query">("workflows:task"), { workflow: review.workflow, task })).toMatchObject({ stepRuns: [] })
+  const taken: unknown = await worker.mutation(take, { ...offer, packageVersions: exact, worker: "someone-else" })
+  const { run } = Schema.decodeUnknownSync(Schema.Struct({ run: Schema.String }))(taken)
   expect(taken).toMatchObject({ ...review, task: { id: task } })
-  expect(await runs()).toMatchObject([{ device: identity.device, run: taken.run, task }])
+  expect(await runs()).toMatchObject([{ device: identity.device, run, task }])
 })
 
 test("a take sees a changed registration in the same transaction, including removal of provenance", async () => {

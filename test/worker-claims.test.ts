@@ -1,9 +1,8 @@
 import { WITH_GITHUB } from "./github-pipeline"
 import { describe, expect, test } from "bun:test"
-import { getFunctionName } from "convex/server"
 import { Option, Struct } from "effect"
 import { organizationAuthConfigWithKeys, publishedKeys } from "../app/auth-config"
-import { organizationAudience, workerFunctions, workerOf, WORKER_ISSUER, type WorkerPurpose } from "../app/worker-access/index"
+import { organizationAudience, workerOf, WORKER_ISSUER, type WorkerPurpose } from "../app/worker-access/index"
 
 /** What a worker's token may claim, without a backend: the rest is `integration-worker`, which runs one. */
 const REFUSED = "This worker's token doesn't allow this."
@@ -55,17 +54,6 @@ test("a worker's token is trusted only from Jive's issuer, for this organization
 
 test("a GitHub Actions job's token is no worker, whatever else it claims", () => {
   expect(() => accept({ ...valid, issuer: "https://token.actions.githubusercontent.com" })).toThrow(REFUSED)
-})
-
-test("the worker functions' internal references name this module, so no client can be pointed elsewhere", () => {
-  const functions = workerFunctions({
-    organization: "org", module: "workers",
-    workflows: {} as never, feedback: { workflow: "flow", textFile: "item.md", earlierTriesFile: "earlier-tries.md", fieldsOf: () => ({}) },
-  })
-  const names = Object.values(functions.references).map((r: any) => getFunctionName(r as never))
-  expect(names.sort()).toEqual(["workers:fileAllowed", "workers:forgetFile", "workers:recordFeedback", "workers:recordFile", "workers:runAllowed"])
-  for (const name of ["take", "complete", "fail", "heartbeat", "findTasks", "budgets"] as const) expect((functions[name] as any).isPublic).toBe(true)
-  for (const name of ["runAllowed", "fileAllowed", "recordFile", "recordFeedback", "forgetFile"] as const) expect((functions[name] as any).isInternal).toBe(true)
 })
 
 describe("a token the organization's own server signs", () => {

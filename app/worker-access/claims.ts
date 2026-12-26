@@ -21,7 +21,8 @@ export const organizationAccessAudience = (organization: string): string => `jiv
  * What a token may do. `work` takes tasks and reports on them; `intake` adds feedback items, nothing else. A token has
  * exactly one, and a purpose Jive adds later (such as a reader's) opens nothing here.
  */
-export type WorkerPurpose = "work" | "intake"
+export const WORKER_PURPOSES = ["work", "intake"] as const
+export type WorkerPurpose = (typeof WORKER_PURPOSES)[number]
 
 export interface Worker {
   /** Who signed the token: Jive's server, for a person's machine, or this organization's server, for a compute worker. */

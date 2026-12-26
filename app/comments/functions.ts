@@ -1,8 +1,8 @@
-import { type FunctionReference, mutationGeneric, queryGeneric } from "convex/server"
+import { type Auth, type FunctionReference, mutationGeneric, queryGeneric } from "convex/server"
 import { ConvexError, v } from "convex/values"
 import { Option } from "effect"
 import { callerOf } from "../callers"
-import { workerChecks, type WorkerCtx, type WorkerRun } from "../worker-access/checks"
+import { workerChecks, type WorkerRun } from "../worker-access/checks"
 import { refuseAgentName, refuseCommentText, refuseElementKey, refuseEmoji, refuseReplyKey, refuseVersion, isThumbsUp } from "./checks"
 import { type CommentAuthor, type Reactor, type WorkflowVersion, workflowVersionValidator } from "./tables"
 
@@ -52,6 +52,7 @@ type CommentRow = {
 
 type ReactionRow = { readonly _id: string; readonly comment: string; readonly emoji: string; readonly by: Reactor }
 
+type WorkerCtx = { readonly db: any; readonly auth: Auth }
 type Ctx = WorkerCtx & { readonly runQuery: any; readonly runMutation: any }
 
 const refuse = (tag: string, message: string): never => {

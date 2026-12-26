@@ -3,10 +3,11 @@ import { fileURLToPath } from "node:url"
 import { convexTest } from "convex-test"
 import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server"
 import { v } from "convex/values"
-import { Schema } from "effect"
+import { Option, Schema } from "effect"
 import { AgentRunner, TaskSchema, Workflow } from "@jive-sh/workflow-platform"
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
-import { workerFunctions, workerTables, WORKER_ISSUER, type WorkflowReferences } from "../app/worker-access"
+import { WORKER_ACCESS_DEFAULTS, workerFunctions, workerTables, WORKER_ISSUER } from "../app/worker-access"
+import { workflowReferences } from "./workflow-references"
 import { workflowAdmissionTables } from "../app/workflows/admission"
 import { workflowFunctions } from "../app/workflows/functions"
 import type { WorkerModelResources } from "../app/workflows/model-offers"
@@ -69,8 +70,8 @@ async function fixture(local = false) {
     }),
     "./convex/workflowView.ts": async () => workflowViewFunctions({ organization, workflows, components }),
     "./convex/workers.ts": async () => workerFunctions({
-      organization, module: "workers", workerModelResources,
-      workflows: new Proxy({} as WorkflowReferences, { get: (_, name) => mutation(String(name)) }),
+      ...WORKER_ACCESS_DEFAULTS, organization, module: "workers", workerModelResources, maybeWorkerScopedPool: Option.none(), requirePackageVersionFor: [],
+      workflows: workflowReferences,
     }),
   })
   const component = app.registerComponent<ComponentApi>(workflow, (await import(path + "schema.ts")).default, modules)

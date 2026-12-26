@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url"
-import { workerFunctions, workerTables, type WorkflowReferences } from "../app/worker-access"
+import { WORKER_ACCESS_DEFAULTS, workerFunctions, workerTables } from "../app/worker-access"
+import { workflowReferences } from "./workflow-references"
 import { newWorkerSigningKey } from "../app/worker-access/organization-tokens"
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
 import { expect, test } from "bun:test"
@@ -119,8 +120,9 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
   if (withModel) input.connectors.installed.push({ ...PLAIN, mount: "generator", identity: { system: "generator", name: "Generator", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } } })
   const launcher = computeLauncherFunctions(input)
   const workflows = workflowFunctions({ ...input, workflowNames: ["build"] })
-  const workers = workerFunctions({ organization, module: "workers", workerScopedPool: input.workerScopedPool,
-    workflows: new Proxy({} as WorkflowReferences, { get: (_, name) => makeFunctionReference<"mutation">("workflows:" + String(name)) }) })
+  const workers = workerFunctions({
+    ...WORKER_ACCESS_DEFAULTS, organization, module: "workers", maybeWorkerScopedPool: Option.some(input.workerScopedPool), requirePackageVersionFor: [], workflows: workflowReferences,
+  })
   const app = convexTest(defineSchema({ ...computeLauncherTables, ...resourceTables, ...workerTables, ...spendingLimitTables, ...workflowAdmissionTables }), {
     "./convex/workers.ts": async () => workers,
     "./convex/_generated/api.ts": async () => ({}),

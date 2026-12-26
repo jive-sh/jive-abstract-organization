@@ -3,7 +3,7 @@ import { Array, Option } from "effect"
 import { pipelineIdentitiesOf, type PipelineIdentity } from "./ci-gate/claims"
 import type { InstalledConnector } from "./connectors/inventory"
 import { WORKER_ISSUER, organizationAccessAudience, organizationAudience } from "./worker-access/claims"
-import { ORGANIZATION_WORKER_JWKS_PATH, organizationWorkerAudience, ownIssuerOfServer } from "./worker-access/organization-tokens"
+import { ORGANIZATION_WORKER_JWKS_PATH, organizationWorkerAudience, ownIssuerOfServer } from "./worker-access/own-issuer"
 
 /**
  * Where Jive's server publishes the keys it signs an organization's worker and access tokens with: the main server's

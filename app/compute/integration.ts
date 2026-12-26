@@ -1,6 +1,6 @@
 import { computeLauncherFunctions as platformFunctions, type ComputeLauncherInput, type WorkerCapability } from "@jive-sh/workflow-platform"
 import { Option, Predicate, Record } from "effect"
-import { ownIssuerOfServer, signWorkerToken, WORKER_SIGNING_KEY_VARIABLE } from "../worker-access/organization-tokens"
+import { findSigningKey, ownIssuerOfServer, signWorkerToken } from "../worker-access/organization-tokens"
 import { permissionsOf, resourcesOfStep } from "../workflows/declarations"
 import { workflowInstallation, type WorkflowInstallation } from "../workflows/functions"
 import { workflowHolder } from "../workflows/resources"
@@ -53,8 +53,8 @@ export const computeLauncherFunctions = (input: ComputeInstallation) => {
     },
     readSpendingLimit,
     organizationIssuer: () => Option.getOrUndefined(ownIssuerOfServer()),
-    signingKey: () => process.env[WORKER_SIGNING_KEY_VARIABLE],
-    signWorkerToken,
+    signingKey: () => Option.getOrUndefined(findSigningKey()),
+    signWorkerToken: ({ signingKey, ...token }) => signWorkerToken({ ...token, maybeSigningKey: Option.fromUndefinedOr(signingKey) }),
   })
   return { ...platform, prepare: prepareCompute({ ...scope, components, module }) }
 }

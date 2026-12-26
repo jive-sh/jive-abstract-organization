@@ -63,13 +63,13 @@ export { workflowAdmissionTables } from "./workflows/admission"
 export { type ResourceUseRecords } from "./workflows/resource-uses"
 export { resourceTables, resourceUseValidator, type ResourceUse } from "./workflows/resources"
 export {
-  WORKER_ISSUER, organizationAccessAudience, organizationAudience, workerOf, workerTables, workerFunctions, workerHttp,
-  type Worker, type WorkerAccessInput, type WorkerHttpReferences, type WorkerPurpose, type WorkflowReferences,
+  WORKER_ACCESS_DEFAULTS, WORKER_ISSUER, organizationAccessAudience, organizationAudience, workerOf, workerTables, workerFunctions, workerHttp,
+  type FeedbackSettings, type Worker, type WorkerAccessInput, type WorkerHttpReferences, type WorkerPurpose, type WorkflowReferences,
 } from "./worker-access/index"
 export {
   computeDevice, newWorkerSigningKey, ORGANIZATION_WORKER_JWKS_PATH, organizationWorkerAudience, organizationWorkerJwks, signWorkerToken, WORKER_SIGNING_KEY_VARIABLE, workerJwksOf,
 } from "./worker-access/organization-tokens"
-export { managedWorkerIssuer, type ManagedWorkerAuthority, type ManagedWorkerAuthorization } from "./worker-access/managed-issuer"
+export { MANAGED_ISSUER_DEFAULTS, managedWorkerIssuer, type ManagedWorkerAuthority, type ManagedWorkerAuthorization } from "./worker-access/managed-issuer"
 export { managedWorkerTokenHttp } from "./worker-access/device-authority"
 export { repositoryAccountFunctions, repositoryAccountTables } from "./connectors/repository-accounts"
 export { ORGANIZATION_REQUIRED_RESOURCES, type OrganizationRequiredResource } from "./required-resources"
