@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { Array, Option } from "effect"
 import { readdirSync, readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import ts from "typescript"
@@ -28,9 +29,10 @@ const namesConnector = (node: ts.Node) => /(^|\.)(system|mount)$/.test(node.getT
 const decisionsByName = (text: string): ReadonlyArray<string> => {
   const source = ts.createSourceFile("code.ts", text, ts.ScriptTarget.Latest, true)
   const found = new Set<string>()
+  const lines = text.split("\n")
   const report = (node: ts.Node) => {
-    const line = source.getLineAndCharacterOfPosition(node.getStart()).line
-    found.add(`${line + 1}: ${text.split("\n")[line]!.trim()}`)
+    const { line } = source.getLineAndCharacterOfPosition(node.getStart())
+    found.add(`${line + 1}: ${Option.getOrThrow(Array.get(lines, line)).trim()}`)
   }
   const visit = (node: ts.Node): void => {
     if (ts.isStringLiteralLike(node) && isProvider(node.text) && !ts.isImportDeclaration(node.parent)) report(node)
@@ -47,7 +49,7 @@ const decisionsByName = (text: string): ReadonlyArray<string> => {
 }
 
 const root = resolve(import.meta.dir, "..")
-const files = (readdirSync(resolve(root, "app"), { recursive: true }) as Array<string>)
+const files = readdirSync(resolve(root, "app"), { recursive: true, encoding: "utf8" })
   .map((file) => `app/${file.replaceAll("\\", "/")}`)
   .filter((file) => file.endsWith(".ts"))
 const deciding = new Map(files.map((file) => [file, decisionsByName(readFileSync(resolve(root, file), "utf8"))] as const).filter(([, found]) => found.length > 0))

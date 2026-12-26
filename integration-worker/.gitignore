@@ -2,4 +2,3 @@
 .env.local
 convex/_generated
 convex/keys.ts
-.keys.json
