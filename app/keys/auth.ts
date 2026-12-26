@@ -3,7 +3,7 @@ import { Option } from "effect"
 import { callerOf, type Caller } from "../callers"
 import { liveLaunch } from "../compute/launcher-tables"
 import { workerOf, type Worker } from "../worker-access/claims"
-import { organizationIssuer } from "../worker-access/organization-tokens"
+import { ownIssuerOfServer } from "../worker-access/organization-tokens"
 
 /**
  * Authorization for organization passkey and SSH key APIs. Reuses the organization's existing `callerOf` and
@@ -99,7 +99,7 @@ export const requirePasskeyCaller = async (
 
   let worker: Worker
   try {
-    worker = workerOf(identity, { organization: input.organization, purpose: "work", ownIssuer: organizationIssuer() })
+    worker = workerOf(Option.fromNullOr(identity), { organization: input.organization, purpose: "work", maybeOwnIssuer: ownIssuerOfServer() })
   } catch {
     return refuseAccess("This caller may not use organization passkeys.")
   }

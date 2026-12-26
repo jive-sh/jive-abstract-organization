@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { Option } from "effect"
 import { workerOf, type WorkerPurpose } from "../app/worker-access/claims"
 import { managedWorkerIssuer, type ManagedWorkerAuthorization } from "../app/worker-access/managed-issuer"
 import { newWorkerSigningKey, workerJwksOf } from "../app/worker-access/organization-tokens"
@@ -39,10 +40,10 @@ for (const purpose of ["work", "intake"] as const) {
     expect(decodedHeader).toEqual({ alg: "ES256", typ: "JWT", kid: published!.kid })
     const publicKey = await crypto.subtle.importKey("jwk", published as JsonWebKey, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"])
     expect(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, publicKey, Buffer.from(signature, "base64url"), new TextEncoder().encode(`${header}.${payload}`))).toBe(true)
-    expect(workerOf({ ...claims, issuer }, { organization, purpose, ownIssuer: issuer })).toEqual({
+    expect(workerOf(Option.some({ ...claims, issuer }), { organization, purpose, maybeOwnIssuer: Option.some(issuer) })).toEqual({
       issuedBy: "organization", device: "device", deviceName: "Long-lived worker", workflows: workflows[purpose],
     })
-    expect(() => workerOf({ ...claims, issuer }, { organization, purpose: purpose === "work" ? "intake" : "work", ownIssuer: issuer })).toThrow()
+    expect(() => workerOf(Option.some({ ...claims, issuer }), { organization, purpose: purpose === "work" ? "intake" : "work", maybeOwnIssuer: Option.some(issuer) })).toThrow()
   })
 }
 

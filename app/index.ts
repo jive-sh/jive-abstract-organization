@@ -3,7 +3,7 @@
  * workflows, the functions over them, resource binding, the CI gate and worker access. Kept apart from the package's
  * main entry, which holds the CLI's deploy code and `jive create`'s hook, neither of which Convex can bundle.
  */
-export { organizationAuthConfig, JIVE_JWKS_URL } from "./auth-config"
+export { organizationAuthConfig, organizationAuthConfigWithKeys, publishedKeys, JIVE_JWKS_URL, type TrustedKeys } from "./auth-config"
 export { callerOf, type Caller, type CallerAnswer } from "./callers"
 export {
   commentTables, workflowCommentFunctions, WORKFLOW_COMMENTS_SERVICE,

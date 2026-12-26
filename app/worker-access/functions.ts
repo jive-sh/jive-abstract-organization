@@ -9,11 +9,12 @@ import {
   queryGeneric,
 } from "convex/server"
 import { ConvexError, v } from "convex/values"
+import { Option } from "effect"
 import { outsideFailureValidator } from "@jive-sh/workflow-platform"
 import { refuseWorkflow, workerOf } from "./claims"
 import { workerChecks } from "./checks"
 import { deviceResources, modelOffer, type ModelReport, type WorkerModelResources } from "../workflows/model-offers"
-import { organizationIssuer } from "./organization-tokens"
+import { ownIssuerOfServer } from "./organization-tokens"
 import {
   MAX_ERROR_BYTES,
   MAX_FEEDBACK_BYTES,
@@ -373,7 +374,7 @@ export const workerHttp = (input: WorkerAccessInput, references: WorkerHttpRefer
     storeFile: httpActionGeneric(async (ctx: any, request: Request) => {
       const identity = await identityOf(ctx)
       try {
-        workerOf(identity, { organization: input.organization, purpose: "work", ownIssuer: organizationIssuer() })
+        workerOf(Option.fromNullOr(identity), { organization: input.organization, purpose: "work", maybeOwnIssuer: ownIssuerOfServer() })
       } catch {
         return answer(403, refusedBody)
       }
@@ -404,7 +405,7 @@ export const workerHttp = (input: WorkerAccessInput, references: WorkerHttpRefer
       const ref = url.searchParams.get("ref") ?? ""
       let allowed: unknown = null
       try {
-        workerOf(identity, { organization: input.organization, purpose: "work", ownIssuer: organizationIssuer() })
+        workerOf(Option.fromNullOr(identity), { organization: input.organization, purpose: "work", maybeOwnIssuer: ownIssuerOfServer() })
         if (run.length === 0 || ref.length === 0) return answer(400, { refused: true, reason: "a file read needs a run and a file" })
         allowed = await ctx.runQuery(references.fileAllowed, { run, ref })
       } catch {
@@ -418,7 +419,7 @@ export const workerHttp = (input: WorkerAccessInput, references: WorkerHttpRefer
     addFeedback: httpActionGeneric(async (ctx: any, request: Request) => {
       const identity = await identityOf(ctx)
       try {
-        const who = workerOf(identity, { organization: input.organization, purpose: "intake", ownIssuer: organizationIssuer() })
+        const who = workerOf(Option.fromNullOr(identity), { organization: input.organization, purpose: "intake", maybeOwnIssuer: ownIssuerOfServer() })
         if (input.feedback === undefined) return answer(403, refusedBody)
         refuseWorkflow(who, input.feedback.workflow)
       } catch {

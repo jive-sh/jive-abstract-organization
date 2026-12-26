@@ -1,4 +1,5 @@
 import { httpActionGeneric } from "convex/server"
+import { Option } from "effect"
 import type { WorkerPurpose } from "./claims"
 
 /**
@@ -25,8 +26,8 @@ export const organizationWorkerAudience = (organization: string): string => `jiv
 /** The device a launcher-started worker's token names: `compute:<the compute connector's worker id>`. */
 export const computeDevice = (worker: string): string => `compute:${worker}`
 
-/** The server's own issuer, `CONVEX_SITE_URL`, which Convex sets on every deployment; undefined outside one. */
-export const organizationIssuer = (): string | undefined => process.env["CONVEX_SITE_URL"]
+/** The server's own issuer, `CONVEX_SITE_URL`, which Convex sets on every deployment; none outside one. */
+export const ownIssuerOfServer = (): Option.Option<string> => Option.fromUndefinedOr(process.env["CONVEX_SITE_URL"])
 
 const base64url = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")
 const base64urlJson = (value: unknown): string => base64url(new TextEncoder().encode(JSON.stringify(value)))

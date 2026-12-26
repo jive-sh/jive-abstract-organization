@@ -1,4 +1,5 @@
 import { ConvexError } from "convex/values"
+import { Option } from "effect"
 
 /**
  * WHO A WORKER IS: a token Jive's server signed for one machine of the organization's owner, for one purpose, which lasts
@@ -33,8 +34,8 @@ export interface Worker {
   readonly workflows: ReadonlyArray<string>
 }
 
-const strings = (value: unknown): ReadonlyArray<string> | null =>
-  Array.isArray(value) && value.every((entry): entry is string => typeof entry === "string" && entry.length > 0 && entry.length <= 200) ? value : null
+const isName = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 200
+const isWorkflowList = (value: unknown): value is ReadonlyArray<string> => Array.isArray(value) && value.length > 0 && value.length <= 20 && value.every(isName)
 
 /** What a caller is told it may not do: one answer, so a token of another organization or purpose learns nothing. */
 export const REFUSED = "This worker's token doesn't allow this."
@@ -43,34 +44,38 @@ const refuse = (): never => {
   throw new ConvexError({ tag: "WorkerRefused", message: REFUSED })
 }
 
+const issuedByOf = (issuer: unknown, maybeOwnIssuer: Option.Option<string>): Option.Option<Worker["issuedBy"]> => {
+  if (issuer === WORKER_ISSUER) return Option.some("jive")
+  return Option.map(Option.filter(maybeOwnIssuer, (own) => own === issuer), () => "organization")
+}
+
 /**
  * The worker a token names, for one organization and purpose. The identity is Convex's, already checked against the
  * issuer's keys, the audience and the expiry: this checks what it claims, before anything is read or written.
  */
 export const workerOf = (
-  identity: Record<string, unknown> | null,
+  maybeIdentity: Option.Option<Readonly<Record<string, unknown>>>,
   expected: {
     readonly organization: string
     readonly purpose: WorkerPurpose
-    /** This server's own issuer (`CONVEX_SITE_URL`), whose tokens name only a compute worker; unset, it signs none. */
-    readonly ownIssuer?: string | undefined
+    /** This server's own issuer (`CONVEX_SITE_URL`), whose tokens name only a compute worker; with none, it signs none. */
+    readonly maybeOwnIssuer: Option.Option<string>
   },
 ): Worker => {
-  if (identity === null) return refuse()
-  const workflows = strings(identity["workflows"])
-  const issuedBy = identity["issuer"] === WORKER_ISSUER ? "jive" : expected.ownIssuer !== undefined && identity["issuer"] === expected.ownIssuer ? "organization" : null
-  if (issuedBy === null) return refuse()
+  if (Option.isNone(maybeIdentity)) return refuse()
+  const identity = maybeIdentity.value
+  const maybeIssuedBy = issuedByOf(identity["issuer"], expected.maybeOwnIssuer)
+  if (Option.isNone(maybeIssuedBy)) return refuse()
+  const issuedBy = maybeIssuedBy.value
   if (issuedBy === "organization") {
     const compute = typeof identity["device"] === "string" && identity["device"].startsWith("compute:")
-    if (compute ? expected.purpose !== "work" || identity["workerKind"] !== undefined : identity["workerKind"] !== "managed") return refuse()
+    const maybeWorkerKind = Option.fromUndefinedOr(identity["workerKind"])
+    if (compute ? expected.purpose !== "work" || Option.isSome(maybeWorkerKind) : !Option.contains(maybeWorkerKind, "managed")) return refuse()
   }
   if (identity["organization"] !== expected.organization) return refuse()
   if (identity["purpose"] !== expected.purpose) return refuse()
-  const device = identity["device"]
-  const deviceName = identity["deviceName"]
-  if (typeof device !== "string" || device.length === 0 || device.length > 200) return refuse()
-  if (typeof deviceName !== "string" || deviceName.length === 0 || deviceName.length > 200) return refuse()
-  if (workflows === null || workflows.length === 0 || workflows.length > 20) return refuse()
+  const { device, deviceName, workflows } = identity
+  if (!isName(device) || !isName(deviceName) || !isWorkflowList(workflows)) return refuse()
   return { issuedBy, device, deviceName, workflows }
 }
 

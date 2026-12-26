@@ -1,7 +1,8 @@
 import { httpActionGeneric } from "convex/server"
+import { Option } from "effect"
 import { WORKER_ISSUER, type WorkerPurpose } from "./claims"
 import { managedWorkerIssuer, type ManagedWorkerAuthority } from "./managed-issuer"
-import { organizationIssuer } from "./organization-tokens"
+import { ownIssuerOfServer } from "./organization-tokens"
 
 const ACCESS_TOKEN_MS = 180_000
 const SIGNATURE_WINDOW_MS = 60_000
@@ -44,14 +45,14 @@ export const managedWorkerTokenHttp = (input: {
   readonly workflows: Readonly<Record<WorkerPurpose, ReadonlyArray<string>>>
 }) => httpActionGeneric(async (ctx, request) => {
   const refuse = () => Response.json({ error: "Worker grant is unavailable." }, { status: 403, headers: { "cache-control": "no-store" } })
-  const issuer = organizationIssuer()
+  const maybeIssuer = ownIssuerOfServer()
   const bearer = /^Bearer ([\w-]+\.[\w-]+\.[\w-]+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
-  if (!issuer || !bearer || bearer.length > 8192) return refuse()
+  if (Option.isNone(maybeIssuer) || maybeIssuer.value === "" || !bearer || bearer.length > 8192) return refuse()
   const { purpose, signedAt, signature } = await request.json().catch(() => null) ?? {}
   if ((purpose !== "work" && purpose !== "intake") || typeof signedAt !== "number" || typeof signature !== "string") return refuse()
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(bearer))
   const tokenHash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")
-  const issue = managedWorkerIssuer({ ...input, issuer, authority: deviceWorkerAuthority(() => ctx.auth.getUserIdentity()) })
+  const issue = managedWorkerIssuer({ ...input, issuer: maybeIssuer.value, authority: deviceWorkerAuthority(() => ctx.auth.getUserIdentity()) })
   return issue(purpose, { tokenHash, signedAt, signature }).then(
     (grant) => Response.json(grant, { headers: { "cache-control": "no-store" } }),
     refuse,

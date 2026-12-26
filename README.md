@@ -29,15 +29,17 @@ server, built from this abstract and deployed from the organization's repository
     `installed.ts`'s `workflowNames`, read from each workflow package's `<package>/workflow-names`, a module that imports
     nothing (0.23.0). Convex evaluates `convex.config.ts` within one second on every push, so the config loads none of
     the workflows' code: the definitions, which load every step's code, stay in `installedWorkflows.ts`.
-- For `auth.config.ts`: `organizationAuthConfig({ organization, githubActionsJwks?, jive? })`, the only callers the
-  server knows: GitHub Actions (issuer `https://token.actions.githubusercontent.com`, GitHub's keys, RS256) and Jive's
-  server (issuer `https://api.jive.sh`, ES256, keys at `JIVE_JWKS_URL`, the main server's `/.well-known/jwks.json`), each
-  only for this organization's audience, `jive-organization:<organization>`. `jive.audiences` adds an audience Jive signs
-  for this organization (the app's token, once Jive defines it) under the same keys. Where the server knows its own
-  address (`CONVEX_SITE_URL`, which Convex sets), it also trusts itself for its compute workers (Worker access, below).
-  Tests pass their own key sets, and `own` for the server's own issuer. Convex evaluates the auth config within one
-  second when the app is pushed, so the template's `auth.config.ts` imports this from `app/auth-config.js` and the
-  organization's name from `organization.ts`, never from `installed.ts`, which loads every connector package.
+- For `auth.config.ts`: `organizationAuthConfig({ organization, installed })`, the only callers the server knows: the
+  pipelines of each git host connector in `installed`, by the issuer and keys its identity declares (GitHub Actions:
+  issuer `https://token.actions.githubusercontent.com`, GitHub's keys, RS256), and Jive's server (issuer
+  `https://api.jive.sh`, ES256, keys at `JIVE_JWKS_URL`, the main server's `/.well-known/jwks.json`), for this
+  organization's workers (`jive-organization:<organization>`) and its people (`jive-organization-access:<organization>`).
+  Where the server knows its own address (`CONVEX_SITE_URL`, which Convex sets), it also trusts itself for its compute
+  workers (Worker access, below). Tests that sign their own tokens call
+  `organizationAuthConfigWithKeys({ ...publishedKeys(), organization, installed, jiveJwks })`, with the keys they replace
+  (0.38.0). Convex evaluates the auth config within one second when the app is pushed, so the template's
+  `auth.config.ts` imports this from `app/auth-config.js`, which loads neither the workflows nor the connectors'
+  functions.
 - For the app's function modules:
   - `connectorFunctions({ organization, installed, components, signInOf? })`, the functions over the connectors (below).
   - `computeFunctions({ organization, mount, system, components })`: `allow`, `run`, `get`, `remove`, `createFilesystem` and
@@ -1120,6 +1122,10 @@ each an Effect `Option` of the identity and of the GitHub owner:
 `callerOf(Option.fromNullOr(await ctx.auth.getUserIdentity()), { …, maybeGithubOwnerId: Option.fromUndefinedOr(process.env[GITHUB_OWNER_ID_VARIABLE]) })`.
 A caller written for an earlier version doesn't compile. `PipelineCiJob` holds `maybeEnvironment` in place of
 `environment`.
+
+Upgrading to 0.38.0: `organizationAuthConfig` takes only `organization` and `installed`. A fixture that gave it other
+keys calls `organizationAuthConfigWithKeys`. `workerOf` takes an `Option` of the identity, and `maybeOwnIssuer` in place
+of `ownIssuer`.
 
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { Option, Struct } from "effect"
-import { organizationAuthConfig, JIVE_JWKS_URL } from "../app/auth-config"
+import { organizationAuthConfig, organizationAuthConfigWithKeys, publishedKeys, JIVE_JWKS_URL } from "../app/auth-config"
 import { callerOf } from "../app/callers"
 import { JOB_TOKEN_MAX_AGE_MS, pipelineCiJobOf, pipelineJobOf, type GateExpectation } from "../app/ci-gate/claims"
 import { GITHUB_ACTIONS_ISSUER, GITHUB_ACTIONS_JWKS_URL, GITHUB_PIPELINE, WITH_GITHUB } from "./github-pipeline"
@@ -157,7 +157,7 @@ describe("the organization's auth config", () => {
   })
 
   test("takes other key sets in place of GitHub's and Jive's, each its own", () => {
-    const providers = organizationAuthConfig({ organization: "o", installed: WITH_GITHUB, pipelineJwks: "data:github", jive: { jwks: "data:jive", accessJwks: "data:access" } }).providers
+    const providers = organizationAuthConfigWithKeys({ ...publishedKeys(), organization: "o", installed: WITH_GITHUB, pipelineJwksOf: () => "data:github", jiveJwks: "data:jive", jiveAccessJwks: "data:access" }).providers
     expect(providers.map(({ jwks }) => jwks)).toEqual(["data:github", "data:jive", "data:access"])
   })
 })

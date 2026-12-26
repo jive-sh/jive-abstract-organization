@@ -1,8 +1,9 @@
 import { computeLauncherFunctions as platformFunctions, type ComputeLauncherInput, type WorkerCapability } from "@jive-sh/workflow-platform"
+import { Option } from "effect"
 import { workflowInstallation, type WorkflowInstallation } from "../workflows/functions"
 import { workflowHolder } from "../workflows/resources"
 import { readSpendingLimit } from "../workflows/spending-limit"
-import { organizationIssuer, signWorkerToken, WORKER_SIGNING_KEY_VARIABLE } from "../worker-access/organization-tokens"
+import { ownIssuerOfServer, signWorkerToken, WORKER_SIGNING_KEY_VARIABLE } from "../worker-access/organization-tokens"
 import { prepareCompute, requireActiveCompute } from "./prepare"
 
 interface ComputeInstallation extends Pick<ComputeLauncherInput, "module" | "mount" | "workerModule" | "workerScopedPool" | "workflows" | "components" | "organization"> {
@@ -47,7 +48,7 @@ export function computeLauncherFunctions(input: ComputeInstallation) {
       },
     },
     readSpendingLimit,
-    organizationIssuer,
+    organizationIssuer: () => Option.getOrUndefined(ownIssuerOfServer()),
     signingKey: () => process.env[WORKER_SIGNING_KEY_VARIABLE],
     signWorkerToken,
   })
