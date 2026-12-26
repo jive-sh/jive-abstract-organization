@@ -4,7 +4,7 @@ import { Array, Option, Predicate, Record, Schema } from "effect"
 import type { ConnectorIdentity } from "jive-abstract-connector"
 import { findEnabledAccount } from "../named-resources/account"
 import { componentFunction, findComponentFunction, type ComponentFunction } from "./component-function"
-import { ProvidedTypes } from "./connection-answers"
+import { AttachedConnections, ProvidedTypes } from "./connection-answers"
 
 /**
  * One connector the organization installs: the name its component is mounted under, and the connector package's own
@@ -78,7 +78,6 @@ export interface ConnectionAddress {
 const TypesWithPermissions = Schema.Array(Schema.Struct({
   provider: Schema.String, type: Schema.String, permissions: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
 }))
-const AttachedConnections = Schema.Array(Schema.Struct({ connection: Schema.String }))
 const AttachedAccounts = Schema.Array(Schema.Struct({
   connection: Schema.String,
   account: Schema.Struct({ id: Schema.String }),

@@ -6,6 +6,9 @@ export const ResourceType = Schema.Struct({ provider: Schema.String, resourceTyp
 /** What a connector's `connection.types` answers: each resource type it offers, by its provider. */
 export const ProvidedTypes = Schema.Array(Schema.Struct({ provider: Schema.String, type: Schema.String }))
 
+/** What a connector's `connection.forOrganization` answers, as far as naming each of the organization's connections goes. */
+export const AttachedConnections = Schema.Array(Schema.Struct({ connection: Schema.String }))
+
 /** What a connector's `connection.offers` answers: each resource type a person can enable. */
 export const Offers = Schema.mutable(Schema.Array(Schema.Struct({
   ...ResourceType.fields, label: Schema.String, description: Schema.String, permissions: Schema.mutable(Schema.Array(Schema.String)),

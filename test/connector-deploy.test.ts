@@ -23,7 +23,7 @@ describe("connecting from a pipeline variable", () => {
   const settling = (connect: object) => {
     const settled: Array<unknown> = []
     const unused = () => Promise.reject(new Error("a deploy's connect asks for no such thing"))
-    const accounts: RepositoryAccounts = { list: unused, resolve: unused, observeJob: unused, reconcileSignIn: (_ctx, mount, starting) => { settled.push({ mount, starting }); return Promise.resolve(NULL) } }
+    const accounts: RepositoryAccounts = { list: unused, resolve: unused, observeJob: unused, movePins: unused, reconcileSignIn: (_ctx, mount, starting) => { settled.push({ mount, starting }); return Promise.resolve(NULL) } }
     const server: Server = {
       ...SERVER, settings: { ...SERVER.settings, signInOf: { observabilityDatadog: (value) => `key:${value}` }, maybeRepositoryAccounts: Option.some(accounts) },
       connectors: { ...SERVER.connectors, observabilityDatadog: { ...datadog, signIn: { ...datadog.signIn, connect } } },

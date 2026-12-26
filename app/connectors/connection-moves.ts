@@ -7,7 +7,7 @@ import { Array, Option, Record, Schema } from "effect"
 import { componentFunction } from "./component-function"
 import { ProvidedTypes } from "./connection-answers"
 import type { InstalledConnector } from "./inventory"
-import type { RepositoryAccounts } from "./repository-accounts"
+import type { AccountModel, RepositoryAccounts } from "./repository-accounts"
 
 const providedResource = v.object({ provider: v.string(), resourceType: v.string() })
 
@@ -62,8 +62,10 @@ export const connectionMoveStepValidator = v.object({
 export type ConnectionMoveStep = Infer<typeof connectionMoveStepValidator>
 
 type MoveModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof connectionMoveTables, true>>
+/** The pins move with their connection, in the tables an organization has that gives `maybeRepositoryAccounts`. */
+type MoveWithPinsModel = MoveModel & AccountModel
 const internalAction: ActionBuilder<MoveModel, "internal"> = internalActionGeneric
-const internalMutation: MutationBuilder<MoveModel, "internal"> = internalMutationGeneric
+const internalMutation: MutationBuilder<MoveWithPinsModel, "internal"> = internalMutationGeneric
 const internalQuery: QueryBuilder<MoveModel, "internal"> = internalQueryGeneric
 
 /** Convex sends null for a function that returns nothing. */
@@ -108,8 +110,6 @@ export const connectionMoveFunctions = (input: {
     return componentFunction<Type>(input.components, { mount, module: "connection", name })
   }
 
-  const maybeMovePins = Option.flatMap(input.maybeRepositoryAccounts, ({ movePins }) => Option.fromUndefinedOr(movePins))
-
   return {
     /** What the deploy moves now: each replaced connector with what it offered, the replacing one, and what's already moved. */
     connectionMovePlan: internalQuery({
@@ -145,7 +145,7 @@ export const connectionMoveFunctions = (input: {
         for (const move of moves) {
           const maybeExisting = Option.fromNullOr(await ctx.db.query("connectionMoves").withIndex("by_from", (q) => q.eq("from", move.from)).unique())
           const maybeNew = Option.filter(Option.fromNullOr(move.to), (to) => !Option.exists(maybeExisting, (existing) => existing.to === to))
-          if (Option.isSome(maybeNew) && Option.isSome(maybeMovePins)) await maybeMovePins.value(ctx, { from: move.from, to: maybeNew.value })
+          if (Option.isSome(maybeNew) && Option.isSome(input.maybeRepositoryAccounts)) await input.maybeRepositoryAccounts.value.movePins(ctx, { from: move.from, to: maybeNew.value })
           const row = { ...move, at: Date.now() }
           await Option.match(maybeExisting, { onNone: () => ctx.db.insert("connectionMoves", row), onSome: ({ _id }) => ctx.db.replace(_id, row) })
         }
