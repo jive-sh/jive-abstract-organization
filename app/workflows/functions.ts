@@ -13,7 +13,6 @@ import {
 } from "convex/server"
 import { compareValues, ConvexError, v } from "convex/values"
 import { Option, Result } from "effect"
-import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
 import type { Workflow } from "@jive-sh/workflow-platform"
 import {
   budgetsValidator,
@@ -36,7 +35,8 @@ import { boundArguments } from "./resource-call"
 import { modelReport, permittedOffers, type ModelReport, type WorkerModelResources } from "./model-offers"
 import { provisionResource } from "../compute/provision"
 import { requireWorkflowPerson } from "./person"
-import { installedByName, refuseWorkflowListsThatDiffer } from "./install"
+import { refuseWorkflowListsThatDiffer } from "./install"
+import { installedWorkflowsOf, readInstalledOverview, type InstalledWorkflow } from "./installed"
 import { checkWorkflowNeeds, workflowNeedsInput, workflowNeedsResult } from "./needs"
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory"
 import { resourceFunctionOf } from "../connectors/resource-function"
@@ -46,12 +46,6 @@ import { readSpendingLimit, recordSpendingReading, spendingReadArgs } from "./sp
 import { workflowsPaused } from "./admission"
 import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflows"
 
-/** One workflow an organization installs: its definition, and the platform's component installed in the app under the workflow's name. */
-export interface InstalledWorkflow {
-  readonly definition: Workflow.WorkflowDefinition<any, any>
-  readonly component: ComponentApi<any>
-}
-
 const stepsValidator = v.array(v.object({ workflow: v.string(), step: v.string() }))
 
 /** A device reading lasts at most one device access token lifetime. */
@@ -59,40 +53,6 @@ const MODEL_REPORT_TTL_MS = 3 * 60_000
 
 /** How many sub-workflow tasks one transaction makes: each costs two component calls, about 50 ms each on a loaded machine. */
 const SUB_WORKFLOW_TASKS_PER_TRANSACTION = 5
-
-/**
- * Every installed workflow, in install order: whether it has agent steps and code steps (which its agent and CPU budgets
- * limit), and, once registered, its version, its tasks queued on lines and in steps, its tasks at each end state and its
- * budgets with what runs on them now. A task waiting at an end state counts only there, never also on the line out of it.
- */
-export const readInstalledOverview = async (ctx: GenericQueryCtx<GenericDataModel>, list: ReadonlyArray<InstalledWorkflow>) => {
-  const rows = []
-  for (const workflow of list) {
-    const graph = workflow.definition.graph
-    const name = workflow.definition.name
-    const registered = await ctx.runQuery(workflow.component.workflows.get, { workflow: name })
-    const counts = registered === null ? null : await ctx.runQuery(workflow.component.workflows.counts, { workflow: name })
-    const queuedLines = new Set(graph.lines.filter((line) => !("end" in line.from) && !("end" in line.to)).map((line) => line.id))
-    rows.push({
-      name,
-      usesAgents: graph.steps.some((step) => step.kind === "agent"),
-      usesCode: graph.steps.some((step) => step.kind === "code"),
-      registered:
-        registered === null || counts === null
-          ? null
-          : {
-              version: registered.version,
-              ...(registered.package === undefined ? {} : { package: registered.package }),
-              queued: counts.lines.filter((line) => queuedLines.has(line.line)).reduce((sum, line) => sum + line.tasks, 0),
-              inSteps: counts.steps.reduce((sum, step) => sum + step.tasks, 0),
-              ends: counts.ends,
-              budgets: counts.budgets,
-              ...(counts.runLimit === undefined ? {} : { runLimit: counts.runLimit }),
-            },
-    })
-  }
-  return rows
-}
 
 /** The run lookup `callResource` reads its binding through, exported from the app's `workflows` module. */
 const resourceOfRunReference = makeFunctionReference<"query">(`${WORKFLOW_FUNCTIONS_MODULE}:resourceOfRun`)
@@ -126,20 +86,7 @@ export interface WorkflowInstallation {
 
 export const workflowInstallation = (input: WorkflowInstallation) => {
   refuseWorkflowListsThatDiffer({ workflowNames: input.workflowNames, workflows: input.workflows })
-  const list: ReadonlyArray<InstalledWorkflow> = input.workflows.map((definition) => {
-    // Convex types `componentsGeneric()` loosely; each entry is the platform's component, installed by installWorkflows.
-    const component = input.components[definition.name] as ComponentApi<any> | undefined
-    if (component === undefined) {
-      throw new ConvexError({ tag: "WorkflowNotInstalled", message: `${definition.name} has no component; convex.config.ts installs it with installWorkflows` })
-    }
-    return { definition, component }
-  })
-  const byName = installedByName(list)
-  const installed = (name: string): InstalledWorkflow => {
-    const workflow = byName.get(name)
-    if (workflow === undefined) throw new ConvexError({ tag: "WorkflowNotRegistered", message: `workflow ${name} is not installed in this organization` })
-    return workflow
-  }
+  const { list, byName, installed } = installedWorkflowsOf(input)
   const inventory = new ConnectorInventory({ ...input.connectors, components: input.components })
   const resources = new OrganizationResources(byName, inventory, input.otherUses, input.workerModelResources)
   return { list, installed, inventory, resources }

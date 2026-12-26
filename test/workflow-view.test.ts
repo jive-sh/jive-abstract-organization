@@ -1,55 +1,17 @@
 import { describe, expect, test } from "bun:test"
-import { Schema } from "effect"
-import { TaskSchema, Workflow } from "@jive-sh/workflow-platform"
-import { GITHUB_ACTIONS_ISSUER, WITH_GITHUB } from "./github-pipeline"
-import { WORKER_ISSUER } from "../app/worker-access/claims"
-import { proposalFunctions } from "../app/workflows/proposals"
+import { AgentRunner, TaskSchema, Workflow } from "@jive-sh/workflow-platform"
+import { componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server"
+import { convexTest } from "convex-test"
+import { Array, Option, Record, Schema } from "effect"
+import { workflowAdmissionTables } from "../app/workflows/admission"
+import { proposalFunctions, proposalTables } from "../app/workflows/proposals"
+import { recordSpendingReading, spendingLimitTables, spendingReadArgs } from "../app/workflows/spending-limit"
 import { workflowViewFunctions } from "../app/workflows/view"
+import { JOBS, member, NULL, ORGANIZATION, owner, STRANGERS } from "./connector-server"
 
-/** A table in memory with the index reads the proposals make: `eq` on one field after another. */
-class Database {
-  readonly rows: Array<Record<string, unknown> & { readonly _id: string }> = []
-  private ids = 0
-  query(table: string) {
-    const inTable = () => this.rows.filter((row) => row._table === table)
-    return {
-      unique: async () => inTable()[0] ?? null,
-      withIndex: (_name: string, range: (q: unknown) => unknown) => {
-        const equal: Array<{ readonly field: string; readonly value: unknown }> = []
-        const q = { eq: (field: string, value: unknown) => (equal.push({ field, value }), q) }
-        range(q)
-        const matching = () => inTable().filter((row) => equal.every(({ field, value }) => row[field] === value))
-        return { collect: async () => matching(), unique: async () => matching()[0] ?? null }
-      },
-    }
-  }
-  async insert(table: string, value: Record<string, unknown>) {
-    this.rows.push({ ...value, _table: table, _id: `row-${(this.ids += 1)}` })
-  }
-  async replace(id: string, value: Record<string, unknown>) {
-    const index = this.rows.findIndex((row) => row._id === id)
-    this.rows[index] = { ...value, _table: this.rows[index]!._table, _id: id }
-  }
-  async patch(id: string, value: Record<string, unknown>) {
-    const index = this.rows.findIndex((row) => row._id === id)
-    this.rows[index] = { ...this.rows[index]!, ...value }
-  }
-  async delete(id: string) {
-    this.rows.splice(this.rows.findIndex((row) => row._id === id), 1)
-  }
-}
-
-const ORGANIZATION = "acme"
-const member = { issuer: WORKER_ISSUER, subject: "account", organization: ORGANIZATION, role: "member" }
-const callers: ReadonlyArray<{ readonly name: string; readonly identity: Record<string, unknown> | null }> = [
-  { name: "no token", identity: null },
-  { name: "a worker's token", identity: { issuer: WORKER_ISSUER, subject: "worker", organization: ORGANIZATION, purpose: "steps", device: "machine-1" } },
-  { name: "a CI job's token", identity: { issuer: GITHUB_ACTIONS_ISSUER, subject: "repo:acme/site:ref:refs/heads/main", repository_owner_id: "1" } },
-  { name: "a member of another organization", identity: { ...member, organization: "other" } },
-]
-
-const review = Workflow.make({
-  name: "review",
+/** What a member sees of the organization's workflows, and what an owner sets, over components that record what they are asked. */
+const define = (name: string) => Workflow.make({
+  name,
   task: TaskSchema.make({ fields: Schema.Struct({ name: Schema.String }) }),
   endStates: ["done"],
   budgets: { agents: 0, cpu: 1 },
@@ -57,183 +19,312 @@ const review = Workflow.make({
   steps: (step) => ({ work: step.code({ endStates: ["done"], run: function* () { return { endState: "done" as const } } }) }),
   lines: [{ from: { event: "arrive" }, to: { step: "work" } }, { from: { step: "work", endState: "done" }, to: { end: "done" } }],
 })
+const review = define("review")
+const plain = define("plain")
+/** A workflow whose agent takes one of the models a connector has, so only the organization knows which are free. */
+const writing = { ...review, name: "writing", graph: {
+  ...review.graph, name: "writing",
+  resources: { model: { provider: "agentic", type: "generative-inference", permissions: ["generate"] } },
+  steps: review.graph.steps.map((step) => ({ ...step, kind: "agent" as const, access: { services: [AgentRunner.AgentRunner.key], resources: ["model"] } })),
+  modelGroups: {},
+} }
 
-/** The platform's component for `review`: each query answers with the call it was given, so a test sees what was asked. */
-const calls: Array<{ readonly reference: string; readonly args: unknown }> = []
-const runLimit = { inProgress: 2, limit: 3, overridden: true, per: null }
-const component = new Proxy({}, { get: (_target, module) => new Proxy({}, { get: (_inner, fn) => `review.${String(module)}.${String(fn)}` }) })
-const runMutation = async (reference: string, args: unknown) => {
-  calls.push({ reference, args })
-  return null
-}
-const runQuery = async (reference: string, args: unknown) => {
-  calls.push({ reference, args })
-  return reference === "review.workflows.get" ? { graph: review.graph, version: "v1" }
-    : reference === "review.tasks.get" ? { stepRuns: [] }
-    : reference === "review.workflows.counts" ? { lines: [], steps: [], ends: [], budgets: [], runLimit }
-    : { page: [], isDone: true, continueCursor: "" }
+const CODE_RUN = { call: 1, step: "work", startedAt: 1, transcripts: [] }
+const RUN = { ...CODE_RUN, modelChoice: { model: "opus", connector: "Claude", resource: "private" } }
+const RUN_LIMIT = { inProgress: 2, limit: 3, overridden: true, per: NULL }
+const lineTo = (step: string) => Option.getOrThrow(Array.findFirst(review.graph.lines, ({ to }) => "step" in to && to.step === step)).id
+const ANSWERS: Readonly<Record<string, unknown>> = {
+  "workflows.get": { graph: review.graph, version: "v1", package: { name: "jive-agentic-workflow-review", version: "1.2.0" } },
+  "workflows.counts": {
+    lines: [{ line: lineTo("work"), tasks: 7 }, { line: "step.work.done>end.done", tasks: 100 }], steps: [{ step: "work", tasks: 2 }, { step: "check", tasks: 3 }],
+    ends: [{ end: "done", tasks: 9 }], budgets: [{ kind: "cpu", used: 1, limit: 1 }], runLimit: RUN_LIMIT,
+  },
+  "steps.activityRuntime": { asOf: 5, steps: {}, edges: {} },
+  "steps.stepStats": { runs: 4 },
+  "steps.stepRuns": { page: [RUN, CODE_RUN], isDone: true, continueCursor: "" },
+  "places.tasksAt": { page: [], isDone: true, continueCursor: "" },
+  "tasks.get": { id: "t1", stepRuns: [RUN] },
 }
 
-const view = workflowViewFunctions({ organization: ORGANIZATION, workflows: [review], components: { review: component } })
-const proposals = proposalFunctions({ organization: ORGANIZATION })
-const handlerOf = (fn: unknown) => (fn as { _handler: (ctx: unknown, args: unknown) => Promise<any> })._handler
-const as = (identity: Record<string, unknown> | null, db: Database = new Database()) => ({ db, runQuery, runMutation, auth: { getUserIdentity: async () => identity } })
-const refusal = async (promise: Promise<unknown>) => {
-  try {
-    await promise
-  } catch (error) {
-    return (error as { data: { tag: string } }).data.tag
+interface Call {
+  readonly workflow: string
+  readonly name: string
+  readonly args: unknown
+}
+const start = (changed: Readonly<Record<string, unknown>> = {}, workflows = [review, plain, writing]) => {
+  const calls: Array<Call> = []
+  const answers = { ...ANSWERS, ...changed }
+  const app = convexTest(defineSchema({ ...workflowAdmissionTables, ...spendingLimitTables, ...proposalTables }), {
+    "./convex/_generated/api.ts": () => Promise.resolve({}),
+    "./convex/workflowView.ts": () => Promise.resolve(workflowViewFunctions({ organization: ORGANIZATION, workflows, components: componentsGeneric() })),
+    "./convex/proposals.ts": () => Promise.resolve(proposalFunctions({ organization: ORGANIZATION })),
+    "./convex/workflows.ts": () => Promise.resolve(Object.fromEntries(["counts", "modelGroups"].map((name) => [name, queryGeneric((_ctx, args) => { calls.push({ workflow: "the organization", name, args }); return Option.getOrElse(Record.get(answers, `own.${name}`), () => NULL) })]))),
+  })
+  for (const { name: workflow } of workflows) {
+    const answering = (module: string, name: string) => (_ctx: unknown, args: Readonly<Record<string, unknown>>) => { calls.push({ workflow, name: `${module}.${name}`, args }); return Option.getOrElse(Record.get(answers, `${module}.${name}`), () => NULL) }
+    const reads = (module: string, ...names: ReadonlyArray<string>) => Object.fromEntries(names.map((name) => [name, queryGeneric(answering(module, name))]))
+    const writes = (module: string, ...names: ReadonlyArray<string>) => Object.fromEntries(names.map((name) => [name, mutationGeneric(answering(module, name))]))
+    app.registerComponent(workflow, defineSchema({}), {
+      [`./${workflow}/_generated/api.ts`]: () => Promise.resolve({}),
+      [`./${workflow}/workflows.ts`]: () => Promise.resolve({ ...reads("workflows", "get", "counts"), ...writes("workflows", "setPaused", "setRunLimit", "setBudgets") }),
+      [`./${workflow}/steps.ts`]: () => Promise.resolve(reads("steps", "activityRuntime", "stepStats", "stepRuns")),
+      [`./${workflow}/places.ts`]: () => Promise.resolve(reads("places", "tasksAt")),
+      [`./${workflow}/tasks.ts`]: () => Promise.resolve(reads("tasks", "get")),
+    })
   }
-  throw new Error("expected a refusal")
-}
-
-describe("the member reads", () => {
-  test("answer a member with the dashboard's names and arguments, passed to the workflow's component", async () => {
-    const ctx = as(member)
-    expect(await handlerOf(view.workflow)(ctx, { workflow: "review" })).toEqual({ graph: review.graph, version: "v1" })
-    await handlerOf(view.tasksAt)(ctx, { workflow: "review", place: { inFrontOf: "work" }, paginationOpts: { numItems: 20, cursor: null } })
-    expect(calls.at(-1)).toEqual({ reference: "review.places.tasksAt", args: { workflow: "review", place: { inFrontOf: "work" }, paginationOpts: { numItems: 20, cursor: null } } })
-    await handlerOf(view.task)(ctx, { workflow: "review", task: "t1" })
-    expect(calls.at(-1)).toEqual({ reference: "review.tasks.get", args: { task: "t1" } })
-    const listed = await handlerOf(view.list)(ctx, {})
-    expect(listed.map((row: { name: string }) => row.name)).toEqual(["review"])
-    expect(listed[0].registered.runLimit).toEqual(runLimit)
-  })
-
-  test("read activity at the requested instant from the installed component without changing its measurements", async () => {
-    const args = { workflow: "review", asOf: 1798000000000 }
-    const runtime = { asOf: args.asOf, steps: {}, edges: {} }
-    const ctx = { ...as(member), runQuery: async (reference: string, received: unknown) => {
-      expect(reference).toBe("review.steps.activityRuntime")
-      expect(received).toEqual(args)
-      return runtime
-    } }
-    expect(await handlerOf(view.activityRuntime)(ctx, args)).toBe(runtime)
-  })
-
-  test.each(callers)("refuse $name", async ({ identity }) => {
-    const before = calls.length
-    for (const name of ["list", "workflow", "activityRuntime", "counts", "tasksAt", "stepStats", "stepRuns", "task"] as const)
-      expect(await refusal(handlerOf(view[name])(as(identity), { workflow: "review", step: "work", task: "t1", since: 0, place: { step: "work" }, paginationOpts: { numItems: 1, cursor: null } }))).toBe("WorkflowAccessRefused")
-    expect(calls.length).toBe(before)
-  })
-
-  test("refuse a workflow the organization doesn't install", async () => {
-    expect(await refusal(handlerOf(view.counts)(as(member), { workflow: "other" }))).toBe("WorkflowNotRegistered")
-    expect(await refusal(handlerOf(view.activityRuntime)(as(member), { workflow: "other", asOf: 1 }))).toBe("WorkflowNotRegistered")
-  })
-})
-
-describe("setting a workflow's limits", () => {
-  const owner = { ...member, role: "owner" }
-  test.each([3, null])("passes an owner's run limit %s to the workflow's component", async (limit) => {
-    const args = { workflow: "review", limit }
-    expect(await handlerOf(view.setRunLimit)(as(owner), args)).toBeNull()
-    expect(calls.at(-1)).toEqual({ reference: "review.workflows.setRunLimit", args })
-  })
-  test("passes an owner's limits to the workflow's component", async () => {
-    expect(await handlerOf(view.setBudgets)(as(owner), { workflow: "review", budgets: { agents: 2, cpu: 0 } })).toBeNull()
-    expect(calls.at(-1)).toEqual({ reference: "review.workflows.setBudgets", args: { workflow: "review", budgets: { agents: 2, cpu: 0 } } })
-  })
-
-  test.each([...callers, { name: "a member who isn't an owner", identity: member }])("refuses $name", async ({ identity }) => {
-    const before = calls.length
-    expect(await refusal(handlerOf(view.setRunLimit)(as(identity), { workflow: "review", limit: 2 }))).toBe("WorkflowAccessRefused")
-    expect(await refusal(handlerOf(view.setBudgets)(as(identity), { workflow: "review", budgets: { agents: 1, cpu: 1 } }))).toBe("WorkflowAccessRefused")
-    expect(calls.length).toBe(before)
-  })
-
-  test.each([{ agents: -1, cpu: 1 }, { agents: 1, cpu: 1.5 }])("refuses limits that aren't whole numbers from 0: %o", async (budgets) => {
-    const before = calls.length
-    expect(await refusal(handlerOf(view.setBudgets)(as(owner), { workflow: "review", budgets }))).toBe("InvalidBudgets")
-    expect(calls.length).toBe(before)
-  })
-
-  test("refuses a workflow the organization doesn't install", async () => {
-    expect(await refusal(handlerOf(view.setBudgets)(as(owner), { workflow: "other", budgets: { agents: 1, cpu: 1 } }))).toBe("WorkflowNotRegistered")
-  })
-})
-
-describe("the organization's workflow admission", () => {
-  const owner = { ...member, role: "owner" }
-  test("persists an owner's stop and resume and applies them to the installed workflow", async () => {
-    const db = new Database()
-    expect(await handlerOf(view.workflowPause)(as(member, db), {})).toBe(false)
-    for (const paused of [true, false]) {
-      expect(await handlerOf(view.setWorkflowPause)(as(owner, db), { paused })).toBeNull()
-      expect(await handlerOf(view.workflowPause)(as(member, db), {})).toBe(paused)
-      expect(calls.at(-1)).toEqual({ reference: "review.workflows.setPaused", args: { workflow: "review", paused } })
+  const as = (maybeIdentity: Option.Option<object>) => {
+    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) })
+    return {
+      read: (name: string, args: object = {}): Promise<unknown> => caller.query(makeFunctionReference<"query">(name.includes(":") ? name : `workflowView:${name}`), { ...args }),
+      set: (name: string, args: object): Promise<unknown> => caller.mutation(makeFunctionReference<"mutation">(name.includes(":") ? name : `workflowView:${name}`), { ...args }),
     }
-    expect(db.rows.filter((row) => row._table === "workflowAdmission")).toHaveLength(1)
+  }
+  return { app, calls, as, member: as(Option.some(member)), owner: as(Option.some(owner)) }
+}
+const refused = (tag: string) => ({ data: expect.objectContaining({ tag }) })
+const page = { paginationOpts: { numItems: 20, cursor: NULL } }
+const NOT_OWNERS = [...STRANGERS, ...JOBS, { name: "a member", maybeIdentity: Option.some<object>(member) }]
+
+describe("a member", () => {
+  test.each([
+    { name: "workflow", args: { workflow: "review" }, asks: "workflows.get" },
+    { name: "counts", args: { workflow: "review" }, asks: "workflows.counts" },
+    { name: "activityRuntime", args: { workflow: "review", asOf: 1_798_000_000_000 }, asks: "steps.activityRuntime" },
+    { name: "tasksAt", args: { workflow: "review", place: { inFrontOf: "work" }, ...page }, asks: "places.tasksAt" },
+    { name: "stepStats", args: { workflow: "review", step: "work", since: 1, until: 2 }, asks: "steps.stepStats" },
+  ])("reads $name of a workflow from its component, as the dashboard asks", async ({ name, args, asks }) => {
+    const { member: person, calls } = start()
+    expect(await person.read(name, args)).toEqual(Option.getOrThrow(Record.get(ANSWERS, asks)))
+    expect(calls).toEqual([{ workflow: "review", name: asks, args }])
   })
 
-  test.each(callers)("refuses $name a read", async ({ identity }) => {
-    expect(await refusal(handlerOf(view.workflowPause)(as(identity), {}))).toBe("WorkflowAccessRefused")
+  const shown = { ...CODE_RUN, modelChoice: { model: "opus", connector: "Claude" } }
+  test("sees which model a run used and on which connector, never the resource it was bound to", async () => {
+    const { member: person, calls } = start()
+    expect(await person.read("stepRuns", { workflow: "review", step: "work", ...page })).toEqual({ page: [shown, CODE_RUN], isDone: true, continueCursor: "" })
+    expect(await person.read("task", { workflow: "review", task: "t1" })).toEqual({ id: "t1", stepRuns: [shown] })
+    expect(calls).toEqual([
+      { workflow: "review", name: "steps.stepRuns", args: { workflow: "review", step: "work", ...page } }, { workflow: "review", name: "tasks.get", args: { task: "t1" } },
+    ])
   })
 
-  test.each([...callers, { name: "a member who isn't an owner", identity: member }])("refuses $name a change", async ({ identity }) => {
-    const db = new Database()
-    const before = calls.length
-    expect(await refusal(handlerOf(view.setWorkflowPause)(as(identity, db), { paused: true }))).toBe("WorkflowAccessRefused")
-    expect(db.rows).toEqual([])
-    expect(calls.length).toBe(before)
+  test("is told of a task that isn't there", async () => {
+    expect(await start({ "tasks.get": NULL }).member.read("task", { workflow: "review", task: "gone" })).toEqual(NULL)
+  })
+
+  test("sees each installed workflow, with the tasks waiting on its lines apart from those that ended", async () => {
+    const seen = {
+      version: "v1", package: { name: "jive-agentic-workflow-review", version: "1.2.0" }, queued: 7, inSteps: 5,
+      ends: [{ end: "done", tasks: 9 }], budgets: [{ kind: "cpu", used: 1, limit: 1 }], runLimit: RUN_LIMIT,
+    }
+    expect(await start().member.read("list")).toEqual([
+      { name: "review", usesAgents: false, usesCode: true, registered: seen }, { name: "plain", usesAgents: false, usesCode: true, registered: seen },
+      { name: "writing", usesAgents: true, usesCode: false, registered: seen },
+    ])
+    const older = start({ "workflows.get": { graph: review.graph, version: "v1" }, "workflows.counts": { lines: [], steps: [], ends: [], budgets: [] } }, [review])
+    expect(await older.member.read("list")).toEqual([{ name: "review", usesAgents: false, usesCode: true, registered: { version: "v1", queued: 0, inSteps: 0, ends: [], budgets: [] } }])
+    const early = start({ "workflows.get": NULL }, [review])
+    expect(await early.member.read("list")).toEqual([{ name: "review", usesAgents: false, usesCode: true, registered: NULL }])
+    expect(early.calls.map(({ name }) => name)).toEqual(["workflows.get"])
+  })
+
+  test("sees a workflow that uses models as the organization reads it, which knows its connectors' accounts", async () => {
+    const modelGroups = { writer: [{ model: "opus" }] }
+    const { member: person, calls } = start({ "own.counts": { lines: ["own"] }, "own.modelGroups": modelGroups })
+    expect(await person.read("counts", { workflow: "writing" })).toEqual({ lines: ["own"] })
+    expect(await person.read("activityRuntime", { workflow: "writing", asOf: 5 })).toEqual({ asOf: 5, steps: {}, edges: {}, modelGroups })
+    expect(calls).toEqual([
+      { workflow: "the organization", name: "counts", args: { workflow: "writing" } }, { workflow: "writing", name: "steps.activityRuntime", args: { workflow: "writing", asOf: 5 } },
+      { workflow: "the organization", name: "modelGroups", args: { workflow: "writing" } },
+    ])
+    expect(await start().member.read("activityRuntime", { workflow: "writing", asOf: 5 })).toEqual({ asOf: 5, steps: {}, edges: {} })
+    const unregistered = start({ "steps.activityRuntime": NULL, "own.modelGroups": modelGroups })
+    expect(await unregistered.member.read("activityRuntime", { workflow: "writing", asOf: 5 })).toEqual(NULL)
+    expect(unregistered.calls).toHaveLength(1)
+  })
+
+  test.each([{ name: "workflow" }, { name: "counts" }, { name: "activityRuntime", args: { asOf: 1 } }, { name: "task", args: { task: "t1" } }])("reads no $name of a workflow the organization doesn't install", async ({ name, args = {} }) => {
+    const { member: person, calls } = start()
+    await expect(person.read(name, { workflow: "other", ...args })).rejects.toMatchObject(refused("WorkflowNotRegistered"))
+    expect(calls).toEqual([])
   })
 })
 
-describe("the organization's spending limit", () => {
-  const owner = { ...member, role: "owner" }
-  test("an owner sets it and a member reads it, with no reading yet holding nothing", async () => {
-    const db = new Database()
-    expect(await handlerOf(view.spendingLimit)(as(member, db), {})).toEqual({ limit: null, reading: null, failedSince: null, holds: false })
-    expect(await handlerOf(view.setSpendingLimit)(as(owner, db), { limit: 95 })).toBeNull()
-    expect(await handlerOf(view.spendingLimit)(as(member, db), {})).toMatchObject({ limit: { limit: 95 }, reading: null, holds: false })
-    expect(await handlerOf(view.setSpendingLimit)(as(owner, db), { limit: 80 })).toBeNull()
-    expect(db.rows.filter((row) => row._table === "spendingLimit").length).toBe(1)
-    expect(await handlerOf(view.spendingLimit)(as(member, db), {})).toMatchObject({ limit: { limit: 80 } })
+test.each([...STRANGERS, ...JOBS])("$name reads nothing", async ({ maybeIdentity }) => {
+  const { as, calls } = start()
+  const caller = as(maybeIdentity)
+  const reads: ReadonlyArray<readonly [string, object]> = [
+    ["list", {}], ["workflow", { workflow: "review" }], ["activityRuntime", { workflow: "review", asOf: 1 }], ["counts", { workflow: "review" }], ["tasksAt", { workflow: "review", place: { step: "work" }, ...page }],
+    ["stepStats", { workflow: "review", step: "work", since: 0 }], ["stepRuns", { workflow: "review", step: "work", ...page }], ["task", { workflow: "review", task: "t1" }], ["workflowPause", {}], ["spendingLimit", {}],
+    ["proposals:list", { workflow: "review" }], ["proposals:get", { workflow: "review", ref: "pull/1" }],
+  ]
+  for (const [name, args] of reads) await expect(caller.read(name, args)).rejects.toMatchObject(refused("WorkflowAccessRefused"))
+  expect(calls).toEqual([])
+})
+
+describe("an owner", () => {
+  test.each([
+    { name: "setRunLimit", args: { workflow: "review", limit: 3 } }, { name: "setRunLimit", args: { workflow: "review", limit: NULL } }, { name: "setBudgets", args: { workflow: "review", budgets: { agents: 2, cpu: 0 } } },
+  ])("sets a workflow's own limits: $name $args", async ({ name, args }) => {
+    const { owner: person, calls } = start()
+    expect(await person.set(name, args)).toEqual(NULL)
+    expect(calls).toEqual([{ workflow: "review", name: `workflows.${name}`, args }])
   })
 
-  test.each(callers)("refuses $name a read", async ({ identity }) => {
-    expect(await refusal(handlerOf(view.spendingLimit)(as(identity), {}))).toBe("WorkflowAccessRefused")
+  test.each([{ agents: -1, cpu: 1 }, { agents: 1, cpu: -1 }, { agents: 1, cpu: 1.5 }, { agents: 0.5, cpu: 1 }])("sets no budget that isn't a whole number from 0: %p", async (budgets) => {
+    const { owner: person, calls } = start()
+    await expect(person.set("setBudgets", { workflow: "review", budgets })).rejects.toMatchObject(refused("InvalidBudgets"))
+    expect(calls).toEqual([])
   })
 
-  test.each([...callers, { name: "a member who isn't an owner", identity: member }])("refuses $name a change", async ({ identity }) => {
-    const db = new Database()
-    expect(await refusal(handlerOf(view.setSpendingLimit)(as(identity, db), { limit: 1 }))).toBe("WorkflowAccessRefused")
-    expect(db.rows).toEqual([])
+  test("stops every workflow at once and lets them go on, which every member sees", async () => {
+    const { app, owner: person, member: other, calls } = start()
+    const row = () => app.run(({ db }) => db.query("workflowAdmission").collect())
+    expect(await other.read("workflowPause")).toBe(false)
+    await person.set("setWorkflowPause", { paused: false })
+    expect(await row()).toEqual([])
+    for (const paused of [true, true, false]) {
+      expect(await person.set("setWorkflowPause", { paused })).toEqual(NULL)
+      expect(await other.read("workflowPause")).toBe(paused)
+      expect(await row()).toMatchObject([{ paused }])
+      expect(calls.slice(-3)).toEqual(["review", "plain", "writing"].map((workflow) => ({ workflow, name: "workflows.setPaused", args: { workflow, paused } })))
+    }
   })
 
-  test.each([{ name: "a negative limit", limit: -1 }, { name: "NaN", limit: Number.NaN }, { name: "infinity", limit: Number.POSITIVE_INFINITY }])("refuses $name", async ({ limit }) => {
-    const db = new Database()
-    expect(await refusal(handlerOf(view.setSpendingLimit)(as(owner, db), { limit }))).toBe("InvalidSpendingLimit")
-    expect(db.rows).toEqual([])
+  test("sets what the organization may spend, which every member sees", async () => {
+    const { app, owner: person, member: other } = start()
+    expect(await other.read("spendingLimit")).toEqual({ limit: NULL, reading: NULL, failedSince: NULL, holds: false })
+    for (const limit of [95, 80]) {
+      expect(await person.set("setSpendingLimit", { limit })).toEqual(NULL)
+      expect(await other.read("spendingLimit")).toEqual({ limit: { limit, setAt: expect.any(Number) }, reading: NULL, failedSince: NULL, holds: false })
+    }
+    expect(await app.run(({ db }) => db.query("spendingLimit").collect())).toHaveLength(1)
+  })
+
+  test.each([{ limit: -1 }, { limit: Number.NaN }, { limit: Number.POSITIVE_INFINITY }])("sets no spending limit of $limit", async ({ limit }) => {
+    const { app, owner: person } = start()
+    await expect(person.set("setSpendingLimit", { limit })).rejects.toMatchObject(refused("InvalidSpendingLimit"))
+    expect(await app.run(({ db }) => db.query("spendingLimit").collect())).toEqual([])
+  })
+
+  test("sets nothing of a workflow the organization doesn't install", async () => {
+    const { owner: person, calls } = start()
+    await expect(person.set("setRunLimit", { workflow: "other", limit: 1 })).rejects.toMatchObject(refused("WorkflowNotRegistered"))
+    await expect(person.set("setBudgets", { workflow: "other", budgets: { agents: 1, cpu: 1 } })).rejects.toMatchObject(refused("WorkflowNotRegistered"))
+    expect(calls).toEqual([])
   })
 })
 
-describe("proposals", () => {
-  const proposed = { ...review.graph, endStates: [...review.graph.endStates, "skipped"] }
-  test("are put by the deployment, then listed and read by a member; a second put under the same ref replaces it", async () => {
-    const db = new Database()
-    await handlerOf(proposals.put)({ db }, { workflow: "review", ref: "pull/12", title: "Skip some", source: "https://github.com/acme/review/pull/12", graph: proposed })
-    await handlerOf(proposals.put)({ db }, { workflow: "review", ref: "pull/12", title: "Skip some items", source: "https://github.com/acme/review/pull/12", graph: proposed })
-    const listed = await handlerOf(proposals.list)(as(member, db), { workflow: "review" })
-    expect(listed.map((row: { ref: string; title: string }) => `${row.ref} ${row.title}`)).toEqual(["pull/12 Skip some items"])
-    expect((await handlerOf(proposals.get)(as(member, db), { workflow: "review", ref: "pull/12" })).graph).toEqual(proposed)
-    expect(await handlerOf(proposals.get)(as(member, db), { workflow: "review", ref: "pull/13" })).toBeNull()
-    await handlerOf(proposals.remove)({ db }, { workflow: "review", ref: "pull/12" })
-    expect(await handlerOf(proposals.list)(as(member, db), { workflow: "review" })).toEqual([])
+test.each([...NOT_OWNERS])("$name sets nothing", async ({ maybeIdentity }) => {
+  const { app, as, calls } = start()
+  const caller = as(maybeIdentity)
+  for (const [name, args] of [
+    ["setWorkflowPause", { paused: true }], ["setRunLimit", { workflow: "review", limit: 1 }], ["setBudgets", { workflow: "review", budgets: { agents: 1, cpu: 1 } }], ["setSpendingLimit", { limit: 1 }],
+  ] as const) await expect(caller.set(name, args)).rejects.toMatchObject(refused("WorkflowAccessRefused"))
+  expect(calls).toEqual([])
+  expect(await app.run(async ({ db }) => [...await db.query("workflowAdmission").collect(), ...await db.query("spendingLimit").collect()])).toEqual([])
+})
+
+describe("what the organization has spent", () => {
+  type Read = (typeof spendingReadArgs.read)["type"]
+  const good = (used: number, readAt: number): Read => ({ kind: "read", reading: { used, readAt } })
+  const failed = (at: number): Read => ({ kind: "failed", failure: { error: "the usage endpoint answered 500", at } })
+  const after = async (...reads: ReadonlyArray<Read>) => {
+    const { app, owner: person, member: other } = start()
+    await person.set("setSpendingLimit", { limit: 50 })
+    for (const read of reads) await app.run((ctx) => recordSpendingReading(ctx, { read }))
+    expect(await app.run(({ db }) => db.query("spendingLimit").collect())).toHaveLength(1)
+    return await other.read("spendingLimit")
+  }
+
+  test("holds the agent steps back at the limit, by the newest good reading", async () => {
+    expect(await after(good(60, 1))).toMatchObject({ limit: { limit: 50 }, reading: { used: 60, readAt: 1 }, failedSince: NULL, holds: true })
+    expect(await after(good(60, 1), good(10, 2))).toMatchObject({ reading: { used: 10 }, holds: false })
   })
 
-  test("refuse a graph the platform wouldn't run, another workflow's graph, and a ref with spaces, storing nothing", async () => {
-    const db = new Database()
-    const broken = { ...proposed, lines: [...proposed.lines, { id: "event.arrive>step.missing", from: { event: "arrive" }, to: { step: "missing" } }] }
-    expect(await refusal(handlerOf(proposals.put)({ db }, { workflow: "review", ref: "pull/1", title: "t", source: "s", graph: broken }))).toBe("ProposalRefused")
-    expect(await refusal(handlerOf(proposals.put)({ db }, { workflow: "other", ref: "pull/1", title: "t", source: "s", graph: proposed }))).toBe("ProposalRefused")
-    expect(await refusal(handlerOf(proposals.put)({ db }, { workflow: "review", ref: "my branch", title: "t", source: "s", graph: proposed }))).toBe("ProposalRefused")
-    expect(db.rows).toEqual([])
+  test("is judged by a new limit too", async () => {
+    const { app, owner: person, member: other } = start()
+    await app.run((ctx) => recordSpendingReading(ctx, { read: good(60, 1) }))
+    for (const [limit, holds] of [[50, true], [70, false]] as const) {
+      await person.set("setSpendingLimit", { limit })
+      expect(await other.read("spendingLimit")).toMatchObject({ limit: { limit }, reading: { used: 60 }, holds })
+    }
   })
 
-  test.each(callers)("are read by no one but a member: $name is refused", async ({ identity }) => {
-    expect(await refusal(handlerOf(proposals.list)(as(identity), { workflow: "review" }))).toBe("WorkflowAccessRefused")
-    expect(await refusal(handlerOf(proposals.get)(as(identity), { workflow: "review", ref: "pull/1" }))).toBe("WorkflowAccessRefused")
+  test("goes on holding them when a read fails, and says since when", async () => {
+    expect(await after(good(60, 1), failed(2))).toMatchObject({ reading: { used: 60 }, failedSince: { at: 2 }, holds: true })
+    expect(await after(good(60, 1), failed(2), good(10, 3))).toMatchObject({ reading: { used: 10 }, failedSince: NULL, holds: false })
   })
+
+  test("is changed by nothing older than the newest good reading", async () => {
+    expect(await after(good(60, 5), good(10, 4), failed(3))).toMatchObject({ reading: { used: 60, readAt: 5 }, failedSince: NULL, holds: true })
+    expect(await after(good(60, 5), good(10, 5))).toMatchObject({ reading: { used: 10 } })
+  })
+
+  test("is kept before anyone sets a limit", async () => {
+    const { app, member: other } = start()
+    await app.run((ctx) => recordSpendingReading(ctx, { read: failed(1) }))
+    await app.run((ctx) => recordSpendingReading(ctx, { read: good(60, 2) }))
+    expect(await other.read("spendingLimit")).toMatchObject({ limit: NULL, reading: { used: 60 }, failedSince: NULL, holds: false })
+  })
+})
+
+describe("a proposed version of a workflow", () => {
+  const graph = { ...review.graph, endStates: [...review.graph.endStates, "skipped"] }
+  const proposal = { workflow: "review", ref: "pull/12", title: "Skip some", source: "https://github.com/acme/review/pull/12", graph }
+  const asDeployment = (server: ReturnType<typeof start>) => server.as(Option.none())
+
+  test("is put by the deployment, and replaced under the same ref", async () => {
+    const server = start()
+    expect(await asDeployment(server).set("proposals:put", proposal)).toEqual(NULL)
+    const [first] = await server.app.run(({ db }) => db.query("workflowProposals").collect())
+    await asDeployment(server).set("proposals:put", { ...proposal, title: "Skip some items" })
+    const rows = await server.app.run(({ db }) => db.query("workflowProposals").collect())
+    expect(rows).toMatchObject([{ title: "Skip some items", createdAt: Option.getOrThrow(Option.fromUndefinedOr(first)).createdAt }])
+    expect(await server.member.read("proposals:get", { workflow: "review", ref: "pull/12" })).toEqual({ ...proposal, title: "Skip some items", updatedAt: expect.any(Number) })
+    expect(await server.member.read("proposals:get", { workflow: "review", ref: "pull/13" })).toEqual(NULL)
+    expect(await server.member.read("proposals:get", { workflow: "plain", ref: "pull/12" })).toEqual(NULL)
+  })
+
+  test("is listed with its workflow's others, the newest first, without its graph", async () => {
+    const server = start()
+    const { graph: _graph, ...summary } = proposal
+    await server.app.run(async ({ db }) => {
+      for (const [ref, updatedAt] of [["pull/1", 1], ["pull/3", 3], ["pull/2", 2]] as const) await db.insert("workflowProposals", { ...proposal, ref, createdAt: 0, updatedAt })
+      await db.insert("workflowProposals", { ...proposal, workflow: "plain", createdAt: 0, updatedAt: 9 })
+    })
+    expect(await server.member.read("proposals:list", { workflow: "review" })).toEqual([3, 2, 1].map((one) => ({ ...summary, ref: `pull/${one}`, updatedAt: one })))
+  })
+
+  test("is removed by the deployment, alone", async () => {
+    const server = start()
+    for (const ref of ["pull/1", "pull/2"]) await asDeployment(server).set("proposals:put", { ...proposal, ref })
+    for (const ref of ["pull/1", "pull/1"]) expect(await asDeployment(server).set("proposals:remove", { workflow: "review", ref })).toEqual(NULL)
+    expect(await server.member.read("proposals:list", { workflow: "review" })).toMatchObject([{ ref: "pull/2" }])
+  })
+
+  test.each([
+    { name: "a graph the platform wouldn't run", wrong: { graph: { ...graph, lines: [...graph.lines, { id: "event.arrive>step.missing", from: { event: "arrive" }, to: { step: "missing" } }] } } },
+    { name: "another workflow's graph", wrong: { workflow: "plain" } }, { name: "a ref with a space", wrong: { ref: "my branch" } }, { name: "a ref over two lines", wrong: { ref: "a\nb" } },
+    { name: "no ref", wrong: { ref: "" } }, { name: "a ref of 201 characters", wrong: { ref: "r".repeat(201) } },
+  ])("isn't stored with $name", async ({ wrong }) => {
+    const server = start()
+    await expect(asDeployment(server).set("proposals:put", { ...proposal, ...wrong })).rejects.toMatchObject(refused("ProposalRefused"))
+    expect(await server.app.run(({ db }) => db.query("workflowProposals").collect())).toEqual([])
+  })
+
+  test("is written by the deployment's own key alone", () => {
+    const { put, remove } = proposalFunctions({ organization: ORGANIZATION })
+    for (const written of [put, remove]) {
+      const flags = new Map(Object.entries(written))
+      expect(flags.get("isInternal")).toBe(true)
+      expect(flags.get("isPublic")).not.toBe(true)
+    }
+  })
+})
+
+test("a workflow without a component can't be read, nor one listed twice", () => {
+  const thrown = (make: () => unknown): unknown => { try { return make() } catch (error) { return error } }
+  expect(thrown(() => workflowViewFunctions({ organization: ORGANIZATION, workflows: [review], components: {} }))).toMatchObject(refused("WorkflowNotInstalled"))
+  expect(thrown(() => workflowViewFunctions({ organization: ORGANIZATION, workflows: [review, review], components: componentsGeneric() }))).toMatchObject(refused("WorkflowListedTwice"))
 })

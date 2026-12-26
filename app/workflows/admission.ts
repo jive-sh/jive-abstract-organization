@@ -1,21 +1,20 @@
-import { type DataModelFromSchemaDefinition, defineSchema, defineTable, type GenericMutationCtx, type GenericQueryCtx } from "convex/server"
+import { type DataModelFromSchemaDefinition, defineTable, type GenericMutationCtx, type GenericQueryCtx, type SchemaDefinition } from "convex/server"
 import { v } from "convex/values"
+import { Option } from "effect"
 
 export const workflowAdmissionTables = {
   workflowAdmission: defineTable({ paused: v.boolean() }),
 }
 
-const admissionSchema = defineSchema(workflowAdmissionTables)
-type DataModel = DataModelFromSchemaDefinition<typeof admissionSchema>
-type Reads = Pick<GenericQueryCtx<DataModel>, "db">
-type Writes = Pick<GenericMutationCtx<DataModel>, "db">
-const rowOf = (ctx: Reads) => ctx.db.query("workflowAdmission").unique()
+export type AdmissionModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof workflowAdmissionTables, true>>
+type Reads = Pick<GenericQueryCtx<AdmissionModel>, "db">
+type Writes = Pick<GenericMutationCtx<AdmissionModel>, "db">
+const findRow = async (ctx: Reads) => Option.fromNullOr(await ctx.db.query("workflowAdmission").unique())
 
-export const workflowsPaused = async (ctx: Reads): Promise<boolean> => (await rowOf(ctx))?.paused === true
+export const workflowsPaused = async (ctx: Reads): Promise<boolean> => Option.exists(await findRow(ctx), ({ paused }) => paused)
 
 export const writeWorkflowPause = async (ctx: Writes, paused: boolean): Promise<void> => {
-  const row = await rowOf(ctx)
-  if (paused === (row?.paused === true)) return
-  if (row === null) await ctx.db.insert("workflowAdmission", { paused })
-  else await ctx.db.patch(row._id, { paused })
+  const maybeRow = await findRow(ctx)
+  if (paused === Option.exists(maybeRow, (row) => row.paused)) return
+  await Option.match(maybeRow, { onNone: () => ctx.db.insert("workflowAdmission", { paused }), onSome: ({ _id }) => ctx.db.patch(_id, { paused }) })
 }

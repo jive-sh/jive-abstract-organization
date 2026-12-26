@@ -1,4 +1,4 @@
-import { type DataModelFromSchemaDefinition, defineSchema, defineTable, type GenericMutationCtx, type GenericQueryCtx } from "convex/server"
+import { type DataModelFromSchemaDefinition, defineTable, type GenericMutationCtx, type GenericQueryCtx, type SchemaDefinition } from "convex/server"
 import { v } from "convex/values"
 import { Option } from "effect"
 import { SpendingLimit } from "@jive-sh/workflow-platform"
@@ -18,10 +18,9 @@ export const spendingLimitTables = {
   }),
 }
 
-const spendingSchema = defineSchema(spendingLimitTables)
-type DataModel = DataModelFromSchemaDefinition<typeof spendingSchema>
-type Reads = Pick<GenericQueryCtx<DataModel>, "db">
-type Writes = Pick<GenericMutationCtx<DataModel>, "db">
+export type SpendingModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof spendingLimitTables, true>>
+type Reads = Pick<GenericQueryCtx<SpendingModel>, "db">
+type Writes = Pick<GenericMutationCtx<SpendingModel>, "db">
 
 /** A reading to record: how much is spent, or why the read failed. */
 export const spendingReadArgs = {
@@ -31,32 +30,30 @@ export const spendingReadArgs = {
   ),
 }
 
-const rowOf = (ctx: Reads) => ctx.db.query("spendingLimit").unique()
+const findRow = async (ctx: Reads) => Option.fromNullOr(await ctx.db.query("spendingLimit").unique())
 
 /** The limit against the newest good reading. Any context that can read the app's tables reads it. */
 export const readSpendingLimit = async (ctx: Reads): Promise<SpendingLimit.SpendingLimitState> => {
-  const row = await rowOf(ctx)
+  const maybeRow = await findRow(ctx)
   return SpendingLimit.judgeSpending({
-    limit: Option.fromNullishOr(row?.limit),
-    reading: Option.fromNullishOr(row?.reading),
-    failedSince: Option.fromNullishOr(row?.failedSince),
+    limit: Option.flatMap(maybeRow, ({ limit }) => Option.fromUndefinedOr(limit)),
+    reading: Option.flatMap(maybeRow, ({ reading }) => Option.fromUndefinedOr(reading)),
+    failedSince: Option.flatMap(maybeRow, ({ failedSince }) => Option.fromUndefinedOr(failedSince)),
   })
 }
 
-/** Writes the one row: the fields given replace the stored ones, the rest stay. */
-const writeRow = async (ctx: Writes, change: Partial<DataModel["spendingLimit"]["document"]>): Promise<void> => {
-  const row = await rowOf(ctx)
-  if (row === null) {
-    await ctx.db.insert("spendingLimit", change)
-    return
-  }
-  const { _id, _creationTime, ...kept } = row
-  await ctx.db.replace(_id, { ...kept, ...change })
+type Kept = Omit<SpendingModel["spendingLimit"]["document"], "_id" | "_creationTime">
+/** Writes the one row, by what it held. A server that never wrote one held nothing. */
+const writeRow = async (ctx: Writes, change: (kept: Kept) => Kept): Promise<void> => {
+  await Option.match(await findRow(ctx), {
+    onNone: () => ctx.db.insert("spendingLimit", change({})),
+    onSome: ({ _id, _creationTime, ...kept }) => ctx.db.replace(_id, change(kept)),
+  })
 }
 
 /** Sets the limit, as of `at` (unix milliseconds). The caller checks it first (`SpendingLimit.isValidSpendingLimit`). */
 export const setSpendingLimit = (ctx: Writes, input: { readonly limit: number; readonly at: number }): Promise<void> =>
-  writeRow(ctx, { limit: { limit: input.limit, setAt: input.at } })
+  writeRow(ctx, (kept) => ({ ...kept, limit: { limit: input.limit, setAt: input.at } }))
 
 /**
  * Records a reading. A good one replaces the last good one and clears any failure, so the limit judges it; a failed one
@@ -64,14 +61,11 @@ export const setSpendingLimit = (ctx: Writes, input: { readonly limit: number; r
  * failure older than the stored good reading changes nothing.
  */
 export const recordSpendingReading = async (ctx: Writes, input: { readonly read: (typeof spendingReadArgs.read)["type"] }): Promise<void> => {
-  const row = await rowOf(ctx)
-  const at = input.read.kind === "read" ? input.read.reading.readAt : input.read.failure.at
-  if (row !== null && row.reading !== undefined && row.reading.readAt > at) return
-  if (input.read.kind === "failed") return writeRow(ctx, { failedSince: input.read.failure })
-  if (row === null) {
-    await ctx.db.insert("spendingLimit", { reading: input.read.reading })
-    return
-  }
-  const { _id, _creationTime, failedSince: _cleared, ...kept } = row
-  await ctx.db.replace(_id, { ...kept, reading: input.read.reading })
+  const { read } = input
+  const at = read.kind === "read" ? read.reading.readAt : read.failure.at
+  const isOlder = Option.exists(await findRow(ctx), ({ reading }) => Option.exists(Option.fromUndefinedOr(reading), ({ readAt }) => readAt > at))
+  if (isOlder) return
+  await writeRow(ctx, read.kind === "failed"
+    ? (kept) => ({ ...kept, failedSince: read.failure })
+    : ({ failedSince: _cleared, ...kept }) => ({ ...kept, reading: read.reading }))
 }

@@ -1,5 +1,9 @@
-import { type DataModelFromSchemaDefinition, defineSchema, defineTable, type GenericQueryCtx, internalMutationGeneric, queryGeneric } from "convex/server"
+import {
+  defineTable, internalMutationGeneric, queryGeneric,
+  type DataModelFromSchemaDefinition, type GenericQueryCtx, type MutationBuilder, type QueryBuilder, type SchemaDefinition,
+} from "convex/server"
 import { ConvexError, v } from "convex/values"
+import { Option } from "effect"
 import { graphValidator, problemsOf } from "@jive-sh/workflow-platform"
 import { requireWorkflowPerson } from "./person"
 
@@ -28,18 +32,19 @@ export const proposalTables = {
     .index("by_workflow_ref", ["workflow", "ref"]),
 }
 
-const proposalSchema = defineSchema(proposalTables)
-type Reads = Pick<GenericQueryCtx<DataModelFromSchemaDefinition<typeof proposalSchema>>, "db">
+type ProposalModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof proposalTables, true>>
+type Reads = Pick<GenericQueryCtx<ProposalModel>, "db">
+const query: QueryBuilder<ProposalModel, "public"> = queryGeneric
+const internalMutation: MutationBuilder<ProposalModel, "internal"> = internalMutationGeneric
 
-/** A workflow's proposal under `ref`, or all of its proposals when `ref` is absent. */
-const proposalsOf = (ctx: Reads, input: { readonly workflow: string; readonly ref?: string }) =>
-  ctx.db
-    .query("workflowProposals")
-    .withIndex("by_workflow_ref", (q) => (input.ref === undefined ? q.eq("workflow", input.workflow) : q.eq("workflow", input.workflow).eq("ref", input.ref)))
+const findProposal = async (ctx: Reads, { workflow, ref }: { readonly workflow: string; readonly ref: string }) =>
+  Option.fromNullOr(await ctx.db.query("workflowProposals").withIndex("by_workflow_ref", (q) => q.eq("workflow", workflow).eq("ref", ref)).unique())
 
 /** A ref names a branch or a pull request: no spaces or control characters, at most 200 characters. */
-const refProblem = (ref: string): string | undefined =>
-  ref.length === 0 || ref.length > 200 || /[\s\u0000-\u001f]/.test(ref) ? `a proposal's ref is a branch name or pull/<number>, not ${JSON.stringify(ref.slice(0, 60))}` : undefined
+const isRef = (ref: string): boolean => ref.length > 0 && ref.length <= 200 && !/[\s\p{Cc}]/u.test(ref)
+
+/** Convex sends null for a function that returns nothing. */
+const answerNull = (): void => {}
 
 const proposalSummary = v.object({ workflow: v.string(), ref: v.string(), title: v.string(), source: v.string(), updatedAt: v.number() })
 
@@ -48,52 +53,52 @@ export const proposalFunctions = (input: { readonly organization: string }) => {
   const member = (ctx: Parameters<typeof requireWorkflowPerson>[0]) => requireWorkflowPerson(ctx, { organization: input.organization, ownerOnly: false })
   return {
     /** A workflow's proposals, newest first, without their graphs. */
-    list: queryGeneric({
+    list: query({
       args: { workflow: v.string() },
       returns: v.array(proposalSummary),
       handler: async (ctx, args) => {
         await member(ctx)
-        const rows = await proposalsOf(ctx, { workflow: args.workflow }).collect()
+        const rows = await ctx.db.query("workflowProposals").withIndex("by_workflow_ref", (q) => q.eq("workflow", args.workflow)).collect()
         return rows
           .map((row) => ({ workflow: row.workflow, ref: row.ref, title: row.title, source: row.source, updatedAt: row.updatedAt }))
           .sort((a, b) => b.updatedAt - a.updatedAt)
       },
     }),
     /** One proposal with its graph, or null when there is none. */
-    get: queryGeneric({
+    get: query({
       args: { workflow: v.string(), ref: v.string() },
       handler: async (ctx, args) => {
         await member(ctx)
-        const row = await proposalsOf(ctx, args).unique()
-        return row === null ? null : { workflow: row.workflow, ref: row.ref, title: row.title, source: row.source, graph: row.graph, updatedAt: row.updatedAt }
+        return Option.getOrNull(Option.map(await findProposal(ctx, args), ({ workflow, ref, title, source, graph, updatedAt }) => ({ workflow, ref, title, source, graph, updatedAt })))
       },
     }),
     /** Adds a proposal, or replaces the one under the same workflow and ref. A graph the platform would refuse to run is refused. */
-    put: internalMutationGeneric({
+    put: internalMutation({
       args: { workflow: v.string(), ref: v.string(), title: v.string(), source: v.string(), graph: graphValidator },
       returns: v.null(),
       handler: async (ctx, args) => {
         const problems = [
           ...(args.graph.name === args.workflow ? [] : [`the graph is ${args.graph.name}'s, not ${args.workflow}'s`]),
-          ...(refProblem(args.ref) === undefined ? [] : [refProblem(args.ref)!]),
+          ...(isRef(args.ref) ? [] : [`a proposal's ref is a branch name or pull/<number>, not ${JSON.stringify(args.ref.slice(0, 60))}`]),
           ...problemsOf(args.graph),
         ]
         if (problems.length > 0) throw new ConvexError({ tag: "ProposalRefused", message: problems.join("; ") })
         const now = Date.now()
-        const existing = await proposalsOf(ctx, args).unique()
-        if (existing === null) await ctx.db.insert("workflowProposals", { ...args, createdAt: now, updatedAt: now })
-        else await ctx.db.replace(existing._id, { ...args, createdAt: existing.createdAt, updatedAt: now })
-        return null
+        await Option.match(await findProposal(ctx, args), {
+          onNone: () => ctx.db.insert("workflowProposals", { ...args, createdAt: now, updatedAt: now }),
+          onSome: ({ _id, createdAt }) => ctx.db.replace(_id, { ...args, createdAt, updatedAt: now }),
+        })
+        return answerNull()
       },
     }),
     /** Removes a proposal; its comments stay, readable under its ref. */
-    remove: internalMutationGeneric({
+    remove: internalMutation({
       args: { workflow: v.string(), ref: v.string() },
       returns: v.null(),
       handler: async (ctx, args) => {
-        const existing = await proposalsOf(ctx, args).unique()
-        if (existing !== null) await ctx.db.delete(existing._id)
-        return null
+        const maybeExisting = await findProposal(ctx, args)
+        if (Option.isSome(maybeExisting)) await ctx.db.delete(maybeExisting.value._id)
+        return answerNull()
       },
     }),
   }

@@ -9,7 +9,7 @@ import {
 import { deviceResources, modelReport, type Group, type ModelReport, type WorkerModelResources } from "./model-offers"
 import type { Connection, ConnectorGrant, ConnectorInventory, InventoryReader, InventoryWriter } from "../connectors/inventory"
 import { validComputeInstance, validDigitalOceanShareId } from "../../src/shared/compute-instance"
-import type { InstalledWorkflow } from "./functions"
+import type { InstalledWorkflow } from "./installed"
 import { canonicalBindingId } from "./resource-call"
 
 /** Convex limits a single array, including a complete connector grant replacement, to 8,192 entries. */
