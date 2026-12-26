@@ -1,4 +1,4 @@
-import manifest from "../../package.json"
+import manifest from "../../package.json";
 
 /**
  * The Jive organization this server is, as `package.json` names it for the deploy (`jive.organization.name`): the name
@@ -6,4 +6,4 @@ import manifest from "../../package.json"
  * auth config, which Convex evaluates within one second when the app is pushed, reads it without loading every
  * connector package that `installed.ts` imports.
  */
-export const organization: string = manifest.jive.organization.name
+export const organization: string = manifest.jive.organization.name;

@@ -56,7 +56,7 @@ export { connectorAppEnv, installConnectors, type ConnectorAppEnv, type Connecto
 export { ConnectorInventory, connectionValidator, type Connection, type InstalledConnector } from "./connectors/inventory"
 export { encodedTaskFields } from "./workflows/task-fields"
 export { workflowFunctions } from "./workflows/functions"
-export { type InstalledWorkflow } from "./workflows/installed"
+export { type InstalledWorkflow, type OrganizationWorkflow } from "./workflows/installed"
 export { installWorkflows } from "./workflows/install"
 export { readSpendingLimit, recordSpendingReading, spendingLimitTables } from "./workflows/spending-limit"
 export { workflowAdmissionTables } from "./workflows/admission"

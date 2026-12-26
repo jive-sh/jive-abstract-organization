@@ -29,6 +29,10 @@ or the organization runs it (self-hosted), as the organization chose when it was
 
 ## Tests
 
-`bun test test` runs against the anonymous local deployment `convex dev` writes to `.env.local`, and refuses any other.
-Start one with `CONVEX_AGENT_MODE=anonymous bunx convex dev` first. The test pushes the app to that local backend the way
-the deploy pushes to a self-hosted server, then checks that no one without its key can call any function.
+`bun run jive:cicd:audit` type-checks the organization's code, runs its tests, lints it and checks its formatting, as its
+pipeline does on every push. It says what to do about each finding
+([what the audit needs](https://github.com/jive-sh/jive-abstract-organization#what-the-audit-needs)).
+
+One test needs a server on this machine, so the audit doesn't run it: `bun run test:deploy`. Start the server with
+`CONVEX_AGENT_MODE=anonymous bunx convex dev` first. The test pushes the app to that local backend the way the deploy pushes
+to a self-hosted server, then checks that no one without its key can call any function. It refuses any other deployment.

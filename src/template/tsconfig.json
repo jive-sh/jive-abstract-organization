@@ -1,17 +1,1 @@
-{
-  "compilerOptions": {
-    "target": "ESNext",
-    "lib": ["ES2024", "DOM"],
-    "module": "ESNext",
-    "moduleResolution": "Bundler",
-    "strict": true,
-    "noEmit": true,
-    "skipLibCheck": true,
-    "isolatedModules": true,
-    "resolveJsonModule": true,
-    "allowJs": true,
-    "types": ["bun"]
-  },
-  "include": ["src", "test"],
-  "exclude": ["node_modules"]
-}
+{ "extends": "jive-abstract-organization/tsconfig.package.json" }

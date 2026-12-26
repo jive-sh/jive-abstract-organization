@@ -819,10 +819,6 @@ describe("the pieces", () => {
     expect(boundNamesOf({ source, file: "f.ts" })).toEqual(Result.succeed(names))
   })
 
-  test("an import over several lines is refused rather than guessed", () => {
-    expect(boundNamesOf({ source: `import {\n  a,\n} from "a"\n`, file: "f.ts" })).toEqual(Result.fail("f.ts has an import this can't read, one per line as the template writes them: import {"))
-  })
-
   test("the repository comes from the deploy's variables, lowercased, and each missing one is named", () => {
     expect(sourceRepositoryOf(env)).toEqual(Result.succeed({ id: REPOSITORY.id, immutableId: "1000", ownerImmutableId: "84", branch: "main" }))
     for (const variable of Object.keys(env)) {

@@ -321,7 +321,7 @@ describe("installing the organization's connectors", () => {
         env: Schema.Array(Schema.Tuple([Schema.String, Schema.Unknown])),
       })),
     })
-    const exported = Schema.decodeUnknownSync(ExportedApp)(convexApp.export())
+    const exported = Schema.decodeUnknownSync(ExportedApp)(Reflect.apply(convexApp.export, convexApp, []))
     expect(exported.envVars.map(([name]) => name).sort()).toEqual(["CONNECTION_KEY", "CUSTOM_OBSERVABILITY_DSN", "GITHUB_API_URL"])
     const byName = new Map(exported.childComponents.map((child) => [child.name, Object.fromEntries(child.env)]))
     expect(byName.get("gitHostGithub")).toEqual({

@@ -1,7 +1,7 @@
-import { githubIdentity } from "jive-connector-github"
-import type { InstalledConnector } from "jive-abstract-organization/app/index.js"
+import { githubIdentity } from "jive-connector-github";
+import type { InstalledConnector } from "jive-abstract-organization/app/index.js";
 
-export { organization } from "./organization"
+export { organization } from "./organization";
 
 /**
  * The names of the workflows the organization runs, each package's names from its `<package>/workflow-names`, a module
@@ -9,7 +9,7 @@ export { organization } from "./organization"
  * second on every push, so it loads none of the workflows' code. Their definitions are in `installedWorkflows.ts`, and
  * `workflows.ts` refuses definitions that name other workflows than these. None yet.
  */
-export const workflowNames: ReadonlyArray<string> = []
+export const workflowNames: ReadonlyArray<string> = [];
 
 /**
  * The connectors the organization installs, each a dependency in `package.json`: the name its component is mounted
@@ -21,4 +21,4 @@ export const workflowNames: ReadonlyArray<string> = []
  */
 export const connectors: ReadonlyArray<InstalledConnector> = [
   { mount: "github", identity: githubIdentity, requestedResources: true, modelGroups: false, movesFrom: [] },
-]
+];

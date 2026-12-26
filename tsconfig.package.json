@@ -1,0 +1,11 @@
+// The tsconfig an organization extends: { "extends": "jive-abstract-organization/tsconfig.package.json" }. ${configDir} is
+// the organization's own folder. src/convex/tsconfig.json stays as Convex wrote it, for `convex deploy`.
+{
+  "extends": "jive-abstract-library/tsconfig.json",
+  "compilerOptions": {
+    // Convex's runtime has the web's fetch, Request, Response and crypto.
+    "lib": ["ESNext", "DOM"]
+  },
+  "include": ["${configDir}/**/*"],
+  "exclude": ["${configDir}/dist", "${configDir}/node_modules"]
+}

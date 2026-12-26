@@ -4,8 +4,8 @@ import { BunRuntime, BunServices } from "@effect/platform-bun"
 import { Array, Cause, Effect, FileSystem, Layer, Logger, Option, Path, pipe, Record, Redacted, Schema } from "effect"
 import { FetchHttpClient, HttpClient } from "effect/http"
 import { convexUrl } from "@jive-sh/server-client"
+import { runLibraryHook } from "jive-abstract-library"
 import { ChildProcessSpawner } from "effect/process"
-import { runCommand } from "../deploy/command"
 import { ConvexCliDeployer, ConvexDeployer } from "../deploy/convex-deployer"
 import { DeploymentProvisioner, JiveCliDeploymentProvisioner } from "../deploy/deployment-provisioner"
 import { deploy, deployPlan } from "../deploy/hooks"
@@ -82,10 +82,9 @@ const program = Effect.gen(function* () {
     }
     case "build":
       return yield* Effect.logInfo("Nothing to build: deploy pushes the Convex app's source")
-    case "audit": {
-      const result = yield* runCommand({ spawner, command: path.join(root, "node_modules", ".bin", "tsc"), args: ["--noEmit", "-p", "tsconfig.json"], cwd: root, env: base, stdoutMayBeShown: true, maybeStdin: Option.none() })
-      return yield* Effect.sync(() => process.stderr.write(result.stdout))
-    }
+    case "audit":
+      // The shared audit of every Jive package: the type check, the tests, the lint and the format check.
+      return yield* pipe(runLibraryHook("audit"), Effect.mapError((failure) => new Error(failure)))
     case "upload-artifacts":
       return yield* Effect.logInfo("Nothing to upload: an organization has no build artifacts")
     case "deploy-plan": {

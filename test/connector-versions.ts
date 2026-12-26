@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { CONVEX_CONFIG_FILE, INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE, type PublishedPackage } from "../app/dependencies/kinds"
 
 /**
@@ -33,12 +33,18 @@ export const publishedConnector = (name: PublishedConnectorName): PublishedPacka
   }
 }
 
-const template = (path: string) => readFileSync(join(import.meta.dir, "../src/template", path), "utf8")
+/** The lists Add connector and Add workflow read and write, as an organization in `organizations/` has them. */
+export const organizationFiles = (organization: "template-0.58.0" | "jive-sh") => {
+  const read = (path: string) => readFileSync(join(import.meta.dir, "organizations", organization, `${basename(path)}.txt`), "utf8")
+  return {
+    [INSTALLED_FILE]: read(INSTALLED_FILE),
+    [CONVEX_CONFIG_FILE]: read(CONVEX_CONFIG_FILE),
+    [INSTALLED_WORKFLOWS_FILE]: read(INSTALLED_WORKFLOWS_FILE),
+  } as const
+}
 
-/** The files of an organization made from this abstract's template, which Add connector and Add workflow read and write. */
+/** Those of an organization made from the template before 0.60.0, whose code isn't formatted. */
 export const TEMPLATE_FILES = {
-  "package.json": template("package.json"),
-  [INSTALLED_FILE]: template(INSTALLED_FILE),
-  [CONVEX_CONFIG_FILE]: template(CONVEX_CONFIG_FILE),
-  [INSTALLED_WORKFLOWS_FILE]: template(INSTALLED_WORKFLOWS_FILE),
+  "package.json": readFileSync(join(import.meta.dir, "organizations/template-0.58.0/package.json.txt"), "utf8"),
+  ...organizationFiles("template-0.58.0"),
 } as const

@@ -1,7 +1,7 @@
-import { componentsGeneric } from "convex/server"
-import { CONNECTOR_DEFAULTS, connectorFunctions } from "jive-abstract-organization/app/index.js"
-import { requiredRepositoryFunctions } from "jive-abstract-organization/app/connectors/required-repositories.js"
-import { connectors, organization } from "./installed"
+import { componentsGeneric } from "convex/server";
+import { CONNECTOR_DEFAULTS, connectorFunctions } from "jive-abstract-organization/app/index.js";
+import { requiredRepositoryFunctions } from "jive-abstract-organization/app/connectors/required-repositories.js";
+import { connectors, organization } from "./installed";
 
 /**
  * The functions over the organization's connectors. `connections` (the organization's own inventory),
@@ -49,7 +49,11 @@ export const {
   _recordPendingConnect,
   _readPendingConnect,
   _clearPendingConnect,
-} = connectorFunctions({ ...CONNECTOR_DEFAULTS, organization, installed: connectors, components: componentsGeneric() })
+} = connectorFunctions({ ...CONNECTOR_DEFAULTS, organization, installed: connectors, components: componentsGeneric() });
 
 /** Repository choices for an owner setting up the organization's infrastructure repository. */
-export const { repositoryChoices, verifyRepositoryChoice } = requiredRepositoryFunctions({ organization, installed: connectors, components: componentsGeneric() })
+export const { repositoryChoices, verifyRepositoryChoice } = requiredRepositoryFunctions({
+  organization,
+  installed: connectors,
+  components: componentsGeneric(),
+});

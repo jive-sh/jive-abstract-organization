@@ -1,5 +1,5 @@
-import { keyFunctions } from "jive-abstract-organization/app/index.js"
-import { organization } from "./organization"
+import { keyFunctions } from "jive-abstract-organization/app/index.js";
+import { organization } from "./organization";
 
 /**
  * The organization's passkey (P-256) and SSH (Ed25519) key storage and signing APIs. Private keys stay sealed under
@@ -23,4 +23,4 @@ export const {
   _passkeyForSigning,
   _storeSshKey,
   _sshForSigning,
-} = keyFunctions({ organization })
+} = keyFunctions({ organization });

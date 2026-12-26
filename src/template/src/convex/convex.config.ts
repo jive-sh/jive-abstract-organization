@@ -1,9 +1,9 @@
-import { defineApp } from "convex/server"
-import workflowPlatform from "@jive-sh/workflow-platform/component/convex.config.js"
-import github from "jive-connector-github/convex.config.js"
-import githubManifest from "jive-connector-github/package.json"
-import { connectorAppEnv, installConnectors, installWorkflows } from "jive-abstract-organization/app/index.js"
-import { connectors, workflowNames } from "./installed"
+import { defineApp } from "convex/server";
+import workflowPlatform from "@jive-sh/workflow-platform/component/convex.config.js";
+import github from "jive-connector-github/convex.config.js";
+import githubManifest from "jive-connector-github/package.json";
+import { connectorAppEnv, installConnectors, installWorkflows } from "jive-abstract-organization/app/index.js";
+import { connectors, workflowNames } from "./installed";
 
 /**
  * The organization's Convex app, its server, hosted by Jive (managed) or self-hosted. It installs the workflow
@@ -19,9 +19,9 @@ import { connectors, workflowNames } from "./installed"
  */
 const components = {
   github: { component: github, manifest: githubManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },
-}
-const app = defineApp({ env: connectorAppEnv(components) })
-installWorkflows({ app, component: workflowPlatform, workflowNames })
-installConnectors({ app, installed: connectors, components })
+};
+const app = defineApp({ env: connectorAppEnv(components) });
+installWorkflows({ app, component: workflowPlatform, workflowNames });
+installConnectors({ app, installed: connectors, components });
 
-export default app
+export default app;

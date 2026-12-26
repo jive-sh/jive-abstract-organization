@@ -345,8 +345,9 @@ published manifest says how to install it, under `jive.connector`, which jive-ab
 - `environment`: every environment variable the component declares.
 
 npm's version document carries the whole published manifest, so the server reads the block from there and never runs
-or parses the connector's code. The commit adds five lines, in the form the template uses for its connectors.
-For `jive-connector-jira`:
+or parses the connector's code. The commit adds five lines, in the form the template uses for its connectors. They end
+with a semicolon where the file's other imports do, and an entry that would make its line longer than 160 characters is
+broken over several, as `bun fmt` does (0.60.0). For `jive-connector-jira`:
 
 - `installed.ts` imports the identity: `import { jiraIdentity } from "jive-connector-jira"`.
 - `installed.ts` lists the connector last in `connectors`:
@@ -1047,8 +1048,31 @@ An organization package names its Jive organization in `jive.organization.name`,
      when any of those steps fails, except while two or more bindings are being applied;
   9. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
      unless the gate lets it in.
-- `get-config` prints the package's `jive` block, `audit` type-checks it, and `build` and `upload-artifacts` have
-  nothing to do, since the deploy pushes source.
+- `get-config` prints the package's `jive` block, and `build` and `upload-artifacts` have nothing to do, since the
+  deploy pushes source.
+- `audit` checks the organization's own code ([below](#what-the-audit-needs)). It deploys nothing.
+
+### What the audit needs
+
+`jive-organization cicd audit` is
+[jive-abstract-library's audit](https://github.com/jive-sh/jive-abstract-library#the-shared-lint-and-format-settings) since
+0.60.0, run on the organization: the type check, the test files a change can affect, the lint that bans `null` and
+`undefined`, and the format check, on every TypeScript and JavaScript file git tracks. Every check runs whatever the others
+find, and the audit ends by listing each that failed. Before 0.60.0 it only type-checked. The template is set up for it. An
+organization made earlier needs:
+
+- **a `tsconfig.json` that reads all of its TypeScript.** The template's is
+  `{ "extends": "jive-abstract-organization/tsconfig.package.json" }`: the library's strict settings and the web's types, for
+  every TypeScript file of the organization. `src/convex/tsconfig.json` stays as Convex wrote it.
+- **its code formatted with the library's settings.** The audit names each file that isn't, and prints the command that
+  formats them. Add connector and Add workflow then write their lines formatted too.
+- **a value that may be absent as an [`Option`](https://effect.website/docs/data-types/option/)**, made where it arrives:
+  `Option.fromNullOr(await ctx.db.get(id))`.
+- **neither `bun test` nor `jive-library cicd audit` in its own `jive:cicd:audit` script**, or its checks run twice. The
+  audit runs every test file `bun test` finds. A check of another kind runs after it:
+  `"jive:cicd:audit": "jive-organization cicd audit && bash ci/check.test.sh"`.
+- **a name `bun test` doesn't find for a test that needs a server**, since the audit starts none. The template's
+  `test/deploy.local.ts` is one. It runs by its path, with `bun test ./test/deploy.local.ts`, once `convex dev` runs.
 
 ### Generic organization resource wiring and deploy-time `setup`
 
@@ -1194,6 +1218,12 @@ Upgrading to 0.59.0: `workerFunctions` and `workerHttp` take an `Option` for wha
    `maybeWorkerScopedPool` was `workerScopedPool`. It is `Option.none()` where compute workers of any pool may take tasks.
 2. `feedback` becomes `maybeFeedback: Option.some({ … })`, and `callResource` in `workflows` becomes `maybeCallResource: Option.some(…)`.
 3. `workers:take` answers a known type, or null, where its type was `any`.
+
+Upgrading to 0.60.0: `jive-organization cicd audit` runs the shared lint, format check and tests too
+([what the audit needs](#what-the-audit-needs)). In `package.json`:
+1. Take `bun test` and `jive-library cicd audit` out of `jive:cicd:audit`, which would run twice, and `jive-abstract-library` out of
+   `devDependencies`, which this package brings.
+2. Give a test that needs a server a name `bun test` doesn't find, such as `test/deploy.local.ts`.
 
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

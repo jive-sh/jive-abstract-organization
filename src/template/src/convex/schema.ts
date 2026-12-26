@@ -1,5 +1,19 @@
-import { defineSchema } from "convex/server"
-import { connectorCliTables, dependencyTables, keyTables, resourceTables, spendingLimitTables, workflowAdmissionTables } from "jive-abstract-organization/app/index.js"
+import { defineSchema } from "convex/server";
+import {
+  connectorCliTables,
+  dependencyTables,
+  keyTables,
+  resourceTables,
+  spendingLimitTables,
+  workflowAdmissionTables,
+} from "jive-abstract-organization/app/index.js";
 
 /** What each resource its workflows declare is bound to, CLI v2 connector aliases/defaults/bindings, their dependencies, organization keys, and the organization's spending limit. */
-export default defineSchema({ ...resourceTables, ...connectorCliTables, ...dependencyTables, ...spendingLimitTables, ...workflowAdmissionTables, ...keyTables })
+export default defineSchema({
+  ...resourceTables,
+  ...connectorCliTables,
+  ...dependencyTables,
+  ...spendingLimitTables,
+  ...workflowAdmissionTables,
+  ...keyTables,
+});
