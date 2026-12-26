@@ -14,7 +14,7 @@ export {
   type CiGateAnswer, type GateAnswer, type PipelineCiJob, type PipelineIdentity, type PipelineJob,
 } from "./ci-gate/claims"
 export { CI_CALLER_PATH, namedHttpBase, organizationHttpBase } from "./ci-gate/http"
-export { ciPipelineOperation, installCiHttp } from "./ci-gate/http"
+export { CI_HTTP_DEFAULTS, ciPipelineOperation, installCiHttp, type CiHttpInput } from "./ci-gate/http"
 export { computeFunctions } from "./compute/functions"
 export { computeLauncherFunctions } from "./compute/integration"
 export { computeLauncherTables } from "@jive-sh/workflow-platform"

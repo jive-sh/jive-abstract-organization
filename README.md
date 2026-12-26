@@ -1244,5 +1244,9 @@ internal `connectors:runDeploySetup` action). In this order:
 Upgrading to 0.64.0: `workflowFunctions` always takes `workerModelResources` and `otherUses`. An organization that left them out adds
 `workerModelResources: {}` and `otherUses: []` in `src/convex/workflows.ts`.
 
+Upgrading to 0.65.0: `installCiHttp` takes what may be absent as an Option. In `src/convex/http.ts`, spread `CI_HTTP_DEFAULTS` first, and write
+`maybeLockPreparation: Option.some(lockCallback("dependencies"))` for `lockPreparation` and `maybeObserveJob: Option.some(…)` for `observeJob`.
+`operations` is always given: `{}` for an organization with none.
+
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

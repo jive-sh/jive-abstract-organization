@@ -6,7 +6,7 @@ import { Array as Arr, Option, pipe, Predicate, Record as Rec, Schema } from "ef
 import { openCredential } from "jive-abstract-connector"
 import * as appIndex from "../app/index"
 import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims"
-import { installCiHttp } from "../app/ci-gate/http"
+import { CI_HTTP_DEFAULTS, installCiHttp } from "../app/ci-gate/http"
 import { computeFunctions } from "../app/compute/functions"
 import { workerReportPath } from "../app/compute/worker-report"
 import { connectorCliTables } from "../app/connectors/cli-tables"
@@ -190,10 +190,11 @@ const startServer = (input: {
   const http = httpRouter()
   http.route({ path: compute.workerReportPath, method: "POST", handler: compute.workerReport })
   installCiHttp(http, {
+    ...CI_HTTP_DEFAULTS,
     organization: ORGANIZATION,
     installed: WITH_GITHUB,
     operations: { ...connectors.ci, ...compute.ci },
-    pipelineJwks: githubJwks,
+    maybePipelineJwks: Option.some(githubJwks),
   })
   const app = convexTest(defineSchema(connectorCliTables), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),

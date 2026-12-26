@@ -1,153 +1,122 @@
-import { Option } from "effect"
 import { httpActionGeneric, type GenericActionCtx, type GenericDataModel, type HttpRouter, type UserIdentity } from "convex/server"
-import { githubOwnerIdOfServer, jobHolder, lockPreparationJobOf, pipelineCiJobOf, pipelineIdentitiesOf, pipelineJobOf, type PipelineCiJob, type PipelineIdentity, type PipelineJob } from "./claims"
+import { Option, Predicate } from "effect"
+import { CI_CALLER_PATH } from "../../src/shared/organization-ci"
 import type { InstalledConnector } from "../connectors/inventory"
 import { PREPARATION_CALLBACK } from "../dependencies/lock-preparation"
-import { organizationAudience } from "../worker-access/claims"
+import { githubOwnerIdOfServer, jobHolder, lockPreparationJobOf, pipelineCiJobOf, pipelineIdentitiesOf, pipelineJobOf, type GateExpectation, type PipelineJob } from "./claims"
+import { findVerifiedIdentity } from "./token"
 
-import { CI_CALLER_PATH } from "../../src/shared/organization-ci"
 export { CI_CALLER_PATH, namedHttpBase, organizationHttpBase } from "../../src/shared/organization-ci"
 
-const identifier = /^[\w-]+$/
-const decode = (part: string) => Uint8Array.from(atob(part.replaceAll("-", "+").replaceAll("_", "/")), (byte) => byte.charCodeAt(0))
-export const objectOf = (value: unknown): Record<string, unknown> | null =>
-  typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null
-const jsonObject = (part: string) => objectOf(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(decode(part))))
-
-/** Check the original compact JWT. Convex's function identity does not expose its registered iat claim. */
-const verify = async (header: string | null, organization: string, identities: ReadonlyArray<PipelineIdentity>, jwksOverride: string | undefined, now: number) => {
-  const token = /^Bearer ([\w-]+\.[\w-]+\.[\w-]+)$/i.exec(header ?? "")?.[1]
-  if (token === undefined || token.length > 16_384) return null
-  const [encodedHeader, encodedBody, signature] = token.split(".") as [string, string, string]
-  try {
-    const protectedHeader = jsonObject(encodedHeader)
-    if (protectedHeader === null || protectedHeader["alg"] !== "RS256" || protectedHeader["crit"] !== undefined ||
-      typeof protectedHeader["kid"] !== "string" || !identifier.test(protectedHeader["kid"])) return null
-    const claims = jsonObject(encodedBody)
-    const seconds = now / 1000
-    const pipelineIdentity = identities.find(({ issuer }) => issuer === claims?.["iss"])
-    if (claims === null || pipelineIdentity === undefined || claims["aud"] !== organizationAudience(organization) ||
-      typeof claims["sub"] !== "string" || claims["sub"].length === 0 ||
-      typeof claims["exp"] !== "number" || !Number.isFinite(claims["exp"]) || claims["exp"] <= seconds ||
-      typeof claims["iat"] !== "number" || !Number.isFinite(claims["iat"]) || claims["iat"] > seconds ||
-      (claims["nbf"] !== undefined && (typeof claims["nbf"] !== "number" || !Number.isFinite(claims["nbf"]) || claims["nbf"] > seconds))) return null
-    const response = await fetch(jwksOverride ?? pipelineIdentity.jwksUrl, { redirect: "error", signal: AbortSignal.timeout(5_000) })
-    if (!response.ok) return null
-    const { keys } = await response.json() as { keys?: unknown }
-    if (!Array.isArray(keys)) return null
-    const matching = keys.filter((key) => key?.kid === protectedHeader["kid"] && key.kty === "RSA" &&
-      (key.alg === undefined || key.alg === "RS256") && (key.use === undefined || key.use === "sig"))
-    if (matching.length !== 1) return null
-    const key = await crypto.subtle.importKey("jwk", matching[0], { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"])
-    const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, decode(signature), new TextEncoder().encode(encodedHeader + "." + encodedBody))
-    if (!valid || claims["exp"] <= Date.now() / 1000) return null
-    return { ...claims, issuer: pipelineIdentity.issuer, subject: claims["sub"], tokenIdentifier: pipelineIdentity.issuer + "|" + claims["sub"] }
-  } catch {
-    return null
-  }
-}
-
-export const ciRefused = (status: number, reason: string) => Response.json({ status: "refused", reason }, { status, headers: { "Cache-Control": "no-store" } })
-
 type CiContext = GenericActionCtx<GenericDataModel>
-type Operation = (ctx: CiContext, args: Record<string, unknown>, job: PipelineJob) => Promise<unknown>
-type NarrowOperation = (ctx: CiContext, args: Record<string, unknown>, job: PipelineJob | PipelineCiJob) => Promise<unknown>
-
-const narrowCiOperations = new WeakMap<Operation, NarrowOperation>()
-
-const accepts = <T extends Record<string, unknown>>(fields: { readonly [K in keyof T]: (value: unknown) => boolean }) =>
-  (args: Record<string, unknown>): args is T =>
-    Object.keys(args).every((key) => Object.hasOwn(fields, key)) &&
-    Object.entries<(value: unknown) => boolean>(fields).every(([key, check]) => check(args[key]))
-
-const string = (value: unknown) => typeof value === "string" && value.length > 0
-const optionalString = (value: unknown) => value === undefined || string(value)
-const any = (value: unknown) => value !== undefined
-
-/** Adapt registered Convex action handlers using the verified identity and an explicit argument allowlist. */
-export const ciOperation = <T extends Record<string, unknown>>(
-  handler: (ctx: CiContext, args: T) => Promise<unknown>,
-  fields: { readonly [K in keyof T]: (value: unknown) => boolean },
-): Operation => async (ctx, args) => accepts<T>(fields)(args) ? handler(ctx, args) : undefined
+type Arguments = Readonly<Record<string, unknown>>
+type Answers<Args> = (ctx: CiContext, args: Args) => Promise<unknown>
+type Checks<Args> = { readonly [Name in keyof Args]: (value: unknown) => boolean }
 
 /**
- * Adapt a CLI v2 CI route that admits deploy jobs (`pipelineJobOf`, holder `repository:<repoId>`) and narrow
- * shared-pipeline CI jobs (`pipelineCiJobOf`, separate holder `ci-job:<repoId>`). Deploy-only routes continue to use
- * `ciOperation` and never admit non-deploy jobs.
+ * What a deploy job (`pipelineJobOf`) may ask at one path: its answer, or nothing for arguments it doesn't take. The compute
+ * routes of @jive-sh/workflow-platform are such functions too, so an organization passes those as they are.
  */
-export const ciPipelineOperation = <T extends Record<string, unknown>>(
-  handler: (ctx: CiContext, args: T) => Promise<unknown>,
-  fields: { readonly [K in keyof T]: (value: unknown) => boolean },
-): Operation => {
-  const run: NarrowOperation = async (ctx, args) => accepts<T>(fields)(args) ? handler(ctx, args) : undefined
-  const op: Operation = (ctx, args, job) => run(ctx, args, job)
-  narrowCiOperations.set(op, run)
-  return op
+type CiOperation = (ctx: CiContext, args: Arguments) => Promise<unknown>
+/** What every job of the shared pipeline (`pipelineCiJobOf`) may ask. */
+interface CiPipelineOperation {
+  readonly admits: "pipeline jobs"
+  readonly run: CiOperation
 }
 
-export const ciArguments = { string, optionalString, any, optional: () => true, empty: accepts({}) }
+const accepts = <Args extends Arguments>(checks: Checks<Args>) => (args: Arguments): args is Args =>
+  Object.keys(args).every((name) => Object.hasOwn(checks, name)) &&
+  Object.entries<(value: unknown) => boolean>(checks).every(([name, check]) => check(args[name]))
 
-export const installCiHttp = (http: HttpRouter, input: {
-  organization: string
-  operations?: Readonly<Record<string, Operation>>
-  observeJob?: (ctx: CiContext, job: PipelineJob) => Promise<unknown>
-  /** This callback alone admits a signed workflow dispatch without a deploy environment. */
-  lockPreparation?: (ctx: CiContext, args: Record<string, unknown>) => Promise<unknown>
+const isGiven = (value: unknown): boolean => Option.isSome(Option.fromUndefinedOr(value))
+const isText = (value: unknown): boolean => typeof value === "string" && value.length > 0
+/** What an argument has to be. One left out reads as nothing, which the optional ones take. */
+export const ciArguments = { string: isText, optionalString: (value: unknown): boolean => !isGiven(value) || isText(value), any: isGiven, optional: (): boolean => true }
+
+/** An action a deploy job may call (holder `repository:<repoId>`), with exactly the arguments listed here. */
+export const ciOperation = <Args extends Arguments>(handler: Answers<Args>, checks: Checks<Args>): CiOperation => async (ctx, args) => {
+  if (!accepts(checks)(args)) return
+  return await handler(ctx, args)
+}
+/** An action of the command line's that every job of the shared pipeline may call: deploy jobs, and the others under a separate holder, `ci-job:<repoId>`. */
+export const ciPipelineOperation = <Args extends Arguments>(handler: Answers<Args>, checks: Checks<Args>): CiPipelineOperation => ({ admits: "pipeline jobs", run: ciOperation(handler, checks) })
+
+export interface CiHttpInput {
+  readonly organization: string
   /** The connectors the organization installs: only its git host connectors' pipeline tokens are verified. */
-  installed: ReadonlyArray<InstalledConnector>
-  /** Test fixture JWKS. The default always loads each connector's published keys. */
-  pipelineJwks?: string | undefined
-}) => {
-  const pipelineIdentities = pipelineIdentitiesOf(input.installed)
-  const operations: Readonly<Record<string, Operation>> = {
-    ...input.operations,
-    [CI_CALLER_PATH]: async (ctx, args, job) => {
-      if (!ciArguments.empty(args)) return undefined
-      await input.observeJob?.(ctx, job)
-      return { status: "allowed", kind: "job", holder: jobHolder(job) }
-    },
+  readonly installed: ReadonlyArray<InstalledConnector>
+  /** What jobs may ask, by path. */
+  readonly operations: Readonly<Record<string, CiOperation | CiPipelineOperation>>
+  /** Is told of each deploy job that asks who it is, before it is answered. */
+  readonly maybeObserveJob: Option.Option<(ctx: CiContext, job: PipelineJob) => Promise<unknown>>
+  /** This callback alone admits a signed workflow dispatch without a deploy environment. */
+  readonly maybeLockPreparation: Option.Option<Answers<Record<string, unknown>>>
+  /** Where a test keeps the keys of its own jobs. With none, each connector's published keys are read on every call. */
+  readonly maybePipelineJwks: Option.Option<string>
+}
+/** An organization whose jobs are observed by nothing and prepare no lockfile, and whose git hosts publish their own keys. Spread it first. */
+export const CI_HTTP_DEFAULTS: Pick<CiHttpInput, "maybeObserveJob" | "maybeLockPreparation" | "maybePipelineJwks"> = {
+  maybeObserveJob: Option.none(), maybeLockPreparation: Option.none(), maybePipelineJwks: Option.none(),
+}
+
+type Admission = { readonly status: "allowed"; readonly run: CiOperation } | { readonly status: "refused"; readonly reason: string }
+
+const NO_STORE = { "Cache-Control": "no-store" }
+const refused = (status: number, reason: string): Response => Response.json({ status: "refused", reason }, { status, headers: NO_STORE })
+/** A call's arguments, or none for a body that isn't a JSON object. */
+const readArguments = async (request: Request): Promise<Option.Option<Record<string, unknown>>> => {
+  try {
+    return Option.liftPredicate(Predicate.isObject)(await request.json())
+  } catch {
+    return Option.none()
   }
-  const register = (path: string, check: (identity: UserIdentity) => { reason: string } |
-    { run: (ctx: CiContext, args: Record<string, unknown>) => Promise<unknown> }) => {
+}
+
+/** The routes a pipeline job calls, each of which checks the job's own signed token, then its claims, then its arguments. */
+export const installCiHttp = (http: HttpRouter, input: CiHttpInput): void => {
+  const { organization, operations, maybeObserveJob, maybeLockPreparation, maybePipelineJwks } = input
+  const pipelineIdentities = pipelineIdentitiesOf(input.installed)
+  const expected = (): GateExpectation => ({ maybeGithubOwnerId: githubOwnerIdOfServer(), now: Date.now(), pipelineIdentities })
+
+  const register = (path: string, admit: (maybeIdentity: Option.Option<UserIdentity>) => Admission): void => {
     http.route({ path, method: "POST", handler: httpActionGeneric(async (ctx, request) => {
-      const identity = await verify(request.headers.get("Authorization"), input.organization, pipelineIdentities, input.pipelineJwks, Date.now())
-      if (identity === null) return ciRefused(401, "A valid pipeline token for this organization is required.")
-      const admitted = check(identity)
-      if ("reason" in admitted) return ciRefused(403, admitted.reason)
-      let args: Record<string, unknown> | null
-      try {
-        args = objectOf(await request.json())
-      } catch {
-        args = null
-      }
-      if (args === null) return ciRefused(400, "Expected a JSON object.")
-      const acting = { ...ctx, auth: { getUserIdentity: async (): Promise<UserIdentity> => identity } }
-      const result = await admitted.run(acting, args)
-      return result === undefined ? ciRefused(400, "Invalid arguments.") : Response.json(result, { headers: { "Cache-Control": "no-store" } })
+      const maybeIdentity = await findVerifiedIdentity(Option.fromNullOr(request.headers.get("Authorization")), { organization, pipelineIdentities, maybePipelineJwks })
+      if (Option.isNone(maybeIdentity)) return refused(401, "A valid pipeline token for this organization is required.")
+      const admitted = admit(maybeIdentity)
+      if (admitted.status === "refused") return refused(403, admitted.reason)
+      const maybeArgs = await readArguments(request)
+      if (Option.isNone(maybeArgs)) return refused(400, "Expected a JSON object.")
+      const acting = { ...ctx, auth: { getUserIdentity: () => Promise.resolve(maybeIdentity.value) } }
+      return Option.match(Option.fromUndefinedOr(await admitted.run(acting, maybeArgs.value)), {
+        onNone: () => refused(400, "Invalid arguments."),
+        onSome: (answer) => Response.json(answer, { headers: NO_STORE }),
+      })
     }) })
   }
-  const expected = () => ({ maybeGithubOwnerId: githubOwnerIdOfServer(), now: Date.now(), pipelineIdentities })
+
   for (const [path, operation] of Object.entries(operations)) {
-    const narrow = narrowCiOperations.get(operation)
-    if (narrow !== undefined) {
-      register(path, (identity) => {
-        const deploy = pipelineJobOf(Option.some(identity), expected())
-        if (deploy.status === "allowed") return { run: (ctx, args) => narrow(ctx, args, deploy.job) }
-        const ciJob = pipelineCiJobOf(Option.some(identity), expected())
-        return ciJob.status === "refused" ? ciJob : { run: (ctx, args) => narrow(ctx, args, ciJob.job) }
-      })
-    } else {
-      register(path, (identity) => {
-        const gate = pipelineJobOf(Option.some(identity), expected())
-        return gate.status === "refused" ? gate : { run: (ctx, args) => operation(ctx, args, gate.job) }
-      })
-    }
+    if (path === CI_CALLER_PATH) continue
+    const { admits, run } = typeof operation === "function" ? { admits: "deploy jobs", run: operation } : operation
+    register(path, (maybeIdentity) => {
+      const deploys = pipelineJobOf(maybeIdentity, expected())
+      const gate = deploys.status === "refused" && admits === "pipeline jobs" ? pipelineCiJobOf(maybeIdentity, expected()) : deploys
+      return gate.status === "refused" ? gate : { status: "allowed", run }
+    })
   }
-  const prepare = input.lockPreparation
-  if (prepare !== undefined) {
-    register(PREPARATION_CALLBACK, (identity) => {
-      const gate = lockPreparationJobOf(Option.some(identity), expected())
-      return gate.status === "refused" ? gate : { run: prepare }
+  register(CI_CALLER_PATH, (maybeIdentity) => {
+    const gate = pipelineJobOf(maybeIdentity, expected())
+    if (gate.status === "refused") return gate
+    return { status: "allowed", run: async (ctx, args) => {
+      if (Object.keys(args).length > 0) return
+      if (Option.isSome(maybeObserveJob)) await maybeObserveJob.value(ctx, gate.job)
+      return { status: "allowed", kind: "job", holder: jobHolder(gate.job) }
+    } }
+  })
+  if (Option.isSome(maybeLockPreparation)) {
+    const prepare = maybeLockPreparation.value
+    register(PREPARATION_CALLBACK, (maybeIdentity) => {
+      const gate = lockPreparationJobOf(maybeIdentity, expected())
+      return gate.status === "refused" ? gate : { status: "allowed", run: (ctx, args) => prepare(ctx, { ...args }) }
     })
   }
 }

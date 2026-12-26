@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test"
 import { getFunctionName, httpRouter } from "convex/server"
+import { Option } from "effect"
 import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims"
 import { GITHUB_ACTIONS_ISSUER, WITH_GITHUB } from "./github-pipeline"
-import { CI_CALLER_PATH, installCiHttp } from "../app/ci-gate/http"
+import { CI_CALLER_PATH, CI_HTTP_DEFAULTS, installCiHttp } from "../app/ci-gate/http"
 import { lockCallback } from "../app/dependencies/lock-callback"
 import { dependencyFunctions } from "../app/dependencies/functions"
 import { isLockDispatch, isLockResult, matchesLockRun, PREPARATION_CALLBACK, PREPARATION_WORKFLOW, type LockRun } from "../app/dependencies/lock-preparation"
@@ -105,7 +106,7 @@ test.each(["with", "without"] as const)("a signed dispatch without a deploy envi
     return unsigned + "." + b64url(new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", keys.privateKey, new TextEncoder().encode(unsigned))))
   }
   const http = httpRouter()
-  installCiHttp(http, { organization: "acme", installed: WITH_GITHUB, pipelineJwks: jwks, lockPreparation: lockCallback("dependencies") })
+  installCiHttp(http, { ...CI_HTTP_DEFAULTS, organization: "acme", installed: WITH_GITHUB, operations: {}, maybePipelineJwks: Option.some(jwks), maybeLockPreparation: Option.some(lockCallback("dependencies")) })
   const handlers = dependencyFunctions({ organization: "acme", connectors: [], components: {}, dependencies: {}, module: "dependencies" })
   const row = { ...run, _id: "bound", expiresAt: Date.now() + 60_000, result: undefined as typeof result | undefined }
   let writes = 0

@@ -3,7 +3,7 @@ import { convexTest } from "convex-test"
 import { Array, Option, Predicate, Record } from "effect"
 import type { ConnectorConnectDeclaration } from "jive-abstract-connector"
 import { githubIdentity } from "jive-connector-github"
-import { installCiHttp } from "../app/ci-gate/http"
+import { CI_HTTP_DEFAULTS, installCiHttp } from "../app/ci-gate/http"
 import { connectorCliTables } from "../app/connectors/cli-tables"
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions"
 import type { InstalledConnector } from "../app/connectors/inventory"
@@ -141,7 +141,7 @@ export const start = async (server: Server) => {
   const calls: Array<Call> = []
   const functions = connectorFunctions({ ...server.settings, organization: ORGANIZATION, installed: server.installed, components: componentsGeneric() })
   const routes = httpRouter()
-  installCiHttp(routes, { organization: ORGANIZATION, installed: server.installed, operations: functions.ci, pipelineJwks: PIPELINE_KEYS })
+  installCiHttp(routes, { ...CI_HTTP_DEFAULTS, organization: ORGANIZATION, installed: server.installed, operations: functions.ci, maybePipelineJwks: Option.some(PIPELINE_KEYS) })
   const tables: GenericSchema = Option.isSome(server.maybeRows) ? { ...connectorCliTables, ...resourceTables } : {}
   const app = convexTest(defineSchema(tables), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
