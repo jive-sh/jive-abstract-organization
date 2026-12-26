@@ -37,28 +37,37 @@ interface FakeConnector {
   readonly system: string
   readonly provider: string
   readonly resourceType: string
-  /** The component module of the resource type, which exports `setup`. */
+  /** The component module of the resource type, which exports `setup` and/or `get`. */
   readonly module: string
   /** What the resource type says of its `setup`: none for one without. */
   readonly maybeSetup: Option.Option<object>
+  /** What `requires.get` the resource type declares in `connection.schema`: none when `get` is omitted. */
+  readonly maybeGetPermission: Option.Option<string>
+  /** Whether `connection.schema` omits the `requires` block altogether. */
+  readonly omitsRequires: boolean
+  /** Whether the component module actually exports `get`. */
+  readonly exportsGet: boolean
   /** Whether the connector was built with `connection.schema`. */
   readonly saysItsSchema: boolean
   readonly connections: ReadonlyArray<string>
 }
 const GITHUB: FakeConnector = {
-  mount: "github", system: "github", provider: "git-host", resourceType: "repository", module: "repositories", maybeSetup: Option.none(), saysItsSchema: true, connections: ["gh-1"],
+  mount: "github", system: "github", provider: "git-host", resourceType: "repository", module: "repositories",
+  maybeSetup: Option.none(), maybeGetPermission: Option.some("read"), omitsRequires: false, exportsGet: true, saysItsSchema: true, connections: ["gh-1"],
 }
 const NPM: FakeConnector = {
-  mount: "packageRegistryNpm", system: "npm", provider: "package-registry", resourceType: "package", module: "packages", maybeSetup: Option.some(PACKAGE_SETUP), saysItsSchema: true, connections: ["npm-1"],
+  mount: "packageRegistryNpm", system: "npm", provider: "package-registry", resourceType: "package", module: "packages",
+  maybeSetup: Option.some(PACKAGE_SETUP), maybeGetPermission: Option.some("manage"), omitsRequires: false, exportsGet: true, saysItsSchema: true, connections: ["npm-1"],
 }
 const VENDOR: FakeConnector = {
-  mount: "customVendor", system: "acme-cloud", provider: "custom-service", resourceType: "target", module: "targets", maybeSetup: Option.some(TARGET_SETUP), saysItsSchema: true, connections: ["acme-1"],
+  mount: "customVendor", system: "acme-cloud", provider: "custom-service", resourceType: "target", module: "targets",
+  maybeSetup: Option.some(TARGET_SETUP), maybeGetPermission: Option.some("manage"), omitsRequires: false, exportsGet: true, saysItsSchema: true, connections: ["acme-1"],
 }
 
 /** One call a connector got while the deploy set resources up. */
 interface Call {
   readonly mount: string
-  readonly name: "allow" | "setup"
+  readonly name: "allow" | "get" | "setup"
   readonly args: Readonly<Record<string, unknown>>
 }
 const idOf = ({ args }: Call): unknown => args["id"]
@@ -73,27 +82,52 @@ const SERVER = {
     { connector: "acme-cloud", mount: "customVendor", alias: "default", connectionId: "customVendor:acme-1" },
   ],
   defaults: Array.empty<{ readonly provider: string; readonly connectionId: string }>(),
-  /** What a connector does when it is called: `setup`'s answer, or the error it throws. An answer to `allow` is dropped. */
-  answer: (call: Call): unknown => ({ status: "ready", resource: { id: idOf(call) } }),
+  /** What a connector does when it is called: `get`'s or `setup`'s answer, or the error it throws. An answer to `allow` is dropped. */
+  answer: (call: Call): unknown =>
+    call.name === "get"
+      ? { status: "found", resource: { id: idOf(call), ...(call.mount === "github" ? { immutableId: "987654321" } : {}) } }
+      : { status: "ready", resource: { id: idOf(call) } },
 }
 
 const installedOf = ({ mount, system }: FakeConnector): InstalledConnector => ({
   ...PLAIN, mount, identity: { system, name: system, reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" } },
 })
-const OPERATIONS = { create: "manage", get: "manage", list: "manage", update: "manage", remove: "manage" }
-const schemaOf = ({ provider, resourceType, module, maybeSetup }: FakeConnector) => [{
+const schemaOf = ({ provider, resourceType, module, maybeSetup, maybeGetPermission, omitsRequires }: FakeConnector) => [{
   provider,
   resourceTypes: [{
-    name: resourceType, module, label: resourceType, description: resourceType, permissions: ["manage", "publish"], requires: OPERATIONS,
+    name: resourceType, module, label: resourceType, description: resourceType, permissions: ["read", "manage", "publish"],
+    ...(omitsRequires ? {} : {
+      requires: {
+        create: "manage",
+        list: "manage",
+        update: "manage",
+        remove: "manage",
+        ...Record.getSomes({ get: maybeGetPermission }),
+      },
+    }),
     spec: {}, resource: {}, changes: {}, parent: {}, operations: [], ...Record.getSomes({ setup: maybeSetup }),
   }],
 }]
 
+const AllowArgs = Schema.Struct({
+  connection: Schema.String,
+  holder: Schema.String,
+  grants: Schema.Array(Schema.Unknown),
+})
+
 const start = async (server: typeof SERVER) => {
   const calls: Array<Call> = []
+  const activeGrants = new Map<string, ReadonlyArray<unknown>>()
   const answer = (call: Call): unknown => {
     calls.push(call)
-    return server.answer(call)
+    const reply = server.answer(call)
+    if (call.name === "allow") {
+      const { connection, holder, grants } = Schema.decodeUnknownSync(AllowArgs)(call.args)
+      const key = `${call.mount}:${connection}:${holder}`
+      if (grants.length === 0) activeGrants.delete(key)
+      else activeGrants.set(key, grants)
+    }
+    return reply
   }
   const connectors = connectorFunctions({ organization: ORGANIZATION, installed: server.connectors.map(installedOf), components: server.components })
   const app = convexTest(defineSchema(connectorCliTables), {
@@ -116,6 +150,7 @@ const start = async (server: typeof SERVER) => {
       [`./${mount}/connection.ts`]: () => Promise.resolve(connection),
       ...(module === "connection" ? {} : { [`./${mount}/${module}.ts`]: () => Promise.resolve({
         setup: actionGeneric((_ctx, args: Readonly<Record<string, unknown>>) => answer({ mount, name: "setup", args })),
+        ...(connector.exportsGet ? { get: actionGeneric((_ctx, args: Readonly<Record<string, unknown>>) => answer({ mount, name: "get", args })) } : {}),
       }) }),
     })
   }
@@ -125,7 +160,7 @@ const start = async (server: typeof SERVER) => {
   })
   const reference = makeFunctionReference<"action", { readonly resources: ReadonlyArray<DeploySetupResourceInput> }, DeploySetupReport>("connectors:runDeploySetup")
   const setUp = (...resources: ReadonlyArray<DeploySetupResourceInput>) => app.action(reference, { resources })
-  return { connectors, calls, setUp }
+  return { app, reference, connectors, calls, activeGrants, setUp }
 }
 
 const repository = { provider: "git-host", resourceType: "repository", id: "jive-sh/jive" }
@@ -150,7 +185,7 @@ describe("what a connector is asked", () => {
   })
 
   test("its setup, as a holder that may do that one thing to that one resource while it runs", async () => {
-    const { setUp, calls } = await start(SERVER)
+    const { setUp, calls, activeGrants } = await start(SERVER)
     const report = await setUp({ ...PACKAGE, setup: { resources: { repository: { ...repository, parts: { owner: "jive-sh" } } }, args: { access: "public", workflowFile: "pipeline.yml" } } })
     expect(report).toEqual({ status: "ready", results: [{
       ...packageNamed("@jive-sh/jive"),
@@ -158,18 +193,29 @@ describe("what a connector is asked", () => {
       connection: { ref: "npm.default", connector: "npm", id: "default", mount: "packageRegistryNpm", connectionId: "packageRegistryNpm:npm-1", source: "default" },
       resource: { id: "@jive-sh/jive" },
     }] })
-    const holder = expect.stringMatching(/^organization:deploy-setup:[0-9a-f-]{36}$/)
-    const allowed = (grants: ReadonlyArray<object>): Call => ({ mount: "packageRegistryNpm", name: "allow", args: { organization: ORGANIZATION, connection: "npm-1", holder, grants } })
+    const lookupHolder = expect.stringMatching(/^organization:deploy-setup-lookup:[0-9a-f-]{36}$/)
+    const setupHolder = expect.stringMatching(/^organization:deploy-setup:[0-9a-f-]{36}$/)
+    const allowedLookup = (grants: ReadonlyArray<object>): Call => ({ mount: "github", name: "allow", args: { organization: ORGANIZATION, connection: "gh-1", holder: lookupHolder, grants } })
+    const allowedSetup = (grants: ReadonlyArray<object>): Call => ({ mount: "packageRegistryNpm", name: "allow", args: { organization: ORGANIZATION, connection: "npm-1", holder: setupHolder, grants } })
     expect(calls).toEqual([
-      allowed([{ resourceType: "package", instance: "@jive-sh/jive", permission: "publish" }]),
+      allowedLookup([{ resourceType: "repository", instance: "jive-sh/jive", permission: "read" }]),
+      { mount: "github", name: "get", args: { connection: "gh-1", caller: { organization: ORGANIZATION, holder: lookupHolder }, id: "jive-sh/jive" } },
+      allowedLookup([]),
+      allowedSetup([{ resourceType: "package", instance: "@jive-sh/jive", permission: "publish" }]),
       { mount: "packageRegistryNpm", name: "setup", args: {
-        connection: "npm-1", caller: { organization: ORGANIZATION, holder }, id: "@jive-sh/jive",
-        repository: { ...repository, system: "github", parts: { owner: "jive-sh" } }, access: "public", workflowFile: "pipeline.yml",
+        connection: "npm-1", caller: { organization: ORGANIZATION, holder: setupHolder }, id: "@jive-sh/jive",
+        repository: { ...repository, system: "github", parts: { owner: "jive-sh" }, immutableId: "987654321" }, access: "public", workflowFile: "pipeline.yml",
       } },
-      allowed([]),
+      allowedSetup([]),
     ])
-    const holders = calls.map(({ name, args }) => name === "setup" ? Schema.decodeUnknownSync(Schema.Struct({ holder: Schema.String }))(args["caller"]).holder : args["holder"])
-    expect(new Set(holders).size).toBe(1)
+    const holderOf = ({ name, args }: Call) =>
+      name === "allow" ? Schema.decodeUnknownSync(Schema.String)(args["holder"]) : Schema.decodeUnknownSync(Schema.Struct({ holder: Schema.String }))(args["caller"]).holder
+    const lookupHolders = calls.filter(({ mount }) => mount === "github").map(holderOf)
+    const setupHolders = calls.filter(({ mount }) => mount === "packageRegistryNpm").map(holderOf)
+    expect(new Set(lookupHolders).size).toBe(1)
+    expect(new Set(setupHolders).size).toBe(1)
+    expect(lookupHolders[0]).not.toBe(setupHolders[0])
+    expect(activeGrants.size).toBe(0)
   })
 
   test("nothing for no resources", async () => {
@@ -432,5 +478,249 @@ describe("what a connector answers", () => {
     const report = await setUp(target("one"))
     expect(report.status).toBe("refused")
     expect(outcomes(report)).toEqual([outcome])
+  })
+})
+
+describe("resolving a linked resource's immutable id", () => {
+  const holderOf = ({ name, args }: Call) =>
+    name === "allow" ? Schema.decodeUnknownSync(Schema.String)(args["holder"]) : Schema.decodeUnknownSync(Schema.Struct({ holder: Schema.String }))(args["caller"]).holder
+  const githubAllowGrants = (calls: ReadonlyArray<Call>) =>
+    calls.filter(({ mount, name }) => mount === "github" && name === "allow").map(({ args }) => args["grants"])
+
+  test("omits immutableId when the linked resource's get returns found without one", async () => {
+    const { setUp, calls, activeGrants } = await start({
+      ...SERVER,
+      answer: (call) => call.name === "get" ? { status: "found", resource: { id: idOf(call) } } : { status: "ready", resource: { id: idOf(call) } },
+    })
+    expect(outcomes(await setUp(PACKAGE))).toEqual(["ready"])
+    expect(named(calls, "setup").map(({ args }) => args["repository"])).toEqual([{ ...repository, system: "github" }])
+    expect(githubAllowGrants(calls)).toEqual([[{ resourceType: "repository", instance: "jive-sh/jive", permission: "read" }], []])
+    expect(activeGrants.size).toBe(0)
+  })
+
+  test.each([
+    { name: "blank", immutableId: "" },
+    { name: "padded", immutableId: " 987654321 " },
+    { name: "control characters", immutableId: "987\u0000" },
+    { name: "a number instead of text", immutableId: 987654321 },
+    { name: "null", immutableId: NULL },
+  ])("omits immutableId when the linked resource's get reports $name", async ({ immutableId }) => {
+    const { setUp, calls, activeGrants } = await start({
+      ...SERVER,
+      answer: (call) => call.name === "get"
+        ? { status: "found", resource: { id: idOf(call), immutableId } }
+        : { status: "ready", resource: { id: idOf(call) } },
+    })
+    expect(outcomes(await setUp(PACKAGE))).toEqual(["ready"])
+    expect(named(calls, "setup").map(({ args }) => args["repository"])).toEqual([{ ...repository, system: "github" }])
+    expect(activeGrants.size).toBe(0)
+  })
+
+  test.each([
+    { name: "its schema omits requires.get", github: { ...GITHUB, maybeGetPermission: Option.none() } },
+    { name: "its schema omits requires altogether", github: { ...GITHUB, omitsRequires: true } },
+    { name: "its connector exposes no connection.schema", github: { ...GITHUB, saysItsSchema: false } },
+  ])("skips lookup and omits immutableId when $name", async ({ github }) => {
+    const { setUp, calls, activeGrants } = await start({ ...SERVER, connectors: [github, NPM] })
+    expect(outcomes(await setUp(PACKAGE))).toEqual(["ready"])
+    expect(calls.filter(({ mount }) => mount === "github")).toEqual([])
+    expect(named(calls, "setup").map(({ args }) => args["repository"])).toEqual([{ ...repository, system: "github" }])
+    expect(activeGrants.size).toBe(0)
+  })
+
+  test.each([
+    { name: "missing", reply: { status: "missing" }, reason: "Linked resource \"repository\" (git-host.repository \"jive-sh/jive\") was not found on github." },
+    { name: "refused with reason", reply: { status: "refused", reason: "No repository access." }, reason: "Connector github refused reading linked resource \"repository\": No repository access." },
+    { name: "refused with empty reason", reply: { status: "refused", reason: "" }, reason: "Connector github refused reading linked resource \"repository\"." },
+    { name: "unreadable (null)", reply: NULL, reason: "Connector github returned an unreadable lookup result for linked resource \"repository\" (git-host.repository)." },
+    { name: "unknown status", reply: { status: "gone" }, reason: "Connector github returned unknown lookup status \"gone\" for linked resource \"repository\"." },
+    { name: "found without resource", reply: { status: "found" }, reason: "Connector github returned an invalid found result for linked resource \"repository\" (git-host.repository)." },
+    { name: "found with null resource", reply: { status: "found", resource: NULL }, reason: "Connector github returned an invalid found result for linked resource \"repository\" (git-host.repository)." },
+    { name: "found with array resource", reply: { status: "found", resource: [] }, reason: "Connector github returned an invalid found result for linked resource \"repository\" (git-host.repository)." },
+  ])("fails closed, revokes its lookup grant, and never calls setup when linked get returns $name", async ({ reply, reason }) => {
+    const { setUp, calls, activeGrants } = await start({
+      ...SERVER,
+      answer: (call) => call.name === "get" ? reply : { status: "ready" },
+    })
+    const report = await setUp(PACKAGE)
+    expect(report.status).toBe("refused")
+    expect(outcomes(report)).toEqual([`refused: ${reason}`])
+    expect(calls.filter(({ mount }) => mount === "packageRegistryNpm")).toEqual([])
+    expect(githubAllowGrants(calls)).toEqual([[{ resourceType: "repository", instance: "jive-sh/jive", permission: "read" }], []])
+    expect(new Set(calls.filter(({ mount }) => mount === "github").map(holderOf)).size).toBe(1)
+    expect(activeGrants.size).toBe(0)
+  })
+
+  test("fails closed without leaking error text, revokes its lookup grant, and never calls setup when linked get throws", async () => {
+    const { setUp, calls, activeGrants } = await start({
+      ...SERVER,
+      answer: (call) => {
+        if (call.name === "get") throw new Error("secret-github-token")
+        return { status: "ready" }
+      },
+    })
+    const report = await setUp(PACKAGE, { ...target("downstream"), dependsOn: [PACKAGE.name] })
+    expect(report.status).toBe("refused")
+    expect(outcomes(report)).toEqual([
+      "refused: Reading linked resource \"repository\" via repositories:get on github failed.",
+      `refused: Dependency "${PACKAGE.name}" failed setup.`,
+    ])
+    expect(JSON.stringify(report)).not.toContain("secret-github-token")
+    expect(named(calls, "setup")).toEqual([])
+    expect(githubAllowGrants(calls)).toEqual([[{ resourceType: "repository", instance: "jive-sh/jive", permission: "read" }], []])
+    expect(activeGrants.size).toBe(0)
+  })
+
+  test("fails closed and calls neither linked get nor target setup when the lookup grant fails", async () => {
+    const { setUp, calls, activeGrants } = await start({
+      ...SERVER,
+      answer: (call) => {
+        if (call.mount === "github" && call.name === "allow") throw new Error("grant-denied")
+        return { status: "ready" }
+      },
+    })
+    const report = await setUp(PACKAGE)
+    expect(report.status).toBe("refused")
+    expect(outcomes(report)).toEqual(["refused: Reading linked resource \"repository\" via repositories:get on github failed."])
+    expect(named(calls, "get")).toEqual([])
+    expect(named(calls, "setup")).toEqual([])
+    expect(activeGrants.size).toBe(0)
+  })
+
+  test("keeps the lookup outcome when revoking the ephemeral lookup grant fails", async () => {
+    const { setUp, calls } = await start({
+      ...SERVER,
+      answer: (call) => {
+        if (call.mount === "github" && call.name === "allow" && JSON.stringify(call.args["grants"]) === "[]") throw new Error("revoke-failed")
+        return SERVER.answer(call)
+      },
+    })
+    const report = await setUp(PACKAGE)
+    expect(report.status).toBe("ready")
+    expect(named(calls, "setup").map(({ args }) => args["repository"])).toEqual([{ ...repository, system: "github", immutableId: "987654321" }])
+  })
+
+  test("fails closed before granting when linked schema declares requires.get but components omit get", async () => {
+    const { connection } = Option.getOrThrow(Option.fromUndefinedOr(componentsGeneric()["github"]))
+    const npmComponent = Option.getOrThrow(Option.fromUndefinedOr(componentsGeneric()["packageRegistryNpm"]))
+    const { setUp, calls } = await start({
+      ...SERVER,
+      connectors: [GITHUB, NPM],
+      components: {
+        github: { connection, repositories: {} },
+        packageRegistryNpm: npmComponent,
+      },
+    })
+    const report = await setUp(PACKAGE)
+    expect(report.status).toBe("refused")
+    expect(outcomes(report)).toEqual(["refused: Setup resource argument \"repository\": connector github does not expose repositories:get for git-host.repository."])
+    expect(calls).toEqual([])
+  })
+
+  test("fails closed and revokes its lookup grant when linked schema declares requires.get on a component that does not export get", async () => {
+    const { setUp, calls, activeGrants } = await start({
+      ...SERVER,
+      connectors: [{ ...GITHUB, exportsGet: false }, NPM],
+    })
+    const report = await setUp(PACKAGE)
+    expect(report.status).toBe("refused")
+    expect(outcomes(report)).toEqual(["refused: Reading linked resource \"repository\" via repositories:get on github failed."])
+    expect(named(calls, "setup")).toEqual([])
+    expect(githubAllowGrants(calls)).toEqual([[{ resourceType: "repository", instance: "jive-sh/jive", permission: "read" }], []])
+    expect(activeGrants.size).toBe(0)
+  })
+
+  test.each([{ module: "connection" }, { module: "deviceSignIn" }, { module: "passkeyReference" }, { module: "_repositories" }])(
+    "fails closed before granting when linked schema declares requires.get in module $module",
+    async ({ module }) => {
+      const { setUp, calls } = await start({
+        ...SERVER,
+        connectors: [{ ...GITHUB, module }, NPM],
+      })
+      const report = await setUp(PACKAGE)
+      expect(report.status).toBe("refused")
+      expect(outcomes(report)).toEqual([`refused: Setup resource argument "repository": module "${module}" is not a callable resource module.`])
+      expect(calls).toEqual([])
+    },
+  )
+
+  test("resolves multiple linked resources with distinct ephemeral holders, propagating immutableId only where supplied", async () => {
+    const SITE: FakeConnector = {
+      mount: "pages", system: "pages-host", provider: "static-site-host", resourceType: "site", module: "sites",
+      maybeSetup: Option.none(), maybeGetPermission: Option.some("publish"), omitsRequires: false, exportsGet: true, saysItsSchema: true, connections: ["pages-1"],
+    }
+    const MULTI_SETUP = {
+      ...PACKAGE_SETUP,
+      resourceArguments: [
+        { argument: "repository", provider: "git-host", resourceType: "repository", optional: false },
+        { argument: "site", provider: "static-site-host", resourceType: "site", optional: false },
+      ],
+    }
+    const { setUp, calls, activeGrants } = await start({
+      ...SERVER,
+      connectors: [GITHUB, SITE, { ...NPM, maybeSetup: Option.some(MULTI_SETUP) }],
+      aliases: [
+        ...SERVER.aliases,
+        { connector: "pages-host", mount: "pages", alias: "default", connectionId: "pages:pages-1" },
+      ],
+    })
+    const site = { provider: "static-site-host", resourceType: "site", id: "jive-sh/site" }
+    const report = await setUp({ ...packageNamed("@jive-sh/jive"), setup: { resources: { repository, site } } })
+    expect(report.status).toBe("ready")
+    expect(named(calls, "setup").map(({ args }) => ({ repository: args["repository"], site: args["site"] }))).toEqual([{
+      repository: { ...repository, system: "github", immutableId: "987654321" },
+      site: { ...site, system: "pages-host" },
+    }])
+    const lookupHolders = named(calls, "get").map(holderOf)
+    const setupHolders = named(calls, "setup").map(holderOf)
+    expect(new Set([...lookupHolders, ...setupHolders]).size).toBe(3)
+    expect(calls.filter(({ mount, name }) => mount === "pages" && name === "allow").map(({ args }) => args["grants"])).toEqual([
+      [{ resourceType: "site", instance: "jive-sh/site", permission: "publish" }],
+      [],
+    ])
+    expect(activeGrants.size).toBe(0)
+  })
+
+  test("fails closed and leaves zero grants when the second of two linked lookups fails", async () => {
+    const SITE: FakeConnector = {
+      mount: "pages", system: "pages-host", provider: "static-site-host", resourceType: "site", module: "sites",
+      maybeSetup: Option.none(), maybeGetPermission: Option.some("publish"), omitsRequires: false, exportsGet: true, saysItsSchema: true, connections: ["pages-1"],
+    }
+    const MULTI_SETUP = {
+      ...PACKAGE_SETUP,
+      resourceArguments: [
+        { argument: "repository", provider: "git-host", resourceType: "repository", optional: false },
+        { argument: "site", provider: "static-site-host", resourceType: "site", optional: false },
+      ],
+    }
+    const { setUp, calls, activeGrants } = await start({
+      ...SERVER,
+      connectors: [GITHUB, SITE, { ...NPM, maybeSetup: Option.some(MULTI_SETUP) }],
+      aliases: [
+        ...SERVER.aliases,
+        { connector: "pages-host", mount: "pages", alias: "default", connectionId: "pages:pages-1" },
+      ],
+      answer: (call) => call.mount === "pages" && call.name === "get" ? { status: "missing" } : SERVER.answer(call),
+    })
+    const site = { provider: "static-site-host", resourceType: "site", id: "jive-sh/site" }
+    const report = await setUp({ ...packageNamed("@jive-sh/jive"), setup: { resources: { repository, site } } })
+    expect(report.status).toBe("refused")
+    expect(outcomes(report)).toEqual(["refused: Linked resource \"site\" (static-site-host.site \"jive-sh/site\") was not found on pages-host."])
+    expect(calls.filter(({ mount }) => mount === "packageRegistryNpm")).toEqual([])
+    expect(activeGrants.size).toBe(0)
+  })
+
+  test("rejects caller-supplied immutableId in runDeploySetup arguments", async () => {
+    const { app, reference, calls } = await start(SERVER)
+    const rawAction = makeFunctionReference<"action", { readonly resources: ReadonlyArray<unknown> }, DeploySetupReport>("connectors:runDeploySetup")
+    expect(rawAction).toBeDefined()
+    expect(reference).toBeDefined()
+    await expect(app.action(rawAction, {
+      resources: [{
+        ...packageNamed("@jive-sh/jive"),
+        setup: { resources: { repository: { ...repository, immutableId: "forged-999" } } },
+      }],
+    })).rejects.toThrow()
+    expect(calls).toEqual([])
   })
 })

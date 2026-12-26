@@ -146,6 +146,9 @@ const ProviderSchemas = Schema.Array(Schema.Struct({
   resourceTypes: Schema.Array(Schema.Struct({
     name: Schema.String,
     module: Schema.String,
+    requires: Schema.OptionFromOptionalKey(Schema.Struct({
+      get: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+    })),
     operations: Schema.Array(Schema.Unknown),
     setup: Schema.OptionFromOptionalKey(Schema.Struct({
       requires: Schema.NonEmptyString,
@@ -168,6 +171,11 @@ const PasskeyApproval = Schema.Struct({
   reason: Schema.String, url: Schema.String, rpId: Schema.String, passkeyId: Schema.OptionFromOptionalKey(Schema.String),
 })
 const Refused = Schema.Struct({ reason: Schema.NonEmptyString })
+/** What a linked resource's `get` answers when the resource exists. */
+const FoundLinkedResource = Schema.Struct({
+  status: Schema.Literal("found"),
+  resource: Schema.Record(Schema.String, Schema.Unknown),
+})
 
 interface ActiveConnection {
   readonly connector: InstalledConnector
@@ -314,12 +322,130 @@ const readEntry = ({ name, provider, resourceType, id, connector, dependsOn, set
   })),
 })
 
-/** A connector's `setup` with all it takes, checked, and the one permission it needs on the resource. */
+/** A linked resource's `ResourceRef` prepared for `setup`, before any server-side `immutableId` lookup. */
+interface PlannedResourceRef {
+  readonly provider: string
+  readonly resourceType: string
+  readonly id: string
+  readonly maybeSystem: Option.Option<string>
+  readonly maybeParts: Option.Option<Readonly<Record<string, string>>>
+}
+
+/** One linked resource whose `immutableId` is read from its own connector before the target `setup` runs. */
+interface LinkedResourceLookup {
+  readonly argument: string
+  readonly provider: string
+  readonly resourceType: string
+  readonly id: string
+  readonly module: string
+  readonly get: ComponentFunction<"action">
+  readonly permission: string
+  readonly connection: ActiveConnection
+}
+
+/** A connector's `setup` with all it takes, checked, the linked lookups to resolve first, and the one permission it needs on the resource. */
 interface SetupCall {
   readonly module: string
   readonly setup: ComponentFunction<"action">
   readonly permission: string
   readonly args: Readonly<Record<string, unknown>>
+  readonly resources: Readonly<Record<string, PlannedResourceRef>>
+  readonly lookups: ReadonlyArray<LinkedResourceLookup>
+}
+
+const encodeResourceRef = (
+  reference: PlannedResourceRef,
+  maybeImmutableId: Option.Option<string>,
+): Readonly<Record<string, unknown>> => ({
+  provider: reference.provider,
+  resourceType: reference.resourceType,
+  id: reference.id,
+  ...Record.getSomes({ system: reference.maybeSystem, immutableId: maybeImmutableId }),
+  ...Record.getSomes({ parts: reference.maybeParts }),
+})
+
+/**
+ * Plans the `get` lookup for a linked resource when its bound connector's live schema declares `requires.get`.
+ * Returns `None` when the linked resource has no bound connection or its schema declares no `get` operation.
+ * Fails closed when `requires.get` is declared but the module is unsafe or `<mount>:<module>:get` is missing.
+ */
+const planLinkedLookup = (input: {
+  readonly components: Readonly<Record<string, object>>
+  readonly argument: string
+  readonly linked: DeploySetupLinkedResourceInput
+  readonly maybeConnection: Option.Option<ActiveConnection>
+}): Result.Result<Option.Option<LinkedResourceLookup>, string> => {
+  const { components, argument, linked, maybeConnection } = input
+  if (Option.isNone(maybeConnection)) return Result.succeed(Option.none())
+  const connection = maybeConnection.value
+  const maybeDeclared = pipe(
+    connection.maybeProviders,
+    Option.flatMap((providers) => Array.findFirst(providers, ({ provider }) => provider === linked.provider)),
+    Option.flatMap(({ resourceTypes }) => Array.findFirst(resourceTypes, ({ name }) => name === linked.resourceType)),
+    Option.flatMap(({ module, requires }) =>
+      Option.map(
+        Option.flatMap(requires, ({ get }) => get),
+        (permission) => ({ module, permission }),
+      ),
+    ),
+  )
+  if (Option.isNone(maybeDeclared)) return Result.succeed(Option.none())
+  const { module, permission } = maybeDeclared.value
+  const { system } = connection.connector.identity
+  if (!MODULE_NAME_PATTERN.test(module) || RESERVED_MODULES.has(module)) {
+    return Result.fail(`Setup resource argument "${argument}": module "${module}" is not a callable resource module.`)
+  }
+  return pipe(
+    findComponentFunction<"action">(components, { mount: connection.connector.mount, module, name: "get" }),
+    Result.fromOption(
+      () => `Setup resource argument "${argument}": connector ${system} does not expose ${module}:get for ${linked.provider}.${linked.resourceType}.`,
+    ),
+    Result.map((get) => Option.some({
+      argument,
+      provider: linked.provider,
+      resourceType: linked.resourceType,
+      id: linked.id,
+      module,
+      get,
+      permission,
+      connection,
+    })),
+  )
+}
+
+/** Reads a linked resource's authoritative `immutableId` from its connector's `get` answer, failing closed on any miss or refusal. */
+const readLinkedImmutableId = (
+  answer: unknown,
+  lookup: LinkedResourceLookup,
+): Result.Result<Option.Option<string>, string> => {
+  const { system } = lookup.connection.connector.identity
+  const linkedKind = `${lookup.provider}.${lookup.resourceType}`
+  const maybeStatus = Option.map(Schema.decodeUnknownOption(Answer)(answer), ({ status }) => status)
+  if (Option.isNone(maybeStatus)) {
+    return Result.fail(`Connector ${system} returned an unreadable lookup result for linked resource "${lookup.argument}" (${linkedKind}).`)
+  }
+  switch (maybeStatus.value) {
+    case "found":
+      return pipe(
+        Schema.decodeUnknownOption(FoundLinkedResource)(answer),
+        Option.filter(({ resource }) => !Array.isArray(resource)),
+        Result.fromOption(() => `Connector ${system} returned an invalid found result for linked resource "${lookup.argument}" (${linkedKind}).`),
+        Result.map(({ resource }) =>
+          Option.filter(
+            Record.get(resource, "immutableId"),
+            (value): value is string => Predicate.isString(value) && isSafeResourceId(value),
+          )),
+      )
+    case "missing":
+      return Result.fail(`Linked resource "${lookup.argument}" (${linkedKind} "${lookup.id}") was not found on ${system}.`)
+    case "refused":
+      return Result.fail(Option.match(Schema.decodeUnknownOption(Refused)(answer), {
+        onNone: () => `Connector ${system} refused reading linked resource "${lookup.argument}".`,
+        onSome: ({ reason }) => `Connector ${system} refused reading linked resource "${lookup.argument}": ${reason}`,
+      }))
+    default:
+      return Result.fail(`Connector ${system} returned unknown lookup status "${maybeStatus.value}" for linked resource "${lookup.argument}".`)
+  }
 }
 
 /** Checks a resource's `setup` against the contract its connector declares, or says what is wrong with it. Calls nothing. */
@@ -349,7 +475,8 @@ const planSetupCall = (input: {
   )
 
   const resourceArguments = new Map(contract.resourceArguments.map((declared) => [declared.argument, declared]))
-  const references: Array<readonly [string, unknown]> = []
+  const references: Array<readonly [string, PlannedResourceRef]> = []
+  const lookups: Array<LinkedResourceLookup> = []
   for (const [name, linked] of Object.entries(given.resources)) {
     const declared = yield* Result.fromOption(Option.fromUndefinedOr(resourceArguments.get(name)), () => `Unknown setup resource argument "${name}" for ${wanted}.`)
     if (linked.provider !== declared.provider || linked.resourceType !== declared.resourceType) {
@@ -357,12 +484,14 @@ const planSetupCall = (input: {
     }
     if (!isSafeResourceId(linked.id)) return yield* Result.fail(`Setup resource argument "${name}" has an invalid resource id.`)
     const maybeLinkedConnection = yield* Result.mapError(resolveLinkedConnection(connections, linked), (reason) => `Setup resource argument "${name}": ${reason}`)
+    const maybeLookup = yield* planLinkedLookup({ components: input.components, argument: name, linked, maybeConnection: maybeLinkedConnection })
+    if (Option.isSome(maybeLookup)) lookups.push(maybeLookup.value)
     references.push([name, {
       provider: linked.provider,
       resourceType: linked.resourceType,
       id: linked.id,
-      ...Record.getSomes({ system: Option.map(maybeLinkedConnection, ({ connector }) => connector.identity.system) }),
-      ...Record.getSomes({ parts: Option.fromUndefinedOr(linked.parts) }),
+      maybeSystem: Option.map(maybeLinkedConnection, ({ connector }) => connector.identity.system),
+      maybeParts: Option.fromUndefinedOr(linked.parts),
     }])
   }
   for (const { argument, provider, resourceType, optional } of contract.resourceArguments) {
@@ -380,7 +509,7 @@ const planSetupCall = (input: {
   for (const [name, { optional }] of Object.entries(contract.args)) {
     if (!optional && !Object.hasOwn(given.args, name)) return yield* Result.fail(`Missing required setup argument "${name}" for ${wanted}.`)
   }
-  return { module, setup, permission: contract.requires, args: { ...given.args, ...Object.fromEntries(references) } }
+  return { module, setup, permission: contract.requires, args: given.args, resources: Object.fromEntries(references), lookups }
 })
 
 /** A resource's result from what its connector's `setup` answered. An answer it can't read is a refusal. */
@@ -475,6 +604,59 @@ export const deploySetupFunctions = (input: {
     return { active, defaults: new Map(state.defaults.map(({ provider, connectionId }) => [provider, connectionId])) }
   }
 
+  /** Runs one component action under a fresh single-call holder granted one permission on one resource, always revoking in `finally`. */
+  const withSingleGrant = async <A>(
+    ctx: GenericActionCtx<GenericDataModel>,
+    grantInput: {
+      readonly connection: ActiveConnection
+      readonly holderPrefix: string
+      readonly grant: { readonly resourceType: string; readonly instance: string; readonly permission: string }
+    },
+    run: (caller: { readonly organization: string; readonly holder: string }) => Promise<A>,
+  ): Promise<A> => {
+    const holder = `${grantInput.holderPrefix}:${crypto.randomUUID()}`
+    const maybeAllow = findComponentFunction<"mutation">(components, { mount: grantInput.connection.connector.mount, module: "connection", name: "allow" })
+    const allowOnly = async (grants: ReadonlyArray<{ readonly resourceType: string; readonly instance: string; readonly permission: string }>) => {
+      if (Option.isSome(maybeAllow)) {
+        await ctx.runMutation(maybeAllow.value, { organization, connection: grantInput.connection.componentConnection, holder, grants })
+      }
+    }
+    await allowOnly([grantInput.grant])
+    try {
+      return await run({ organization, holder })
+    } finally {
+      try {
+        await allowOnly([])
+      } catch {
+        // The holder's name is used by nothing else, so a grant left behind is never used, and the outcome stands.
+      }
+    }
+  }
+
+  /**
+   * Reads a linked resource's authoritative `immutableId` from its own connector under a fresh single-call holder
+   * granted only `requires.get` on that resource. Fails closed on miss, refusal, or error without leaking error text.
+   */
+  const resolveLinkedImmutableId = async (
+    ctx: GenericActionCtx<GenericDataModel>,
+    lookup: LinkedResourceLookup,
+  ): Promise<Result.Result<Option.Option<string>, string>> => {
+    try {
+      const answer = await withSingleGrant(
+        ctx,
+        {
+          connection: lookup.connection,
+          holderPrefix: "organization:deploy-setup-lookup",
+          grant: { resourceType: lookup.resourceType, instance: lookup.id, permission: lookup.permission },
+        },
+        (caller) => ctx.runAction(lookup.get, { connection: lookup.connection.componentConnection, caller, id: lookup.id }),
+      )
+      return readLinkedImmutableId(answer, lookup)
+    } catch {
+      return Result.fail(`Reading linked resource "${lookup.argument}" via ${lookup.module}:get on ${lookup.connection.connector.identity.system} failed.`)
+    }
+  }
+
   /**
    * Calls a connector's `setup` as a holder made for this one call, which may do one thing to one resource while it
    * runs and nothing afterwards. An error's text may repeat what the connector was given, so none is passed on.
@@ -482,28 +664,29 @@ export const deploySetupFunctions = (input: {
   const runSetupCall = async (
     ctx: GenericActionCtx<GenericDataModel>,
     call: SetupCall,
+    immutableIds: ReadonlyMap<string, string>,
     connection: ActiveConnection,
     answered: SetupEntry["identity"] & { readonly connection: DeploySetupConnection },
   ): Promise<DeploySetupItemResult> => {
     const { resourceType, id } = answered
-    const holder = `organization:deploy-setup:${crypto.randomUUID()}`
-    const maybeAllow = findComponentFunction<"mutation">(components, { mount: connection.connector.mount, module: "connection", name: "allow" })
-    const allowOnly = async (grants: ReadonlyArray<{ readonly resourceType: string; readonly instance: string; readonly permission: string }>) => {
-      if (Option.isSome(maybeAllow)) await ctx.runMutation(maybeAllow.value, { organization, connection: connection.componentConnection, holder, grants })
-    }
+    const resolvedResources = Object.fromEntries(
+      Object.entries(call.resources).map(([name, reference]) => [
+        name,
+        encodeResourceRef(reference, Option.fromUndefinedOr(immutableIds.get(name))),
+      ]),
+    )
     try {
-      await allowOnly([{ resourceType, instance: id, permission: call.permission }])
-      try {
-        return readAnswer(await ctx.runAction(call.setup, {
-          ...call.args, connection: connection.componentConnection, caller: { organization, holder }, id,
-        }), answered)
-      } finally {
-        try {
-          await allowOnly([])
-        } catch {
-          // The holder's name is used by nothing else, so a grant left behind is never used, and the outcome stands.
-        }
-      }
+      return await withSingleGrant(
+        ctx,
+        {
+          connection,
+          holderPrefix: "organization:deploy-setup",
+          grant: { resourceType, instance: id, permission: call.permission },
+        },
+        async (caller) => readAnswer(await ctx.runAction(call.setup, {
+          ...call.args, ...resolvedResources, connection: connection.componentConnection, caller, id,
+        }), answered),
+      )
     } catch {
       return { ...answered, status: "refused", reason: `Running ${call.module}:setup on ${answered.connection.connector} failed.` }
     }
@@ -541,7 +724,13 @@ export const deploySetupFunctions = (input: {
     }
     const call = planSetupCall({ components, connections, connection, identity, given: entry.maybeSetup.value })
     if (Result.isFailure(call)) return { ...answered, status: "refused", reason: call.failure }
-    return await runSetupCall(ctx, call.success, connection, answered)
+    const immutableIds = new Map<string, string>()
+    for (const lookup of call.success.lookups) {
+      const resolvedId = await resolveLinkedImmutableId(ctx, lookup)
+      if (Result.isFailure(resolvedId)) return { ...answered, status: "refused", reason: resolvedId.failure }
+      if (Option.isSome(resolvedId.success)) immutableIds.set(lookup.argument, resolvedId.success.value)
+    }
+    return await runSetupCall(ctx, call.success, immutableIds, connection, answered)
   }
 
   return {
