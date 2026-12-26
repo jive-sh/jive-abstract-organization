@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect"
+import { Effect, Schema } from "effect";
 import {
   consistentResources,
   ManifestBinding,
@@ -9,7 +9,7 @@ import {
   type DeploySetupLinkedResource,
   type DeploySetupResource,
   type OrgNamedResource,
-} from "./named-resources"
+} from "./named-resources";
 export {
   resolveDeploySetupPlan,
   type BoundResource,
@@ -18,7 +18,7 @@ export {
   type DeploySetupResource,
   type NamedResource,
   type OrgNamedResource,
-}
+};
 
 /**
  * A connector the deploy connects from one of its job's pipeline variables (`NPM_TOKEN`, which Jive's server hands the
@@ -28,11 +28,11 @@ const ConnectFromVariable = Schema.Struct({
   mount: Schema.NonEmptyString,
   variable: Schema.NonEmptyString,
   reach: Schema.Array(Schema.NonEmptyString),
-})
-export type ConnectFromVariable = typeof ConnectFromVariable.Type
+});
+export type ConnectFromVariable = typeof ConnectFromVariable.Type;
 
 /** A list of the manifest, empty when it is left out. */
-const listOf = <Item extends Schema.Constraint>(item: Item) => Schema.Array(item).pipe(Schema.withDecodingDefaultKey(Effect.succeed([])))
+const listOf = <Item extends Schema.Constraint>(item: Item) => Schema.Array(item).pipe(Schema.withDecodingDefaultKey(Effect.succeed([])));
 
 /**
  * The part of an organization package's `package.json` its deploy hooks read: `jive.organization.name`, the Jive
@@ -48,8 +48,8 @@ export const OrganizationManifest = Schema.Struct({
       connect: listOf(ConnectFromVariable),
     }).check(Schema.makeFilter(consistentResources, { expected: "unique resource names, instances and workflow bindings with matching provider and type" })),
   }),
-})
-export type OrganizationManifest = typeof OrganizationManifest.Type
+});
+export type OrganizationManifest = typeof OrganizationManifest.Type;
 
 /** Decodes a `package.json` file's text. */
-export const decodeOrganizationManifest = Schema.decodeUnknownEffect(Schema.fromJsonString(OrganizationManifest))
+export const decodeOrganizationManifest = Schema.decodeUnknownEffect(Schema.fromJsonString(OrganizationManifest));

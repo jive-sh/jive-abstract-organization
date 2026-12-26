@@ -3,79 +3,163 @@
  * workflows, the functions over them, resource binding, the CI gate and worker access. Kept apart from the package's
  * main entry, which holds the CLI's deploy code and `jive create`'s hook, neither of which Convex can bundle.
  */
-export { organizationAuthConfig, organizationAuthConfigWithKeys, publishedKeys, JIVE_JWKS_URL, type TrustedKeys } from "./auth-config"
-export { callerOf, type Caller, type CallerAnswer } from "./callers"
+export { organizationAuthConfig, organizationAuthConfigWithKeys, publishedKeys, JIVE_JWKS_URL, type TrustedKeys } from "./auth-config";
+export { callerOf, type Caller, type CallerAnswer } from "./callers";
 export {
-  commentTables, workflowCommentFunctions, WORKFLOW_COMMENTS_SERVICE,
-  type CommentAuthor, type CommentTaskFields, type Reactor, type WorkflowCommentsInput, type WorkflowVersion,
-} from "./comments/index"
+  commentTables,
+  workflowCommentFunctions,
+  WORKFLOW_COMMENTS_SERVICE,
+  type CommentAuthor,
+  type CommentTaskFields,
+  type Reactor,
+  type WorkflowCommentsInput,
+  type WorkflowVersion,
+} from "./comments/index";
 export {
-  ciJobHolder, GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE, JOB_TOKEN_MAX_AGE_MS, SHARED_PIPELINE_WORKFLOW_REF, jobHolder, pipelineCiJobOf, pipelineIdentitiesOf, pipelineJobOf,
-  type CiGateAnswer, type GateAnswer, type PipelineCiJob, type PipelineIdentity, type PipelineJob,
-} from "./ci-gate/claims"
-export { CI_CALLER_PATH, namedHttpBase, organizationHttpBase } from "./ci-gate/http"
-export { CI_HTTP_DEFAULTS, ciPipelineOperation, installCiHttp, type CiHttpInput } from "./ci-gate/http"
-export { computeFunctions } from "./compute/functions"
-export { computeLauncherFunctions } from "./compute/integration"
-export { computeLauncherTables } from "@jive-sh/workflow-platform"
-export { machineLaunchUses, workflowHolder } from "./compute/launcher-tables"
-export { COMPUTE_PROVIDER, workerReportPath } from "./compute/worker-report"
-export { DEPENDENCY_DEFAULTS, dependencyFunctions, dependencyTables, DEPENDENCIES_HOLDER, type DependencyInput, SOURCE_OWNER_ID_VARIABLE, SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE } from "./dependencies/index"
-export { lockCallback } from "./dependencies/lock-callback"
-export { PREPARATION_CALLBACK } from "./dependencies/lock-preparation"
-export { CONNECTOR_DEFAULTS, connectorFunctions, type ConnectorSettings } from "./connectors/functions"
+  ciJobHolder,
+  GITHUB_OWNER_ID_VARIABLE,
+  GITHUB_OWNER_LOGIN_VARIABLE,
+  JOB_TOKEN_MAX_AGE_MS,
+  SHARED_PIPELINE_WORKFLOW_REF,
+  jobHolder,
+  pipelineCiJobOf,
+  pipelineIdentitiesOf,
+  pipelineJobOf,
+  type CiGateAnswer,
+  type GateAnswer,
+  type PipelineCiJob,
+  type PipelineIdentity,
+  type PipelineJob,
+} from "./ci-gate/claims";
+export { CI_CALLER_PATH, namedHttpBase, organizationHttpBase } from "./ci-gate/http";
+export { CI_HTTP_DEFAULTS, ciPipelineOperation, installCiHttp, type CiHttpInput } from "./ci-gate/http";
+export { computeFunctions } from "./compute/functions";
+export { computeLauncherFunctions } from "./compute/integration";
+export { computeLauncherTables } from "@jive-sh/workflow-platform";
+export { machineLaunchUses, workflowHolder } from "./compute/launcher-tables";
+export { COMPUTE_PROVIDER, workerReportPath } from "./compute/worker-report";
 export {
-  CI_DISCOVER_PATH, CI_ON_PATH, connectorCliTables, DEFAULT_CONNECTORS_MODULE, DEFAULT_DEPENDENCIES_MODULE,
-  providerSchemaValidator, serializedOperationValidator, serializedResourceArgumentValidator,
-  serializedResourceTypeValidator, serializedSetupValidator,
-  type ConnectorCliDataModel, type ConnectorProviderSchema, type SerializedOperation,
-  type SerializedResourceArgument, type SerializedResourceType, type SerializedSetup,
-} from "./connectors/cli-tables"
+  DEPENDENCY_DEFAULTS,
+  dependencyFunctions,
+  dependencyTables,
+  DEPENDENCIES_HOLDER,
+  type DependencyInput,
+  SOURCE_OWNER_ID_VARIABLE,
+  SOURCE_REPOSITORY_ID_VARIABLE,
+  SOURCE_REPOSITORY_VARIABLE,
+} from "./dependencies/index";
+export { lockCallback } from "./dependencies/lock-callback";
+export { PREPARATION_CALLBACK } from "./dependencies/lock-preparation";
+export { CONNECTOR_DEFAULTS, connectorFunctions, type ConnectorSettings } from "./connectors/functions";
 export {
-  deploySetupConfigValidator, deploySetupConnectionValidator, deploySetupFunctions,
-  deploySetupItemResultValidator, deploySetupLinkedResourceValidator, deploySetupReportValidator,
+  CI_DISCOVER_PATH,
+  CI_ON_PATH,
+  connectorCliTables,
+  DEFAULT_CONNECTORS_MODULE,
+  DEFAULT_DEPENDENCIES_MODULE,
+  providerSchemaValidator,
+  serializedOperationValidator,
+  serializedResourceArgumentValidator,
+  serializedResourceTypeValidator,
+  serializedSetupValidator,
+  type ConnectorCliDataModel,
+  type ConnectorProviderSchema,
+  type SerializedOperation,
+  type SerializedResourceArgument,
+  type SerializedResourceType,
+  type SerializedSetup,
+} from "./connectors/cli-tables";
+export {
+  deploySetupConfigValidator,
+  deploySetupConnectionValidator,
+  deploySetupFunctions,
+  deploySetupItemResultValidator,
+  deploySetupLinkedResourceValidator,
+  deploySetupReportValidator,
   deploySetupResourceValidator,
-  type DeploySetupConfigInput, type DeploySetupConnection, type DeploySetupItemResult,
-  type DeploySetupLinkedResourceInput, type DeploySetupReport, type DeploySetupResourceInput,
-} from "./connectors/setup"
+  type DeploySetupConfigInput,
+  type DeploySetupConnection,
+  type DeploySetupItemResult,
+  type DeploySetupLinkedResourceInput,
+  type DeploySetupReport,
+  type DeploySetupResourceInput,
+} from "./connectors/setup";
 export {
-  discoveredConnectionValidator, discoveredConnectorValidator, providerDefaultValidator,
-  type DiscoveredConnection, type DiscoveredConnector, type ProviderDefault,
-} from "./connectors/catalog"
-export { discoveredBindingValidator, discoverResultValidator, type DiscoveredBinding, type DiscoverResult } from "./connectors/cli"
-export { connectResultValidator, type ConnectResult } from "./connectors/connect"
-export { type InstallConnectorOutcome } from "./connectors/missing-connector"
-export { onResultValidator, resolvedConnectionValidator, type OnResult, type ResolvedConnection } from "./connectors/on"
-export { connectionMoveTables } from "./connectors/connection-moves"
-export { connectorGroupsValidator, signInResultValidator } from "./connectors/sign-in"
+  discoveredConnectionValidator,
+  discoveredConnectorValidator,
+  providerDefaultValidator,
+  type DiscoveredConnection,
+  type DiscoveredConnector,
+  type ProviderDefault,
+} from "./connectors/catalog";
+export { discoveredBindingValidator, discoverResultValidator, type DiscoveredBinding, type DiscoverResult } from "./connectors/cli";
+export { connectResultValidator, type ConnectResult } from "./connectors/connect";
+export { type InstallConnectorOutcome } from "./connectors/missing-connector";
+export { onResultValidator, resolvedConnectionValidator, type OnResult, type ResolvedConnection } from "./connectors/on";
+export { connectionMoveTables } from "./connectors/connection-moves";
+export { connectorGroupsValidator, signInResultValidator } from "./connectors/sign-in";
 export {
-  completeSetupStepResultValidator, configurePasskeySignersResultValidator, passkeySetupValidator,
-  type CompleteSetupStepResult, type ConfigurePasskeySignersResult, type PasskeySetup,
-} from "./connectors/passkey"
-export { connectorAppEnv, installConnectors, type ConnectorAppEnv, type ConnectorEnvManifest, type ConnectorMount } from "./connectors/install"
-export { ConnectorInventory, connectionValidator, type Connection, type InstalledConnector } from "./connectors/inventory"
-export { encodedTaskFields } from "./workflows/task-fields"
-export { workflowFunctions } from "./workflows/functions"
-export { type InstalledWorkflow, type OrganizationWorkflow } from "./workflows/installed"
-export { installWorkflows } from "./workflows/install"
-export { readSpendingLimit, recordSpendingReading, spendingLimitTables } from "./workflows/spending-limit"
-export { workflowAdmissionTables } from "./workflows/admission"
-export { type ResourceUseRecords } from "./workflows/resource-uses"
-export { resourceTables, resourceUseValidator, type ResourceUse } from "./workflows/resources"
+  completeSetupStepResultValidator,
+  configurePasskeySignersResultValidator,
+  passkeySetupValidator,
+  type CompleteSetupStepResult,
+  type ConfigurePasskeySignersResult,
+  type PasskeySetup,
+} from "./connectors/passkey";
+export { connectorAppEnv, installConnectors, type ConnectorAppEnv, type ConnectorEnvManifest, type ConnectorMount } from "./connectors/install";
+export { ConnectorInventory, connectionValidator, type Connection, type InstalledConnector } from "./connectors/inventory";
+export { encodedTaskFields } from "./workflows/task-fields";
+export { workflowFunctions } from "./workflows/functions";
+export { type InstalledWorkflow, type OrganizationWorkflow } from "./workflows/installed";
+export { installWorkflows } from "./workflows/install";
+export { readSpendingLimit, recordSpendingReading, spendingLimitTables } from "./workflows/spending-limit";
+export { workflowAdmissionTables } from "./workflows/admission";
+export { type ResourceUseRecords } from "./workflows/resource-uses";
+export { resourceTables, resourceUseValidator, type ResourceUse } from "./workflows/resources";
 export {
-  WORKER_ACCESS_DEFAULTS, WORKER_ISSUER, organizationAccessAudience, organizationAudience, workerOf, workerTables, workerFunctions, workerHttp,
-  type FeedbackSettings, type Worker, type WorkerAccessInput, type WorkerHttpReferences, type WorkerPurpose, type WorkflowReferences,
-} from "./worker-access/index"
+  WORKER_ACCESS_DEFAULTS,
+  WORKER_ISSUER,
+  organizationAccessAudience,
+  organizationAudience,
+  workerOf,
+  workerTables,
+  workerFunctions,
+  workerHttp,
+  type FeedbackSettings,
+  type Worker,
+  type WorkerAccessInput,
+  type WorkerHttpReferences,
+  type WorkerPurpose,
+  type WorkflowReferences,
+} from "./worker-access/index";
 export {
-  computeDevice, newWorkerSigningKey, ORGANIZATION_WORKER_JWKS_PATH, organizationWorkerAudience, organizationWorkerJwks, signWorkerToken, WORKER_SIGNING_KEY_VARIABLE, workerJwksOf,
-} from "./worker-access/organization-tokens"
-export { MANAGED_ISSUER_DEFAULTS, managedWorkerIssuer, type ManagedWorkerAuthority, type ManagedWorkerAuthorization } from "./worker-access/managed-issuer"
-export { managedWorkerTokenHttp } from "./worker-access/device-authority"
-export { repositoryAccountFunctions, repositoryAccountTables } from "./connectors/repository-accounts"
-export { ORGANIZATION_REQUIRED_RESOURCES, type OrganizationRequiredResource } from "./required-resources"
-export { proposalFunctions, proposalTables } from "./workflows/proposals"
-export { workflowViewFunctions } from "./workflows/view"
+  computeDevice,
+  newWorkerSigningKey,
+  ORGANIZATION_WORKER_JWKS_PATH,
+  organizationWorkerAudience,
+  organizationWorkerJwks,
+  signWorkerToken,
+  WORKER_SIGNING_KEY_VARIABLE,
+  workerJwksOf,
+} from "./worker-access/organization-tokens";
+export { MANAGED_ISSUER_DEFAULTS, managedWorkerIssuer, type ManagedWorkerAuthority, type ManagedWorkerAuthorization } from "./worker-access/managed-issuer";
+export { managedWorkerTokenHttp } from "./worker-access/device-authority";
+export { repositoryAccountFunctions, repositoryAccountTables } from "./connectors/repository-accounts";
+export { ORGANIZATION_REQUIRED_RESOURCES, type OrganizationRequiredResource } from "./required-resources";
+export { proposalFunctions, proposalTables } from "./workflows/proposals";
+export { workflowViewFunctions } from "./workflows/view";
 export {
-  commentedPublicKey, DEFAULT_KEYS_MODULE, keyFunctions, keyFunctionsWith, keyTables, publicPasskeyValidator, signOrganizationPasskey,
-  signOrganizationSsh, SSH_KEY_COMMENT, sshPublicKeyValidator, type KeyFunctionsInput, type PublicPasskey, type WorkerPasskeyRpIds,
-} from "./keys/index"
+  commentedPublicKey,
+  DEFAULT_KEYS_MODULE,
+  keyFunctions,
+  keyFunctionsWith,
+  keyTables,
+  publicPasskeyValidator,
+  signOrganizationPasskey,
+  signOrganizationSsh,
+  SSH_KEY_COMMENT,
+  sshPublicKeyValidator,
+  type KeyFunctionsInput,
+  type PublicPasskey,
+  type WorkerPasskeyRpIds,
+} from "./keys/index";

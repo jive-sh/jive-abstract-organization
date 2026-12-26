@@ -1,8 +1,8 @@
-import { httpActionGeneric } from "convex/server"
-import { Option, Schema } from "effect"
-import { WORKER_SIGNING_KEY_VARIABLE } from "../../src/shared/worker-signing-key"
-import type { WorkerPurpose } from "./claims"
-import { organizationWorkerAudience } from "./own-issuer"
+import { httpActionGeneric } from "convex/server";
+import { Option, Schema } from "effect";
+import { WORKER_SIGNING_KEY_VARIABLE } from "../../src/shared/worker-signing-key";
+import type { WorkerPurpose } from "./claims";
+import { organizationWorkerAudience } from "./own-issuer";
 
 /**
  * TOKENS THE ORGANIZATION'S OWN SERVER SIGNS, for the compute workers the workflow platform starts. A
@@ -16,42 +16,54 @@ import { organizationWorkerAudience } from "./own-issuer"
  *   printed; its public half is served at `ORGANIZATION_WORKER_JWKS_PATH`, which `organizationAuthConfig` trusts.
  */
 
-export { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../../src/shared/worker-signing-key"
-export { ORGANIZATION_WORKER_JWKS_PATH, organizationWorkerAudience, ownIssuerOfServer } from "./own-issuer"
+export { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../../src/shared/worker-signing-key";
+export { ORGANIZATION_WORKER_JWKS_PATH, organizationWorkerAudience, ownIssuerOfServer } from "./own-issuer";
 
 /** The device a launcher-started worker's token names: `compute:<the compute connector's worker id>`. */
-export const computeDevice = (worker: string): string => `compute:${worker}`
+export const computeDevice = (worker: string): string => `compute:${worker}`;
 
 /** What the server signs its workers' tokens with, `WORKER_SIGNING_KEY`; none until a deploy has made it. */
-export const findSigningKey = (): Option.Option<string> => Option.fromUndefinedOr(process.env[WORKER_SIGNING_KEY_VARIABLE])
+export const findSigningKey = (): Option.Option<string> => Option.fromUndefinedOr(process.env[WORKER_SIGNING_KEY_VARIABLE]);
 
-const base64url = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")
-const base64urlJson = (value: unknown): string => base64url(new TextEncoder().encode(JSON.stringify(value)))
+const base64url = (bytes: Uint8Array): string =>
+  btoa(String.fromCharCode(...bytes))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+const base64urlJson = (value: unknown): string => base64url(new TextEncoder().encode(JSON.stringify(value)));
 
 /** An ES256 private JWK, as the deploy writes it. */
-const SigningJwk = Schema.Struct({ kty: Schema.Literal("EC"), crv: Schema.Literal("P-256"), x: Schema.String, y: Schema.String, d: Schema.String })
+const SigningJwk = Schema.Struct({ kty: Schema.Literal("EC"), crv: Schema.Literal("P-256"), x: Schema.String, y: Schema.String, d: Schema.String });
 
 /** The key id: the public key's coordinates, shortened, so a new key gets a new id. */
-const keyIdOf = ({ x }: typeof SigningJwk.Type): string => `worker-${x.slice(0, 16)}`
+const keyIdOf = ({ x }: typeof SigningJwk.Type): string => `worker-${x.slice(0, 16)}`;
 
 /** The key in `WORKER_SIGNING_KEY`, or none when the server has none or it isn't an ES256 private JWK. */
-const findSigningJwk = Option.flatMap(Schema.decodeUnknownOption(Schema.fromJsonString(SigningJwk)))
+const findSigningJwk = Option.flatMap(Schema.decodeUnknownOption(Schema.fromJsonString(SigningJwk)));
 
 /** The public half of the signing key, as a JWKS, or an empty set when the server has no key. */
 export const workerJwksOf = (maybeSigningKey: Option.Option<string>): { readonly keys: ReadonlyArray<Readonly<Record<string, string>>> } => ({
-  keys: Option.toArray(findSigningJwk(maybeSigningKey)).map((jwk) => ({ kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y, kid: keyIdOf(jwk), alg: "ES256", use: "sig" })),
-})
+  keys: Option.toArray(findSigningJwk(maybeSigningKey)).map((jwk) => ({
+    kty: jwk.kty,
+    crv: jwk.crv,
+    x: jwk.x,
+    y: jwk.y,
+    kid: keyIdOf(jwk),
+    alg: "ES256",
+    use: "sig",
+  })),
+});
 
 /** What a launcher-started worker's token says. */
 export interface WorkerTokenClaims {
-  readonly organization: string
+  readonly organization: string;
   /** The compute connector's worker id, `<pool>/<name>`. */
-  readonly worker: string
+  readonly worker: string;
   /** The one workflow it serves. */
-  readonly workflow: string
+  readonly workflow: string;
   /** Milliseconds since the epoch: the worker's deadline, past which the token is no good. */
-  readonly expiresAt: number
-  readonly now: number
+  readonly expiresAt: number;
+  readonly now: number;
 }
 
 /**
@@ -60,7 +72,7 @@ export interface WorkerTokenClaims {
  * worker started without a token could do nothing, so none is started.
  */
 export const signWorkerToken = (input: WorkerTokenClaims & { readonly issuer: string; readonly maybeSigningKey: Option.Option<string> }): Promise<string> => {
-  const device = computeDevice(input.worker)
+  const device = computeDevice(input.worker);
   return signOrganizationWorkerJwt(input.maybeSigningKey, {
     iss: input.issuer,
     aud: organizationWorkerAudience(input.organization),
@@ -72,20 +84,20 @@ export const signWorkerToken = (input: WorkerTokenClaims & { readonly issuer: st
     device,
     deviceName: `compute worker ${input.worker}`,
     workflows: [input.workflow],
-  })
-}
+  });
+};
 
 interface OrganizationWorkerClaims {
-  readonly iss: string
-  readonly aud: string
-  readonly sub: string
-  readonly iat: number
-  readonly exp: number
-  readonly organization: string
-  readonly purpose: WorkerPurpose
-  readonly device: string
-  readonly deviceName: string
-  readonly workflows: ReadonlyArray<string>
+  readonly iss: string;
+  readonly aud: string;
+  readonly sub: string;
+  readonly iat: number;
+  readonly exp: number;
+  readonly organization: string;
+  readonly purpose: WorkerPurpose;
+  readonly device: string;
+  readonly deviceName: string;
+  readonly workflows: ReadonlyArray<string>;
 }
 
 /** Shares the deployment key and JWKS between token issuers. Callers own the authorization policy. */
@@ -93,18 +105,20 @@ export const signOrganizationWorkerJwt = async (
   maybeSigningKey: Option.Option<string>,
   claims: OrganizationWorkerClaims | (OrganizationWorkerClaims & { readonly workerKind: "managed" }),
 ): Promise<string> => {
-  const jwk = Option.getOrThrowWith(findSigningJwk(maybeSigningKey), () => new Error(`the server has no ${WORKER_SIGNING_KEY_VARIABLE}; its deploy makes one`))
-  const key = await crypto.subtle.importKey("jwk", { ...jwk, ext: true }, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"])
-  const header = base64urlJson({ alg: "ES256", typ: "JWT", kid: keyIdOf(jwk) })
-  const payload = base64urlJson(claims)
-  const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, new TextEncoder().encode(`${header}.${payload}`))
-  return `${header}.${payload}.${base64url(new Uint8Array(signature))}`
-}
+  const jwk = Option.getOrThrowWith(findSigningJwk(maybeSigningKey), () => new Error(`the server has no ${WORKER_SIGNING_KEY_VARIABLE}; its deploy makes one`));
+  const key = await crypto.subtle.importKey("jwk", { ...jwk, ext: true }, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+  const header = base64urlJson({ alg: "ES256", typ: "JWT", kid: keyIdOf(jwk) });
+  const payload = base64urlJson(claims);
+  const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, new TextEncoder().encode(`${header}.${payload}`));
+  return `${header}.${payload}.${base64url(new Uint8Array(signature))}`;
+};
 
 /** `GET ORGANIZATION_WORKER_JWKS_PATH`, which the app's `http.ts` routes here: the public key Convex checks worker tokens with. */
-export const organizationWorkerJwks = httpActionGeneric(() => Promise.resolve(
-  new Response(JSON.stringify(workerJwksOf(findSigningKey())), {
-    status: 200,
-    headers: { "content-type": "application/json", "cache-control": "public, max-age=300" },
-  }),
-))
+export const organizationWorkerJwks = httpActionGeneric(() =>
+  Promise.resolve(
+    new Response(JSON.stringify(workerJwksOf(findSigningKey())), {
+      status: 200,
+      headers: { "content-type": "application/json", "cache-control": "public, max-age=300" },
+    }),
+  ),
+);

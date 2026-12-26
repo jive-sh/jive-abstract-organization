@@ -1,26 +1,26 @@
-import { convexSiteUrl } from "@jive-sh/server-client"
-import { Array, Option } from "effect"
-import { pipelineIdentitiesOf, type PipelineIdentity } from "./ci-gate/claims"
-import type { InstalledConnector } from "./connectors/inventory"
-import { WORKER_ISSUER, organizationAccessAudience, organizationAudience } from "./worker-access/claims"
-import { ORGANIZATION_WORKER_JWKS_PATH, organizationWorkerAudience, ownIssuerOfServer } from "./worker-access/own-issuer"
+import { convexSiteUrl } from "@jive-sh/server-client";
+import { Array, Option } from "effect";
+import { pipelineIdentitiesOf, type PipelineIdentity } from "./ci-gate/claims";
+import type { InstalledConnector } from "./connectors/inventory";
+import { WORKER_ISSUER, organizationAccessAudience, organizationAudience } from "./worker-access/claims";
+import { ORGANIZATION_WORKER_JWKS_PATH, organizationWorkerAudience, ownIssuerOfServer } from "./worker-access/own-issuer";
 
 /**
  * Where Jive's server publishes the keys it signs an organization's worker and access tokens with: the main server's
  * own site, never api.jive.sh's key set, which serves Convex's key. An organization passes another (`jiveJwks`,
  * `jiveAccessJwks`) for tests, or when Jive publishes its access tokens' keys elsewhere.
  */
-export const JIVE_JWKS_URL = `${convexSiteUrl}/.well-known/jwks.json`
+export const JIVE_JWKS_URL = `${convexSiteUrl}/.well-known/jwks.json`;
 
 /** Where the keys are that each token an organization's server trusts is checked with. */
 export interface TrustedKeys {
-  readonly pipelineJwksOf: (identity: PipelineIdentity) => string
+  readonly pipelineJwksOf: (identity: PipelineIdentity) => string;
   /** Jive's keys for the organization's workers. */
-  readonly jiveJwks: string
+  readonly jiveJwks: string;
   /** Jive's keys for the access tokens of its people. */
-  readonly jiveAccessJwks: string
+  readonly jiveAccessJwks: string;
   /** This server's own address as an issuer, and its worker keys. With none, it trusts no token of its own. */
-  readonly maybeOwn: Option.Option<{ readonly issuer: string; readonly jwks: string }>
+  readonly maybeOwn: Option.Option<{ readonly issuer: string; readonly jwks: string }>;
 }
 
 /** The keys as their issuers publish them: each git host connector's, Jive's, and this server's own. */
@@ -29,12 +29,12 @@ export const publishedKeys = (): TrustedKeys => ({
   jiveJwks: JIVE_JWKS_URL,
   jiveAccessJwks: JIVE_JWKS_URL,
   maybeOwn: Option.map(ownIssuerOfServer(), (issuer) => ({ issuer, jwks: `${issuer}${ORGANIZATION_WORKER_JWKS_PATH}` })),
-})
+});
 
 interface TrustingOrganization {
-  readonly organization: string
+  readonly organization: string;
   /** The connectors the organization installs (`installed.ts`): its git host connectors' pipelines are trusted. */
-  readonly installed: ReadonlyArray<InstalledConnector>
+  readonly installed: ReadonlyArray<InstalledConnector>;
 }
 
 /**
@@ -53,7 +53,7 @@ interface TrustingOrganization {
  * issuer or another audience is no identity at all.
  */
 export const organizationAuthConfig = ({ organization, installed }: TrustingOrganization) =>
-  organizationAuthConfigWithKeys({ organization, installed, ...publishedKeys() })
+  organizationAuthConfigWithKeys({ organization, installed, ...publishedKeys() });
 
 /** `organizationAuthConfig` with other keys than the published ones, as a test that signs its own tokens needs. */
 export const organizationAuthConfigWithKeys = (input: TrustingOrganization & TrustedKeys) => ({
@@ -87,4 +87,4 @@ export const organizationAuthConfigWithKeys = (input: TrustingOrganization & Tru
       applicationID: organizationWorkerAudience(input.organization),
     })),
   ],
-})
+});

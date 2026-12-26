@@ -1,17 +1,17 @@
-import { describe, expect, test } from "bun:test"
-import { Option, Struct } from "effect"
-import { organizationAuthConfig, organizationAuthConfigWithKeys, publishedKeys, JIVE_JWKS_URL } from "../app/auth-config"
-import { callerOf } from "../app/callers"
-import { JOB_TOKEN_MAX_AGE_MS, pipelineCiJobOf, pipelineIdentitiesOf, pipelineJobOf, type GateExpectation } from "../app/ci-gate/claims"
-import { GITHUB_ACTIONS_ISSUER, GITHUB_ACTIONS_JWKS_URL, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./github-pipeline"
+import { describe, expect, test } from "bun:test";
+import { Option, Struct } from "effect";
+import { organizationAuthConfig, organizationAuthConfigWithKeys, publishedKeys, JIVE_JWKS_URL } from "../app/auth-config";
+import { callerOf } from "../app/callers";
+import { JOB_TOKEN_MAX_AGE_MS, pipelineCiJobOf, pipelineIdentitiesOf, pipelineJobOf, type GateExpectation } from "../app/ci-gate/claims";
+import { GITHUB_ACTIONS_ISSUER, GITHUB_ACTIONS_JWKS_URL, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./github-pipeline";
 
 /**
  * The CI gate's checks, each one Jive's server makes before it hands a deploy job a credential, over the identity
  * Convex hands a function after it has checked the token's signature, issuer, audience and expiry. A real backend
  * checks those in `integration-connectors`.
  */
-const NOW = Date.UTC(2026, 11, 3, 12)
-const OWNER = "1001"
+const NOW = Date.UTC(2026, 11, 3, 12);
+const OWNER = "1001";
 /** A deploy job of Jive's shared pipeline on jive-sh-organization's main, after a push, as Convex hands its claims over. */
 const job = {
   issuer: GITHUB_ACTIONS_ISSUER,
@@ -26,107 +26,155 @@ const job = {
   runner_environment: "github-hosted",
   environment: "Production",
   iat: NOW / 1000 - 60,
-}
-const expected: GateExpectation = { maybeGithubOwnerId: Option.some(OWNER), now: NOW, pipelineIdentities: [GITHUB_PIPELINE] }
-const gate = (claims: Readonly<Record<string, unknown>>) => pipelineJobOf(Option.some(claims), expected)
-const caller = (claims: Readonly<Record<string, unknown>>) => callerOf(Option.some(claims), { ...expected, organization: "jive-sh" })
+};
+const expected: GateExpectation = { maybeGithubOwnerId: Option.some(OWNER), now: NOW, pipelineIdentities: [GITHUB_PIPELINE] };
+const gate = (claims: Readonly<Record<string, unknown>>) => pipelineJobOf(Option.some(claims), expected);
+const caller = (claims: Readonly<Record<string, unknown>>) => callerOf(Option.some(claims), { ...expected, organization: "jive-sh" });
 
 describe("the CI gate lets in", () => {
   test("a deploy job of the shared pipeline on the organization's own repository's main, as that repository", () => {
     expect(gate(job)).toEqual({
       status: "allowed",
       job: {
-        repository: { id: "42", owner: "jive-sh", name: "jive-sh-organization" }, environment: "Production", ref: "refs/heads/main",
-        repositoryOwnerId: OWNER, workflowRef: job.workflow_ref, eventName: "push", jobWorkflowRef: "jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/main",
+        repository: { id: "42", owner: "jive-sh", name: "jive-sh-organization" },
+        environment: "Production",
+        ref: "refs/heads/main",
+        repositoryOwnerId: OWNER,
+        workflowRef: job.workflow_ref,
+        eventName: "push",
+        jobWorkflowRef: "jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/main",
       },
-    })
-    expect(caller(job)).toMatchObject({ status: "allowed", caller: { kind: "job", holder: "repository:42" } })
-  })
+    });
+    expect(caller(job)).toMatchObject({ status: "allowed", caller: { kind: "job", holder: "repository:42" } });
+  });
 
   test("a manual run", () => {
-    expect(gate({ ...job, event_name: "workflow_dispatch" }).status).toBe("allowed")
-  })
+    expect(gate({ ...job, event_name: "workflow_dispatch" }).status).toBe("allowed");
+  });
 
   test("ref_protected either way: Jive's server records it and decides nothing from it for a credential", () => {
-    expect(gate({ ...job, ref_protected: "false" }).status).toBe("allowed")
-  })
-})
+    expect(gate({ ...job, ref_protected: "false" }).status).toBe("allowed");
+  });
+});
 
 /** Jobs that neither the deploy routes nor the narrower CI routes let in. */
 const REFUSED_BY_BOTH = [
-  { name: "a repository of another GitHub owner (another organization's)", claims: { ...job, repository_owner_id: "2002", repository: "other-org/site" }, reason: "is not a repository of this organization's GitHub owner" },
+  {
+    name: "a repository of another GitHub owner (another organization's)",
+    claims: { ...job, repository_owner_id: "2002", repository: "other-org/site" },
+    reason: "is not a repository of this organization's GitHub owner",
+  },
   { name: "a job whose owner id is right but in another form", claims: { ...job, repository_owner_id: 1001 }, reason: "can identify" },
-  { name: "pull_request_target, which runs the base branch's workflow for a pull request", claims: { ...job, event_name: "pull_request_target" }, reason: "may not call" },
+  {
+    name: "pull_request_target, which runs the base branch's workflow for a pull request",
+    claims: { ...job, event_name: "pull_request_target" },
+    reason: "may not call",
+  },
   { name: "a scheduled run", claims: { ...job, event_name: "schedule" }, reason: "may not call" },
-  { name: "another workflow of the repository", claims: { ...job, workflow_ref: "jive-sh/jive-sh-organization/.github/workflows/other.yml@refs/heads/main" }, reason: "only .github/workflows/pipeline.yml may call" },
-  { name: "a workflow file of that name in another folder", claims: { ...job, workflow_ref: "jive-sh/jive-sh-organization/other/.github/workflows/pipeline.yml@refs/heads/main" }, reason: "only .github/workflows/pipeline.yml may call" },
-  { name: "a workflow that names no ref", claims: { ...job, workflow_ref: "jive-sh/jive-sh-organization/.github/workflows/pipeline.yml" }, reason: "only .github/workflows/pipeline.yml may call" },
-  { name: "a job whose steps come from another workflow than the shared pipeline", claims: { ...job, job_workflow_ref: "jive-sh/jive-sh-organization/.github/workflows/pipeline.yml@refs/heads/main" }, reason: "only a job of Jive's shared pipeline" },
-  { name: "the shared pipeline at a branch someone pushed to jive-sh/jive", claims: { ...job, job_workflow_ref: "jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/attack" }, reason: "only a job of Jive's shared pipeline" },
+  {
+    name: "another workflow of the repository",
+    claims: { ...job, workflow_ref: "jive-sh/jive-sh-organization/.github/workflows/other.yml@refs/heads/main" },
+    reason: "only .github/workflows/pipeline.yml may call",
+  },
+  {
+    name: "a workflow file of that name in another folder",
+    claims: { ...job, workflow_ref: "jive-sh/jive-sh-organization/other/.github/workflows/pipeline.yml@refs/heads/main" },
+    reason: "only .github/workflows/pipeline.yml may call",
+  },
+  {
+    name: "a workflow that names no ref",
+    claims: { ...job, workflow_ref: "jive-sh/jive-sh-organization/.github/workflows/pipeline.yml" },
+    reason: "only .github/workflows/pipeline.yml may call",
+  },
+  {
+    name: "a job whose steps come from another workflow than the shared pipeline",
+    claims: { ...job, job_workflow_ref: "jive-sh/jive-sh-organization/.github/workflows/pipeline.yml@refs/heads/main" },
+    reason: "only a job of Jive's shared pipeline",
+  },
+  {
+    name: "the shared pipeline at a branch someone pushed to jive-sh/jive",
+    claims: { ...job, job_workflow_ref: "jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/attack" },
+    reason: "only a job of Jive's shared pipeline",
+  },
   { name: "a tag", claims: { ...job, ref: "refs/tags/v1" }, reason: "this job runs on refs/tags/v1" },
   { name: "a self-hosted runner", claims: { ...job, runner_environment: "self-hosted" }, reason: "self-hosted runner" },
-  { name: "a token issued over an hour ago, however long GitHub let it last", claims: { ...job, iat: (NOW - JOB_TOKEN_MAX_AGE_MS - 1000) / 1000 }, reason: "issued over an hour ago" },
+  {
+    name: "a token issued over an hour ago, however long GitHub let it last",
+    claims: { ...job, iat: (NOW - JOB_TOKEN_MAX_AGE_MS - 1000) / 1000 },
+    reason: "issued over an hour ago",
+  },
   { name: "a token with no issue time", claims: Struct.omit(job, ["iat"]), reason: "issued over an hour ago" },
   { name: "a repository claim that is not owner/name", claims: { ...job, repository: "jive-sh/a/b" }, reason: "is not owner/name" },
   { name: "a repository claim with no owner", claims: { ...job, repository: "/site" }, reason: "is not owner/name" },
   { name: "a repository claim with no name", claims: { ...job, repository: "jive-sh/" }, reason: "is not owner/name" },
   { name: "a repository claim with no separator", claims: { ...job, repository: "jive-sh" }, reason: "is not owner/name" },
-  { name: "a token of another issuer", claims: { ...job, issuer: "https://api.jive.sh" }, reason: "comes from no git host connector this organization installs" },
+  {
+    name: "a token of another issuer",
+    claims: { ...job, issuer: "https://api.jive.sh" },
+    reason: "comes from no git host connector this organization installs",
+  },
   { name: "a job missing a claim", claims: Struct.omit(job, ["job_workflow_ref"]), reason: "can identify" },
   { name: "a job with an empty claim", claims: { ...job, repository_id: "" }, reason: "can identify" },
   { name: "a job with a claim longer than any GitHub writes", claims: { ...job, ref: `refs/heads/${"a".repeat(400)}` }, reason: "can identify" },
-]
+];
 
 describe("the CI gate refuses", () => {
   test.each([
     ...REFUSED_BY_BOTH,
     { name: "a pull request's run", claims: { ...job, event_name: "pull_request" }, reason: "a pull_request run may not call" },
-    { name: "another branch", claims: { ...job, ref: "refs/heads/feature", workflow_ref: "jive-sh/jive-sh-organization/.github/workflows/pipeline.yml@refs/heads/feature" }, reason: "only a job on the default branch" },
+    {
+      name: "another branch",
+      claims: { ...job, ref: "refs/heads/feature", workflow_ref: "jive-sh/jive-sh-organization/.github/workflows/pipeline.yml@refs/heads/feature" },
+      reason: "only a job on the default branch",
+    },
     { name: "a pull request's merge ref", claims: { ...job, ref: "refs/pull/7/merge" }, reason: "only a job on the default branch" },
     { name: "a job with no environment (a build job)", claims: Struct.omit(job, ["environment"]), reason: "only a deploy job may call" },
     { name: "a job whose environment is empty", claims: { ...job, environment: "" }, reason: "only a deploy job may call" },
   ])("$name", ({ claims, reason }) => {
-    expect(gate(claims)).toEqual({ status: "refused", reason: expect.stringContaining(reason) })
-  })
+    expect(gate(claims)).toEqual({ status: "refused", reason: expect.stringContaining(reason) });
+  });
 
   test("every job while the server knows no GitHub owner of its own", () => {
     for (const maybeGithubOwnerId of [Option.none(), Option.some(""), Option.some("jive-sh")]) {
-      expect(pipelineJobOf(Option.some(job), { ...expected, maybeGithubOwnerId })).toEqual({ status: "refused", reason: expect.stringContaining("knows no GitHub owner") })
+      expect(pipelineJobOf(Option.some(job), { ...expected, maybeGithubOwnerId })).toEqual({
+        status: "refused",
+        reason: expect.stringContaining("knows no GitHub owner"),
+      });
     }
-  })
+  });
 
   test("no identity at all", () => {
-    expect(pipelineJobOf(Option.none(), expected).status).toBe("refused")
-    expect(callerOf(Option.none(), { ...expected, organization: "jive-sh" }).status).toBe("refused")
-  })
-})
+    expect(pipelineJobOf(Option.none(), expected).status).toBe("refused");
+    expect(callerOf(Option.none(), { ...expected, organization: "jive-sh" }).status).toBe("refused");
+  });
+});
 
 describe("the narrower gate for the pipeline's other jobs", () => {
-  const ciGate = (claims: Readonly<Record<string, unknown>>) => pipelineCiJobOf(Option.some(claims), expected)
+  const ciGate = (claims: Readonly<Record<string, unknown>>) => pipelineCiJobOf(Option.some(claims), expected);
 
   test("lets in a build job, which runs in no environment, and says which environment a deploy job runs in", () => {
-    expect(ciGate(Struct.omit(job, ["environment"]))).toMatchObject({ status: "allowed", job: { eventName: "push", maybeEnvironment: Option.none() } })
-    expect(ciGate(job)).toMatchObject({ status: "allowed", job: { maybeEnvironment: Option.some("Production") } })
-  })
+    expect(ciGate(Struct.omit(job, ["environment"]))).toMatchObject({ status: "allowed", job: { eventName: "push", maybeEnvironment: Option.none() } });
+    expect(ciGate(job)).toMatchObject({ status: "allowed", job: { maybeEnvironment: Option.some("Production") } });
+  });
 
   test.each([
     ...REFUSED_BY_BOTH,
     { name: "a pull request's run on a branch", claims: { ...job, event_name: "pull_request" }, reason: "must run on a pull request merge ref" },
     { name: "a push on a pull request's merge ref", claims: { ...job, ref: "refs/pull/7/merge" }, reason: "must run on a branch ref" },
   ])("refuses $name", ({ claims, reason }) => {
-    expect(ciGate(claims)).toEqual({ status: "refused", reason: expect.stringContaining(reason) })
-  })
-})
+    expect(ciGate(claims)).toEqual({ status: "refused", reason: expect.stringContaining(reason) });
+  });
+});
 
 describe("callers who are people", () => {
-  const person = { issuer: "https://api.jive.sh", subject: "account-7", organization: "jive-sh", role: "owner" }
+  const person = { issuer: "https://api.jive.sh", subject: "account-7", organization: "jive-sh", role: "owner" };
 
   test("a token Jive signed for this organization names the account and its role", () => {
-    expect(caller(person)).toEqual({ status: "allowed", caller: { kind: "person", holder: "account:account-7", account: "account-7", role: "owner" } })
-    expect(caller({ ...person, role: "member" })).toMatchObject({ status: "allowed", caller: { role: "member" } })
-  })
+    expect(caller(person)).toEqual({ status: "allowed", caller: { kind: "person", holder: "account:account-7", account: "account-7", role: "owner" } });
+    expect(caller({ ...person, role: "member" })).toMatchObject({ status: "allowed", caller: { role: "member" } });
+  });
 
-  const work = { purpose: "work", device: "d", deviceName: "box", workflows: ["flow"] }
+  const work = { purpose: "work", device: "d", deviceName: "box", workflows: ["flow"] };
   test.each([
     { name: "another organization's", claims: { ...person, organization: "other" } },
     { name: "a worker's, which has no role", claims: { ...Struct.omit(person, ["role"]), ...work } },
@@ -136,15 +184,15 @@ describe("callers who are people", () => {
     { name: "a role Jive never gives", claims: { ...person, role: "admin" } },
     { name: "no account", claims: { ...person, subject: "" } },
   ])("$name is refused", ({ claims }) => {
-    expect(caller(claims).status).toBe("refused")
-  })
+    expect(caller(claims).status).toBe("refused");
+  });
 
   test("a GitHub token claiming a role is still only a job, and only if the gate lets it in", () => {
-    const claiming = { ...job, role: "owner", organization: "jive-sh" }
-    expect(caller(claiming)).toMatchObject({ caller: { kind: "job" } })
-    expect(caller({ ...claiming, ref: "refs/heads/x" }).status).toBe("refused")
-  })
-})
+    const claiming = { ...job, role: "owner", organization: "jive-sh" };
+    expect(caller(claiming)).toMatchObject({ caller: { kind: "job" } });
+    expect(caller({ ...claiming, ref: "refs/heads/x" }).status).toBe("refused");
+  });
+});
 
 describe("the organization's auth config", () => {
   test("trusts GitHub Actions jobs and Jive's workers for this organization's audience, and Jive's access tokens for its own", () => {
@@ -152,24 +200,31 @@ describe("the organization's auth config", () => {
       { type: "customJwt", issuer: GITHUB_ACTIONS_ISSUER, jwks: GITHUB_ACTIONS_JWKS_URL, algorithm: "RS256", applicationID: "jive-organization:jive-sh" },
       { type: "customJwt", issuer: "https://api.jive.sh", jwks: JIVE_JWKS_URL, algorithm: "ES256", applicationID: "jive-organization:jive-sh" },
       { type: "customJwt", issuer: "https://api.jive.sh", jwks: JIVE_JWKS_URL, algorithm: "ES256", applicationID: "jive-organization-access:jive-sh" },
-    ])
-    expect(JIVE_JWKS_URL).toBe("https://adventurous-viper-740.convex.site/.well-known/jwks.json")
-  })
+    ]);
+    expect(JIVE_JWKS_URL).toBe("https://adventurous-viper-740.convex.site/.well-known/jwks.json");
+  });
 
   test("takes other key sets in place of GitHub's and Jive's, each its own", () => {
-    const providers = organizationAuthConfigWithKeys({ ...publishedKeys(), organization: "o", installed: WITH_GITHUB, pipelineJwksOf: () => "data:github", jiveJwks: "data:jive", jiveAccessJwks: "data:access" }).providers
-    expect(providers.map(({ jwks }) => jwks)).toEqual(["data:github", "data:jive", "data:access"])
-  })
-})
+    const providers = organizationAuthConfigWithKeys({
+      ...publishedKeys(),
+      organization: "o",
+      installed: WITH_GITHUB,
+      pipelineJwksOf: () => "data:github",
+      jiveJwks: "data:jive",
+      jiveAccessJwks: "data:access",
+    }).providers;
+    expect(providers.map(({ jwks }) => jwks)).toEqual(["data:github", "data:jive", "data:access"]);
+  });
+});
 
 describe("the issuers and claim names come from the organization's installed git host connectors", () => {
-  const connector = { system: "host", name: "Host", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } }
-  const installing = (identity: typeof connector) => [{ ...PLAIN, mount: "host", identity }, ...WITH_GITHUB]
-  const { claims, ...addresses } = GITHUB_PIPELINE
+  const connector = { system: "host", name: "Host", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } };
+  const installing = (identity: typeof connector) => [{ ...PLAIN, mount: "host", identity }, ...WITH_GITHUB];
+  const { claims, ...addresses } = GITHUB_PIPELINE;
 
   test("a connector that is no git host adds none", () => {
-    expect(pipelineIdentitiesOf(installing(connector))).toEqual([GITHUB_PIPELINE])
-  })
+    expect(pipelineIdentitiesOf(installing(connector))).toEqual([GITHUB_PIPELINE]);
+  });
 
   test.each([
     { given: "none of it", pipelineIdentity: Option.getOrNull(Option.none()) },
@@ -177,28 +232,38 @@ describe("the issuers and claim names come from the organization's installed git
     { given: "no claims", pipelineIdentity: addresses },
     { given: "no issuer", pipelineIdentity: Struct.omit(GITHUB_PIPELINE, ["issuer"]) },
     { given: "no address of its keys", pipelineIdentity: Struct.omit(GITHUB_PIPELINE, ["jwksUrl"]) },
-    ...Object.keys(claims).map((claim) => ({ given: `no name for the claim ${claim}`, pipelineIdentity: { ...GITHUB_PIPELINE, claims: Object.fromEntries(Object.entries(claims).filter(([name]) => name !== claim)) } })),
+    ...Object.keys(claims).map((claim) => ({
+      given: `no name for the claim ${claim}`,
+      pipelineIdentity: { ...GITHUB_PIPELINE, claims: Object.fromEntries(Object.entries(claims).filter(([name]) => name !== claim)) },
+    })),
     { given: "a claim's name that isn't text", pipelineIdentity: { ...GITHUB_PIPELINE, claims: { ...claims, repositoryOwnerId: 1 } } },
   ])("a git host connector that gives $given is refused, never passed over", ({ pipelineIdentity }) => {
-    const installed = installing(Object.assign({ pipelineIdentity }, connector))
-    expect(() => pipelineIdentitiesOf(installed)).toThrow("the connector host declares a pipelineIdentity this organization can't read")
-    expect(() => organizationAuthConfig({ organization: "jive-sh", installed })).toThrow("the connector host declares a pipelineIdentity this organization can't read")
-  })
+    const installed = installing(Object.assign({ pipelineIdentity }, connector));
+    expect(() => pipelineIdentitiesOf(installed)).toThrow("the connector host declares a pipelineIdentity this organization can't read");
+    expect(() => organizationAuthConfig({ organization: "jive-sh", installed })).toThrow(
+      "the connector host declares a pipelineIdentity this organization can't read",
+    );
+  });
 
   test("an organization that installs no git host connector lets no job in", () => {
     expect(pipelineJobOf(Option.some(job), { ...expected, pipelineIdentities: [] })).toEqual({
-      status: "refused", reason: "the call's token comes from no git host connector this organization installs",
-    })
-    expect(organizationAuthConfig({ organization: "o", installed: [] }).providers.some(({ issuer }) => issuer === GITHUB_ACTIONS_ISSUER)).toBe(false)
-  })
+      status: "refused",
+      reason: "the call's token comes from no git host connector this organization installs",
+    });
+    expect(organizationAuthConfig({ organization: "o", installed: [] }).providers.some(({ issuer }) => issuer === GITHUB_ACTIONS_ISSUER)).toBe(false);
+  });
 
   test("a connector naming its claims differently is read under its own names, with every check kept", () => {
-    const renamed = { ...GITHUB_PIPELINE, issuer: "https://pipelines.example.test", claims: { ...GITHUB_PIPELINE.claims, repositoryId: "project_id", ref: "git_ref" } }
-    const { repository_id, ref, ...rest } = job
-    const token = { ...rest, issuer: renamed.issuer, project_id: repository_id, git_ref: ref }
-    const renamedGate = { ...expected, pipelineIdentities: [renamed] }
-    expect(pipelineJobOf(Option.some(token), renamedGate)).toMatchObject({ status: "allowed", job: { repository: { id: repository_id } } })
-    expect(pipelineJobOf(Option.some({ ...token, git_ref: "refs/heads/feature" }), renamedGate).status).toBe("refused")
-    expect(gate(token).status).toBe("refused")
-  })
-})
+    const renamed = {
+      ...GITHUB_PIPELINE,
+      issuer: "https://pipelines.example.test",
+      claims: { ...GITHUB_PIPELINE.claims, repositoryId: "project_id", ref: "git_ref" },
+    };
+    const { repository_id, ref, ...rest } = job;
+    const token = { ...rest, issuer: renamed.issuer, project_id: repository_id, git_ref: ref };
+    const renamedGate = { ...expected, pipelineIdentities: [renamed] };
+    expect(pipelineJobOf(Option.some(token), renamedGate)).toMatchObject({ status: "allowed", job: { repository: { id: repository_id } } });
+    expect(pipelineJobOf(Option.some({ ...token, git_ref: "refs/heads/feature" }), renamedGate).status).toBe("refused");
+    expect(gate(token).status).toBe("refused");
+  });
+});

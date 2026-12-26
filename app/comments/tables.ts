@@ -1,20 +1,23 @@
-import { defineTable } from "convex/server"
-import { type Infer, v } from "convex/values"
+import { defineTable } from "convex/server";
+import { type Infer, v } from "convex/values";
 
 /** Which version of a workflow a comment is on: the installed one, or a proposal by its ref (a row of `workflowProposals`). */
-export const workflowVersionValidator = v.union(v.object({ kind: v.literal("current") }), v.object({ kind: v.literal("proposal"), ref: v.string() }))
-export type WorkflowVersion = Infer<typeof workflowVersionValidator>
+export const workflowVersionValidator = v.union(v.object({ kind: v.literal("current") }), v.object({ kind: v.literal("proposal"), ref: v.string() }));
+export type WorkflowVersion = Infer<typeof workflowVersionValidator>;
 
 /** Who wrote a comment: a member of the organization, or an agent posting from one run of a workflow. */
 export const commentAuthorValidator = v.union(
   v.object({ kind: v.literal("person"), account: v.string() }),
   v.object({ kind: v.literal("agent"), agent: v.string(), workflow: v.string(), run: v.string() }),
-)
-export type CommentAuthor = Infer<typeof commentAuthorValidator>
+);
+export type CommentAuthor = Infer<typeof commentAuthorValidator>;
 
 /** Who put a reaction on: a member, or an agent by its name. */
-export const reactorValidator = v.union(v.object({ kind: v.literal("person"), account: v.string() }), v.object({ kind: v.literal("agent"), agent: v.string() }))
-export type Reactor = Infer<typeof reactorValidator>
+export const reactorValidator = v.union(
+  v.object({ kind: v.literal("person"), account: v.string() }),
+  v.object({ kind: v.literal("agent"), agent: v.string() }),
+);
+export type Reactor = Infer<typeof reactorValidator>;
 
 /**
  * The tables the workflow comment functions keep, which an organization's schema spreads:
@@ -47,4 +50,4 @@ export const commentTables = {
     by: reactorValidator,
     createdAt: v.number(),
   }).index("by_comment_emoji", ["comment", "emoji"]),
-}
+};

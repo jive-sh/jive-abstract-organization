@@ -1,21 +1,27 @@
-import { describe, expect, test } from "bun:test"
-import { BunServices } from "@effect/platform-bun"
-import { Cause, Effect, Exit, Layer, Logger, pipe, Redacted, Schema } from "effect"
-import { ChildProcess, ChildProcessSpawner } from "effect/process"
-import { ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS, type DeploySetup } from "../src/deploy/convex-deployer"
-import { decodeOrganizationManifest, resolveDeploySetupPlan } from "../src/deploy/manifest"
+import { describe, expect, test } from "bun:test";
+import { BunServices } from "@effect/platform-bun";
+import { Cause, Effect, Exit, Layer, Logger, pipe, Redacted, Schema } from "effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS, type DeploySetup } from "../src/deploy/convex-deployer";
+import { decodeOrganizationManifest, resolveDeploySetupPlan } from "../src/deploy/manifest";
 import {
-  BoundResource, DeploySetupResource, isComputeNamedResource, isOrgNamedResource, type ManifestResources, NamedResource, resolveBindings,
-} from "../src/deploy/named-resources"
+  BoundResource,
+  DeploySetupResource,
+  isComputeNamedResource,
+  isOrgNamedResource,
+  type ManifestResources,
+  NamedResource,
+  resolveBindings,
+} from "../src/deploy/named-resources";
 
-const ORGANIZATION = "jive-sh"
+const ORGANIZATION = "jive-sh";
 
 /** The setup plan and the bindings as the deploy sends them. */
-const sentPlan = (resources: ManifestResources) => Schema.encodeSync(Schema.Array(DeploySetupResource))(resolveDeploySetupPlan(resources))
-const sentBindings = (resources: ManifestResources) => Schema.encodeSync(Schema.Array(BoundResource))(resolveBindings(resources))
+const sentPlan = (resources: ManifestResources) => Schema.encodeSync(Schema.Array(DeploySetupResource))(resolveDeploySetupPlan(resources));
+const sentBindings = (resources: ManifestResources) => Schema.encodeSync(Schema.Array(BoundResource))(resolveBindings(resources));
 
 const decodeManifest = (organization: Record<string, unknown>) =>
-  decodeOrganizationManifest(JSON.stringify({ jive: { organization: { name: ORGANIZATION, ...organization } } }))
+  decodeOrganizationManifest(JSON.stringify({ jive: { organization: { name: ORGANIZATION, ...organization } } }));
 
 describe("generic organization manifest resource wiring and static validation", () => {
   test("decodes generic multi-provider named resources with explicit or default connectors, named or inline setup targets, and args", async () => {
@@ -64,13 +70,13 @@ describe("generic organization manifest resource wiring and static validation", 
           },
         ],
       }),
-    )
+    );
 
-    const entries = manifest.jive.organization.namedResources
-    expect(entries).toHaveLength(3)
-    expect(entries.every(isOrgNamedResource)).toBe(true)
+    const entries = manifest.jive.organization.namedResources;
+    expect(entries).toHaveLength(3);
+    expect(entries.every(isOrgNamedResource)).toBe(true);
 
-    const plan = sentPlan(manifest.jive.organization)
+    const plan = sentPlan(manifest.jive.organization);
     expect(plan).toEqual([
       {
         name: "jive-pkg",
@@ -113,8 +119,8 @@ describe("generic organization manifest resource wiring and static validation", 
           args: {},
         },
       },
-    ])
-  })
+    ]);
+  });
 
   test("preserves full backwards compatibility with legacy compute namedResources and workflow bindings alongside generic resources", async () => {
     const legacyCompute = {
@@ -123,13 +129,13 @@ describe("generic organization manifest resource wiring and static validation", 
       type: "worker",
       connection: "computeDigitalOcean:jd77bzafvry012w90k8majqqed8ke9j3",
       instance: "jive-compute-test",
-    }
+    };
     const genericRepo = {
       name: "docs-repo",
       provider: "git-host",
       resourceType: "repository",
       id: "jive-sh/docs",
-    }
+    };
     const manifest = await Effect.runPromise(
       decodeManifest({
         namedResources: [legacyCompute, genericRepo],
@@ -143,11 +149,11 @@ describe("generic organization manifest resource wiring and static validation", 
           },
         ],
       }),
-    )
+    );
 
-    const entries = manifest.jive.organization.namedResources
-    expect(entries.filter(isComputeNamedResource)).toHaveLength(1)
-    expect(entries.filter(isOrgNamedResource)).toHaveLength(1)
+    const entries = manifest.jive.organization.namedResources;
+    expect(entries.filter(isComputeNamedResource)).toHaveLength(1);
+    expect(entries.filter(isOrgNamedResource)).toHaveLength(1);
     expect(sentBindings(manifest.jive.organization)).toEqual([
       {
         workflow: "computeCheck",
@@ -157,9 +163,9 @@ describe("generic organization manifest resource wiring and static validation", 
         connection: legacyCompute.connection,
         instance: legacyCompute.instance,
       },
-    ])
-    expect(resolveDeploySetupPlan(manifest.jive.organization)).toEqual([])
-  })
+    ]);
+    expect(resolveDeploySetupPlan(manifest.jive.organization)).toEqual([]);
+  });
 
   test("topologically orders dependent setup resources before dependents and handles diamond DAGs", async () => {
     const manifest = await Effect.runPromise(
@@ -195,17 +201,17 @@ describe("generic organization manifest resource wiring and static validation", 
           },
         ],
       }),
-    )
+    );
 
-    const plan = resolveDeploySetupPlan(manifest.jive.organization)
-    expect(plan.map((item) => item.name)).toEqual(["base", "left", "right", "top"])
+    const plan = resolveDeploySetupPlan(manifest.jive.organization);
+    expect(plan.map((item) => item.name)).toEqual(["base", "left", "right", "top"]);
     expect(plan.map((item) => ({ name: item.name, dependsOn: item.dependsOn }))).toEqual([
       { name: "base", dependsOn: [] },
       { name: "left", dependsOn: ["base"] },
       { name: "right", dependsOn: ["base"] },
       { name: "top", dependsOn: ["left", "right"] },
-    ])
-  })
+    ]);
+  });
 
   test("refuses duplicate resource keys, invalid connector syntax, unknown references, cycles, reserved args, and excess fields", async () => {
     const validRepo = {
@@ -213,7 +219,7 @@ describe("generic organization manifest resource wiring and static validation", 
       provider: "git-host",
       resourceType: "repository",
       id: "jive-sh/jive",
-    }
+    };
 
     const invalidCases: ReadonlyArray<{ readonly label: string; readonly namedResources: ReadonlyArray<unknown> }> = [
       {
@@ -244,11 +250,22 @@ describe("generic organization manifest resource wiring and static validation", 
       { label: "resource id with a control character", namedResources: [{ ...validRepo, id: "jive-sh/\u0000jive" }] },
       {
         label: "linked resource with a part named like an object's own property",
-        namedResources: [{ name: "pkg", provider: "package-registry", resourceType: "package", id: "@jive-sh/jive", setup: { resources: { repository: { provider: "git-host", resourceType: "repository", id: "jive-sh/jive", parts: { constructor: "x" } } } } }],
+        namedResources: [
+          {
+            name: "pkg",
+            provider: "package-registry",
+            resourceType: "package",
+            id: "@jive-sh/jive",
+            setup: { resources: { repository: { provider: "git-host", resourceType: "repository", id: "jive-sh/jive", parts: { constructor: "x" } } } },
+          },
+        ],
       },
       {
         label: "linked resource in place of the caller the server names",
-        namedResources: [validRepo, { name: "pkg", provider: "package-registry", resourceType: "package", id: "@jive-sh/jive", setup: { resources: { caller: "repo" } } }],
+        namedResources: [
+          validRepo,
+          { name: "pkg", provider: "package-registry", resourceType: "package", id: "@jive-sh/jive", setup: { resources: { caller: "repo" } } },
+        ],
       },
       {
         label: "connector missing dot",
@@ -353,72 +370,67 @@ describe("generic organization manifest resource wiring and static validation", 
         label: "misspelled excess field inside setup",
         namedResources: [{ ...validRepo, setup: { unknownKey: {} } }],
       },
-    ]
+    ];
 
     for (const { label, namedResources } of invalidCases) {
-      const exit = await Effect.runPromiseExit(decodeManifest({ namedResources }))
-      expect(Exit.isFailure(exit), `expected failure for: ${label}`).toBe(true)
+      const exit = await Effect.runPromiseExit(decodeManifest({ namedResources }));
+      expect(Exit.isFailure(exit), `expected failure for: ${label}`).toBe(true);
     }
-  })
-})
+  });
+});
 
 describe("ConvexCliDeployer deploy-time setup integration", () => {
   const exportsOf = (kind: "internal" | "public", ...identifiers: ReadonlyArray<string>) =>
-    JSON.stringify({ functions: identifiers.map((identifier) => ({ identifier, functionType: "Action", visibility: { kind } })) })
+    JSON.stringify({ functions: identifiers.map((identifier) => ({ identifier, functionType: "Action", visibility: { kind } })) });
   const DEPLOY = {
     setup: { ...DEPLOY_SETUP_DEFAULTS, organization: ORGANIZATION, githubOwner: { id: "1001", login: "jive-sh" } } satisfies DeploySetup,
     functionSpec: exportsOf("internal", "keys.js:initialize", "connectors.js:configurePasskeySigners", "connectors.js:runDeploySetup"),
     setupReply: JSON.stringify({ status: "ready", results: [] }),
-  }
+  };
   const runDeployer = async (input: { readonly setup: DeploySetup; readonly functionSpec: string; readonly setupReply: string }) => {
-    const calls: Array<{ readonly args: ReadonlyArray<string> }> = []
-    const warnings: Array<string> = []
+    const calls: Array<{ readonly args: ReadonlyArray<string> }> = [];
+    const warnings: Array<string> = [];
     const testLogger = Logger.make(({ logLevel, message }) => {
-      if (logLevel === "Warn") warnings.push(String(message))
-    })
+      if (logLevel === "Warn") warnings.push(String(message));
+    });
 
     const exit = await Effect.runPromiseExit(
       pipe(
         Effect.gen(function* () {
-          const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner
+          const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
           const spawner = ChildProcessSpawner.make((command) =>
             Effect.gen(function* () {
-              if (command._tag !== "StandardCommand") throw new Error("expected StandardCommand")
-              calls.push({ args: command.args.map(String) })
-              let answer = ""
+              if (command._tag !== "StandardCommand") throw new Error("expected StandardCommand");
+              calls.push({ args: command.args.map(String) });
+              let answer = "";
               if (command.args[0] === "env" && command.args[1] === "list") {
-                answer = "CONNECTION_KEY\nWORKER_SIGNING_KEY\n"
+                answer = "CONNECTION_KEY\nWORKER_SIGNING_KEY\n";
               }
-              if (command.args[1] === "connectors:serverEnvironment") answer = "[]"
+              if (command.args[1] === "connectors:serverEnvironment") answer = "[]";
               if (command.args[0] === "function-spec") {
-                answer = input.functionSpec
+                answer = input.functionSpec;
               }
               if (command.args[1] === "connectors:runDeploySetup") {
-                answer = input.setupReply
+                answer = input.setupReply;
               }
-              return yield* realSpawner.spawn(
-                ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]),
-              )
+              return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]));
             }),
-          )
+          );
           const deployer = new ConvexCliDeployer({
             spawner,
             convex: "convex",
             cwd: process.cwd(),
             base: { PATH: "", HOME: "" },
-          })
+          });
           yield* Effect.gen(() =>
-            deployer.deploy(
-              { hosting: "managed", url: "https://configured.convex.cloud", deployKey: Redacted.make("test-only") },
-              input.setup,
-            ),
-          )
+            deployer.deploy({ hosting: "managed", url: "https://configured.convex.cloud", deployKey: Redacted.make("test-only") }, input.setup),
+          );
         }),
         Effect.provide(Layer.mergeAll(BunServices.layer, Logger.layer([testLogger]))),
       ),
-    )
-    return { calls, exit, warnings }
-  }
+    );
+    return { calls, exit, warnings };
+  };
 
   /** One resource's setup, as the deploy sends it. */
   const sent = [
@@ -435,22 +447,22 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
         args: { access: "public", workflowFile: "pipeline.yml", environment: "latest" },
       },
     },
-  ]
-  const WITH_SETUP = { ...DEPLOY, setup: { ...DEPLOY.setup, setupResources: Schema.decodeSync(Schema.Array(DeploySetupResource))(sent) } }
+  ];
+  const WITH_SETUP = { ...DEPLOY, setup: { ...DEPLOY.setup, setupResources: Schema.decodeSync(Schema.Array(DeploySetupResource))(sent) } };
 
   test("no-op when no setupResources are declared, and generic namedResources do not trigger computeLauncher requirements", async () => {
     const { calls, exit } = await runDeployer({
       ...DEPLOY,
-      setup: { ...DEPLOY.setup, namedResources: [Schema.decodeSync(NamedResource)({ name: "jive-repo", provider: "git-host", resourceType: "repository", id: "jive-sh/jive" })] },
+      setup: {
+        ...DEPLOY.setup,
+        namedResources: [Schema.decodeSync(NamedResource)({ name: "jive-repo", provider: "git-host", resourceType: "repository", id: "jive-sh/jive" })],
+      },
       functionSpec: exportsOf("internal"),
-    })
-    expect(Exit.isSuccess(exit)).toBe(true)
-    expect(calls.some(({ args }) => args[1] === "connectors:runDeploySetup")).toBe(false)
-    expect(calls.filter(({ args }) => args[0] === "run").map(({ args }) => args[1])).toEqual([
-      "connectors:serverEnvironment",
-      "workflows:register",
-    ])
-  })
+    });
+    expect(Exit.isSuccess(exit)).toBe(true);
+    expect(calls.some(({ args }) => args[1] === "connectors:runDeploySetup")).toBe(false);
+    expect(calls.filter(({ args }) => args[0] === "run").map(({ args }) => args[1])).toEqual(["connectors:serverEnvironment", "workflows:register"]);
+  });
 
   test("invokes connectors:runDeploySetup after keys:initialize and configurePasskeySigners and before workflows:register", async () => {
     const { calls, exit } = await runDeployer({
@@ -467,18 +479,23 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
           },
         ],
       }),
-    })
-    expect(Exit.isSuccess(exit)).toBe(true)
-    const runOrder = calls.filter(({ args }) => args[0] === "run").map(({ args }) => args[1])
+    });
+    expect(Exit.isSuccess(exit)).toBe(true);
+    const runOrder = calls.filter(({ args }) => args[0] === "run").map(({ args }) => args[1]);
     expect(runOrder).toEqual([
       "connectors:serverEnvironment",
       "keys:initialize",
       "connectors:configurePasskeySigners",
       "connectors:runDeploySetup",
       "workflows:register",
-    ])
-    expect(calls.filter(({ args }) => args[1] === "connectors:runDeploySetup").flatMap(({ args }) => args.slice(2)).join()).toBe(JSON.stringify({ resources: sent }))
-  })
+    ]);
+    expect(
+      calls
+        .filter(({ args }) => args[1] === "connectors:runDeploySetup")
+        .flatMap(({ args }) => args.slice(2))
+        .join(),
+    ).toBe(JSON.stringify({ resources: sent }));
+  });
 
   test("logs clear warnings and completes deploy on attention statuses (inProgress, personNeeded, passkeyApproval)", async () => {
     const { exit, warnings } = await runDeployer({
@@ -498,10 +515,10 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
           },
         ],
       }),
-    })
-    expect(Exit.isSuccess(exit)).toBe(true)
-    expect(warnings.some((w) => w.includes("jive-pkg") && w.includes("www.npmjs.com"))).toBe(true)
-  })
+    });
+    expect(Exit.isSuccess(exit)).toBe(true);
+    expect(warnings.some((w) => w.includes("jive-pkg") && w.includes("www.npmjs.com"))).toBe(true);
+  });
 
   test("fails closed with clear per-resource diagnostics when connectors:runDeploySetup returns refused", async () => {
     const { calls, exit } = await runDeployer({
@@ -519,31 +536,31 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
           },
         ],
       }),
-    })
-    expect(Exit.isFailure(exit)).toBe(true)
+    });
+    expect(Exit.isFailure(exit)).toBe(true);
     if (Exit.isFailure(exit)) {
-      const msg = String(Cause.squash(exit.cause))
-      expect(msg).toContain("Deploy resource setup refused")
-      expect(msg).toContain("jive-pkg")
-      expect(msg).toContain("No active connection provides package-registry.package")
+      const msg = String(Cause.squash(exit.cause));
+      expect(msg).toContain("Deploy resource setup refused");
+      expect(msg).toContain("jive-pkg");
+      expect(msg).toContain("No active connection provides package-registry.package");
     }
-    expect(calls.some(({ args }) => args[1] === "workflows:register")).toBe(false)
-  })
+    expect(calls.some(({ args }) => args[1] === "workflows:register")).toBe(false);
+  });
 
   test("fails closed when connectors:runDeploySetup is not exported as an internal Action", async () => {
     const missing = await runDeployer({
       ...WITH_SETUP,
       functionSpec: exportsOf("internal"),
-    })
-    expect(Exit.isFailure(missing.exit)).toBe(true)
+    });
+    expect(Exit.isFailure(missing.exit)).toBe(true);
     if (Exit.isFailure(missing.exit)) {
-      expect(String(Cause.squash(missing.exit.cause))).toContain("Export connectors:runDeploySetup as an internal Action")
+      expect(String(Cause.squash(missing.exit.cause))).toContain("Export connectors:runDeploySetup as an internal Action");
     }
 
     const publicExport = await runDeployer({
       ...WITH_SETUP,
       functionSpec: exportsOf("public", "connectors.js:runDeploySetup"),
-    })
-    expect(Exit.isFailure(publicExport.exit)).toBe(true)
-  })
-})
+    });
+    expect(Exit.isFailure(publicExport.exit)).toBe(true);
+  });
+});

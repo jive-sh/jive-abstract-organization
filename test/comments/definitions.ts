@@ -1,12 +1,12 @@
-import { Schema } from "effect"
-import { TaskSchema, Workflow, WorkflowComments as Comments } from "@jive-sh/workflow-platform"
+import { Schema } from "effect";
+import { TaskSchema, Workflow, WorkflowComments as Comments } from "@jive-sh/workflow-platform";
 
 /** The platform's step service for the comments, whose key the registered graph keeps. */
-const WorkflowComments = Comments.WorkflowComments
+const WorkflowComments = Comments.WorkflowComments;
 
 const done = function* () {
-  return { endState: "done" as const }
-}
+  return { endState: "done" as const };
+};
 
 /**
  * The workflow that answers comments: its task is the one a comment or 👍 makes. Its `answer` step lists the
@@ -15,7 +15,9 @@ const done = function* () {
  */
 export const commentAnswering = Workflow.make({
   name: "commentAnswering",
-  task: TaskSchema.make({ fields: Schema.Struct({ source: Schema.Literal("workflow-diagram"), comment: Schema.String, event: Schema.Literals(["comment", "reaction"]) }) }),
+  task: TaskSchema.make({
+    fields: Schema.Struct({ source: Schema.Literal("workflow-diagram"), comment: Schema.String, event: Schema.Literals(["comment", "reaction"]) }),
+  }),
   endStates: ["done"],
   budgets: { agents: 0, cpu: 10 },
   events: { counted: { kind: "task" }, task: { kind: "task" } },
@@ -29,7 +31,7 @@ export const commentAnswering = Workflow.make({
     { from: { event: "counted" }, to: { step: "tally" } },
     { from: { step: "tally", endState: "done" }, to: { end: "done" } },
   ],
-})
+});
 
 /** Another workflow whose step lists the comments too: its runs still may not use them. */
 export const reviewing = Workflow.make({
@@ -43,4 +45,4 @@ export const reviewing = Workflow.make({
     { from: { event: "arrive" }, to: { step: "review" } },
     { from: { step: "review", endState: "done" }, to: { end: "done" } },
   ],
-})
+});

@@ -1,15 +1,15 @@
-import { Option, Record, Schema } from "effect"
-import { TaskSchema, Workflow } from "@jive-sh/workflow-platform"
+import { Option, Record, Schema } from "effect";
+import { TaskSchema, Workflow } from "@jive-sh/workflow-platform";
 
 /**
  * The workflows the sub-workflow tests install. `answerQuestion` is the child: a worker answers it ("done"), declines it
  * ("declined"), or asks for an answer, which parks it at "waiting" until its `answer` field changes.
  */
-const question = Schema.Struct({ name: Schema.String, answer: Schema.optionalKey(Schema.String), result: Schema.optionalKey(Schema.String) })
+const question = Schema.Struct({ name: Schema.String, answer: Schema.optionalKey(Schema.String), result: Schema.optionalKey(Schema.String) });
 
 const done = function* () {
-  return { endState: "done" as const }
-}
+  return { endState: "done" as const };
+};
 
 const timerWorkflow = (name: string, maybeResources: Option.Option<{ readonly source: { readonly provider: string; readonly type: string } }>) =>
   Workflow.make({
@@ -20,11 +20,14 @@ const timerWorkflow = (name: string, maybeResources: Option.Option<{ readonly so
     budgets: { agents: 0, cpu: 1 },
     events: { tick: { kind: "timer", everyMs: 900_000 } },
     steps: (step) => ({ work: step.code({ endStates: ["done"], run: done }) }),
-    lines: [{ from: { event: "tick" }, to: { step: "work" } }, { from: { step: "work", endState: "done" }, to: { end: "done" } }],
-  })
+    lines: [
+      { from: { event: "tick" }, to: { step: "work" } },
+      { from: { step: "work", endState: "done" }, to: { end: "done" } },
+    ],
+  });
 
-export const timed = timerWorkflow("timed", Option.none())
-export const timedWithResource = timerWorkflow("timedWithResource", Option.some({ source: { provider: "git-host", type: "repository" } }))
+export const timed = timerWorkflow("timed", Option.none());
+export const timedWithResource = timerWorkflow("timedWithResource", Option.some({ source: { provider: "git-host", type: "repository" } }));
 
 export const answerQuestion = Workflow.make({
   name: "answerQuestion",
@@ -41,7 +44,7 @@ export const answerQuestion = Workflow.make({
     { from: { step: "work", endState: "needsAnswer" }, to: { end: "waiting" } },
     { from: { event: "answered" }, to: { end: "done" } },
   ],
-})
+});
 
 /** One child per task, its `result` copied back onto the parent as the step ends. */
 export const delegate = Workflow.make({
@@ -56,7 +59,7 @@ export const delegate = Workflow.make({
     { from: { step: "ask", endState: "done" }, to: { end: "done" } },
     { from: { step: "ask", endState: "declined" }, to: { end: "declined" } },
   ],
-})
+});
 
 /** One child per entry of `questions`; the fields of each child that ends "done" are appended to `answers`, which starts empty. */
 export const askEach = Workflow.make({
@@ -70,7 +73,7 @@ export const askEach = Workflow.make({
     { from: { event: "arrive" }, to: { step: "askAll" } },
     { from: { step: "askAll", endState: "ended" }, to: { end: "asked" } },
   ],
-})
+});
 
 /** A workflow the organization does not install. */
 export const notInstalled = Workflow.make({
@@ -80,8 +83,11 @@ export const notInstalled = Workflow.make({
   budgets: { agents: 0, cpu: 1 },
   events: { arrive: { kind: "task" } },
   steps: (step) => ({ work: step.code({ endStates: ["done"], run: done }) }),
-  lines: [{ from: { event: "arrive" }, to: { step: "work" } }, { from: { step: "work", endState: "done" }, to: { end: "done" } }],
-})
+  lines: [
+    { from: { event: "arrive" }, to: { step: "work" } },
+    { from: { step: "work", endState: "done" }, to: { end: "done" } },
+  ],
+});
 
 /** A parent whose sub-workflow step names `notInstalled`. */
 export const delegateToMissing = Workflow.make({
@@ -91,5 +97,8 @@ export const delegateToMissing = Workflow.make({
   budgets: { agents: 0, cpu: 1 },
   events: { arrive: { kind: "task" } },
   steps: (step) => ({ hand: step.workflow({ workflow: notInstalled }) }),
-  lines: [{ from: { event: "arrive" }, to: { step: "hand" } }, { from: { step: "hand", endState: "done" }, to: { end: "done" } }],
-})
+  lines: [
+    { from: { event: "arrive" }, to: { step: "hand" } },
+    { from: { step: "hand", endState: "done" }, to: { end: "done" } },
+  ],
+});

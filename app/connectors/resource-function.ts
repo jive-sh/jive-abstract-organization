@@ -1,22 +1,27 @@
-import { Option, Predicate } from "effect"
-import { findComponentFunction, type ComponentFunction } from "./component-function"
-import type { ConnectionAddress } from "./inventory"
+import { Option, Predicate } from "effect";
+import { findComponentFunction, type ComponentFunction } from "./component-function";
+import type { ConnectionAddress } from "./inventory";
 
 /**
  * The modules of a connector component a caller never reaches through a call: the connection's own functions
  * (connecting, granting, disconnecting, opening) and the sign-in's. Every other public function of a connector is a
  * resource type's, which takes the `caller` this server names and checks that caller's grant before it opens anything.
  */
-const CONNECTION_MODULES = ["connection", "deviceSignIn", "passkeyReference"]
+const CONNECTION_MODULES = ["connection", "deviceSignIn", "passkeyReference"];
 
-const NAME = /^[A-Za-z][A-Za-z0-9]{0,60}$/
+const NAME = /^[A-Za-z][A-Za-z0-9]{0,60}$/;
 
 /** The arguments a connector's function is given by this server, never by the caller. */
-const SERVER_ARGUMENTS = ["connection", "caller"]
+const SERVER_ARGUMENTS = ["connection", "caller"];
 
 export type ResourceFunction =
   | { readonly status: "refused"; readonly reason: string }
-  | { readonly status: "callable"; readonly address: ConnectionAddress; readonly reference: ComponentFunction<"action">; readonly args: Readonly<Record<string, unknown>> }
+  | {
+      readonly status: "callable";
+      readonly address: ConnectionAddress;
+      readonly reference: ComponentFunction<"action">;
+      readonly args: Readonly<Record<string, unknown>>;
+    };
 
 /**
  * The connector function a call names on one of the organization's connections, with the caller's own arguments, or why
@@ -26,25 +31,26 @@ export type ResourceFunction =
  */
 export const resourceFunctionOf = async (input: {
   /** The connection the call is on, read only once the call's own names and arguments pass: none for none of the organization's. */
-  readonly findAddress: () => Promise<Option.Option<ConnectionAddress>>
-  readonly components: Readonly<Record<string, object>>
-  readonly module: string
-  readonly function: string
+  readonly findAddress: () => Promise<Option.Option<ConnectionAddress>>;
+  readonly components: Readonly<Record<string, object>>;
+  readonly module: string;
+  readonly function: string;
   /** The caller's own arguments, or nothing for a call without any. */
-  readonly args: unknown
+  readonly args: unknown;
 }): Promise<ResourceFunction> => {
-  const refused = (reason: string) => ({ status: "refused" as const, reason })
-  const named = `${input.module}.${input.function}`
-  if (!NAME.test(input.module) || !NAME.test(input.function) || CONNECTION_MODULES.includes(input.module)) return refused(`${named} is not a resource function a caller may call`)
-  if (input.function === "setup") return refused("setup runs only through organization deploy setup.")
-  const own = Option.getOrElse(Option.fromNullishOr(input.args), () => ({}))
+  const refused = (reason: string) => ({ status: "refused" as const, reason });
+  const named = `${input.module}.${input.function}`;
+  if (!NAME.test(input.module) || !NAME.test(input.function) || CONNECTION_MODULES.includes(input.module))
+    return refused(`${named} is not a resource function a caller may call`);
+  if (input.function === "setup") return refused("setup runs only through organization deploy setup.");
+  const own = Option.getOrElse(Option.fromNullishOr(input.args), () => ({}));
   if (!Predicate.isObject(own) || SERVER_ARGUMENTS.some((name) => Predicate.hasProperty(own, name))) {
-    return refused("a call's arguments are an object, and never name the connection or the caller: this server does")
+    return refused("a call's arguments are an object, and never name the connection or the caller: this server does");
   }
-  const maybeAddress = await input.findAddress()
-  if (Option.isNone(maybeAddress)) return refused("that is no connection of this organization's")
-  const address = maybeAddress.value
-  const maybeReference = findComponentFunction<"action">(input.components, { mount: address.connector.mount, module: input.module, name: input.function })
-  if (Option.isNone(maybeReference)) return refused(`${named} is not a resource function a caller may call`)
-  return { status: "callable", address, reference: maybeReference.value, args: own }
-}
+  const maybeAddress = await input.findAddress();
+  if (Option.isNone(maybeAddress)) return refused("that is no connection of this organization's");
+  const address = maybeAddress.value;
+  const maybeReference = findComponentFunction<"action">(input.components, { mount: address.connector.mount, module: input.module, name: input.function });
+  if (Option.isNone(maybeReference)) return refused(`${named} is not a resource function a caller may call`);
+  return { status: "callable", address, reference: maybeReference.value, args: own };
+};

@@ -1,4 +1,4 @@
-import { defineSchema } from "convex/server"
-import { connectionTables } from "jive-abstract-connector"
+import { defineSchema } from "convex/server";
+import { connectionTables } from "jive-abstract-connector";
 
-export default defineSchema({ ...connectionTables })
+export default defineSchema({ ...connectionTables });

@@ -1,6 +1,6 @@
-import { componentsGeneric } from "convex/server"
-import { workflowFunctions } from "../../../app/workflows/functions"
-import { delegateToMissing } from "../definitions"
+import { componentsGeneric } from "convex/server";
+import { workflowFunctions } from "../../../app/workflows/functions";
+import { delegateToMissing } from "../definitions";
 
 /** An organization whose one workflow has a sub-workflow step naming a workflow it does not install. */
 export const { register } = workflowFunctions({
@@ -10,4 +10,4 @@ export const { register } = workflowFunctions({
   workerModelResources: {},
   otherUses: [],
   connectors: { organization: "acme", installed: [] },
-})
+});

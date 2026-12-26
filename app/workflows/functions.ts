@@ -1,58 +1,85 @@
 import {
-  createFunctionHandle, internalActionGeneric, internalMutationGeneric, internalQueryGeneric, makeFunctionReference, mutationGeneric, paginationOptsValidator, queryGeneric,
-  type ActionBuilder, type Auth, type MutationBuilder, type QueryBuilder,
-} from "convex/server"
-import { compareValues, ConvexError, v, type ObjectType } from "convex/values"
-import { Array, Option, Record } from "effect"
+  createFunctionHandle,
+  internalActionGeneric,
+  internalMutationGeneric,
+  internalQueryGeneric,
+  makeFunctionReference,
+  mutationGeneric,
+  paginationOptsValidator,
+  queryGeneric,
+  type ActionBuilder,
+  type Auth,
+  type MutationBuilder,
+  type QueryBuilder,
+} from "convex/server";
+import { compareValues, ConvexError, v, type ObjectType } from "convex/values";
+import { Array, Option, Record } from "effect";
 import {
-  budgetsValidator, entryStepOfEvent, generativeResourceNames, outsideFailureValidator, parentRefValidator, placeRefValidator, resumableEndsOf, SpendingLimit, stepMeasurementsValidator,
-  taskFileValidator, workforceHooksValidator, type WorkflowGraph,
-} from "@jive-sh/workflow-platform"
-import { provisionResource } from "../compute/provision"
-import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflows"
-import { workflowsPaused } from "./admission"
-import { findGroup } from "./declarations"
-import { workflowInstallation, type WorkflowInstallation, type WorkflowModel } from "./installation"
-import { findPackage, readInstalledOverview, type OrganizationWorkflow } from "./installed"
-import { groupsOf, permittedOffers, type ModelReport } from "./model-offers"
-import { checkWorkflowNeeds, workflowNeedsInput, workflowNeedsResult } from "./needs"
-import { otherTasks, otherWriteValidator } from "./other-tasks"
-import { requireWorkflowPerson } from "./person"
-import { resourceBindingArgs, resourceBindingValidator, resourceRequirementWithUseValidator, unboundResourceValidator } from "./resources"
-import { callResourceArguments, resourceOfRunArguments, runResourceCaller, runResourceReader } from "./run-resources"
-import { readSpendingLimit, recordSpendingReading, spendingReadArgs } from "./spending-limit"
-import { takeArguments, taskTaker } from "./take"
+  budgetsValidator,
+  entryStepOfEvent,
+  generativeResourceNames,
+  outsideFailureValidator,
+  parentRefValidator,
+  placeRefValidator,
+  resumableEndsOf,
+  SpendingLimit,
+  stepMeasurementsValidator,
+  taskFileValidator,
+  workforceHooksValidator,
+  type WorkflowGraph,
+} from "@jive-sh/workflow-platform";
+import { provisionResource } from "../compute/provision";
+import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflows";
+import { workflowsPaused } from "./admission";
+import { findGroup } from "./declarations";
+import { workflowInstallation, type WorkflowInstallation, type WorkflowModel } from "./installation";
+import { findPackage, readInstalledOverview, type OrganizationWorkflow } from "./installed";
+import { groupsOf, permittedOffers, type ModelReport } from "./model-offers";
+import { checkWorkflowNeeds, workflowNeedsInput, workflowNeedsResult } from "./needs";
+import { otherTasks, otherWriteValidator } from "./other-tasks";
+import { requireWorkflowPerson } from "./person";
+import { resourceBindingArgs, resourceBindingValidator, resourceRequirementWithUseValidator, unboundResourceValidator } from "./resources";
+import { callResourceArguments, resourceOfRunArguments, runResourceCaller, runResourceReader } from "./run-resources";
+import { readSpendingLimit, recordSpendingReading, spendingReadArgs } from "./spending-limit";
+import { takeArguments, taskTaker } from "./take";
 
-const query: QueryBuilder<WorkflowModel, "public"> = queryGeneric
-const mutation: MutationBuilder<WorkflowModel, "public"> = mutationGeneric
-const internalQuery: QueryBuilder<WorkflowModel, "internal"> = internalQueryGeneric
-const internalMutation: MutationBuilder<WorkflowModel, "internal"> = internalMutationGeneric
-const internalAction: ActionBuilder<WorkflowModel, "internal"> = internalActionGeneric
+const query: QueryBuilder<WorkflowModel, "public"> = queryGeneric;
+const mutation: MutationBuilder<WorkflowModel, "public"> = mutationGeneric;
+const internalQuery: QueryBuilder<WorkflowModel, "internal"> = internalQueryGeneric;
+const internalMutation: MutationBuilder<WorkflowModel, "internal"> = internalMutationGeneric;
+const internalAction: ActionBuilder<WorkflowModel, "internal"> = internalActionGeneric;
 
 /** Convex sends null for a function that returns nothing. */
-const answerNull = (): void => {}
+const answerNull = (): void => {};
 
 /** How many sub-workflow tasks one transaction makes: each costs two component calls, about 50 ms each on a loaded machine. */
-const SUB_WORKFLOW_TASKS_PER_TRANSACTION = 5
+const SUB_WORKFLOW_TASKS_PER_TRANSACTION = 5;
 
 /** The hooks a workflow's component schedules in the organization's `workflows` module. */
-type WorkflowHook = "startSubWorkflowTasks" | "subWorkflowTaskEnded" | "timerTurnDue"
-const workflowHook = (name: WorkflowHook) => makeFunctionReference<"mutation">(`${WORKFLOW_FUNCTIONS_MODULE}:${name}`)
-const registerOneArguments = { workflow: v.string(), hooks: workforceHooksValidator }
-const registerOne = makeFunctionReference<"mutation", ObjectType<typeof registerOneArguments>>(`${WORKFLOW_FUNCTIONS_MODULE}:registerOne`)
+type WorkflowHook = "startSubWorkflowTasks" | "subWorkflowTaskEnded" | "timerTurnDue";
+const workflowHook = (name: WorkflowHook) => makeFunctionReference<"mutation">(`${WORKFLOW_FUNCTIONS_MODULE}:${name}`);
+const registerOneArguments = { workflow: v.string(), hooks: workforceHooksValidator };
+const registerOne = makeFunctionReference<"mutation", ObjectType<typeof registerOneArguments>>(`${WORKFLOW_FUNCTIONS_MODULE}:registerOne`);
 
 /**
  * Each sub-workflow step that names a workflow missing from the organization's list, as "step S of W runs X". Such a
  * step could never hand its tasks on, so registration is refused.
  */
 const subWorkflowsNotInstalled = (workflows: ReadonlyArray<OrganizationWorkflow>): ReadonlyArray<string> => {
-  const names = new Set(workflows.map((workflow) => workflow.name))
+  const names = new Set(workflows.map((workflow) => workflow.name));
   return workflows.flatMap(({ name, graph }) =>
     graph.steps.flatMap(({ id, workflow }) =>
-      Array.fromOption(Option.map(Option.filter(Option.fromUndefinedOr(workflow), (sub) => !names.has(sub.name)), (sub) => `step ${id} of ${name} runs ${sub.name}`))))
-}
-const hasTimer = (graph: WorkflowGraph): boolean => graph.events.some(({ kind }) => kind === "timer")
-const runsSubWorkflows = (graph: WorkflowGraph): boolean => graph.steps.some(({ workflow }) => Option.isSome(Option.fromUndefinedOr(workflow)))
+      Array.fromOption(
+        Option.map(
+          Option.filter(Option.fromUndefinedOr(workflow), (sub) => !names.has(sub.name)),
+          (sub) => `step ${id} of ${name} runs ${sub.name}`,
+        ),
+      ),
+    ),
+  );
+};
+const hasTimer = (graph: WorkflowGraph): boolean => graph.events.some(({ kind }) => kind === "timer");
+const runsSubWorkflows = (graph: WorkflowGraph): boolean => graph.steps.some(({ workflow }) => Option.isSome(Option.fromUndefinedOr(workflow)));
 
 /**
  * The Convex functions of an organization's workflows, each routed to the component of the workflow it names. The app
@@ -75,27 +102,30 @@ const runsSubWorkflows = (graph: WorkflowGraph): boolean => graph.steps.some(({ 
  * connectors' connections, read from them when the binding is checked.
  */
 export const workflowFunctions = (input: WorkflowInstallation) => {
-  const installation = workflowInstallation(input)
-  const { organization, components, list, installed, inventory, declarations, resources, models, checkedFields } = installation
-  const { refuseReading, write } = otherTasks(installation)
-  const take = taskTaker(installation)
-  const readResourceOfRun = runResourceReader(installation)
-  const callResource = runResourceCaller(installation)
-  const member = (ctx: { readonly auth: Auth }) => requireWorkflowPerson(ctx, { organization, ownerOnly: false })
-  const owner = (ctx: { readonly auth: Auth }) => requireWorkflowPerson(ctx, { organization, ownerOnly: true })
+  const installation = workflowInstallation(input);
+  const { organization, components, list, installed, inventory, declarations, resources, models, checkedFields } = installation;
+  const { refuseReading, write } = otherTasks(installation);
+  const take = taskTaker(installation);
+  const readResourceOfRun = runResourceReader(installation);
+  const callResource = runResourceCaller(installation);
+  const member = (ctx: { readonly auth: Auth }) => requireWorkflowPerson(ctx, { organization, ownerOnly: false });
+  const owner = (ctx: { readonly auth: Auth }) => requireWorkflowPerson(ctx, { organization, ownerOnly: true });
   /** A task's fields with some of them changed, as Convex stores them. */
-  const changedFields = (workflow: string, { fields }: { readonly fields: unknown }, changes: unknown) => checkedFields(workflow, Object.assign({}, fields, changes))
+  const changedFields = (workflow: string, { fields }: { readonly fields: unknown }, changes: unknown) =>
+    checkedFields(workflow, Object.assign({}, fields, changes));
   const taskOf = async (ctx: Parameters<typeof refuseReading>[0], { workflow, task }: { readonly workflow: string; readonly task: string }) =>
-    Option.getOrThrowWith(Option.fromNullOr(await ctx.runQuery(installed(workflow).component.tasks.get, { task })), () =>
-      new ConvexError({ tag: "TaskNotFound", message: `task ${task} of ${workflow} does not exist` }))
+    Option.getOrThrowWith(
+      Option.fromNullOr(await ctx.runQuery(installed(workflow).component.tasks.get, { task })),
+      () => new ConvexError({ tag: "TaskNotFound", message: `task ${task} of ${workflow} does not exist` }),
+    );
 
   return {
     /** The organization's installed workflows, for a member signed in directly to this server. */
     list: query({
       args: {},
       handler: async (ctx) => {
-        await member(ctx)
-        return readInstalledOverview(ctx, list)
+        await member(ctx);
+        return readInstalledOverview(ctx, list);
       },
     }),
     /** A member reads an installed workflow's declarations and effective bindings. */
@@ -103,8 +133,8 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       args: { workflow: v.string() },
       returns: v.array(resourceRequirementWithUseValidator),
       handler: async (ctx, { workflow }) => {
-        await member(ctx)
-        return resources.requirementsWithUse(ctx, installed(workflow).definition.name)
+        await member(ctx);
+        return resources.requirementsWithUse(ctx, installed(workflow).definition.name);
       },
     }),
     /** A member previews resource needs, including for a package the organization is considering installing. */
@@ -112,26 +142,26 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       args: { workflows: v.array(workflowNeedsInput) },
       returns: v.array(workflowNeedsResult),
       handler: async (ctx, { workflows }) => {
-        await member(ctx)
-        return checkWorkflowNeeds(ctx, inventory, workflows)
+        await member(ctx);
+        return checkWorkflowNeeds(ctx, inventory, workflows);
       },
     }),
     bind: mutation({
       args: resourceBindingArgs,
       returns: v.null(),
       handler: async (ctx, args) => {
-        await owner(ctx)
-        await resources.bind(ctx, args)
-        return answerNull()
+        await owner(ctx);
+        await resources.bind(ctx, args);
+        return answerNull();
       },
     }),
     unbind: mutation({
       args: { workflow: v.string(), resource: v.string() },
       returns: v.null(),
       handler: async (ctx, args) => {
-        await owner(ctx)
-        await resources.unbind(ctx, args)
-        return answerNull()
+        await owner(ctx);
+        await resources.unbind(ctx, args);
+        return answerNull();
       },
     }),
     /**
@@ -143,20 +173,25 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       args: {},
       returns: v.null(),
       handler: async (ctx) => {
-        const missing = subWorkflowsNotInstalled(input.workflows)
+        const missing = subWorkflowsNotInstalled(input.workflows);
         if (missing.length > 0) {
           throw new ConvexError({
             tag: "SubWorkflowNotInstalled",
             message: `${missing.join("; ")}, which this organization does not install; add it to the organization's workflows`,
-          })
+          });
         }
         const hooks = {
           startSubWorkflowTasks: await createFunctionHandle(workflowHook("startSubWorkflowTasks")),
           subWorkflowTaskEnded: await createFunctionHandle(workflowHook("subWorkflowTaskEnded")),
-        }
-        const withTimer = list.some(({ definition }) => hasTimer(definition.graph)) ? { ...hooks, timerTurnDue: await createFunctionHandle(workflowHook("timerTurnDue")) } : hooks
-        for (const { definition: { graph } } of list) await ctx.runMutation(registerOne, { workflow: graph.name, hooks: hasTimer(graph) ? withTimer : hooks })
-        return answerNull()
+        };
+        const withTimer = list.some(({ definition }) => hasTimer(definition.graph))
+          ? { ...hooks, timerTurnDue: await createFunctionHandle(workflowHook("timerTurnDue")) }
+          : hooks;
+        for (const {
+          definition: { graph },
+        } of list)
+          await ctx.runMutation(registerOne, { workflow: graph.name, hooks: hasTimer(graph) ? withTimer : hooks });
+        return answerNull();
       },
     }),
     /** Reads the pause state and registers the component in one transaction, including during a rollout. */
@@ -164,14 +199,16 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       args: registerOneArguments,
       returns: v.null(),
       handler: async (ctx, { workflow, hooks }) => {
-        const { component, definition } = installed(workflow)
-        await resources.reconcileComputeBindings(ctx, workflow)
+        const { component, definition } = installed(workflow);
+        await resources.reconcileComputeBindings(ctx, workflow);
         await ctx.runMutation(component.workflows.register, {
-          graph: definition.graph, hooks, paused: await workflowsPaused(ctx),
+          graph: definition.graph,
+          hooks,
+          paused: await workflowsPaused(ctx),
           ...Record.getSomes({ review: Option.fromUndefinedOr(definition.review) }),
           ...Record.getSomes({ package: findPackage(definition) }),
-        })
-        return answerNull()
+        });
+        return answerNull();
       },
     }),
     /** Deletes the installed workflows with all their tasks and records, each in a transaction of its own. */
@@ -179,8 +216,8 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       args: {},
       returns: v.null(),
       handler: async (ctx) => {
-        for (const { component, definition } of list) await ctx.runMutation(component.workflows.remove, { workflow: definition.name })
-        return answerNull()
+        for (const { component, definition } of list) await ctx.runMutation(component.workflows.remove, { workflow: definition.name });
+        return answerNull();
       },
     }),
     setBudgets: internalMutation({
@@ -194,15 +231,17 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       args: { ...resourceBindingValidator.fields, provider: v.optional(v.string()), type: v.optional(v.string()) },
       returns: v.null(),
       handler: async (ctx, { provider, type, ...args }) => {
-        const maybeProvider = Option.fromUndefinedOr(provider)
-        const maybeType = Option.fromUndefinedOr(type)
+        const maybeProvider = Option.fromUndefinedOr(provider);
+        const maybeType = Option.fromUndefinedOr(type);
         if (Option.isSome(maybeProvider) || Option.isSome(maybeType)) {
-          const isDeclared = Option.exists(declarations.findResource(installed(args.workflow).definition.name, args.resource), (declared) =>
-            Option.contains(maybeProvider, declared.provider) && Option.contains(maybeType, declared.type))
-          if (!isDeclared) throw new Error("Named resource does not match the workflow declaration")
+          const isDeclared = Option.exists(
+            declarations.findResource(installed(args.workflow).definition.name, args.resource),
+            (declared) => Option.contains(maybeProvider, declared.provider) && Option.contains(maybeType, declared.type),
+          );
+          if (!isDeclared) throw new Error("Named resource does not match the workflow declaration");
         }
-        await resources.bind(ctx, args)
-        return answerNull()
+        await resources.bind(ctx, args);
+        return answerNull();
       },
     }),
     /** Points every binding on a moved connection at the one it moved to (`OrganizationResources.moveBindings`), answering how many. */
@@ -215,8 +254,8 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       args: { workflow: v.string(), resource: v.string() },
       returns: v.null(),
       handler: async (ctx, args) => {
-        await resources.unbind(ctx, args)
-        return answerNull()
+        await resources.unbind(ctx, args);
+        return answerNull();
       },
     }),
     /** The connection and instance a run of `step` reaches `resource` on, or why it may not (`OrganizationResources.ofRun`). */
@@ -245,8 +284,8 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       args: { workflow: v.string(), event: v.optional(v.string()), fields: v.any(), files: v.optional(v.array(taskFileValidator)) },
       returns: v.string(),
       handler: async (ctx, args) => {
-        await resources.refuseUnbound(ctx, args.workflow)
-        return ctx.runMutation(installed(args.workflow).component.tasks.create, { ...args, fields: checkedFields(args.workflow, args.fields) })
+        await resources.refuseUnbound(ctx, args.workflow);
+        return ctx.runMutation(installed(args.workflow).component.tasks.create, { ...args, fields: checkedFields(args.workflow, args.fields) });
       },
     }),
     /** Scheduled by the platform to check organization-wide admission before a timer creates its task. */
@@ -254,14 +293,17 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       args: { workflow: v.string(), event: v.string(), generation: v.optional(v.number()) },
       returns: v.null(),
       handler: async (ctx, args) => {
-        const { component: { events }, definition } = installed(args.workflow)
-        const maybeUnbound = await resources.findUnboundReason(ctx, args.workflow)
-        if (Option.isSome(maybeUnbound)) return ctx.runMutation(events.refuseTimerTurn, { ...args, reason: maybeUnbound.value })
-        const startsAgent = Option.exists(Option.fromUndefinedOr(entryStepOfEvent(definition.graph, args.event)), ({ kind }) => kind === "agent")
+        const {
+          component: { events },
+          definition,
+        } = installed(args.workflow);
+        const maybeUnbound = await resources.findUnboundReason(ctx, args.workflow);
+        if (Option.isSome(maybeUnbound)) return ctx.runMutation(events.refuseTimerTurn, { ...args, reason: maybeUnbound.value });
+        const startsAgent = Option.exists(Option.fromUndefinedOr(entryStepOfEvent(definition.graph, args.event)), ({ kind }) => kind === "agent");
         if (startsAgent && (await readSpendingLimit(ctx)).holds) {
-          return ctx.runMutation(events.refuseTimerTurn, { ...args, reason: "the organization's spending limit holds agent steps" })
+          return ctx.runMutation(events.refuseTimerTurn, { ...args, reason: "the organization's spending limit holds agent steps" });
         }
-        return ctx.runMutation(events.startTimerTurn, args)
+        return ctx.runMutation(events.startTimerTurn, args);
       },
     }),
     /** Moves these tasks of `workflow` to the front of the queues they wait in, in this order, with `note` as why. */
@@ -277,11 +319,11 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       args: { workflow: v.string(), task: v.string(), event: v.string(), fields: v.optional(v.any()), note: v.string() },
       returns: v.null(),
       handler: async (ctx, { workflow, task, event, fields, note }) => {
-        const { tasks } = installed(workflow).component
-        await resources.refuseUnbound(ctx, workflow)
-        const current = await taskOf(ctx, { workflow, task })
-        const maybeFields = Option.map(Option.fromUndefinedOr<unknown>(fields), (changes) => changedFields(workflow, current, changes))
-        return ctx.runMutation(tasks.requeue, { task, event, note, ...Record.getSomes({ fields: maybeFields }) })
+        const { tasks } = installed(workflow).component;
+        await resources.refuseUnbound(ctx, workflow);
+        const current = await taskOf(ctx, { workflow, task });
+        const maybeFields = Option.map(Option.fromUndefinedOr<unknown>(fields), (changes) => changedFields(workflow, current, changes));
+        return ctx.runMutation(tasks.requeue, { task, event, note, ...Record.getSomes({ fields: maybeFields }) });
       },
     }),
     /** Changes some fields of a task; the rest stay as they were. */
@@ -289,8 +331,8 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       args: { workflow: v.string(), task: v.string(), fields: v.any() },
       returns: v.null(),
       handler: async (ctx, { workflow, task, fields }) => {
-        const current = await taskOf(ctx, { workflow, task })
-        return ctx.runMutation(installed(workflow).component.tasks.setFields, { task, fields: changedFields(workflow, current, fields) })
+        const current = await taskOf(ctx, { workflow, task });
+        return ctx.runMutation(installed(workflow).component.tasks.setFields, { task, fields: changedFields(workflow, current, fields) });
       },
     }),
     task: internalQuery({
@@ -301,55 +343,69 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
     modelGroups: internalQuery({
       args: { workflow: v.string() },
       handler: async (ctx, { workflow }) => {
-        const { component, definition } = installed(workflow)
-        const local = declarations.workerResources(workflow)
-        const names = Object.values(groupsOf(definition.graph)).flatMap(({ choices }) => choices.map(({ resource }) => resource))
-        const read = async (maybeReport: Option.Option<ModelReport>) => models.readGroups(ctx, workflow, await resources.boundAmong(ctx, workflow, names), maybeReport)
-        if (local.length === 0) return read(Option.none())
-        await member(ctx)
-        const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow }))
-        const maybeCurrent = Option.filter(Option.all({ source: findPackage(definition), registered: maybeRegistered }), ({ source, registered }) =>
-          Option.exists(Option.fromUndefinedOr(registered.package), (one) => compareValues(one, source) === 0) && compareValues(registered.graph, definition.graph) === 0)
-        if (Option.isNone(maybeCurrent)) return answerNull()
-        const maybeIdentity = Option.fromNullOr(await ctx.auth.getUserIdentity())
-        const maybeSaved = Option.isSome(maybeIdentity) ? await models.findReport(ctx, workflow, maybeIdentity.value.subject) : Option.none()
-        const maybeLive = Option.filter(maybeSaved, ({ expiresAt, version }) => expiresAt > Date.now() && version === maybeCurrent.value.source.version)
-        return read(Option.map(maybeLive, (saved) => ({ ...saved, offers: permittedOffers(definition.graph, local, saved.offers) })))
+        const { component, definition } = installed(workflow);
+        const local = declarations.workerResources(workflow);
+        const names = Object.values(groupsOf(definition.graph)).flatMap(({ choices }) => choices.map(({ resource }) => resource));
+        const read = async (maybeReport: Option.Option<ModelReport>) =>
+          models.readGroups(ctx, workflow, await resources.boundAmong(ctx, workflow, names), maybeReport);
+        if (local.length === 0) return read(Option.none());
+        await member(ctx);
+        const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow }));
+        const maybeCurrent = Option.filter(
+          Option.all({ source: findPackage(definition), registered: maybeRegistered }),
+          ({ source, registered }) =>
+            Option.exists(Option.fromUndefinedOr(registered.package), (one) => compareValues(one, source) === 0) &&
+            compareValues(registered.graph, definition.graph) === 0,
+        );
+        if (Option.isNone(maybeCurrent)) return answerNull();
+        const maybeIdentity = Option.fromNullOr(await ctx.auth.getUserIdentity());
+        const maybeSaved = Option.isSome(maybeIdentity) ? await models.findReport(ctx, workflow, maybeIdentity.value.subject) : Option.none();
+        const maybeLive = Option.filter(maybeSaved, ({ expiresAt, version }) => expiresAt > Date.now() && version === maybeCurrent.value.source.version);
+        return read(Option.map(maybeLive, (saved) => ({ ...saved, offers: permittedOffers(definition.graph, local, saved.offers) })));
       },
     }),
     counts: internalQuery({
       args: { workflow: v.string() },
       handler: async (ctx, args) => {
-        const { workflow } = args
-        const { component, definition: { graph } } = installed(workflow)
-        const counts = await ctx.runQuery(component.workflows.counts, args)
-        const namesOf = (id: string): ReadonlyArray<string> => Option.getOrElse(
-          Option.map(Option.filter(declarations.findStep(workflow, id), ({ modelGroup }) => Option.isNone(Option.fromUndefinedOr(modelGroup))), (step) => generativeResourceNames(graph, step)),
-          () => [],
-        )
-        if (Option.isNone(Option.fromUndefinedOr(graph.modelGroups)) && !graph.steps.some(({ id }) => namesOf(id).length > 0)) return counts
-        const local = declarations.workerResources(workflow)
-        const requirements = await resources.requirementsFor(ctx, workflow)
-        const bound = Object.fromEntries(requirements.flatMap((one) => one.status === "bound" ? [[one.name, one.binding] as const] : []))
-        const isAllBound = requirements.every((one) => one.status === "bound" || local.includes(one.name))
-        const waiting = new Set(counts.lines.filter((line) => line.tasks > 0).map((line) => line.line))
-        const isHeld = (await readSpendingLimit(ctx)).holds
-        const blockedReason = "Waiting for model account capacity"
-        const steps = await Promise.all(counts.steps.map(async (row) => {
-          const maybeGroup = Option.flatMap(declarations.findStep(workflow, row.step), (step) => findGroup(graph, step))
-          const isQueued = graph.lines.some((line) => "step" in line.to && line.to.step === row.step && waiting.has(line.id))
-          if (Option.isSome(maybeGroup)) {
-            const group = maybeGroup.value
-            if (!isQueued || (isHeld && group.kind === "agent") || group.choices.some(({ resource }) => local.includes(resource))) return row
-            return Option.isSome(await models.selectModel(ctx, workflow, group, bound, Option.none())) ? row : { ...row, blockedReason }
-          }
-          const names = namesOf(row.step)
-          const instances = Array.getSomes(names.map((name) => Option.map(Record.get(bound, name), ({ instance }) => instance)))
-          if (names.length === 0 || instances.length < names.length) return row
-          const isBlocked = isQueued && isAllBound && !isHeld && Option.isNone(await models.findAvailableModel(ctx, workflow, names, bound))
-          return { ...row, modelPriority: instances, ...(isBlocked ? { blockedReason } : {}) }
-        }))
-        return { ...counts, steps }
+        const { workflow } = args;
+        const {
+          component,
+          definition: { graph },
+        } = installed(workflow);
+        const counts = await ctx.runQuery(component.workflows.counts, args);
+        const namesOf = (id: string): ReadonlyArray<string> =>
+          Option.getOrElse(
+            Option.map(
+              Option.filter(declarations.findStep(workflow, id), ({ modelGroup }) => Option.isNone(Option.fromUndefinedOr(modelGroup))),
+              (step) => generativeResourceNames(graph, step),
+            ),
+            () => [],
+          );
+        if (Option.isNone(Option.fromUndefinedOr(graph.modelGroups)) && !graph.steps.some(({ id }) => namesOf(id).length > 0)) return counts;
+        const local = declarations.workerResources(workflow);
+        const requirements = await resources.requirementsFor(ctx, workflow);
+        const bound = Object.fromEntries(requirements.flatMap((one) => (one.status === "bound" ? [[one.name, one.binding] as const] : [])));
+        const isAllBound = requirements.every((one) => one.status === "bound" || local.includes(one.name));
+        const waiting = new Set(counts.lines.filter((line) => line.tasks > 0).map((line) => line.line));
+        const isHeld = (await readSpendingLimit(ctx)).holds;
+        const blockedReason = "Waiting for model account capacity";
+        const steps = await Promise.all(
+          counts.steps.map(async (row) => {
+            const maybeGroup = Option.flatMap(declarations.findStep(workflow, row.step), (step) => findGroup(graph, step));
+            const isQueued = graph.lines.some((line) => "step" in line.to && line.to.step === row.step && waiting.has(line.id));
+            if (Option.isSome(maybeGroup)) {
+              const group = maybeGroup.value;
+              if (!isQueued || (isHeld && group.kind === "agent") || group.choices.some(({ resource }) => local.includes(resource))) return row;
+              return Option.isSome(await models.selectModel(ctx, workflow, group, bound, Option.none())) ? row : { ...row, blockedReason };
+            }
+            const names = namesOf(row.step);
+            const instances = Array.getSomes(names.map((name) => Option.map(Record.get(bound, name), ({ instance }) => instance)));
+            if (names.length === 0 || instances.length < names.length) return row;
+            const isBlocked = isQueued && isAllBound && !isHeld && Option.isNone(await models.findAvailableModel(ctx, workflow, names, bound));
+            return { ...row, modelPriority: instances, ...(isBlocked ? { blockedReason } : {}) };
+          }),
+        );
+        return { ...counts, steps };
       },
     }),
     /**
@@ -386,12 +442,15 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
     budgets: internalQuery({
       args: {},
       handler: async (ctx) => {
-        const rows = []
-        for (const { component, definition: { name } } of list) {
-          const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow: name }))
-          rows.push({ workflow: name, budgets: Option.getOrNull(Option.map(maybeRegistered, ({ budgets }) => budgets)) })
+        const rows = [];
+        for (const {
+          component,
+          definition: { name },
+        } of list) {
+          const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow: name }));
+          rows.push({ workflow: name, budgets: Option.getOrNull(Option.map(maybeRegistered, ({ budgets }) => budgets)) });
         }
-        return rows
+        return rows;
       },
     }),
     /** The organization's spending limit against its newest reading (`SpendingLimit`), for the organization's own code. */
@@ -405,8 +464,8 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       args: spendingReadArgs,
       returns: v.null(),
       handler: async (ctx, args) => {
-        await recordSpendingReading(ctx, args)
-        return answerNull()
+        await recordSpendingReading(ctx, args);
+        return answerNull();
       },
     }),
     /**
@@ -432,14 +491,18 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       },
       returns: v.null(),
       handler: async (ctx, { others, fields, listed, ...own }) => {
-        const { workflow } = own
-        const skippedOthers = await write(ctx, own, Option.getOrElse(Option.fromUndefinedOr(others), () => []))
+        const { workflow } = own;
+        const skippedOthers = await write(
+          ctx,
+          own,
+          Option.getOrElse(Option.fromUndefinedOr(others), () => []),
+        );
         return ctx.runMutation(installed(workflow).component.worker.complete, {
           ...own,
           ...Record.getSomes({ fields: Option.map(Option.fromUndefinedOr<unknown>(fields), (given) => checkedFields(workflow, given)) }),
           ...Record.getSomes({ listed: Option.map(Option.fromUndefinedOr(listed), (items) => items.map((item: unknown) => checkedFields(workflow, item))) }),
           ...(skippedOthers.length > 0 ? { skippedOthers } : {}),
-        })
+        });
       },
     }),
     /**
@@ -449,9 +512,9 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
     findTasks: internalQuery({
       args: { workflow: v.string(), run: v.string(), in: v.string(), where: v.optional(v.any()), at: v.optional(placeRefValidator), limit: v.number() },
       handler: async (ctx, { workflow, run, in: of, ...wanted }) => {
-        await refuseReading(ctx, { workflow, run, of })
-        const found = await ctx.runQuery(installed(of).component.tasks.find, { workflow: of, ...wanted })
-        return found.map((task) => ({ ...task, workflow: of }))
+        await refuseReading(ctx, { workflow, run, of });
+        const found = await ctx.runQuery(installed(of).component.tasks.find, { workflow: of, ...wanted });
+        return found.map((task) => ({ ...task, workflow: of }));
       },
     }),
     /**
@@ -461,9 +524,13 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
     prune: internalAction({
       args: { now: v.optional(v.number()) },
       handler: async (ctx, args) => {
-        const passes = []
-        for (const { component, definition: { name } } of list) passes.push({ workflow: name, ...(await ctx.runAction(component.retention.pruneNow, { workflow: name, ...args })) })
-        return passes
+        const passes = [];
+        for (const {
+          component,
+          definition: { name },
+        } of list)
+          passes.push({ workflow: name, ...(await ctx.runAction(component.retention.pruneNow, { workflow: name, ...args })) });
+        return passes;
       },
     }),
     /** One step's runs, newest first, a page at a time, from `since` when given: each with its task, try, times, end, agent, spend and transcripts. */
@@ -472,7 +539,13 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       handler: (ctx, args) => ctx.runQuery(installed(args.workflow).component.steps.stepRuns, args),
     }),
     fail: internalMutation({
-      args: { workflow: v.string(), run: v.string(), error: v.string(), measurements: v.optional(stepMeasurementsValidator), outside: v.optional(outsideFailureValidator) },
+      args: {
+        workflow: v.string(),
+        run: v.string(),
+        error: v.string(),
+        measurements: v.optional(stepMeasurementsValidator),
+        outside: v.optional(outsideFailureValidator),
+      },
       returns: v.null(),
       handler: (ctx, { workflow, ...failure }) => ctx.runMutation(installed(workflow).component.worker.fail, failure),
     }),
@@ -495,21 +568,26 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       },
       returns: v.null(),
       handler: async (ctx, args) => {
-        const { workflow, entries } = args
-        const { flow } = args.parent
-        const child = installed(workflow).component
-        const parent = installed(args.parent.workflow).component
+        const { workflow, entries } = args;
+        const { flow } = args.parent;
+        const child = installed(workflow).component;
+        const parent = installed(args.parent.workflow).component;
         for (const { entryIndex, fields, files } of entries.slice(0, SUB_WORKFLOW_TASKS_PER_TRANSACTION)) {
           // The sweep schedules a hook again for an entry it thinks lost (`sweepSubWorkflowTasks`). Read in this
           // transaction, the record says whether the first one made the task after all, or the parent has left the step.
-          const maybeRecorded = Option.fromNullOr(await ctx.runQuery(parent.tasks.subWorkflowTaskOf, { flow, entryIndex }))
-          if (!Option.exists(maybeRecorded, ({ task }) => Option.isNone(Option.fromUndefinedOr(task)))) continue
-          const task = await ctx.runMutation(child.tasks.create, { workflow, fields: checkedFields(workflow, fields), files, parent: { ...args.parent, entryIndex } })
-          await ctx.runMutation(parent.tasks.recordSubWorkflowTask, { flow, entryIndex, task })
+          const maybeRecorded = Option.fromNullOr(await ctx.runQuery(parent.tasks.subWorkflowTaskOf, { flow, entryIndex }));
+          if (!Option.exists(maybeRecorded, ({ task }) => Option.isNone(Option.fromUndefinedOr(task)))) continue;
+          const task = await ctx.runMutation(child.tasks.create, {
+            workflow,
+            fields: checkedFields(workflow, fields),
+            files,
+            parent: { ...args.parent, entryIndex },
+          });
+          await ctx.runMutation(parent.tasks.recordSubWorkflowTask, { flow, entryIndex, task });
         }
-        const rest = entries.slice(SUB_WORKFLOW_TASKS_PER_TRANSACTION)
-        if (rest.length > 0) await ctx.scheduler.runAfter(0, workflowHook("startSubWorkflowTasks"), { ...args, entries: rest })
-        return answerNull()
+        const rest = entries.slice(SUB_WORKFLOW_TASKS_PER_TRANSACTION);
+        if (rest.length > 0) await ctx.scheduler.runAfter(0, workflowHook("startSubWorkflowTasks"), { ...args, entries: rest });
+        return answerNull();
       },
     }),
     /**
@@ -522,9 +600,9 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       args: { parent: parentRefValidator, task: v.string(), workflow: v.string(), endState: v.string(), fields: v.any() },
       returns: v.null(),
       handler: async (ctx, { parent, ...ended }) => {
-        if (resumableEndsOf(installed(ended.workflow).definition.graph).has(ended.endState)) return answerNull()
-        await ctx.runMutation(installed(parent.workflow).component.tasks.subWorkflowTaskEnded, { ...ended, flow: parent.flow, entryIndex: parent.entryIndex })
-        return answerNull()
+        if (resumableEndsOf(installed(ended.workflow).definition.graph).has(ended.endState)) return answerNull();
+        await ctx.runMutation(installed(parent.workflow).component.tasks.subWorkflowTaskEnded, { ...ended, flow: parent.flow, entryIndex: parent.entryIndex });
+        return answerNull();
       },
     }),
     /**
@@ -536,12 +614,15 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
       args: { olderThanMs: v.number() },
       returns: v.array(v.object({ workflow: v.string(), restarted: v.number(), continued: v.number() })),
       handler: async (ctx, { olderThanMs }) => {
-        const swept = []
-        for (const { component, definition: { name } } of list.filter(({ definition }) => runsSubWorkflows(definition.graph))) {
-          swept.push({ workflow: name, ...(await ctx.runMutation(component.tasks.sweepSubWorkflowSteps, { workflow: name, olderThanMs, upTo: 100 })) })
+        const swept = [];
+        for (const {
+          component,
+          definition: { name },
+        } of list.filter(({ definition }) => runsSubWorkflows(definition.graph))) {
+          swept.push({ workflow: name, ...(await ctx.runMutation(component.tasks.sweepSubWorkflowSteps, { workflow: name, olderThanMs, upTo: 100 })) });
         }
-        return swept
+        return swept;
       },
     }),
-  }
-}
+  };
+};

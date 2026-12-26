@@ -1,6 +1,6 @@
-import { Option } from "effect"
-import { WORKER_ACCESS_DEFAULTS, workerFunctions } from "../../../app/worker-access"
-import { workflowReferences } from "../../workflow-references"
+import { Option } from "effect";
+import { WORKER_ACCESS_DEFAULTS, workerFunctions } from "../../../app/worker-access";
+import { workflowReferences } from "../../workflow-references";
 
 /** The organization's `workers` module: a worker takes a run here, which records the device that took it. */
 export const { take, fail } = workerFunctions({
@@ -10,4 +10,4 @@ export const { take, fail } = workerFunctions({
   organization: "acme",
   module: "workers",
   workflows: workflowReferences,
-})
+});

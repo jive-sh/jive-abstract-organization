@@ -1,21 +1,21 @@
-import { internalQueryGeneric, queryGeneric, type GenericActionCtx, type GenericDataModel, type QueryBuilder } from "convex/server"
-import { v, type Infer } from "convex/values"
-import { Array, Option, Record, Schema } from "effect"
-import { pipelineIdentitiesOf } from "../ci-gate/claims"
-import { discoveredConnectorValidator, providerDefaultValidator, readCatalog, type ActiveConnection } from "./catalog"
-import { cliCallerOf, type CliCaller } from "./cli-caller"
-import { CliState, findNamed, readCliState, readStoredCliState, type CliModel } from "./cli-state"
-import { CI_DISCOVER_PATH, CI_ON_PATH } from "./cli-tables"
-import { connectFunctions } from "./connect"
-import { connectRecords } from "./connect-records"
-import { connectionChoiceFunctions } from "./connection-choices"
-import type { InstalledConnector, InventoryReader } from "./inventory"
-import type { InstallConnector } from "./missing-connector"
-import { onFunction } from "./on"
-import type { RepositoryAccounts } from "./repository-accounts"
+import { internalQueryGeneric, queryGeneric, type GenericActionCtx, type GenericDataModel, type QueryBuilder } from "convex/server";
+import { v, type Infer } from "convex/values";
+import { Array, Option, Record, Schema } from "effect";
+import { pipelineIdentitiesOf } from "../ci-gate/claims";
+import { discoveredConnectorValidator, providerDefaultValidator, readCatalog, type ActiveConnection } from "./catalog";
+import { cliCallerOf, type CliCaller } from "./cli-caller";
+import { CliState, findNamed, readCliState, readStoredCliState, type CliModel } from "./cli-state";
+import { CI_DISCOVER_PATH, CI_ON_PATH } from "./cli-tables";
+import { connectFunctions } from "./connect";
+import { connectRecords } from "./connect-records";
+import { connectionChoiceFunctions } from "./connection-choices";
+import type { InstalledConnector, InventoryReader } from "./inventory";
+import type { InstallConnector } from "./missing-connector";
+import { onFunction } from "./on";
+import type { RepositoryAccounts } from "./repository-accounts";
 
-const query: QueryBuilder<CliModel, "public"> = queryGeneric
-const internalQuery: QueryBuilder<CliModel, "internal"> = internalQueryGeneric
+const query: QueryBuilder<CliModel, "public"> = queryGeneric;
+const internalQuery: QueryBuilder<CliModel, "internal"> = internalQueryGeneric;
 
 export const discoveredBindingValidator = v.object({
   scopeKind: v.union(v.literal("repository"), v.literal("workflow")),
@@ -24,8 +24,8 @@ export const discoveredBindingValidator = v.object({
   resource: v.optional(v.string()),
   ref: v.string(),
   connectionId: v.string(),
-})
-export type DiscoveredBinding = Infer<typeof discoveredBindingValidator>
+});
+export type DiscoveredBinding = Infer<typeof discoveredBindingValidator>;
 
 export const discoverResultValidator = v.union(
   v.object({
@@ -37,31 +37,31 @@ export const discoverResultValidator = v.union(
     bindings: v.array(discoveredBindingValidator),
   }),
   v.object({ status: v.literal("refused"), reason: v.string() }),
-)
-export type DiscoverResult = Infer<typeof discoverResultValidator>
+);
+export type DiscoverResult = Infer<typeof discoverResultValidator>;
 
 /** The functions `jive org <org> connect|disconnect|on` calls, and the ones a CI job reaches by their routes. */
 export const cliFunctions = (input: {
-  readonly organization: string
-  readonly installed: ReadonlyArray<InstalledConnector>
-  readonly components: Readonly<Record<string, object>>
+  readonly organization: string;
+  readonly installed: ReadonlyArray<InstalledConnector>;
+  readonly components: Readonly<Record<string, object>>;
   /** The Convex module that exports these functions, for references to its internal ones. */
-  readonly module: string
-  readonly dependenciesModule: string
-  readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>
-  readonly maybeInstallConnector: Option.Option<InstallConnector>
+  readonly module: string;
+  readonly dependenciesModule: string;
+  readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
+  readonly maybeInstallConnector: Option.Option<InstallConnector>;
 }) => {
-  const { organization, module } = input
-  const pipelineIdentities = pipelineIdentitiesOf(input.installed)
+  const { organization, module } = input;
+  const pipelineIdentities = pipelineIdentitiesOf(input.installed);
 
   const discoverFor = async (ctx: InventoryReader, caller: CliCaller, state: CliState): Promise<DiscoverResult> => {
-    const { connectors, active, defaults } = await readCatalog(ctx, input, state)
+    const { connectors, active, defaults } = await readCatalog(ctx, input, state);
     /** A CI job is told only what its own repository is bound to. */
     const mayRead = ({ scopeKind, scopeId }: CliState["bindings"][number]): boolean => {
-      if (caller.kind === "person") return true
-      const { id, owner, name } = caller.job.repository
-      return scopeKind === "repository" && (scopeId === id || scopeId.toLowerCase() === `${owner}/${name}`.toLowerCase())
-    }
+      if (caller.kind === "person") return true;
+      const { id, owner, name } = caller.job.repository;
+      return scopeKind === "repository" && (scopeId === id || scopeId.toLowerCase() === `${owner}/${name}`.toLowerCase());
+    };
     return {
       status: "discovered",
       organization,
@@ -70,12 +70,18 @@ export const cliFunctions = (input: {
       defaults,
       bindings: state.bindings.filter(mayRead).flatMap(({ scopeKind, scopeId, provider, maybeResource, connectionId }) =>
         Array.fromOption(Array.findFirst(active, (one) => one.connectionId === connectionId)).map(({ ref }) => ({
-          scopeKind, scopeId, provider, ...Record.getSomes({ resource: maybeResource }), ref, connectionId,
-        }))),
-    }
-  }
-  const records = connectRecords(input)
-  const { on, dispatchOn } = onFunction(input)
+          scopeKind,
+          scopeId,
+          provider,
+          ...Record.getSomes({ resource: maybeResource }),
+          ref,
+          connectionId,
+        })),
+      ),
+    };
+  };
+  const records = connectRecords(input);
+  const { on, dispatchOn } = onFunction(input);
 
   return {
     functions: {
@@ -88,9 +94,9 @@ export const cliFunctions = (input: {
         args: {},
         returns: discoverResultValidator,
         handler: async (ctx): Promise<DiscoverResult> => {
-          const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true })
-          if (who.status !== "allowed") return who
-          return await discoverFor(ctx, who.caller, await readStoredCliState(ctx.db, organization))
+          const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true });
+          if (who.status !== "allowed") return who;
+          return await discoverFor(ctx, who.caller, await readStoredCliState(ctx.db, organization));
         },
       }),
       ...connectFunctions({ ...input, records }),
@@ -103,9 +109,9 @@ export const cliFunctions = (input: {
       }),
     },
     discoverAction: async (ctx: GenericActionCtx<GenericDataModel>): Promise<DiscoverResult> => {
-      const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true })
-      if (who.status !== "allowed") return who
-      return await discoverFor(ctx, who.caller, await readCliState(ctx, module))
+      const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true });
+      if (who.status !== "allowed") return who;
+      return await discoverFor(ctx, who.caller, await readCliState(ctx, module));
     },
     dispatchOn,
     /** The connection a person names, as one of the organization's that is attached now. */
@@ -113,5 +119,5 @@ export const cliFunctions = (input: {
       findNamed((await readCatalog(ctx, input, await readCliState(ctx, module))).active, specifier),
     forgetConnection: records.forgetConnection,
     ciPaths: { discover: CI_DISCOVER_PATH, on: CI_ON_PATH },
-  }
-}
+  };
+};

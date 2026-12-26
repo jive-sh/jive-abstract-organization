@@ -1,51 +1,71 @@
-import type { OutsideFailure } from "@jive-sh/workflow-platform"
-import { afterEach, expect, setSystemTime, test } from "bun:test"
-import { makeFunctionReference } from "convex/server"
-import { convexTest } from "convex-test"
-import { Schema } from "effect"
-import { WORKER_ISSUER } from "../app/worker-access/claims"
-import schema from "./comments/convex/schema"
-import { platformModules, platformSchema } from "./platform-component"
+import type { OutsideFailure } from "@jive-sh/workflow-platform";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { makeFunctionReference } from "convex/server";
+import { convexTest } from "convex-test";
+import { Schema } from "effect";
+import { WORKER_ISSUER } from "../app/worker-access/claims";
+import schema from "./comments/convex/schema";
+import { platformModules, platformSchema } from "./platform-component";
 
-const Taken = Schema.Struct({ run: Schema.String, task: Schema.Struct({ fields: Schema.Struct({ name: Schema.String }) }) })
-const HOUR = 60 * 60_000
-afterEach(() => { setSystemTime() })
+const Taken = Schema.Struct({ run: Schema.String, task: Schema.Struct({ fields: Schema.Struct({ name: Schema.String }) }) });
+const HOUR = 60 * 60_000;
+afterEach(() => {
+  setSystemTime();
+});
 
 /**
  * Reported through the organization's `workers:fail` and its `workflows:fail`, with the workflow platform's real
  * component: the component gets `outside`, so the task waits for the service's `retryAt`.
  */
 test("a task whose run an outside service failed waits for the service's retry time, and then keeps its place ahead of later ones", async () => {
-  let now = Date.parse("2026-12-14T09:00:00Z")
+  let now = Date.parse("2026-12-14T09:00:00Z");
   /** Moves the clock on: the platform's engine reads it as `Date.now()`. */
   const wait = (ms: number) => {
-    now += ms
-    setSystemTime(new Date(now))
-  }
-  wait(0)
+    now += ms;
+    setSystemTime(new Date(now));
+  };
+  wait(0);
   const app = convexTest(schema, {
-    "./convex/_generated/api.ts": () => Promise.resolve({}), "./convex/workflows.ts": () => import("./comments/convex/workflows"), "./convex/workers.ts": () => import("./comments/convex/workers"),
-  })
-  for (const name of ["commentAnswering", "reviewing"]) app.registerComponent(name, platformSchema, platformModules)
-  await app.action(makeFunctionReference<"action">("workflows:register"), {})
-  await app.finishAllScheduledFunctions(() => {})
-  const worker = app.withIdentity({ issuer: WORKER_ISSUER, subject: "device-1", organization: "acme", purpose: "work", device: "device-1", deviceName: "machine device-1", workflows: ["reviewing"] })
-  const take = async () => Schema.decodeUnknownSync(Taken)(await worker.mutation(makeFunctionReference<"mutation">("workers:take"), { steps: [{ workflow: "reviewing", step: "review" }], leaseMs: 60_000 }))
+    "./convex/_generated/api.ts": () => Promise.resolve({}),
+    "./convex/workflows.ts": () => import("./comments/convex/workflows"),
+    "./convex/workers.ts": () => import("./comments/convex/workers"),
+  });
+  for (const name of ["commentAnswering", "reviewing"]) app.registerComponent(name, platformSchema, platformModules);
+  await app.action(makeFunctionReference<"action">("workflows:register"), {});
+  await app.finishAllScheduledFunctions(() => {});
+  const worker = app.withIdentity({
+    issuer: WORKER_ISSUER,
+    subject: "device-1",
+    organization: "acme",
+    purpose: "work",
+    device: "device-1",
+    deviceName: "machine device-1",
+    workflows: ["reviewing"],
+  });
+  const take = async () =>
+    Schema.decodeUnknownSync(Taken)(
+      await worker.mutation(makeFunctionReference<"mutation">("workers:take"), { steps: [{ workflow: "reviewing", step: "review" }], leaseMs: 60_000 }),
+    );
 
   for (const name of ["first", "second", "third"]) {
-    await app.mutation(makeFunctionReference<"mutation">("workflows:createTask"), { workflow: "reviewing", fields: { name } })
-    wait(1)
+    await app.mutation(makeFunctionReference<"mutation">("workflows:createTask"), { workflow: "reviewing", fields: { name } });
+    wait(1);
   }
-  const first = await take()
-  expect(first.task.fields.name).toBe("first")
-  const outside: OutsideFailure = { service: "claude", reason: "You've hit your weekly limit", retryAt: now + 3 * HOUR }
-  await worker.mutation(makeFunctionReference<"mutation">("workers:fail"), { workflow: "reviewing", run: first.run, error: "claude: You've hit your weekly limit", outside })
+  const first = await take();
+  expect(first.task.fields.name).toBe("first");
+  const outside: OutsideFailure = { service: "claude", reason: "You've hit your weekly limit", retryAt: now + 3 * HOUR };
+  await worker.mutation(makeFunctionReference<"mutation">("workers:fail"), {
+    workflow: "reviewing",
+    run: first.run,
+    error: "claude: You've hit your weekly limit",
+    outside,
+  });
 
   // A failure of the step's own would wait at most 30 minutes; two hours on, the task still waits for the service.
-  wait(2 * HOUR)
-  const second = await take()
-  expect(second.task.fields.name).toBe("second")
-  await app.mutation(makeFunctionReference<"mutation">("workflows:complete"), { workflow: "reviewing", run: second.run, endState: "done" })
-  wait(HOUR)
-  expect((await take()).task.fields.name).toBe("first")
-})
+  wait(2 * HOUR);
+  const second = await take();
+  expect(second.task.fields.name).toBe("second");
+  await app.mutation(makeFunctionReference<"mutation">("workflows:complete"), { workflow: "reviewing", run: second.run, endState: "done" });
+  wait(HOUR);
+  expect((await take()).task.fields.name).toBe("first");
+});

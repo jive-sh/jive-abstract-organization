@@ -1,10 +1,10 @@
-import type { Auth } from "convex/server"
-import { ConvexError } from "convex/values"
-import { Option, Record } from "effect"
-import { callerOf, type Caller } from "../callers"
-import { findLiveLaunch, type LaunchReader } from "../compute/launcher-tables"
-import { workerOf, type Worker } from "../worker-access/claims"
-import { ownIssuerOfServer } from "../worker-access/organization-tokens"
+import type { Auth } from "convex/server";
+import { ConvexError } from "convex/values";
+import { Option, Record } from "effect";
+import { callerOf, type Caller } from "../callers";
+import { findLiveLaunch, type LaunchReader } from "../compute/launcher-tables";
+import { workerOf, type Worker } from "../worker-access/claims";
+import { ownIssuerOfServer } from "../worker-access/organization-tokens";
 
 /**
  * Authorization for organization passkey and SSH key APIs. Reuses the organization's existing `callerOf` and
@@ -22,46 +22,40 @@ import { ownIssuerOfServer } from "../worker-access/organization-tokens"
  * - Unauthenticated callers, wrong-org tokens, CI jobs and `intake` workers are refused on every public API.
  */
 
-export type AuthCtx = { readonly auth: Auth }
+export type AuthCtx = { readonly auth: Auth };
 
-export type KeyPersonCaller = Extract<Caller, { readonly kind: "person" }>
+export type KeyPersonCaller = Extract<Caller, { readonly kind: "person" }>;
 
 export type PasskeyCaller =
-  | { readonly kind: "person"; readonly caller: KeyPersonCaller }
-  | { readonly kind: "worker"; readonly worker: Worker; readonly isCompute: boolean }
+  { readonly kind: "person"; readonly caller: KeyPersonCaller } | { readonly kind: "worker"; readonly worker: Worker; readonly isCompute: boolean };
 
 /** The sites (`rpId`) each workflow's `work` workers may use the organization's passkeys on, by the workflow's name. */
-export type WorkerPasskeyRpIds = Readonly<Record<string, ReadonlyArray<string>>>
+export type WorkerPasskeyRpIds = Readonly<Record<string, ReadonlyArray<string>>>;
 
 const refuseAccess = (message: string): never => {
-  throw new ConvexError({ tag: "KeyAccessRefused", message })
-}
+  throw new ConvexError({ tag: "KeyAccessRefused", message });
+};
 
 /** Who an identity is among the organization's people: no pipeline is trusted here, so a CI job is nobody. */
 const personOrRefusal = (maybeIdentity: Parameters<typeof callerOf>[0], organization: string) =>
-  callerOf(maybeIdentity, { organization, maybeGithubOwnerId: Option.none(), now: Date.now(), pipelineIdentities: [] })
+  callerOf(maybeIdentity, { organization, maybeGithubOwnerId: Option.none(), now: Date.now(), pipelineIdentities: [] });
 
 /**
  * Requires a signed-in person of `organization` via `callerOf`. Refuses unauthenticated callers, wrong-org tokens,
  * CI jobs, workers, and (when `ownerOnly` is true) non-owner members.
  */
-export const requireKeyPerson = async (
-  ctx: AuthCtx,
-  input: { readonly organization: string; readonly ownerOnly: boolean },
-): Promise<KeyPersonCaller> => {
-  const answer = personOrRefusal(Option.fromNullOr(await ctx.auth.getUserIdentity()), input.organization)
+export const requireKeyPerson = async (ctx: AuthCtx, input: { readonly organization: string; readonly ownerOnly: boolean }): Promise<KeyPersonCaller> => {
+  const answer = personOrRefusal(Option.fromNullOr(await ctx.auth.getUserIdentity()), input.organization);
   if (answer.status !== "allowed" || answer.caller.kind !== "person") {
     return refuseAccess(
-      input.ownerOnly
-        ? "Only an owner of this organization may use this key operation."
-        : "Only a member of this organization may read its keys.",
-    )
+      input.ownerOnly ? "Only an owner of this organization may use this key operation." : "Only a member of this organization may read its keys.",
+    );
   }
   if (input.ownerOnly && answer.caller.role !== "owner") {
-    return refuseAccess("Only an owner of this organization may use this key operation.")
+    return refuseAccess("Only an owner of this organization may use this key operation.");
   }
-  return answer.caller
-}
+  return answer.caller;
+};
 
 /**
  * Requires either a signed-in person of `organization` (owner only when `allowMember` is false, owner or member when
@@ -70,61 +64,54 @@ export const requireKeyPerson = async (
 export const requirePasskeyCaller = async (
   ctx: AuthCtx,
   input: {
-    readonly organization: string
-    readonly rpId: string
-    readonly allowMember: boolean
-    readonly workerPasskeyRpIds: WorkerPasskeyRpIds
+    readonly organization: string;
+    readonly rpId: string;
+    readonly allowMember: boolean;
+    readonly workerPasskeyRpIds: WorkerPasskeyRpIds;
   },
 ): Promise<PasskeyCaller> => {
-  const maybeIdentity = Option.fromNullOr(await ctx.auth.getUserIdentity())
-  const answer = personOrRefusal(maybeIdentity, input.organization)
+  const maybeIdentity = Option.fromNullOr(await ctx.auth.getUserIdentity());
+  const answer = personOrRefusal(maybeIdentity, input.organization);
   if (answer.status === "allowed") {
-    if (answer.caller.kind !== "person") return refuseAccess("This caller may not use organization passkeys.")
+    if (answer.caller.kind !== "person") return refuseAccess("This caller may not use organization passkeys.");
     if (!input.allowMember && answer.caller.role !== "owner") {
-      return refuseAccess("Only an owner of this organization may sign with its passkeys.")
+      return refuseAccess("Only an owner of this organization may sign with its passkeys.");
     }
-    return { kind: "person", caller: answer.caller }
+    return { kind: "person", caller: answer.caller };
   }
 
   if (Record.isEmptyRecord(input.workerPasskeyRpIds)) {
     return refuseAccess(
-      input.allowMember
-        ? "Only a member of this organization may read its passkeys."
-        : "Only an owner of this organization may sign with its passkeys.",
-    )
+      input.allowMember ? "Only a member of this organization may read its passkeys." : "Only an owner of this organization may sign with its passkeys.",
+    );
   }
 
   // workerOf refuses by throwing, and says the same to every caller: here a caller hears about passkeys instead.
-  const maybeWorker = Option.liftThrowable(workerOf)(maybeIdentity, { organization: input.organization, purpose: "work", maybeOwnIssuer: ownIssuerOfServer() })
-  if (Option.isNone(maybeWorker)) return refuseAccess("This caller may not use organization passkeys.")
-  const worker = maybeWorker.value
+  const maybeWorker = Option.liftThrowable(workerOf)(maybeIdentity, { organization: input.organization, purpose: "work", maybeOwnIssuer: ownIssuerOfServer() });
+  if (Option.isNone(maybeWorker)) return refuseAccess("This caller may not use organization passkeys.");
+  const worker = maybeWorker.value;
 
-  const authorized = worker.workflows.some((workflow) =>
-    Option.exists(Record.get(input.workerPasskeyRpIds, workflow), (rpIds) => rpIds.includes(input.rpId)))
-  if (!authorized) return refuseAccess("This worker is not authorized to use passkeys for that relying party.")
+  const authorized = worker.workflows.some((workflow) => Option.exists(Record.get(input.workerPasskeyRpIds, workflow), (rpIds) => rpIds.includes(input.rpId)));
+  if (!authorized) return refuseAccess("This worker is not authorized to use passkeys for that relying party.");
   return {
     kind: "worker",
     worker,
     isCompute: worker.issuedBy === "organization" && worker.device.startsWith("compute:"),
-  }
-}
+  };
+};
 
 /**
  * Checks whether an organization-signed `compute:` worker still has a live launch row for `organization`. Fails closed
  * when the organization does not install `computeLauncherTables` or when the launch is missing, ended or expired.
  */
-export const isLiveComputeLaunch = async (
-  db: LaunchReader,
-  organization: string,
-  device: string,
-  workflows: ReadonlyArray<string>,
-): Promise<boolean> => {
+export const isLiveComputeLaunch = async (db: LaunchReader, organization: string, device: string, workflows: ReadonlyArray<string>): Promise<boolean> => {
   try {
-    const maybeLaunch = await findLiveLaunch(db, device, workflows)
+    const maybeLaunch = await findLiveLaunch(db, device, workflows);
     // A launch from before receipts names no organization: this server's own is the only one it can be of.
     return Option.exists(maybeLaunch, ({ receipt }) =>
-      Option.match(Option.fromUndefinedOr(receipt), { onNone: () => true, onSome: (one) => one.organization === organization }))
+      Option.match(Option.fromUndefinedOr(receipt), { onNone: () => true, onSome: (one) => one.organization === organization }),
+    );
   } catch {
-    return false
+    return false;
   }
-}
+};

@@ -12,15 +12,15 @@ import {
   type MutationBuilder,
   type QueryBuilder,
   type SchemaDefinition,
-} from "convex/server"
-import { ConvexError, v, type Infer } from "convex/values"
-import { Array, Option, Schema } from "effect"
-import { pipelineIdentitiesOf } from "../ci-gate/claims"
-import { signOrganizationPasskey, type keyTables } from "../keys/index"
-import { callerOfCall } from "./caller"
-import { componentFunction } from "./component-function"
-import { Refused } from "./connection-answers"
-import { ConnectorInventory, type InstalledConnector } from "./inventory"
+} from "convex/server";
+import { ConvexError, v, type Infer } from "convex/values";
+import { Array, Option, Schema } from "effect";
+import { pipelineIdentitiesOf } from "../ci-gate/claims";
+import { signOrganizationPasskey, type keyTables } from "../keys/index";
+import { callerOfCall } from "./caller";
+import { componentFunction } from "./component-function";
+import { Refused } from "./connection-answers";
+import { ConnectorInventory, type InstalledConnector } from "./inventory";
 
 /**
  * How the organization's connectors use its passkey, for any connector and any site. A connector's identity declares the
@@ -35,12 +35,12 @@ import { ConnectorInventory, type InstalledConnector } from "./inventory"
  * connector either: it never sees another's key, and a handle says nothing of who runs it.
  */
 
-type SignerModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof keyTables, true>>
-const action: ActionBuilder<SignerModel, "public"> = actionGeneric
-const mutation: MutationBuilder<SignerModel, "public"> = mutationGeneric
-const internalAction: ActionBuilder<SignerModel, "internal"> = internalActionGeneric
-const internalMutation: MutationBuilder<SignerModel, "internal"> = internalMutationGeneric
-const internalQuery: QueryBuilder<SignerModel, "internal"> = internalQueryGeneric
+type SignerModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof keyTables, true>>;
+const action: ActionBuilder<SignerModel, "public"> = actionGeneric;
+const mutation: MutationBuilder<SignerModel, "public"> = mutationGeneric;
+const internalAction: ActionBuilder<SignerModel, "internal"> = internalActionGeneric;
+const internalMutation: MutationBuilder<SignerModel, "internal"> = internalMutationGeneric;
+const internalQuery: QueryBuilder<SignerModel, "internal"> = internalQueryGeneric;
 
 /** One setup step of an account, as its connector lists it (`setupStepState` in jive-abstract-connector). */
 export const SetupStep = Schema.Struct({
@@ -51,8 +51,8 @@ export const SetupStep = Schema.Struct({
   url: Schema.OptionFromOptionalKey(Schema.String),
   signerConfigured: Schema.Boolean,
   completedAt: Schema.OptionFromOptionalKey(Schema.Number),
-})
-export type SetupStep = typeof SetupStep.Type
+});
+export type SetupStep = typeof SetupStep.Type;
 
 /** One account's passkey step as apps before 0.76.0 read it. */
 export const passkeySetupValidator = v.object({
@@ -62,76 +62,89 @@ export const passkeySetupValidator = v.object({
   signerConfigured: v.boolean(),
   verified: v.boolean(),
   verifiedAt: v.union(v.number(), v.null()),
-})
-export type PasskeySetup = Infer<typeof passkeySetupValidator>
-const encodePasskeySetup = Schema.encodeSync(Schema.Struct({
-  rpId: Schema.String, tfaSetupUrl: Schema.OptionFromNullOr(Schema.String), instructions: Schema.String,
-  signerConfigured: Schema.Boolean, verified: Schema.Boolean, verifiedAt: Schema.OptionFromNullOr(Schema.Number),
-}))
+});
+export type PasskeySetup = Infer<typeof passkeySetupValidator>;
+const encodePasskeySetup = Schema.encodeSync(
+  Schema.Struct({
+    rpId: Schema.String,
+    tfaSetupUrl: Schema.OptionFromNullOr(Schema.String),
+    instructions: Schema.String,
+    signerConfigured: Schema.Boolean,
+    verified: Schema.Boolean,
+    verifiedAt: Schema.OptionFromNullOr(Schema.Number),
+  }),
+);
 
 export const passkeySetupOf = (setup: ReadonlyArray<SetupStep>): Option.Option<PasskeySetup> =>
-  Option.map(Array.head(setup), ({ rpId, url, instructions, signerConfigured, completedAt }) => encodePasskeySetup({
-    rpId, tfaSetupUrl: url, instructions, signerConfigured, verified: Option.isSome(completedAt), verifiedAt: completedAt,
-  }))
+  Option.map(Array.head(setup), ({ rpId, url, instructions, signerConfigured, completedAt }) =>
+    encodePasskeySetup({
+      rpId,
+      tfaSetupUrl: url,
+      instructions,
+      signerConfigured,
+      verified: Option.isSome(completedAt),
+      verifiedAt: completedAt,
+    }),
+  );
 
 export const configurePasskeySignersResultValidator = v.object({
   configured: v.array(v.string()),
   skipped: v.array(v.string()),
-})
-export type ConfigurePasskeySignersResult = Infer<typeof configurePasskeySignersResultValidator>
+});
+export type ConfigurePasskeySignersResult = Infer<typeof configurePasskeySignersResultValidator>;
 
 export const completeSetupStepResultValidator = v.union(
   v.object({ status: v.literal("completed") }),
   v.object({ status: v.literal("refused"), reason: v.string() }),
-)
-export type CompleteSetupStepResult = Infer<typeof completeSetupStepResultValidator>
+);
+export type CompleteSetupStepResult = Infer<typeof completeSetupStepResultValidator>;
 
 /** What a connector's `connection.forOrganization` answers that this reads. One older than jive-abstract-connector 0.14.0 names no setup. */
-const AccountsWithSetup = Schema.Array(Schema.Struct({
-  connection: Schema.String,
-  setup: Schema.OptionFromOptionalKey(Schema.Array(SetupStep)),
-}))
+const AccountsWithSetup = Schema.Array(
+  Schema.Struct({
+    connection: Schema.String,
+    setup: Schema.OptionFromOptionalKey(Schema.Array(SetupStep)),
+  }),
+);
 /** What a connector's `connection.completeSetupStep` answers. */
-const SetupStepAnswer = Schema.Union([
-  Schema.Struct({ status: Schema.Literal("completed") }),
-  Schema.Struct({ status: Schema.Literal("missing") }),
-  Refused,
-])
-const MaybeMount = Schema.OptionFromNullOr(Schema.String)
-const MaybePasskey = Schema.OptionFromNullOr(Schema.Struct({ credentialId: Schema.String }))
+const SetupStepAnswer = Schema.Union([Schema.Struct({ status: Schema.Literal("completed") }), Schema.Struct({ status: Schema.Literal("missing") }), Refused]);
+const MaybeMount = Schema.OptionFromNullOr(Schema.String);
+const MaybePasskey = Schema.OptionFromNullOr(Schema.Struct({ credentialId: Schema.String }));
 
 /** Convex sends null for a function that returns nothing. */
-const answerNull = (): void => {}
+const answerNull = (): void => {};
 
-const refused = (reason: string): { readonly status: "refused"; readonly reason: string } => ({ status: "refused", reason })
-const NOT_CONNECTED = refused("That account is not connected.")
+const refused = (reason: string): { readonly status: "refused"; readonly reason: string } => ({ status: "refused", reason });
+const NOT_CONNECTED = refused("That account is not connected.");
 
 /** The sites a connector may ask signatures for: none for one built before identities declared them. */
-const passkeySitesOf = ({ identity }: InstalledConnector): ReadonlyArray<string> => Array.isArray(identity.passkeySites) ? identity.passkeySites : []
+const passkeySitesOf = ({ identity }: InstalledConnector): ReadonlyArray<string> => (Array.isArray(identity.passkeySites) ? identity.passkeySites : []);
 
 const base64Url = (bytes: Uint8Array): string =>
-  btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "")
-const hashOf = async (key: string): Promise<string> =>
-  base64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key))))
+  btoa(String.fromCharCode(...bytes))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replaceAll("=", "");
+const hashOf = async (key: string): Promise<string> => base64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key))));
 
-const passkeySiteRefused = (message: string) => new ConvexError({ tag: "PasskeySiteRefused", message })
+const passkeySiteRefused = (message: string) => new ConvexError({ tag: "PasskeySiteRefused", message });
 
 export const passkeyConnectorFunctions = (input: {
-  readonly organization: string
-  readonly installed: ReadonlyArray<InstalledConnector>
-  readonly components: Readonly<Record<string, object>>
+  readonly organization: string;
+  readonly installed: ReadonlyArray<InstalledConnector>;
+  readonly components: Readonly<Record<string, object>>;
   /** The Convex module exporting the organization's keys. */
-  readonly keysModule: string
+  readonly keysModule: string;
   /** The Convex module exporting these functions. */
-  readonly module: string
+  readonly module: string;
 }) => {
-  const { organization, components, keysModule } = input
-  const storeSigners = makeFunctionReference<"mutation", DefaultFunctionArgs, ConfigurePasskeySignersResult>(`${input.module}:_storePasskeySigners`)
-  const signerMount = makeFunctionReference<"query", { keyHash: string }, unknown>(`${input.module}:_passkeySignerMount`)
-  const signPasskey = makeFunctionReference<"action">(`${input.module}:signPasskey`)
-  const lookupPasskey = makeFunctionReference<"query", { rpId: string }, unknown>(`${keysModule}:lookupPasskeyInternal`)
-  const pipelineIdentities = pipelineIdentitiesOf(input.installed)
-  const inventory = new ConnectorInventory(input)
+  const { organization, components, keysModule } = input;
+  const storeSigners = makeFunctionReference<"mutation", DefaultFunctionArgs, ConfigurePasskeySignersResult>(`${input.module}:_storePasskeySigners`);
+  const signerMount = makeFunctionReference<"query", { keyHash: string }, unknown>(`${input.module}:_passkeySignerMount`);
+  const signPasskey = makeFunctionReference<"action">(`${input.module}:signPasskey`);
+  const lookupPasskey = makeFunctionReference<"query", { rpId: string }, unknown>(`${keysModule}:lookupPasskeyInternal`);
+  const pipelineIdentities = pipelineIdentitiesOf(input.installed);
+  const inventory = new ConnectorInventory(input);
 
   return {
     /**
@@ -142,13 +155,15 @@ export const passkeyConnectorFunctions = (input: {
       args: {},
       returns: configurePasskeySignersResultValidator,
       handler: async (ctx): Promise<ConfigurePasskeySignersResult> => {
-        const signing = input.installed.filter((connector) => passkeySitesOf(connector).length > 0)
+        const signing = input.installed.filter((connector) => passkeySitesOf(connector).length > 0);
         // Made in an action, since a mutation's random values are seeded.
-        const signers = await Promise.all(signing.map(async ({ mount }) => {
-          const key = base64Url(crypto.getRandomValues(new Uint8Array(32)))
-          return { mount, key, keyHash: await hashOf(key) }
-        }))
-        return await ctx.runMutation(storeSigners, { signers })
+        const signers = await Promise.all(
+          signing.map(async ({ mount }) => {
+            const key = base64Url(crypto.getRandomValues(new Uint8Array(32)));
+            return { mount, key, keyHash: await hashOf(key) };
+          }),
+        );
+        return await ctx.runMutation(storeSigners, { signers });
       },
     }),
 
@@ -157,24 +172,31 @@ export const passkeyConnectorFunctions = (input: {
       args: { signers: v.array(v.object({ mount: v.string(), key: v.string(), keyHash: v.string() })) },
       returns: configurePasskeySignersResultValidator,
       handler: async (ctx, { signers }): Promise<ConfigurePasskeySignersResult> => {
-        const earlier = await ctx.db.query("connectorPasskeySigners").withIndex("by_organization_key", (q) => q.eq("organization", organization)).collect()
-        for (const row of earlier) await ctx.db.delete(row._id)
-        const configured: Array<string> = []
-        const skipped: Array<string> = []
-        if (signers.length === 0) return { configured, skipped }
-        const signer = await createFunctionHandle(signPasskey)
+        const earlier = await ctx.db
+          .query("connectorPasskeySigners")
+          .withIndex("by_organization_key", (q) => q.eq("organization", organization))
+          .collect();
+        for (const row of earlier) await ctx.db.delete(row._id);
+        const configured: Array<string> = [];
+        const skipped: Array<string> = [];
+        if (signers.length === 0) return { configured, skipped };
+        const signer = await createFunctionHandle(signPasskey);
         for (const { mount, key, keyHash } of signers) {
           try {
-            await ctx.runMutation(componentFunction<"mutation">(components, { mount, module: "connection", name: "configurePasskeySigner" }), { organization, signer, key })
+            await ctx.runMutation(componentFunction<"mutation">(components, { mount, module: "connection", name: "configurePasskeySigner" }), {
+              organization,
+              signer,
+              key,
+            });
           } catch {
             // The connector takes no signer, so nothing may sign with this key. Its accounts say the signer is missing.
-            skipped.push(mount)
-            continue
+            skipped.push(mount);
+            continue;
           }
-          await ctx.db.insert("connectorPasskeySigners", { organization, mount, keyHash })
-          configured.push(mount)
+          await ctx.db.insert("connectorPasskeySigners", { organization, mount, keyHash });
+          configured.push(mount);
         }
-        return { configured, skipped }
+        return { configured, skipped };
       },
     }),
 
@@ -182,9 +204,13 @@ export const passkeyConnectorFunctions = (input: {
       args: { keyHash: v.string() },
       returns: v.union(v.string(), v.null()),
       handler: async (ctx, { keyHash }) => {
-        const maybeSigner = Option.fromNullOr(await ctx.db.query("connectorPasskeySigners")
-          .withIndex("by_organization_key", (q) => q.eq("organization", organization).eq("keyHash", keyHash)).unique())
-        return Option.match(maybeSigner, { onNone: answerNull, onSome: ({ mount }) => mount })
+        const maybeSigner = Option.fromNullOr(
+          await ctx.db
+            .query("connectorPasskeySigners")
+            .withIndex("by_organization_key", (q) => q.eq("organization", organization).eq("keyHash", keyHash))
+            .unique(),
+        );
+        return Option.match(maybeSigner, { onNone: answerNull, onSome: ({ mount }) => mount });
       },
     }),
 
@@ -196,17 +222,21 @@ export const passkeyConnectorFunctions = (input: {
       args: { key: v.string(), rpId: v.string(), credentialId: v.optional(v.string()), signedBytes: v.bytes() },
       returns: v.object({ credentialId: v.string(), signature: v.bytes() }),
       handler: async (ctx, { key, rpId, credentialId, signedBytes }): Promise<{ credentialId: string; signature: ArrayBuffer }> => {
-        const maybeMount = Schema.decodeUnknownSync(MaybeMount)(await ctx.runQuery(signerMount, { keyHash: await hashOf(key) }))
-        const maybeConnector = Option.flatMap(maybeMount, (mount) => Array.findFirst(input.installed, (one) => one.mount === mount))
-        if (Option.isNone(maybeConnector)) throw passkeySiteRefused("No installed connector has that passkey signer.")
-        const connector = maybeConnector.value
+        const maybeMount = Schema.decodeUnknownSync(MaybeMount)(await ctx.runQuery(signerMount, { keyHash: await hashOf(key) }));
+        const maybeConnector = Option.flatMap(maybeMount, (mount) => Array.findFirst(input.installed, (one) => one.mount === mount));
+        if (Option.isNone(maybeConnector)) throw passkeySiteRefused("No installed connector has that passkey signer.");
+        const connector = maybeConnector.value;
         if (!passkeySitesOf(connector).includes(rpId)) {
-          throw passkeySiteRefused(`${connector.identity.name} doesn't declare ${rpId} as a site it uses the organization's passkey on.`)
+          throw passkeySiteRefused(`${connector.identity.name} doesn't declare ${rpId} as a site it uses the organization's passkey on.`);
         }
         const signed = await signOrganizationPasskey(ctx, {
-          organization, module: keysModule, rpId, signedBytes, maybeCredentialId: Option.fromUndefinedOr(credentialId),
-        })
-        return { credentialId: signed.credentialId, signature: signed.signature }
+          organization,
+          module: keysModule,
+          rpId,
+          signedBytes,
+          maybeCredentialId: Option.fromUndefinedOr(credentialId),
+        });
+        return { credentialId: signed.credentialId, signature: signed.signature };
       },
     }),
 
@@ -218,28 +248,38 @@ export const passkeyConnectorFunctions = (input: {
       args: { connectionId: v.string(), step: v.string() },
       returns: completeSetupStepResultValidator,
       handler: async (ctx, { connectionId, step }): Promise<CompleteSetupStepResult> => {
-        const who = await callerOfCall(ctx, { organization, pipelineIdentities })
-        if (who.status !== "allowed") return refused(who.reason)
+        const who = await callerOfCall(ctx, { organization, pipelineIdentities });
+        if (who.status !== "allowed") return refused(who.reason);
         if (who.caller.kind !== "person" || who.caller.role !== "owner") {
-          return refused("Only an owner of this organization may complete an account's setup.")
+          return refused("Only an owner of this organization may complete an account's setup.");
         }
-        const maybeAddress = inventory.findAddress(connectionId)
-        if (Option.isNone(maybeAddress)) return NOT_CONNECTED
-        const { connector: { mount }, componentConnection } = maybeAddress.value
+        const maybeAddress = inventory.findAddress(connectionId);
+        if (Option.isNone(maybeAddress)) return NOT_CONNECTED;
+        const {
+          connector: { mount },
+          componentConnection,
+        } = maybeAddress.value;
         const accounts = Schema.decodeUnknownSync(AccountsWithSetup)(
           await ctx.runQuery(componentFunction<"query">(components, { mount, module: "connection", name: "forOrganization" }), { organization }),
-        )
-        const maybeAccount = Array.findFirst(accounts, (one) => one.connection === componentConnection)
-        if (Option.isNone(maybeAccount)) return NOT_CONNECTED
-        const maybeWanted = Option.flatMap(maybeAccount.value.setup, Array.findFirst((one) => one.step === step))
-        if (Option.isNone(maybeWanted)) return refused("That account has no such setup step.")
-        const { rpId } = maybeWanted.value
-        const maybePasskey = Schema.decodeUnknownSync(MaybePasskey)(await ctx.runQuery(lookupPasskey, { rpId }))
-        if (Option.isNone(maybePasskey)) return refused(`This organization has no passkey for ${rpId} yet.`)
+        );
+        const maybeAccount = Array.findFirst(accounts, (one) => one.connection === componentConnection);
+        if (Option.isNone(maybeAccount)) return NOT_CONNECTED;
+        const maybeWanted = Option.flatMap(
+          maybeAccount.value.setup,
+          Array.findFirst((one) => one.step === step),
+        );
+        if (Option.isNone(maybeWanted)) return refused("That account has no such setup step.");
+        const { rpId } = maybeWanted.value;
+        const maybePasskey = Schema.decodeUnknownSync(MaybePasskey)(await ctx.runQuery(lookupPasskey, { rpId }));
+        if (Option.isNone(maybePasskey)) return refused(`This organization has no passkey for ${rpId} yet.`);
         const answer = Schema.decodeUnknownSync(SetupStepAnswer)(
-          await ctx.runAction(componentFunction<"action">(components, { mount, module: "connection", name: "completeSetupStep" }), { connection: componentConnection, organization, step }),
-        )
-        return answer.status === "missing" ? NOT_CONNECTED : answer
+          await ctx.runAction(componentFunction<"action">(components, { mount, module: "connection", name: "completeSetupStep" }), {
+            connection: componentConnection,
+            organization,
+            step,
+          }),
+        );
+        return answer.status === "missing" ? NOT_CONNECTED : answer;
       },
     }),
 
@@ -252,5 +292,5 @@ export const passkeyConnectorFunctions = (input: {
       returns: v.object({ status: v.literal("refused"), reason: v.string() }),
       handler: () => refused("Update Jive to finish this account's setup."),
     }),
-  }
-}
+  };
+};

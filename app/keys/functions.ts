@@ -12,11 +12,11 @@ import {
   type MutationBuilder,
   type QueryBuilder,
   type SchemaDefinition,
-} from "convex/server"
-import { ConvexError, v, type Infer } from "convex/values"
-import { Option, Schema } from "effect"
-import type { computeLauncherTables } from "@jive-sh/workflow-platform"
-import { isLiveComputeLaunch, requireKeyPerson, requirePasskeyCaller, type WorkerPasskeyRpIds } from "./auth"
+} from "convex/server";
+import { ConvexError, v, type Infer } from "convex/values";
+import { Option, Schema } from "effect";
+import type { computeLauncherTables } from "@jive-sh/workflow-platform";
+import { isLiveComputeLaunch, requireKeyPerson, requirePasskeyCaller, type WorkerPasskeyRpIds } from "./auth";
 import {
   generateCredentialId,
   generatePasskeyRootKey,
@@ -35,97 +35,97 @@ import {
   signSshBytes,
   sshKeyBinding,
   toArrayBuffer,
-} from "./crypto"
-import { type keyTables, type PublicPasskey, publicPasskeyValidator, sshPublicKeyValidator } from "./tables"
+} from "./crypto";
+import { type keyTables, type PublicPasskey, publicPasskeyValidator, sshPublicKeyValidator } from "./tables";
 
 /** Default Convex module name exporting `keyFunctions` (matches `src/template/src/convex/keys.ts` and deploy init). */
-export const DEFAULT_KEYS_MODULE = "keys"
+export const DEFAULT_KEYS_MODULE = "keys";
 
-const PASSKEY_NOT_FOUND = "No passkey credential matches that relying party for this organization."
-const PASSKEY_KEY_NOT_INITIALIZED = "This organization has no passkey signing key yet."
-const SSH_KEY_NOT_INITIALIZED = "This organization has no SSH key yet."
+const PASSKEY_NOT_FOUND = "No passkey credential matches that relying party for this organization.";
+const PASSKEY_KEY_NOT_INITIALIZED = "This organization has no passkey signing key yet.";
+const SSH_KEY_NOT_INITIALIZED = "This organization has no SSH key yet.";
 
 /** What these functions read: the key tables, and the launches a compute worker is checked against. */
-type KeyModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof keyTables & typeof computeLauncherTables, true>>
+type KeyModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof keyTables & typeof computeLauncherTables, true>>;
 
-const action: ActionBuilder<KeyModel, "public"> = actionGeneric
-const query: QueryBuilder<KeyModel, "public"> = queryGeneric
-const internalAction: ActionBuilder<KeyModel, "internal"> = internalActionGeneric
-const internalQuery: QueryBuilder<KeyModel, "internal"> = internalQueryGeneric
-const internalMutation: MutationBuilder<KeyModel, "internal"> = internalMutationGeneric
+const action: ActionBuilder<KeyModel, "public"> = actionGeneric;
+const query: QueryBuilder<KeyModel, "public"> = queryGeneric;
+const internalAction: ActionBuilder<KeyModel, "internal"> = internalActionGeneric;
+const internalQuery: QueryBuilder<KeyModel, "internal"> = internalQueryGeneric;
+const internalMutation: MutationBuilder<KeyModel, "internal"> = internalMutationGeneric;
 
 export interface KeyFunctionsInput {
   /** The Jive organization whose server this is. */
-  readonly organization: string
+  readonly organization: string;
   /** The app module exporting these functions, used for internal action/query references. */
-  readonly module: string
+  readonly module: string;
   /**
    * Per-workflow allowlist of relying-party ids (`rpId`) that automated `work` workers may look up and sign passkey
    * assertions for (for example `{ publishing: ["www.npmjs.com"] }`). Empty, no worker may use passkey APIs.
    */
-  readonly workerPasskeyRpIds: WorkerPasskeyRpIds
+  readonly workerPasskeyRpIds: WorkerPasskeyRpIds;
 }
 
 /** Convex sends null for a function that returns nothing. */
-const answerNull = (): void => {}
+const answerNull = (): void => {};
 
-const publishedPasskey = ({ credentialId, publicKeySpki, rpId }: PublicPasskey): PublicPasskey => ({ credentialId, publicKeySpki, rpId })
+const publishedPasskey = ({ credentialId, publicKeySpki, rpId }: PublicPasskey): PublicPasskey => ({ credentialId, publicKeySpki, rpId });
 
 type PasskeySigningMaterial =
   | { readonly status: "workerRefused" }
   | { readonly status: "notFound" }
   | { readonly status: "noKey" }
   | {
-      readonly status: "ready"
-      readonly credentialId: string
-      readonly publicKeySpki: string
-      readonly sealedPrivateKey: string
-      readonly keyVersion: number
-    }
+      readonly status: "ready";
+      readonly credentialId: string;
+      readonly publicKeySpki: string;
+      readonly sealedPrivateKey: string;
+      readonly keyVersion: number;
+    };
 
 interface PasskeyAssertion {
-  readonly credentialId: string
-  readonly publicKeySpki: string
-  readonly signature: ArrayBuffer
+  readonly credentialId: string;
+  readonly publicKeySpki: string;
+  readonly signature: ArrayBuffer;
 }
 
 interface SshSignature {
-  readonly publicKey: string
-  readonly signature: ArrayBuffer
+  readonly publicKey: string;
+  readonly signature: ArrayBuffer;
 }
 
 // ---- what the internal functions take and answer ---------------------------------------------------------------------
 
-const keyStateArgs = v.object({ rpId: v.optional(v.string()) })
+const keyStateArgs = v.object({ rpId: v.optional(v.string()) });
 const keyStateValidator = v.object({
   passkeyKey: v.union(v.null(), v.object({ publicKeySpki: v.string() })),
   sshKey: v.union(v.null(), sshPublicKeyValidator),
   passkey: v.union(v.null(), publicPasskeyValidator),
-})
+});
 /** Which keys the organization has, and its passkey for the site asked about, as `_keyState` sends it: null for each it lacks. */
 const KeyState = Schema.Struct({
   passkeyKey: Schema.OptionFromNullOr(Schema.Struct({ publicKeySpki: Schema.String })),
   sshKey: Schema.OptionFromNullOr(Schema.Struct({ publicKey: Schema.String })),
   passkey: Schema.OptionFromNullOr(Schema.Struct({ credentialId: Schema.String, publicKeySpki: Schema.String, rpId: Schema.String })),
-})
-const SshSigningMaterial = Schema.Struct({ publicKey: Schema.String, sealedPrivateKey: Schema.String, keyVersion: Schema.Number })
+});
+const SshSigningMaterial = Schema.Struct({ publicKey: Schema.String, sealedPrivateKey: Schema.String, keyVersion: Schema.Number });
 /** `_sshForSigning` answers nothing, which Convex hands over as null, before the organization's keys are made. */
-const decodeSshSigningMaterial = Schema.decodeUnknownSync(Schema.OptionFromNullOr(SshSigningMaterial))
-const encodeKeyState = Schema.encodeSync(KeyState)
-const decodeKeyState = Schema.decodeSync(KeyState)
+const decodeSshSigningMaterial = Schema.decodeUnknownSync(Schema.OptionFromNullOr(SshSigningMaterial));
+const encodeKeyState = Schema.encodeSync(KeyState);
+const decodeKeyState = Schema.decodeSync(KeyState);
 
-const storePasskeyKeyArgs = v.object({ publicKeySpki: v.string(), sealedPrivateKey: v.string(), keyVersion: v.number() })
-const storedPasskeyKeyValidator = v.object({ publicKeySpki: v.string(), created: v.boolean() })
-const storeSshKeyArgs = v.object({ publicKey: v.string(), sealedPrivateKey: v.string(), keyVersion: v.number() })
-const storedSshKeyValidator = v.object({ publicKey: v.string(), created: v.boolean() })
-const storePasskeyCredentialArgs = v.object({ rpId: v.string(), credentialId: v.string(), origin: v.optional(v.string()) })
+const storePasskeyKeyArgs = v.object({ publicKeySpki: v.string(), sealedPrivateKey: v.string(), keyVersion: v.number() });
+const storedPasskeyKeyValidator = v.object({ publicKeySpki: v.string(), created: v.boolean() });
+const storeSshKeyArgs = v.object({ publicKey: v.string(), sealedPrivateKey: v.string(), keyVersion: v.number() });
+const storedSshKeyValidator = v.object({ publicKey: v.string(), created: v.boolean() });
+const storePasskeyCredentialArgs = v.object({ rpId: v.string(), credentialId: v.string(), origin: v.optional(v.string()) });
 const passkeyForSigningArgs = v.object({
   rpId: v.string(),
   credentialId: v.optional(v.string()),
   computeWorker: v.optional(v.object({ device: v.string(), workflows: v.array(v.string()) })),
-})
+});
 /** Null when the organization has no passkey for the site. */
-const lookedUpPasskeyValidator = v.union(v.null(), publicPasskeyValidator)
+const lookedUpPasskeyValidator = v.union(v.null(), publicPasskeyValidator);
 
 const internalFunctionsOf = (module: string) => ({
   keyState: makeFunctionReference<"query", Infer<typeof keyStateArgs>, Infer<typeof keyStateValidator>>(`${module}:_keyState`),
@@ -134,9 +134,9 @@ const internalFunctionsOf = (module: string) => ({
   passkeyForSigning: makeFunctionReference<"query", Infer<typeof passkeyForSigningArgs>, PasskeySigningMaterial>(`${module}:_passkeyForSigning`),
   storeSshKey: makeFunctionReference<"mutation", Infer<typeof storeSshKeyArgs>, Infer<typeof storedSshKeyValidator>>(`${module}:_storeSshKey`),
   sshForSigning: makeFunctionReference<"query", Record<string, never>, typeof SshSigningMaterial.Type | void>(`${module}:_sshForSigning`),
-})
+});
 
-type InternalFunctions = ReturnType<typeof internalFunctionsOf>
+type InternalFunctions = ReturnType<typeof internalFunctionsOf>;
 
 /** The functions on `module` for deploy hooks, this server's own code and mounted connectors. */
 const referencesOf = (module: string) => ({
@@ -144,62 +144,85 @@ const referencesOf = (module: string) => ({
     "action",
     Record<string, never>,
     {
-      readonly passkeyPublicKeySpki: string
-      readonly sshPublicKey: string
-      readonly created: { readonly passkeyKey: boolean; readonly sshKey: boolean }
+      readonly passkeyPublicKeySpki: string;
+      readonly sshPublicKey: string;
+      readonly created: { readonly passkeyKey: boolean; readonly sshKey: boolean };
     }
   >(`${module}:initialize`),
   lookupPasskeyInternal: makeFunctionReference<"query", { readonly rpId: string }, Infer<typeof lookedUpPasskeyValidator>>(`${module}:lookupPasskeyInternal`),
   signSshInternal: makeFunctionReference<"action", { readonly data: ArrayBuffer }, SshSignature>(`${module}:signSshInternal`),
-})
+});
 
 // ---- the rows ----------------------------------------------------------------------------------------------------------
 
-type KeyReader = GenericDatabaseReader<KeyModel>
+type KeyReader = GenericDatabaseReader<KeyModel>;
 
 const findPasskeyKey = async (db: KeyReader, organization: string) =>
-  Option.fromNullOr(await db.query("organizationPasskeyKeys").withIndex("by_organization", (q) => q.eq("organization", organization)).unique())
+  Option.fromNullOr(
+    await db
+      .query("organizationPasskeyKeys")
+      .withIndex("by_organization", (q) => q.eq("organization", organization))
+      .unique(),
+  );
 
 const findSshKey = async (db: KeyReader, organization: string) =>
-  Option.fromNullOr(await db.query("organizationSshKeys").withIndex("by_organization", (q) => q.eq("organization", organization)).unique())
+  Option.fromNullOr(
+    await db
+      .query("organizationSshKeys")
+      .withIndex("by_organization", (q) => q.eq("organization", organization))
+      .unique(),
+  );
 
 const findPasskeyOfSite = async (db: KeyReader, organization: string, rpId: string) =>
-  Option.fromNullOr(await db.query("organizationPasskeys").withIndex("by_organization_rp", (q) => q.eq("organization", organization).eq("rpId", rpId)).unique())
+  Option.fromNullOr(
+    await db
+      .query("organizationPasskeys")
+      .withIndex("by_organization_rp", (q) => q.eq("organization", organization).eq("rpId", rpId))
+      .unique(),
+  );
 
 const findPasskeyOfCredential = async (db: KeyReader, organization: string, credentialId: string) =>
   Option.fromNullOr(
-    await db.query("organizationPasskeys").withIndex("by_organization_credential", (q) => q.eq("organization", organization).eq("credentialId", credentialId)).unique(),
-  )
+    await db
+      .query("organizationPasskeys")
+      .withIndex("by_organization_credential", (q) => q.eq("organization", organization).eq("credentialId", credentialId))
+      .unique(),
+  );
 
 // ---- signing -----------------------------------------------------------------------------------------------------------
 
-const connectionKeyOfServer = (): Option.Option<string> => Option.fromUndefinedOr(process.env["CONNECTION_KEY"])
+const connectionKeyOfServer = (): Option.Option<string> => Option.fromUndefinedOr(process.env["CONNECTION_KEY"]);
 
 /** The one place a passkey assertion is signed: only over bytes that name `rpId` themselves. */
-const signPasskeyWithMaterial = async ({ organization, rpId, material, signedBytes }: {
-  readonly organization: string
-  readonly rpId: string
-  readonly material: PasskeySigningMaterial
-  readonly signedBytes: ArrayBuffer
+const signPasskeyWithMaterial = async ({
+  organization,
+  rpId,
+  material,
+  signedBytes,
+}: {
+  readonly organization: string;
+  readonly rpId: string;
+  readonly material: PasskeySigningMaterial;
+  readonly signedBytes: ArrayBuffer;
 }): Promise<PasskeyAssertion> => {
   if (material.status === "workerRefused") {
-    throw new ConvexError({ tag: "KeyAccessRefused", message: "This compute worker is no longer active." })
+    throw new ConvexError({ tag: "KeyAccessRefused", message: "This compute worker is no longer active." });
   }
-  if (material.status === "notFound") throw new ConvexError({ tag: "PasskeyNotFound", message: PASSKEY_NOT_FOUND })
-  if (material.status === "noKey") throw new ConvexError({ tag: "KeyNotInitialized", message: PASSKEY_KEY_NOT_INITIALIZED })
-  await refuseAnotherSitesAssertion({ rpId, signedBytes })
+  if (material.status === "notFound") throw new ConvexError({ tag: "PasskeyNotFound", message: PASSKEY_NOT_FOUND });
+  if (material.status === "noKey") throw new ConvexError({ tag: "KeyNotInitialized", message: PASSKEY_KEY_NOT_INITIALIZED });
+  await refuseAnotherSitesAssertion({ rpId, signedBytes });
   const privateKeyPkcs8 = await openOrganizationKey(
     connectionKeyOfServer(),
     { sealed: material.sealedPrivateKey, keyVersion: material.keyVersion },
     passkeyKeyBinding(organization),
-  )
-  const signature = await signPasskeyBytes(privateKeyPkcs8, new Uint8Array(signedBytes))
-  return { credentialId: material.credentialId, publicKeySpki: material.publicKeySpki, signature: toArrayBuffer(signature) }
-}
+  );
+  const signature = await signPasskeyBytes(privateKeyPkcs8, new Uint8Array(signedBytes));
+  return { credentialId: material.credentialId, publicKeySpki: material.publicKeySpki, signature: toArrayBuffer(signature) };
+};
 
 /** `keyFunctionsWith` for an organization whose keys are exported from its `keys` module and whose workers use none of them. */
 export const keyFunctions = ({ organization }: Pick<KeyFunctionsInput, "organization">) =>
-  keyFunctionsWith({ organization, module: DEFAULT_KEYS_MODULE, workerPasskeyRpIds: {} })
+  keyFunctionsWith({ organization, module: DEFAULT_KEYS_MODULE, workerPasskeyRpIds: {} });
 
 /**
  * The organization's passkey and SSH key functions, exported from its Convex `keys` module:
@@ -211,39 +234,39 @@ export const keyFunctions = ({ organization }: Pick<KeyFunctionsInput, "organiza
  *   a connector: that goes through `connectors:signPasskey`, which holds each connector to the sites it declares.
  */
 export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: KeyFunctionsInput) => {
-  for (const rpId of Object.values(workerPasskeyRpIds).flat()) refuseInvalidRpId(rpId)
-  const internal = internalFunctionsOf(module)
-  type Running = Pick<GenericActionCtx<KeyModel>, "runQuery" | "runMutation">
+  for (const rpId of Object.values(workerPasskeyRpIds).flat()) refuseInvalidRpId(rpId);
+  const internal = internalFunctionsOf(module);
+  type Running = Pick<GenericActionCtx<KeyModel>, "runQuery" | "runMutation">;
 
   const ensurePasskeyRootKey = async (ctx: Running): Promise<Infer<typeof storedPasskeyKeyValidator>> => {
-    const generated = await generatePasskeyRootKey()
-    const sealed = await sealOrganizationKey(connectionKeyOfServer(), generated.privateKeyPkcs8, passkeyKeyBinding(organization))
+    const generated = await generatePasskeyRootKey();
+    const sealed = await sealOrganizationKey(connectionKeyOfServer(), generated.privateKeyPkcs8, passkeyKeyBinding(organization));
     return await ctx.runMutation(internal.storePasskeyKey, {
       publicKeySpki: generated.publicKeySpki,
       sealedPrivateKey: sealed.sealed,
       keyVersion: sealed.keyVersion,
-    })
-  }
+    });
+  };
 
   const ensureSshKey = async (ctx: Running): Promise<Infer<typeof storedSshKeyValidator>> => {
-    const generated = await generateSshKey()
-    const sealed = await sealOrganizationKey(connectionKeyOfServer(), generated.privateKeyPkcs8, sshKeyBinding(organization))
+    const generated = await generateSshKey();
+    const sealed = await sealOrganizationKey(connectionKeyOfServer(), generated.privateKeyPkcs8, sshKeyBinding(organization));
     return await ctx.runMutation(internal.storeSshKey, {
       publicKey: generated.publicKey,
       sealedPrivateKey: sealed.sealed,
       keyVersion: sealed.keyVersion,
-    })
-  }
+    });
+  };
 
   const signSsh = async (ctx: Running, data: ArrayBuffer): Promise<SshSignature> => {
-    refuseInvalidSshData(data)
-    const maybeMaterial = decodeSshSigningMaterial(await ctx.runQuery(internal.sshForSigning, {}))
-    if (Option.isNone(maybeMaterial)) throw new ConvexError({ tag: "KeyNotInitialized", message: SSH_KEY_NOT_INITIALIZED })
-    const { publicKey, sealedPrivateKey, keyVersion } = maybeMaterial.value
-    const privateKeyPkcs8 = await openOrganizationKey(connectionKeyOfServer(), { sealed: sealedPrivateKey, keyVersion }, sshKeyBinding(organization))
-    const signature = await signSshBytes(privateKeyPkcs8, new Uint8Array(data))
-    return { publicKey, signature: toArrayBuffer(signature) }
-  }
+    refuseInvalidSshData(data);
+    const maybeMaterial = decodeSshSigningMaterial(await ctx.runQuery(internal.sshForSigning, {}));
+    if (Option.isNone(maybeMaterial)) throw new ConvexError({ tag: "KeyNotInitialized", message: SSH_KEY_NOT_INITIALIZED });
+    const { publicKey, sealedPrivateKey, keyVersion } = maybeMaterial.value;
+    const privateKeyPkcs8 = await openOrganizationKey(connectionKeyOfServer(), { sealed: sealedPrivateKey, keyVersion }, sshKeyBinding(organization));
+    const signature = await signSshBytes(privateKeyPkcs8, new Uint8Array(data));
+    return { publicKey, signature: toArrayBuffer(signature) };
+  };
 
   return {
     /** Internal function references on `module` for deploy hooks and mounted connectors. */
@@ -261,20 +284,20 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
         created: v.object({ passkeyKey: v.boolean(), sshKey: v.boolean() }),
       }),
       handler: async (ctx) => {
-        const state = decodeKeyState(await ctx.runQuery(internal.keyState, {}))
+        const state = decodeKeyState(await ctx.runQuery(internal.keyState, {}));
         const passkey = await Option.match(state.passkeyKey, {
           onNone: () => ensurePasskeyRootKey(ctx),
           onSome: ({ publicKeySpki }) => Promise.resolve({ publicKeySpki, created: false }),
-        })
+        });
         const ssh = await Option.match(state.sshKey, {
           onNone: () => ensureSshKey(ctx),
           onSome: ({ publicKey }) => Promise.resolve({ publicKey, created: false }),
-        })
+        });
         return {
           passkeyPublicKeySpki: passkey.publicKeySpki,
           sshPublicKey: ssh.publicKey,
           created: { passkeyKey: passkey.created, sshKey: ssh.created },
-        }
+        };
       },
     }),
 
@@ -291,22 +314,22 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
       },
       returns: publicPasskeyValidator,
       handler: async (ctx, { rpId, origin, challenge }): Promise<PublicPasskey> => {
-        await requireKeyPerson(ctx, { organization, ownerOnly: true })
-        refuseInvalidRpId(rpId)
-        const maybeOrigin = Option.fromUndefinedOr(origin)
-        if (Option.isSome(maybeOrigin)) refuseInvalidOrigin(maybeOrigin.value, rpId)
-        const maybeChallenge = Option.fromUndefinedOr(challenge)
-        if (Option.isSome(maybeChallenge)) refuseInvalidChallenge(maybeChallenge.value)
+        await requireKeyPerson(ctx, { organization, ownerOnly: true });
+        refuseInvalidRpId(rpId);
+        const maybeOrigin = Option.fromUndefinedOr(origin);
+        if (Option.isSome(maybeOrigin)) refuseInvalidOrigin(maybeOrigin.value, rpId);
+        const maybeChallenge = Option.fromUndefinedOr(challenge);
+        if (Option.isSome(maybeChallenge)) refuseInvalidChallenge(maybeChallenge.value);
 
-        const state = decodeKeyState(await ctx.runQuery(internal.keyState, { rpId }))
-        if (Option.isSome(state.passkey)) return state.passkey.value
-        if (Option.isNone(state.passkeyKey)) await ensurePasskeyRootKey(ctx)
+        const state = decodeKeyState(await ctx.runQuery(internal.keyState, { rpId }));
+        if (Option.isSome(state.passkey)) return state.passkey.value;
+        if (Option.isNone(state.passkeyKey)) await ensurePasskeyRootKey(ctx);
 
         return await ctx.runMutation(internal.storePasskeyCredential, {
           rpId,
           credentialId: generateCredentialId(),
           ...Option.match(maybeOrigin, { onNone: () => ({}), onSome: (named) => ({ origin: named }) }),
-        })
+        });
       },
     }),
 
@@ -319,13 +342,13 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
       args: { rpId: v.string() },
       returns: lookedUpPasskeyValidator,
       handler: async (ctx, { rpId }) => {
-        const caller = await requirePasskeyCaller(ctx, { organization, rpId, allowMember: true, workerPasskeyRpIds })
+        const caller = await requirePasskeyCaller(ctx, { organization, rpId, allowMember: true, workerPasskeyRpIds });
         if (caller.kind === "worker" && caller.isCompute) {
-          const live = await isLiveComputeLaunch(ctx.db, organization, caller.worker.device, caller.worker.workflows)
-          if (!live) throw new ConvexError({ tag: "KeyAccessRefused", message: "This compute worker is no longer active." })
+          const live = await isLiveComputeLaunch(ctx.db, organization, caller.worker.device, caller.worker.workflows);
+          if (!live) throw new ConvexError({ tag: "KeyAccessRefused", message: "This compute worker is no longer active." });
         }
-        refuseInvalidRpId(rpId)
-        return Option.match(await findPasskeyOfSite(ctx.db, organization, rpId), { onNone: answerNull, onSome: publishedPasskey })
+        refuseInvalidRpId(rpId);
+        return Option.match(await findPasskeyOfSite(ctx.db, organization, rpId), { onNone: answerNull, onSome: publishedPasskey });
       },
     }),
 
@@ -337,9 +360,12 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
       args: {},
       returns: v.array(publicPasskeyValidator),
       handler: async (ctx): Promise<Array<PublicPasskey>> => {
-        await requireKeyPerson(ctx, { organization, ownerOnly: false })
-        const rows = await ctx.db.query("organizationPasskeys").withIndex("by_organization_rp", (q) => q.eq("organization", organization)).collect()
-        return rows.map(publishedPasskey).sort((a, b) => a.rpId.localeCompare(b.rpId))
+        await requireKeyPerson(ctx, { organization, ownerOnly: false });
+        const rows = await ctx.db
+          .query("organizationPasskeys")
+          .withIndex("by_organization_rp", (q) => q.eq("organization", organization))
+          .collect();
+        return rows.map(publishedPasskey).sort((a, b) => a.rpId.localeCompare(b.rpId));
       },
     }),
 
@@ -352,20 +378,18 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
       args: { rpId: v.string(), credentialId: v.string(), signedBytes: v.bytes() },
       returns: v.object({ signature: v.bytes() }),
       handler: async (ctx, { rpId, credentialId, signedBytes }): Promise<{ signature: ArrayBuffer }> => {
-        const caller = await requirePasskeyCaller(ctx, { organization, rpId, allowMember: false, workerPasskeyRpIds })
-        refuseInvalidRpId(rpId)
-        refuseInvalidCredentialId(credentialId)
-        refuseInvalidSignedBytes(signedBytes)
+        const caller = await requirePasskeyCaller(ctx, { organization, rpId, allowMember: false, workerPasskeyRpIds });
+        refuseInvalidRpId(rpId);
+        refuseInvalidCredentialId(credentialId);
+        refuseInvalidSignedBytes(signedBytes);
 
         const material = await ctx.runQuery(internal.passkeyForSigning, {
           rpId,
           credentialId,
-          ...(caller.kind === "worker" && caller.isCompute
-            ? { computeWorker: { device: caller.worker.device, workflows: [...caller.worker.workflows] } }
-            : {}),
-        })
-        const { signature } = await signPasskeyWithMaterial({ organization, rpId, material, signedBytes })
-        return { signature }
+          ...(caller.kind === "worker" && caller.isCompute ? { computeWorker: { device: caller.worker.device, workflows: [...caller.worker.workflows] } } : {}),
+        });
+        const { signature } = await signPasskeyWithMaterial({ organization, rpId, material, signedBytes });
+        return { signature };
       },
     }),
 
@@ -374,8 +398,8 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
       args: {},
       returns: v.union(v.null(), sshPublicKeyValidator),
       handler: async (ctx) => {
-        await requireKeyPerson(ctx, { organization, ownerOnly: false })
-        return Option.match(await findSshKey(ctx.db, organization), { onNone: answerNull, onSome: ({ publicKey }) => ({ publicKey }) })
+        await requireKeyPerson(ctx, { organization, ownerOnly: false });
+        return Option.match(await findSshKey(ctx.db, organization), { onNone: answerNull, onSome: ({ publicKey }) => ({ publicKey }) });
       },
     }),
 
@@ -387,9 +411,9 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
       args: { data: v.bytes() },
       returns: v.object({ signature: v.bytes() }),
       handler: async (ctx, { data }): Promise<{ signature: ArrayBuffer }> => {
-        await requireKeyPerson(ctx, { organization, ownerOnly: true })
-        const { signature } = await signSsh(ctx, data)
-        return { signature }
+        await requireKeyPerson(ctx, { organization, ownerOnly: true });
+        const { signature } = await signSsh(ctx, data);
+        return { signature };
       },
     }),
 
@@ -398,8 +422,8 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
       args: { rpId: v.string() },
       returns: lookedUpPasskeyValidator,
       handler: async (ctx, { rpId }) => {
-        refuseInvalidRpId(rpId)
-        return Option.match(await findPasskeyOfSite(ctx.db, organization, rpId), { onNone: answerNull, onSome: publishedPasskey })
+        refuseInvalidRpId(rpId);
+        return Option.match(await findPasskeyOfSite(ctx.db, organization, rpId), { onNone: answerNull, onSome: publishedPasskey });
       },
     }),
 
@@ -433,10 +457,10 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
       args: storePasskeyKeyArgs,
       returns: storedPasskeyKeyValidator,
       handler: async (ctx, args) => {
-        const maybeExisting = await findPasskeyKey(ctx.db, organization)
-        if (Option.isSome(maybeExisting)) return { publicKeySpki: maybeExisting.value.publicKeySpki, created: false }
-        await ctx.db.insert("organizationPasskeyKeys", { organization, ...args, createdAt: Date.now() })
-        return { publicKeySpki: args.publicKeySpki, created: true }
+        const maybeExisting = await findPasskeyKey(ctx.db, organization);
+        if (Option.isSome(maybeExisting)) return { publicKeySpki: maybeExisting.value.publicKeySpki, created: false };
+        await ctx.db.insert("organizationPasskeyKeys", { organization, ...args, createdAt: Date.now() });
+        return { publicKeySpki: args.publicKeySpki, created: true };
       },
     }),
 
@@ -444,11 +468,11 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
       args: storePasskeyCredentialArgs,
       returns: publicPasskeyValidator,
       handler: async (ctx, { rpId, credentialId, origin }): Promise<PublicPasskey> => {
-        const maybeExisting = await findPasskeyOfSite(ctx.db, organization, rpId)
-        if (Option.isSome(maybeExisting)) return publishedPasskey(maybeExisting.value)
-        const maybeRootKey = await findPasskeyKey(ctx.db, organization)
-        if (Option.isNone(maybeRootKey)) throw new ConvexError({ tag: "KeyNotInitialized", message: PASSKEY_KEY_NOT_INITIALIZED })
-        const { publicKeySpki } = maybeRootKey.value
+        const maybeExisting = await findPasskeyOfSite(ctx.db, organization, rpId);
+        if (Option.isSome(maybeExisting)) return publishedPasskey(maybeExisting.value);
+        const maybeRootKey = await findPasskeyKey(ctx.db, organization);
+        if (Option.isNone(maybeRootKey)) throw new ConvexError({ tag: "KeyNotInitialized", message: PASSKEY_KEY_NOT_INITIALIZED });
+        const { publicKeySpki } = maybeRootKey.value;
         await ctx.db.insert("organizationPasskeys", {
           organization,
           rpId,
@@ -456,33 +480,33 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
           publicKeySpki,
           ...Option.match(Option.fromUndefinedOr(origin), { onNone: () => ({}), onSome: (named) => ({ origin: named }) }),
           createdAt: Date.now(),
-        })
-        return { credentialId, publicKeySpki, rpId }
+        });
+        return { credentialId, publicKeySpki, rpId };
       },
     }),
 
     _passkeyForSigning: internalQuery({
       args: passkeyForSigningArgs,
       handler: async (ctx, { rpId, credentialId, computeWorker }): Promise<PasskeySigningMaterial> => {
-        const maybeComputeWorker = Option.fromUndefinedOr(computeWorker)
+        const maybeComputeWorker = Option.fromUndefinedOr(computeWorker);
         if (Option.isSome(maybeComputeWorker)) {
-          const { device, workflows } = maybeComputeWorker.value
-          if (!(await isLiveComputeLaunch(ctx.db, organization, device, workflows))) return { status: "workerRefused" }
+          const { device, workflows } = maybeComputeWorker.value;
+          if (!(await isLiveComputeLaunch(ctx.db, organization, device, workflows))) return { status: "workerRefused" };
         }
         const maybePasskey = await Option.match(Option.fromUndefinedOr(credentialId), {
           onNone: () => findPasskeyOfSite(ctx.db, organization, rpId),
           onSome: (named) => findPasskeyOfCredential(ctx.db, organization, named),
-        })
-        if (Option.isNone(maybePasskey) || maybePasskey.value.rpId !== rpId) return { status: "notFound" }
-        const maybeRootKey = await findPasskeyKey(ctx.db, organization)
-        if (Option.isNone(maybeRootKey)) return { status: "noKey" }
+        });
+        if (Option.isNone(maybePasskey) || maybePasskey.value.rpId !== rpId) return { status: "notFound" };
+        const maybeRootKey = await findPasskeyKey(ctx.db, organization);
+        if (Option.isNone(maybeRootKey)) return { status: "noKey" };
         return {
           status: "ready",
           credentialId: maybePasskey.value.credentialId,
           publicKeySpki: maybePasskey.value.publicKeySpki,
           sealedPrivateKey: maybeRootKey.value.sealedPrivateKey,
           keyVersion: maybeRootKey.value.keyVersion,
-        }
+        };
       },
     }),
 
@@ -490,10 +514,10 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
       args: storeSshKeyArgs,
       returns: storedSshKeyValidator,
       handler: async (ctx, args) => {
-        const maybeExisting = await findSshKey(ctx.db, organization)
-        if (Option.isSome(maybeExisting)) return { publicKey: maybeExisting.value.publicKey, created: false }
-        await ctx.db.insert("organizationSshKeys", { organization, ...args, createdAt: Date.now() })
-        return { publicKey: args.publicKey, created: true }
+        const maybeExisting = await findSshKey(ctx.db, organization);
+        if (Option.isSome(maybeExisting)) return { publicKey: maybeExisting.value.publicKey, created: false };
+        await ctx.db.insert("organizationSshKeys", { organization, ...args, createdAt: Date.now() });
+        return { publicKey: args.publicKey, created: true };
       },
     }),
 
@@ -505,8 +529,8 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
           onSome: ({ publicKey, sealedPrivateKey, keyVersion }) => ({ publicKey, sealedPrivateKey, keyVersion }),
         }),
     }),
-  }
-}
+  };
+};
 
 /**
  * Signs a passkey assertion inside one of the organization's own actions. It checks that the organization has a passkey
@@ -515,25 +539,25 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
 export const signOrganizationPasskey = async (
   ctx: { runQuery(reference: InternalFunctions["passkeyForSigning"], args: Infer<typeof passkeyForSigningArgs>): Promise<PasskeySigningMaterial> },
   input: {
-    readonly organization: string
+    readonly organization: string;
     /** The app module exporting the key functions: `DEFAULT_KEYS_MODULE` unless it is named otherwise. */
-    readonly module: string
-    readonly rpId: string
+    readonly module: string;
+    readonly rpId: string;
     /** With none, the organization's passkey for `rpId` signs, whatever its id. */
-    readonly maybeCredentialId: Option.Option<string>
-    readonly signedBytes: ArrayBuffer
+    readonly maybeCredentialId: Option.Option<string>;
+    readonly signedBytes: ArrayBuffer;
   },
 ): Promise<PasskeyAssertion> => {
-  const { organization, module, rpId, maybeCredentialId, signedBytes } = input
-  refuseInvalidRpId(rpId)
-  if (Option.isSome(maybeCredentialId)) refuseInvalidCredentialId(maybeCredentialId.value)
-  refuseInvalidSignedBytes(signedBytes)
+  const { organization, module, rpId, maybeCredentialId, signedBytes } = input;
+  refuseInvalidRpId(rpId);
+  if (Option.isSome(maybeCredentialId)) refuseInvalidCredentialId(maybeCredentialId.value);
+  refuseInvalidSignedBytes(signedBytes);
   const material = await ctx.runQuery(internalFunctionsOf(module).passkeyForSigning, {
     rpId,
     ...Option.match(maybeCredentialId, { onNone: () => ({}), onSome: (credentialId) => ({ credentialId }) }),
-  })
-  return await signPasskeyWithMaterial({ organization, rpId, material, signedBytes })
-}
+  });
+  return await signPasskeyWithMaterial({ organization, rpId, material, signedBytes });
+};
 
 /**
  * Direct org-server helper for signing SSH data inside an action, invoking `keys:signSshInternal` in-process with no
@@ -542,4 +566,4 @@ export const signOrganizationPasskey = async (
 export const signOrganizationSsh = async (
   ctx: { runAction(reference: ReturnType<typeof referencesOf>["signSshInternal"], args: { readonly data: ArrayBuffer }): Promise<SshSignature> },
   { module, data }: { readonly module: string; readonly data: ArrayBuffer },
-): Promise<SshSignature> => await ctx.runAction(referencesOf(module).signSshInternal, { data })
+): Promise<SshSignature> => await ctx.runAction(referencesOf(module).signSshInternal, { data });

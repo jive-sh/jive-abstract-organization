@@ -1,12 +1,15 @@
-import { ConvexError } from "convex/values"
+import { ConvexError } from "convex/values";
 
 /** Refuses a list naming one workflow twice: each workflow has one component, so one queue, one set of budgets and one lock. */
 const refuseNamedTwice = (names: ReadonlyArray<string>): void => {
-  const twice = [...new Set(names.filter((name, index) => names.indexOf(name) !== index))]
+  const twice = [...new Set(names.filter((name, index) => names.indexOf(name) !== index))];
   if (twice.length > 0) {
-    throw new ConvexError({ tag: "WorkflowListedTwice", message: `the organization lists ${twice.join(", ")} more than once; each workflow is installed once` })
+    throw new ConvexError({
+      tag: "WorkflowListedTwice",
+      message: `the organization lists ${twice.join(", ")} more than once; each workflow is installed once`,
+    });
   }
-}
+};
 
 /**
  * Installs `component`, the workflow platform's (`@jive-sh/workflow-platform/component/convex.config.js`), once for each
@@ -18,13 +21,13 @@ const refuseNamedTwice = (names: ReadonlyArray<string>): void => {
  * imports it, and a push whose config reaches it through another module fails.
  */
 export const installWorkflows = <Component>(input: {
-  readonly app: { use(component: NoInfer<Component>, options: { readonly name: string }): unknown }
-  readonly component: Component
-  readonly workflowNames: ReadonlyArray<string>
+  readonly app: { use(component: NoInfer<Component>, options: { readonly name: string }): unknown };
+  readonly component: Component;
+  readonly workflowNames: ReadonlyArray<string>;
 }): void => {
-  refuseNamedTwice(input.workflowNames)
-  for (const name of input.workflowNames) input.app.use(input.component, { name })
-}
+  refuseNamedTwice(input.workflowNames);
+  for (const name of input.workflowNames) input.app.use(input.component, { name });
+};
 
 /**
  * Refuses definitions that name other workflows than `workflowNames`, the names `installWorkflows` installed a component
@@ -33,13 +36,13 @@ export const installWorkflows = <Component>(input: {
  * them; definitions listed twice are refused by `installedByName`.
  */
 export const refuseWorkflowListsThatDiffer = (input: {
-  readonly workflowNames: ReadonlyArray<string>
-  readonly workflows: ReadonlyArray<{ readonly name: string }>
+  readonly workflowNames: ReadonlyArray<string>;
+  readonly workflows: ReadonlyArray<{ readonly name: string }>;
 }): void => {
-  const defined = input.workflows.map((workflow) => workflow.name)
-  refuseNamedTwice(input.workflowNames)
-  const undefinedNames = input.workflowNames.filter((name) => !defined.includes(name))
-  const unnamed = defined.filter((name) => !input.workflowNames.includes(name))
+  const defined = input.workflows.map((workflow) => workflow.name);
+  refuseNamedTwice(input.workflowNames);
+  const undefinedNames = input.workflowNames.filter((name) => !defined.includes(name));
+  const unnamed = defined.filter((name) => !input.workflowNames.includes(name));
   if (undefinedNames.length > 0 || unnamed.length > 0) {
     throw new ConvexError({
       tag: "WorkflowListsDiffer",
@@ -47,12 +50,14 @@ export const refuseWorkflowListsThatDiffer = (input: {
         ...undefinedNames.map((name) => `${name} has no definition`),
         ...unnamed.map((name) => `${name} is not in installed.ts's workflowNames`),
       ].join("; ")}`,
-    })
+    });
   }
-}
+};
 
 /** The installed workflows by name, refusing a list that names one twice. */
-export const installedByName = <Installed extends { readonly definition: { readonly name: string } }>(workflows: ReadonlyArray<Installed>): ReadonlyMap<string, Installed> => {
-  refuseNamedTwice(workflows.map((workflow) => workflow.definition.name))
-  return new Map(workflows.map((workflow) => [workflow.definition.name, workflow]))
-}
+export const installedByName = <Installed extends { readonly definition: { readonly name: string } }>(
+  workflows: ReadonlyArray<Installed>,
+): ReadonlyMap<string, Installed> => {
+  refuseNamedTwice(workflows.map((workflow) => workflow.definition.name));
+  return new Map(workflows.map((workflow) => [workflow.definition.name, workflow]));
+};

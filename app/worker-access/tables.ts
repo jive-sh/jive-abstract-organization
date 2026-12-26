@@ -1,5 +1,5 @@
-import { defineTable } from "convex/server"
-import { v } from "convex/values"
+import { defineTable } from "convex/server";
+import { v } from "convex/values";
 
 /** The tables the worker functions keep, which an organization's schema spreads: `defineSchema({ ...workerTables })`. */
 export const workerTables = {
@@ -38,4 +38,4 @@ export const workerTables = {
     .index("by_device_item", ["device", "item"])
     .index("by_device_added", ["device", "addedAt"])
     .index("by_item", ["item"]),
-}
+};

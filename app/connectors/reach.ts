@@ -1,7 +1,7 @@
-import { Option, Predicate } from "effect"
-import type { ConnectorConnectDeclaration } from "jive-abstract-connector"
-import { GITHUB_OWNER_LOGIN_VARIABLE } from "../ci-gate/claims"
-import type { InstalledConnector } from "./inventory"
+import { Option, Predicate } from "effect";
+import type { ConnectorConnectDeclaration } from "jive-abstract-connector";
+import { GITHUB_OWNER_LOGIN_VARIABLE } from "../ci-gate/claims";
+import type { InstalledConnector } from "./inventory";
 
 /**
  * How a person signs in to a connector, by what its identity declares (`signIn`), or none. A connector built before
@@ -9,11 +9,9 @@ import type { InstalledConnector } from "./inventory"
  * is connected through it keeps working.
  */
 export const declaredSignInOf = ({ identity }: InstalledConnector): Option.Option<ConnectorConnectDeclaration> =>
-  Predicate.hasProperty(identity, "signIn") && identity.signIn._tag === "Offered" ? Option.some(identity.signIn.declaration) : Option.none()
+  Predicate.hasProperty(identity, "signIn") && identity.signIn._tag === "Offered" ? Option.some(identity.signIn.declaration) : Option.none();
 
-export type SignInReach =
-  | { readonly status: "limited"; readonly reach: ReadonlyArray<string> }
-  | { readonly status: "refused"; readonly reason: string }
+export type SignInReach = { readonly status: "limited"; readonly reach: ReadonlyArray<string> } | { readonly status: "refused"; readonly reason: string };
 
 /**
  * What a sign-in to a connector may act on for this organization, by what the connector's identity declares (`reach`,
@@ -26,12 +24,14 @@ export type SignInReach =
  */
 export const signInReachOf = ({ identity }: InstalledConnector): SignInReach => {
   switch (identity.reach) {
-    case "account": return { status: "limited", reach: ["*"] }
+    case "account":
+      return { status: "limited", reach: ["*"] };
     case "repositoryOwner": {
-      const maybeLogin = Option.filter(Option.fromUndefinedOr(process.env[GITHUB_OWNER_LOGIN_VARIABLE]), (login) => login !== "")
-      return { status: "limited", reach: [Option.match(maybeLogin, { onNone: () => "*", onSome: (login) => login.toLowerCase() })] }
+      const maybeLogin = Option.filter(Option.fromUndefinedOr(process.env[GITHUB_OWNER_LOGIN_VARIABLE]), (login) => login !== "");
+      return { status: "limited", reach: [Option.match(maybeLogin, { onNone: () => "*", onSome: (login) => login.toLowerCase() })] };
     }
     // A connector built before identities declared a reach, or by code the type checker never saw.
-    default: return { status: "refused", reason: `${identity.name} doesn't say what a sign-in may act on. Update its connector.` }
+    default:
+      return { status: "refused", reason: `${identity.name} doesn't say what a sign-in may act on. Update its connector.` };
   }
-}
+};

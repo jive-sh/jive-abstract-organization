@@ -9,18 +9,18 @@
  */
 export interface OrganizationRequiredResource {
   /** The name the organization's records keep the chosen instance under. */
-  readonly name: string
+  readonly name: string;
   /** The resource provider's kind, as its `defineProvider` names it. */
-  readonly provider: string
+  readonly provider: string;
   /** The resource type within that provider. */
-  readonly type: string
+  readonly type: string;
   /** What a person is asked to choose, as a screen labels it. */
-  readonly label: string
+  readonly label: string;
   /**
    * Whether the organization's Convex server is deployed from it: Jive binds the server to the chosen instance, and only
    * that instance's deploy job may deploy it.
    */
-  readonly deploysServer: boolean
+  readonly deploysServer: boolean;
 }
 
 /**
@@ -29,4 +29,4 @@ export interface OrganizationRequiredResource {
  */
 export const ORGANIZATION_REQUIRED_RESOURCES: ReadonlyArray<OrganizationRequiredResource> = [
   { name: "infrastructureRepository", provider: "git-host", type: "repository", label: "Infrastructure repository", deploysServer: true },
-]
+];

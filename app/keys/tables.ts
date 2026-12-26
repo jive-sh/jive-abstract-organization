@@ -1,5 +1,5 @@
-import { defineTable } from "convex/server"
-import { v } from "convex/values"
+import { defineTable } from "convex/server";
+import { v } from "convex/values";
 
 /**
  * The organization's key tables, spread into its Convex `schema.ts`:
@@ -54,22 +54,22 @@ export const keyTables = {
     keyVersion: v.number(),
     createdAt: v.number(),
   }).index("by_organization", ["organization"]),
-}
+};
 
 /** Public passkey metadata returned by creation, lookup and listing APIs; never carries key material. */
 export const publicPasskeyValidator = v.object({
   credentialId: v.string(),
   publicKeySpki: v.string(),
   rpId: v.string(),
-})
+});
 
 /** Public SSH key metadata returned by `sshPublicKey`; never carries key material. */
 export const sshPublicKeyValidator = v.object({
   publicKey: v.string(),
-})
+});
 
 export interface PublicPasskey {
-  readonly credentialId: string
-  readonly publicKeySpki: string
-  readonly rpId: string
+  readonly credentialId: string;
+  readonly publicKeySpki: string;
+  readonly rpId: string;
 }

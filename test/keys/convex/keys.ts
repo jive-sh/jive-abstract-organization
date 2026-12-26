@@ -1,4 +1,4 @@
-import { keyFunctionsWith } from "../../../app/keys/functions"
+import { keyFunctionsWith } from "../../../app/keys/functions";
 
 export const {
   initialize,
@@ -22,4 +22,4 @@ export const {
   workerPasskeyRpIds: {
     publishing: ["www.npmjs.com"],
   },
-})
+});
