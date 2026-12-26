@@ -5,8 +5,8 @@ import { connectors, organization } from "./installed"
 
 /**
  * The functions over the organization's connectors. `connections` (the organization's own inventory),
- * `serverEnvironment`, `configurePasskeySigners`, `signPasskey`, `runDeploySetup`, `connectFromVariable` and `sealForImport` are
- * internal. `call`, `issue` and `allow` are public, for a job the CI gate lets in (`auth.config.ts`) or a person Jive
+ * `serverEnvironment`, `configurePasskeySigners`, `signPasskey`, `runDeploySetup`, `removeResource`, `connectFromVariable`
+ * and `sealForImport` are internal. `call`, `issue` and `allow` are public, for a job the CI gate lets in (`auth.config.ts`) or a person Jive
  * signed a token for, and each connector checks the caller's grant before it acts; `caller` says who the server takes
  * the caller for, which the deploy checks with its own job's token. `groups`, `startSignIn`, `pollSignIn` and
  * `completeSetupStep` are the app's Connectors flow, for the organization's people. `discover`, `connect`,
@@ -20,6 +20,7 @@ export const {
   configurePasskeySigners,
   signPasskey,
   runDeploySetup,
+  removeResource,
   call,
   issue,
   allow,

@@ -11,6 +11,7 @@ import { isValidProviderName } from "./cli-tables"
 import { findComponentFunction, type ComponentFunction } from "./component-function"
 import { ProvidedTypes } from "./connection-answers"
 import type { InstalledConnector } from "./inventory"
+import { withSingleGrant } from "./single-grant"
 
 /** Connector component modules reserved for connection/auth management, never callable as resource `setup`. */
 const RESERVED_MODULES: ReadonlySet<string> = new Set(["connection", "deviceSignIn", "passkeyReference"])
@@ -570,35 +571,6 @@ export const deploySetupFunctions = (input: {
     return { active, defaults: new Map(state.defaults.map(({ provider, connectionId }) => [provider, connectionId])) }
   }
 
-  /** Runs one component action under a fresh single-call holder granted one permission on one resource, always revoking in `finally`. */
-  const withSingleGrant = async <A>(
-    ctx: GenericActionCtx<GenericDataModel>,
-    grantInput: {
-      readonly connection: ActiveConnection
-      readonly holderPrefix: string
-      readonly grant: { readonly resourceType: string; readonly instance: string; readonly permission: string }
-    },
-    run: (caller: { readonly organization: string; readonly holder: string }) => Promise<A>,
-  ): Promise<A> => {
-    const holder = `${grantInput.holderPrefix}:${crypto.randomUUID()}`
-    const maybeAllow = findComponentFunction<"mutation">(components, { mount: grantInput.connection.connector.mount, module: "connection", name: "allow" })
-    const allowOnly = async (grants: ReadonlyArray<{ readonly resourceType: string; readonly instance: string; readonly permission: string }>) => {
-      if (Option.isSome(maybeAllow)) {
-        await ctx.runMutation(maybeAllow.value, { organization, connection: grantInput.connection.componentConnection, holder, grants })
-      }
-    }
-    await allowOnly([grantInput.grant])
-    try {
-      return await run({ organization, holder })
-    } finally {
-      try {
-        await allowOnly([])
-      } catch {
-        // The holder's name is used by nothing else, so a grant left behind is never used, and the outcome stands.
-      }
-    }
-  }
-
   /**
    * Reads a linked resource's authoritative `immutableId` from its own connector under a fresh single-call holder
    * granted only `requires.get` on that resource. Fails closed on miss, refusal, invalid immutableId, or error without leaking error text.
@@ -611,6 +583,8 @@ export const deploySetupFunctions = (input: {
       const answer = await withSingleGrant(
         ctx,
         {
+          organization,
+          components,
           connection: lookup.connection,
           holderPrefix: "organization:deploy-setup-lookup",
           grant: { resourceType: lookup.resourceType, instance: lookup.id, permission: lookup.permission },
@@ -645,6 +619,8 @@ export const deploySetupFunctions = (input: {
       return await withSingleGrant(
         ctx,
         {
+          organization,
+          components,
           connection,
           holderPrefix: "organization:deploy-setup",
           grant: { resourceType, instance: id, permission: call.permission },

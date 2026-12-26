@@ -22,6 +22,7 @@ import type { RepositoryAccounts } from "./repository-accounts"
 import { resourceFunctionOf } from "./resource-function"
 import { deploySetupFunctions } from "./setup"
 import { signInFunctions } from "./sign-in"
+import { withSingleGrant } from "./single-grant"
 
 const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric
 const query: QueryBuilder<GenericDataModel, "public"> = queryGeneric
@@ -235,6 +236,34 @@ export const connectorFunctions = (input: ConnectorSettings & {
             : who.caller.holder
         await ctx.runMutation(connectionFunction<"mutation">(connector.mount, "allow"), { connection: componentConnection, organization, holder, grants: args.grants })
         return { status: "allowed" as const, holder }
+      },
+    }),
+    /**
+     * Removes one resource through one of the organization's connections (`<connector>.<id>` or `<mount>:<id>`), as the
+     * organization: a holder made for this one call is granted what the connector's `connection.schema` says removing
+     * that type requires, on that one resource, and loses it when the call ends. Internal: only the deployment's admin
+     * runs it. It answers what the connector's `remove` answers, unchanged.
+     */
+    removeResource: internalAction({
+      args: { connection: v.string(), provider: v.string(), resourceType: v.string(), id: v.string() },
+      handler: async (ctx, { connection, provider, resourceType, id }): Promise<unknown> => {
+        const maybeActive = await cli.findActive(ctx, connection)
+        if (Option.isNone(maybeActive)) return refused("that is no connection of this organization's")
+        const { connector, maybeProviders } = maybeActive.value
+        const { system } = connector.identity
+        if (Option.isNone(maybeProviders)) return refused(`Connector ${system} does not expose connection.schema; upgrade it to jive-abstract-connector 0.12.0 or later.`)
+        const maybeType = Option.flatMap(Array.findFirst(maybeProviders.value, (one) => one.provider === provider), ({ resourceTypes }) =>
+          Array.findFirst(resourceTypes, ({ name }) => name === resourceType))
+        if (Option.isNone(maybeType)) return refused(`Connector ${system} does not provide ${provider}.${resourceType}.`)
+        const { module, requires } = maybeType.value
+        const target = await resourceFunctionOf({ findAddress: () => Promise.resolve(maybeActive), components, module, function: "remove", args: { id } })
+        if (target.status === "refused") return target
+        const { address } = target
+        return await withSingleGrant(
+          ctx,
+          { organization, components, connection: address, holderPrefix: "organization:resource-removal", grant: { resourceType, instance: id, permission: requires.remove } },
+          (caller) => ctx.runAction(target.reference, { ...target.args, connection: address.componentConnection, caller }),
+        )
       },
     }),
     /**

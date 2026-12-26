@@ -10,8 +10,8 @@ import type { DeploySetupReport, DeploySetupResourceInput } from "../app/connect
 import { PLAIN } from "./github-pipeline"
 
 /**
- * What `connectors:runDeploySetup` asks of a connector and answers the deploy, as the deployment's admin runs it. The
- * functions are the organization's own; each connector is a component made here, which records what it is asked to do.
+ * What `connectors:runDeploySetup` and `connectors:removeResource` ask of a connector and answer, as the deployment's
+ * admin runs them. The functions are the organization's own; each connector is a component made here, which records what it is asked to do.
  */
 const ORGANIZATION = "jive-sh"
 
@@ -67,7 +67,7 @@ const VENDOR: FakeConnector = {
 /** One call a connector got while the deploy set resources up. */
 interface Call {
   readonly mount: string
-  readonly name: "allow" | "get" | "setup"
+  readonly name: "allow" | "get" | "setup" | "remove"
   readonly args: Readonly<Record<string, unknown>>
 }
 const idOf = ({ args }: Call): unknown => args["id"]
@@ -95,13 +95,13 @@ const installedOf = ({ mount, system }: FakeConnector): InstalledConnector => ({
 const schemaOf = ({ provider, resourceType, module, maybeSetup, maybeGetPermission, omitsRequires }: FakeConnector) => [{
   provider,
   resourceTypes: [{
-    name: resourceType, module, label: resourceType, description: resourceType, permissions: ["read", "manage", "publish"],
+    name: resourceType, module, label: resourceType, description: resourceType, permissions: ["read", "manage", "publish", "administer"],
     ...(omitsRequires ? {} : {
       requires: {
         create: "manage",
         list: "manage",
         update: "manage",
-        remove: "manage",
+        remove: "administer",
         ...Record.getSomes({ get: maybeGetPermission }),
       },
     }),
@@ -140,7 +140,7 @@ const start = async (server: typeof SERVER) => {
       types: queryGeneric({ args: {}, handler: () => [{ provider, type: resourceType }] }),
       forOrganization: queryGeneric({
         args: { organization: v.string() },
-        handler: (_ctx, { organization }) => organization === ORGANIZATION ? connector.connections.map((id) => ({ connection: id })) : [],
+        handler: (_ctx, { organization }) => organization === ORGANIZATION ? connector.connections.map((id) => ({ connection: id, account: { id, name: id } })) : [],
       }),
       allow: mutationGeneric((_ctx, args: Readonly<Record<string, unknown>>) => { answer({ mount, name: "allow", args }) }),
       ...(connector.saysItsSchema ? { schema: queryGeneric({ args: {}, handler: () => schemaOf(connector) }) } : {}),
@@ -150,6 +150,7 @@ const start = async (server: typeof SERVER) => {
       [`./${mount}/connection.ts`]: () => Promise.resolve(connection),
       ...(module === "connection" ? {} : { [`./${mount}/${module}.ts`]: () => Promise.resolve({
         setup: actionGeneric((_ctx, args: Readonly<Record<string, unknown>>) => answer({ mount, name: "setup", args })),
+        remove: actionGeneric((_ctx, args: Readonly<Record<string, unknown>>) => answer({ mount, name: "remove", args })),
         ...(connector.exportsGet ? { get: actionGeneric((_ctx, args: Readonly<Record<string, unknown>>) => answer({ mount, name: "get", args })) } : {}),
       }) }),
     })
@@ -752,6 +753,60 @@ describe("resolving a linked resource's immutable id", () => {
         setup: { resources: { repository: { ...repository, immutableId: "forged-999" } } },
       }],
     })).rejects.toThrow()
+    expect(calls).toEqual([])
+  })
+})
+
+describe("removing a resource as the organization", () => {
+  const removal = makeFunctionReference<"action", { readonly connection: string; readonly provider: string; readonly resourceType: string; readonly id: string }, unknown>("connectors:removeResource")
+  const NEEDED = { status: "personNeeded", reason: "npm asks for its security key to unpublish old-package", url: "https://www.npmjs.com/login?next=/auth/x" }
+  const REMOVING = { ...SERVER, answer: (call: Call): unknown => call.name === "remove" ? NEEDED : SERVER.answer(call) }
+  const OLD_PACKAGE = { provider: "package-registry", resourceType: "package", id: "old-package" }
+  const holder = expect.stringMatching(/^organization:resource-removal:[0-9a-f-]{36}$/)
+  const holderOf = ({ name, args }: Call) =>
+    name === "allow" ? Schema.decodeUnknownSync(Schema.String)(args["holder"]) : Schema.decodeUnknownSync(Schema.Struct({ holder: Schema.String }))(args["caller"]).holder
+  const allowed = (grants: ReadonlyArray<object>): Call => ({ mount: "packageRegistryNpm", name: "allow", args: { organization: ORGANIZATION, connection: "npm-1", holder, grants } })
+  /** The server with this in place of its npm connector. */
+  const withNpm = (npm: FakeConnector): typeof SERVER => ({ ...SERVER, connectors: [GITHUB, npm, VENDOR] })
+
+  test("only the deployment's admin can run it", async () => {
+    const { connectors } = await start(SERVER)
+    const flags = new Map(Object.entries(connectors.removeResource))
+    expect(flags.get("isInternal")).toBe(true)
+    expect(flags.get("isPublic")).not.toBe(true)
+  })
+
+  test.each([{ connection: "packageRegistryNpm:npm-1" }, { connection: "npm.default" }])(
+    "on $connection, runs the connector's remove as a holder that may do what its schema says removing requires to that one resource while it runs, and answers what the connector answers",
+    async ({ connection }) => {
+      const { app, calls, activeGrants } = await start(REMOVING)
+      expect(await app.action(removal, { connection, ...OLD_PACKAGE })).toEqual(NEEDED)
+      expect(calls).toEqual([
+        allowed([{ resourceType: "package", instance: "old-package", permission: "administer" }]),
+        { mount: "packageRegistryNpm", name: "remove", args: { connection: "npm-1", caller: { organization: ORGANIZATION, holder }, id: "old-package" } },
+        allowed([]),
+      ])
+      expect(new Set(calls.map(holderOf)).size).toBe(1)
+      expect(activeGrants.size).toBe(0)
+    },
+  )
+
+  test("ends the grant when the connector's remove fails", async () => {
+    const { app, calls, activeGrants } = await start({ ...SERVER, answer: (call) => { if (call.name === "remove") throw new Error("npm is down") } })
+    await expect(app.action(removal, { connection: "npm.default", ...OLD_PACKAGE })).rejects.toThrow("npm is down")
+    expect(named(calls, "allow").map(({ args }) => args["grants"])).toEqual([[{ resourceType: "package", instance: "old-package", permission: "administer" }], []])
+    expect(activeGrants.size).toBe(0)
+  })
+
+  test.each([
+    { name: "another organization's or an unknown connection", server: SERVER, connection: "packageRegistryNpm:npm-9", asked: OLD_PACKAGE, reason: "that is no connection of this organization's" },
+    { name: "a connector the organization doesn't install", server: SERVER, connection: "jira.default", asked: OLD_PACKAGE, reason: "that is no connection of this organization's" },
+    { name: "a type the connector doesn't provide", server: SERVER, connection: "npm.default", asked: { ...OLD_PACKAGE, resourceType: "organization" }, reason: "Connector npm does not provide package-registry.organization." },
+    { name: "a connector without connection.schema", server: withNpm({ ...NPM, saysItsSchema: false }), connection: "npm.default", asked: OLD_PACKAGE, reason: "Connector npm does not expose connection.schema; upgrade it to jive-abstract-connector 0.12.0 or later." },
+    { name: "a type whose module is the connection's own", server: withNpm({ ...NPM, module: "connection" }), connection: "npm.default", asked: OLD_PACKAGE, reason: "connection.remove is not a resource function a caller may call" },
+  ])("refuses $name before granting anything", async ({ server, connection, asked, reason }) => {
+    const { app, calls } = await start(server)
+    expect(await app.action(removal, { connection, ...asked })).toEqual({ status: "refused", reason })
     expect(calls).toEqual([])
   })
 })
