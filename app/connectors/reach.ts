@@ -1,5 +1,5 @@
-import { Option } from "effect"
-import type { ConnectorConnectDeclaration, ConnectorSignIn } from "jive-abstract-connector"
+import { Option, Predicate } from "effect"
+import type { ConnectorConnectDeclaration } from "jive-abstract-connector"
 import { GITHUB_OWNER_LOGIN_VARIABLE } from "../ci-gate/claims"
 import type { InstalledConnector } from "./inventory"
 
@@ -9,8 +9,7 @@ import type { InstalledConnector } from "./inventory"
  * is connected through it keeps working.
  */
 export const declaredSignInOf = ({ identity }: InstalledConnector): Option.Option<ConnectorConnectDeclaration> =>
-  Option.flatMap(Option.fromUndefinedOr<ConnectorSignIn | undefined>(identity.signIn), (signIn) =>
-    signIn._tag === "Offered" ? Option.some(signIn.declaration) : Option.none())
+  Predicate.hasProperty(identity, "signIn") && identity.signIn._tag === "Offered" ? Option.some(identity.signIn.declaration) : Option.none()
 
 export type SignInReach =
   | { readonly status: "limited"; readonly reach: ReadonlyArray<string> }
@@ -29,8 +28,8 @@ export const signInReachOf = ({ identity }: InstalledConnector): SignInReach => 
   switch (identity.reach) {
     case "account": return { status: "limited", reach: ["*"] }
     case "repositoryOwner": {
-      const login = process.env[GITHUB_OWNER_LOGIN_VARIABLE] ?? ""
-      return { status: "limited", reach: [login === "" ? "*" : login.toLowerCase()] }
+      const maybeLogin = Option.filter(Option.fromUndefinedOr(process.env[GITHUB_OWNER_LOGIN_VARIABLE]), (login) => login !== "")
+      return { status: "limited", reach: [Option.match(maybeLogin, { onNone: () => "*", onSome: (login) => login.toLowerCase() })] }
     }
     // A connector built before identities declared a reach, or by code the type checker never saw.
     default: return { status: "refused", reason: `${identity.name} doesn't say what a sign-in may act on. Update its connector.` }

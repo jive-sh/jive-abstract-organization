@@ -1,6 +1,6 @@
-import { actionGeneric, defineSchema } from "convex/server"
+import { actionGeneric, defineSchema, type FunctionHandle } from "convex/server"
 import { v } from "convex/values"
-import { Effect, Option } from "effect"
+import { Array, Effect, Option } from "effect"
 import {
   connectionTables, defineConnector, defineResourceProvider, defineResourceType, segmentedId, signWithOrganizationPasskey,
   type ConnectorIdentity, type ConnectorSystem, type SystemFailure,
@@ -45,15 +45,18 @@ export const sign = actionGeneric({
   handler: (ctx, { organization, rpId, signedBytes }): Promise<{ credentialId: string; signature: ArrayBuffer }> =>
     Effect.runPromise(signWithOrganizationPasskey(ctx, { organization, rpId, signedBytes, maybeCredentialId: Option.none() })),
 })
+const isHandle = (value: string): value is FunctionHandle<"action"> => value.startsWith("function://")
 /** Asks through any handle, with any key. */
 export const signWith = actionGeneric({
   args: { signer: v.string(), key: v.string(), rpId: v.string(), signedBytes: v.bytes() },
-  handler: async (ctx, { signer, ...asked }): Promise<unknown> => await ctx.runAction(signer as any, asked),
+  handler: async (ctx, { signer, ...asked }): Promise<unknown> => {
+    if (!isHandle(signer)) throw new Error(`${signer} is no function handle`)
+    return await ctx.runAction(signer, asked)
+  },
 })
 
 /** `proves`: whether the connector's own system confirms a setup step once the passkey signed for it. */
 export const passkeyConnector = (input: { readonly identity: ConnectorIdentity; readonly proves: () => boolean }) => {
-  const [site] = input.identity.passkeySites
   const system: ConnectorSystem<readonly [typeof boxes], string> = {
     system: input.identity.system,
     credentialFor: () => ({ request: { scopes: [], parameters: {} }, warning: "It opens boxes." }),
@@ -62,7 +65,7 @@ export const passkeyConnector = (input: { readonly identity: ConnectorIdentity; 
     exchange: ({ blob, requested }) => Effect.succeed({ credential: { blob, maybeExpiresAt: Option.none(), refreshable: false }, account: { id: "boxes-1", name: "Box account" }, covers: requested }),
     refresh: unused, end: () => Effect.void, issue: unused,
     tokenOf: (blob) => blob, secretsOf: (token) => [token],
-    setupSteps: site === undefined ? [] : [{
+    setupSteps: Array.fromOption(Array.head(input.identity.passkeySites)).map((site) => ({
       _tag: "OrganizationPasskey", step: "passkey", rpId: site,
       guide: ({ organization }) => ({ instructions: `Add ${organization}'s key`, maybeUrl: Option.some(`https://${site}/keys`) }),
       prove: ({ ctx, organization }) => Effect.gen(function* () {
@@ -70,7 +73,7 @@ export const passkeyConnector = (input: { readonly identity: ConnectorIdentity; 
         yield* signWithOrganizationPasskey(ctx, { organization, rpId: site, maybeCredentialId: Option.none(), signedBytes })
         if (!input.proves()) return yield* Effect.fail(failure(`${site} doesn't know that key`))
       }),
-    }],
+    })),
     resources: { box: { create: unused, get: unused, list: unused, update: unused, remove: unused } },
   }
   const connector = defineConnector({ providers: [boxes], system, requireAccountActivation: () => false })

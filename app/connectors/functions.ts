@@ -15,6 +15,7 @@ import { CI_NPM_PROVISION_PATH, npmProvision } from "./npm-provision"
 import { passkeyConnectorFunctions } from "./passkey"
 import { resourceFunctionOf } from "./resource-function"
 import { DEFAULT_CONNECTORS_MODULE } from "./cli-tables"
+import { DEFAULT_KEYS_MODULE } from "../keys/index"
 import { deploySetupFunctions } from "./setup"
 import { signInFunctions } from "./sign-in"
 
@@ -104,8 +105,8 @@ export const connectorFunctions = (input: {
       organization,
       installed: input.installed,
       components: input.components,
-      ...(input.repositoryAccounts === undefined ? {} : { repositoryAccounts: input.repositoryAccounts }),
-      ...(input.installBlocked === undefined ? {} : { installBlocked: input.installBlocked }),
+      maybeRepositoryAccounts: Option.fromUndefinedOr(input.repositoryAccounts),
+      maybeInstallBlocked: Option.fromUndefinedOr(input.installBlocked),
     }),
     ...connectionMoveFunctions({
       installed: input.installed,
@@ -116,8 +117,8 @@ export const connectorFunctions = (input: {
       organization,
       installed: input.installed,
       components: input.components,
-      ...(input.keysModule === undefined ? {} : { keysModule: input.keysModule }),
-      ...(input.module === undefined ? {} : { module: input.module }),
+      keysModule: input.keysModule ?? DEFAULT_KEYS_MODULE,
+      module: input.module ?? DEFAULT_CONNECTORS_MODULE,
     }),
     ...deploySetupFunctions({
       organization,

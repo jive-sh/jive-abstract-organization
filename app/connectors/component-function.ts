@@ -23,3 +23,12 @@ export const findComponentFunction = <Type extends FunctionType>(
   Option.flatMap((module) => read(module, at.name)),
   Option.filter(isComponentFunction<Type>),
 )
+
+/** `findComponentFunction` for a function every connector has: a component without it isn't one `installConnectors` mounted. */
+export const componentFunction = <Type extends FunctionType>(
+  components: Readonly<Record<string, object>>,
+  at: { readonly mount: string; readonly module: string; readonly name: string },
+): ComponentFunction<Type> => Option.getOrThrowWith(
+  findComponentFunction<Type>(components, at),
+  () => new Error(`the connector ${at.mount} has no ${at.module}:${at.name}; convex.config.ts installs it with installConnectors`),
+)

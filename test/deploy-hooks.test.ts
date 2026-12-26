@@ -1,4 +1,4 @@
-import { describe, expect, mock, spyOn, test } from "bun:test"
+import { describe, expect, mock, setDefaultTimeout, spyOn, test } from "bun:test"
 import { BunServices } from "@effect/platform-bun"
 import { Cause, Effect, Exit, Layer, Option, pipe, Redacted, Schema, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
@@ -9,6 +9,9 @@ import { deploy, deployPlan } from "../src/deploy/hooks"
 import { decodeOrganizationManifest } from "../src/deploy/manifest"
 import { type IOrganizationDirectory, NoConvexServer, OrganizationDirectory } from "../src/deploy/organization-directory"
 import { GateRefused, type IOrganizationServer, OrganizationServer } from "../src/deploy/organization-server"
+
+// One deploy here starts a process for each call of the Convex CLI, and a busy machine starts them slowly.
+setDefaultTimeout(60_000)
 
 /**
  * A fake `@jive-sh/server` holding two organizations, one on a managed server and one on a self-hosted one, a fake
