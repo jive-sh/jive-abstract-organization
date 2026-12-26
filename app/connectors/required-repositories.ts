@@ -1,10 +1,14 @@
-import { actionGeneric, type GenericActionCtx, type GenericDataModel } from "convex/server"
+import { actionGeneric, type ActionBuilder, type GenericActionCtx, type GenericDataModel } from "convex/server"
 import { v } from "convex/values"
-import type { GitHostComponentApi } from "jive-resource-provider-git-host"
+import { Array, Option, Predicate, Result, Schema } from "effect"
 import { DEFAULT_BRANCH_REF, pipelineIdentitiesOf } from "../ci-gate/claims"
 import { ORGANIZATION_REQUIRED_RESOURCES } from "../required-resources"
 import { callerOfCall } from "./caller"
+import { componentFunction, findComponentFunction } from "./component-function"
+import { ProvidedTypes, Refused } from "./connection-answers"
 import { ConnectorInventory, type InstalledConnector } from "./inventory"
+
+const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric
 
 type Context = GenericActionCtx<GenericDataModel>
 type ChoiceInput = { readonly resource: string; readonly connection: string }
@@ -14,6 +18,38 @@ const refusal = v.object({ status: v.literal("refused"), reason: v.string() })
 const repository = v.object({ id: v.string(), immutableId: v.string(), ownerImmutableId: v.string(), owner: v.string(), name: v.string() })
 
 const refused = (reason: string) => ({ status: "refused" as const, reason })
+type Refusal = ReturnType<typeof refused>
+
+const Accounts = Schema.Array(Schema.Struct({ connection: Schema.String, account: Schema.Struct({ id: Schema.String, name: Schema.String }) }))
+/** A repository as a git host's `repositories` answer it. A host may leave out its owner's id, and whether the account administers it. */
+const HostedRepository = Schema.Struct({
+  id: Schema.String,
+  organization: Schema.String,
+  name: Schema.String,
+  defaultBranch: Schema.String,
+  ownerImmutableId: Schema.OptionFromOptionalKey(Schema.Unknown),
+})
+const ListedRepositories = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("listed"),
+    resources: Schema.Array(Schema.Struct({ ...HostedRepository.fields, immutableId: Schema.OptionFromOptionalKey(Schema.String) })),
+  }),
+  Refused,
+])
+const FoundRepository = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("found"),
+    resource: Schema.Struct({ ...HostedRepository.fields, immutableId: Schema.String, viewerCanAdminister: Schema.OptionFromOptionalKey(Schema.Unknown) }),
+  }),
+  Schema.Struct({ status: Schema.Literal("missing") }),
+  Refused,
+])
+
+interface AuthorizedConnection {
+  readonly mount: string
+  readonly connection: string
+  readonly account: { readonly id: string; readonly name: string }
+}
 
 /** Reads repository choices and verifies an individual choice through the same organization connection. */
 export const requiredRepositoryFunctions = (input: {
@@ -21,50 +57,51 @@ export const requiredRepositoryFunctions = (input: {
   readonly installed: ReadonlyArray<InstalledConnector>
   readonly components: Readonly<Record<string, object>>
 }) => {
-  const { organization } = input
+  const { organization, components } = input
   const inventory = new ConnectorInventory(input)
   const pipelineIdentities = pipelineIdentitiesOf(input.installed)
-  async function connectionOf(ctx: Context, args: ChoiceInput) {
+
+  /** The organization's account the choice is read through, for an owner alone. */
+  const connectionOf = async (ctx: Context, args: ChoiceInput): Promise<Result.Result<AuthorizedConnection, Refusal>> => {
     const who = await callerOfCall(ctx, { organization, pipelineIdentities })
     if (who.status !== "allowed" || who.caller.kind !== "person" || who.caller.role !== "owner") {
-      return refused("Only an owner of this organization may choose a repository.")
+      return Result.fail(refused("Only an owner of this organization may choose a repository."))
     }
-    const resource = ORGANIZATION_REQUIRED_RESOURCES.find(({ name }) => name === args.resource)
-    const address = inventory.addressOf(args.connection)
-    if (resource?.provider !== "git-host" || resource.type !== "repository" || address === null) {
-      return refused("That connection cannot provide the required repository.")
-    }
-    const component = input.components[address.connector.mount] as GitHostComponentApi | undefined
-    if (component?.connection === undefined) return refused("That connector is unavailable.")
-    const types = await ctx.runQuery(component.connection.types, {})
-    if (!types.some(({ provider, type }) => provider === resource.provider && type === resource.type)) {
-      return refused("That connection cannot provide the required repository.")
-    }
-    const connection = address.componentConnection
-    const attached = await ctx.runQuery(component.connection.forOrganization, { organization })
-    const account = attached.find((one) => one.connection === connection)?.account
-    if (account === undefined) return refused("That connection is not one of this organization's.")
-
-    return { component, account, connection }
+    const CANNOT_PROVIDE = refused("That connection cannot provide the required repository.")
+    const maybeResource = Array.findFirst(ORGANIZATION_REQUIRED_RESOURCES, ({ name, provider, type }) => name === args.resource && provider === "git-host" && type === "repository")
+    const maybeAddress = inventory.findAddress(args.connection)
+    if (Option.isNone(maybeResource) || Option.isNone(maybeAddress)) return Result.fail(CANNOT_PROVIDE)
+    const { connector: { mount }, componentConnection: connection } = maybeAddress.value
+    const maybeTypes = findComponentFunction<"query">(components, { mount, module: "connection", name: "types" })
+    if (Option.isNone(maybeTypes)) return Result.fail(refused("That connector is unavailable."))
+    const types = Schema.decodeUnknownSync(ProvidedTypes)(await ctx.runQuery(maybeTypes.value, {}))
+    const { provider, type } = maybeResource.value
+    if (!types.some((one) => one.provider === provider && one.type === type)) return Result.fail(CANNOT_PROVIDE)
+    const attached = Schema.decodeUnknownSync(Accounts)(
+      await ctx.runQuery(componentFunction<"query">(components, { mount, module: "connection", name: "forOrganization" }), { organization }),
+    )
+    return Result.fromOption(
+      Option.map(Array.findFirst(attached, (one) => one.connection === connection), ({ account }) => ({ mount, connection, account })),
+      () => refused("That connection is not one of this organization's."),
+    )
   }
 
-  type AuthorizedConnection = Exclude<Awaited<ReturnType<typeof connectionOf>>, { status: "refused" }>
-  async function withRead<A>(ctx: Context, target: AuthorizedConnection, read: (caller: { organization: string; holder: string }) => Promise<A>): Promise<A> {
-    const { component, connection } = target
+  /** Reads as a holder made for this one read, which may read the account's repositories while it runs and nothing afterwards. */
+  const withRead = async <A>(ctx: Context, { mount, connection }: AuthorizedConnection, read: (caller: { readonly organization: string; readonly holder: string }) => Promise<A>): Promise<A> => {
     const holder = `organization:required-repository:${crypto.randomUUID()}`
-    const grant = { organization, connection, holder }
-    await ctx.runMutation(component.connection.allow, {
-      ...grant, grants: [{ resourceType: "repository", instance: "*", permission: "read" }],
-    })
+    const allowOnly = (grants: ReadonlyArray<object>) =>
+      ctx.runMutation(componentFunction<"mutation">(components, { mount, module: "connection", name: "allow" }), { organization, connection, holder, grants })
+    await allowOnly([{ resourceType: "repository", instance: "*", permission: "read" }])
     try {
       return await read({ organization, holder })
     } finally {
-      await ctx.runMutation(component.connection.allow, { ...grant, grants: [] })
+      await allowOnly([])
     }
   }
+  const repositories = (mount: string, name: "list" | "get") => componentFunction<"action">(components, { mount, module: "repositories", name })
 
   return {
-    repositoryChoices: actionGeneric({
+    repositoryChoices: action({
       args: choiceArgs,
       returns: v.union(
         v.object({ status: v.literal("listed"), repositories: v.array(v.object({ id: v.string(), name: v.string(), defaultBranch: v.string() })) }),
@@ -72,48 +109,43 @@ export const requiredRepositoryFunctions = (input: {
       ),
       handler: async (ctx, args) => {
         const target = await connectionOf(ctx, args)
-        if ("status" in target) return target
-        const { component, account, connection } = target
-        return await withRead(ctx, target, async (caller) => {
-          const result = await ctx.runAction(component.repositories.list, {
+        if (Result.isFailure(target)) return target.failure
+        const { mount, account, connection } = target.success
+        return await withRead(ctx, target.success, async (caller) => {
+          const answer = Schema.decodeUnknownSync(ListedRepositories)(await ctx.runAction(repositories(mount, "list"), {
             connection, caller, parent: { organization: account.name },
-          })
-          if (result.status === "refused") return result
-          const repositories = result.resources
-            .filter((repo) => repo.ownerImmutableId === account.id && `refs/heads/${repo.defaultBranch}` === DEFAULT_BRANCH_REF)
+          }))
+          if (answer.status === "refused") return refused(answer.reason)
+          const choices = answer.resources
+            .filter(({ ownerImmutableId, defaultBranch }) => Option.contains(ownerImmutableId, account.id) && `refs/heads/${defaultBranch}` === DEFAULT_BRANCH_REF)
             .map(({ id, organization: owner, name, defaultBranch }) => ({ id, name: `${owner}/${name}`, defaultBranch }))
-          return { status: "listed" as const, repositories }
+          return { status: "listed" as const, repositories: choices }
         })
       },
     }),
-    verifyRepositoryChoice: actionGeneric({
+    verifyRepositoryChoice: action({
       args: { ...choiceArgs, instance: v.string() },
       returns: v.union(v.object({ status: v.literal("verified"), repository }), refusal),
       handler: async (ctx, args) => {
         const target = await connectionOf(ctx, args)
-        if ("status" in target) return target
-        const { component, account, connection } = target
-        return await withRead(ctx, target, async (caller) => {
-          const found = await ctx.runAction(component.repositories.get, { connection, caller, id: args.instance })
-          if (found.status === "refused") return found
+        if (Result.isFailure(target)) return target.failure
+        const { mount, account, connection } = target.success
+        return await withRead(ctx, target.success, async (caller) => {
+          const found = Schema.decodeUnknownSync(FoundRepository)(await ctx.runAction(repositories(mount, "get"), { connection, caller, id: args.instance }))
+          if (found.status === "refused") return refused(found.reason)
           if (found.status === "missing") return refused("The connection cannot see that repository.")
-          const repo = found.resource
-          if (typeof repo.ownerImmutableId !== "string" || repo.ownerImmutableId === "") {
-            return refused("The git host did not report the repository owner’s ID.")
-          }
-          const administers = "viewerCanAdminister" in repo && repo.viewerCanAdminister === true
-          if (repo.ownerImmutableId !== account.id && !administers) return refused("The connection does not control that repository.")
-          if (`refs/heads/${repo.defaultBranch}` !== DEFAULT_BRANCH_REF) {
+          const { id, immutableId, organization: owner, name, defaultBranch, ownerImmutableId, viewerCanAdminister } = found.resource
+          const maybeOwnerId = Option.filter(Option.filter(ownerImmutableId, Predicate.isString), (one) => one !== "")
+          if (Option.isNone(maybeOwnerId)) return refused("The git host did not report the repository owner’s ID.")
+          if (maybeOwnerId.value !== account.id && !Option.contains(viewerCanAdminister, true)) return refused("The connection does not control that repository.")
+          if (`refs/heads/${defaultBranch}` !== DEFAULT_BRANCH_REF) {
             return refused(`That repository's default branch must be ${DEFAULT_BRANCH_REF.slice("refs/heads/".length)}.`)
           }
-          const listed = await ctx.runAction(component.repositories.list, { connection, caller, parent: { organization: repo.organization } })
-          if (listed.status !== "listed" || !listed.resources.some(({ immutableId }) => immutableId === repo.immutableId)) {
+          const listed = Schema.decodeUnknownSync(ListedRepositories)(await ctx.runAction(repositories(mount, "list"), { connection, caller, parent: { organization: owner } }))
+          if (listed.status !== "listed" || !listed.resources.some((one) => Option.contains(one.immutableId, immutableId))) {
             return refused("The connection does not list that repository among its owner's repositories.")
           }
-          return {
-            status: "verified" as const,
-            repository: { id: repo.id, immutableId: repo.immutableId, ownerImmutableId: repo.ownerImmutableId, owner: repo.organization, name: repo.name },
-          }
+          return { status: "verified" as const, repository: { id, immutableId, ownerImmutableId: maybeOwnerId.value, owner, name } }
         })
       },
     }),

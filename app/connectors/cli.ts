@@ -990,7 +990,7 @@ export const cliFunctions = (input: {
       componentConnection: selected.componentConnection,
     }
     const target = await resourceFunctionOf({
-      addressOf: async () => address,
+      findAddress: () => Promise.resolve(Option.some(address)),
       components: input.components,
       module: resourceType.module,
       function: args.action,

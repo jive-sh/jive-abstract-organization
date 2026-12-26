@@ -1,4 +1,5 @@
-import { objectOf } from "../ci-gate/http"
+import { Option, Predicate, Record } from "effect"
+import { findComponentFunction, type ComponentFunction } from "./component-function"
 import type { ConnectionAddress } from "./inventory"
 import { CI_NPM_PROVISION_PATH } from "./npm-provision"
 
@@ -16,7 +17,7 @@ const SERVER_ARGUMENTS = ["connection", "caller"]
 
 export type ResourceFunction =
   | { readonly status: "refused"; readonly reason: string }
-  | { readonly status: "callable"; readonly address: ConnectionAddress; readonly reference: any; readonly args: Readonly<Record<string, unknown>> }
+  | { readonly status: "callable"; readonly address: ConnectionAddress; readonly reference: ComponentFunction<"action">; readonly args: Readonly<Record<string, unknown>> }
 
 /**
  * The connector function a call names on one of the organization's connections, with the caller's own arguments, or why
@@ -25,11 +26,12 @@ export type ResourceFunction =
  * a connector (a CI-gate job, a person, a workflow's run) is held to this one rule.
  */
 export const resourceFunctionOf = async (input: {
-  /** The connection the call is on, read only once the call's own names and arguments pass; null for none of the organization's. */
-  readonly addressOf: () => Promise<ConnectionAddress | null>
+  /** The connection the call is on, read only once the call's own names and arguments pass: none for none of the organization's. */
+  readonly findAddress: () => Promise<Option.Option<ConnectionAddress>>
   readonly components: Readonly<Record<string, object>>
   readonly module: string
   readonly function: string
+  /** The caller's own arguments, or nothing for a call without any. */
   readonly args: unknown
 }): Promise<ResourceFunction> => {
   const refused = (reason: string) => ({ status: "refused" as const, reason })
@@ -38,18 +40,19 @@ export const resourceFunctionOf = async (input: {
   if (input.module === "sites" && (input.function === "publish" || input.function === "publication")) {
     return refused(`Use /ci/pages/${input.function} for repository-bound Pages operations.`)
   }
-  const own = input.args ?? {}
-  if (typeof own !== "object" || own === null || Array.isArray(own) || SERVER_ARGUMENTS.some((name) => name in own)) {
+  const own = Option.getOrElse(Option.fromNullishOr(input.args), () => ({}))
+  if (!Predicate.isObject(own) || SERVER_ARGUMENTS.some((name) => Predicate.hasProperty(own, name))) {
     return refused("a call's arguments are an object, and never name the connection or the caller: this server does")
   }
-  const address = await input.addressOf()
-  if (address === null) return refused("that is no connection of this organization's")
+  const maybeAddress = await input.findAddress()
+  if (Option.isNone(maybeAddress)) return refused("that is no connection of this organization's")
+  const address = maybeAddress.value
+  const changesPublishers = Option.exists(Record.get(own, "changes"), (changes) => Predicate.isObject(changes) && Object.hasOwn(changes, "publishers"))
   if (address.connector.identity.system === "npm" && input.module === "packages" &&
-    (input.function === "create" || input.function === "update" && Object.hasOwn(objectOf(objectOf(own)?.["changes"]) ?? {}, "publishers"))) {
+    (input.function === "create" || input.function === "update" && changesPublishers)) {
     return refused(`Use ${CI_NPM_PROVISION_PATH} for repository-bound npm publishers.`)
   }
-  const component = input.components[address.connector.mount] as Record<string, Record<string, any>>
-  const reference = component[input.module]?.[input.function]
-  if (reference === undefined) return refused(`${named} is not a resource function a caller may call`)
-  return { status: "callable", address, reference, args: own as Record<string, unknown> }
+  const maybeReference = findComponentFunction<"action">(input.components, { mount: address.connector.mount, module: input.module, name: input.function })
+  if (Option.isNone(maybeReference)) return refused(`${named} is not a resource function a caller may call`)
+  return { status: "callable", address, reference: maybeReference.value, args: own }
 }

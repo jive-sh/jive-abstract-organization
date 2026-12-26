@@ -1,5 +1,6 @@
 import { type DataModelFromSchemaDefinition, defineSchema, defineTable, type FunctionReturnType, type GenericMutationCtx, type GenericQueryCtx } from "convex/server"
 import { ConvexError, v, type Infer } from "convex/values"
+import { Option } from "effect"
 import {
   activityModelGroups, boundResourceValidator, computeLauncherTables, computeWorker, firstAvailableModel,
   isModelAlternative, resourceDeclarationValidator, type ActivityModelBinding, type BoundResource,
@@ -141,8 +142,7 @@ export class OrganizationResources {
     if (!installation || !connection.startsWith(installation.mount + ":")) return false
     const pool = installation.workerScopedPool
     if (pool !== undefined && (type === "worker" ? instance !== pool : !instance.startsWith(pool + "/"))) return false
-    const account = await this.inventory.computeConnection(ctx, connection, type)
-    return !!account && permissions.every((permission) => account.permissions.includes(permission))
+    return Option.exists(await this.inventory.findComputeConnection(ctx, connection, type), (account) => permissions.every((permission) => account.permissions.includes(permission)))
   }
 
   /** What `resource` is bound to now, or why it counts as unbound. */
@@ -155,14 +155,15 @@ export class OrganizationResources {
     const { connection, provider, type, instance, immutableId } = binding
     const bound = { connection, provider, type, instance, ...(immutableId === undefined ? {} : { immutableId }) }
     if (provider === "compute") {
-      if (immutableId !== undefined && this.inventory.addressOf(connection)?.connector.identity.system !== "digitalocean") {
+      if (immutableId !== undefined && !Option.exists(this.inventory.findAddress(connection), ({ connector }) => connector.identity.system === "digitalocean")) {
         return { reason: "the installed connector does not support the filesystem mount pin" }
       }
       return await this.computeAvailable(ctx, connection, type, instance, input.declared.permissions ?? [])
         ? { bound } : { reason: "the compute resource is unavailable on the organization's connection" }
     }
-    const account = await this.inventory.connection(ctx, connection)
-    if (account === null) return { reason: `its connection ${connection} is no longer one of the organization's` }
+    const maybeAccount = await this.inventory.findConnection(ctx, connection)
+    if (Option.isNone(maybeAccount)) return { reason: `its connection ${connection} is no longer one of the organization's` }
+    const account = maybeAccount.value
     if (!account.types.some((type) => type.provider === input.declared.provider && type.type === input.declared.type)) {
       return { reason: `its connection ${connection} (${account.system}) no longer provides a ${inWords(input.declared)}` }
     }
@@ -290,8 +291,7 @@ export class OrganizationResources {
   async stillAvailable(ctx: Reads, workflow: string, group: Group, choice: SelectedModel, binding: BoundResource) {
     if (!group.choices.some(one => one.resource === choice.resource && one.model === choice.model) ||
         !this.permits(workflow, group, choice, binding) || binding.connection === "worker") return false
-    const reading = await this.inventory.modelCapacity(ctx, binding, workflowHolder(workflow), choice.model)
-    return reading?.available === true && reading.connector === choice.connector
+    return Option.exists(await this.inventory.findModelCapacity(ctx, binding, workflowHolder(workflow), choice.model), ({ available, connector }) => available && connector === choice.connector)
   }
 
   /** Keep one device snapshot per member. A prior snapshot never authorizes a claim. */
@@ -330,7 +330,7 @@ export class OrganizationResources {
               icon: "", connector: offer.connector, available: offer.available, windows: offer.windows ?? null,
               ...(offer.plan === undefined ? {} : { plan: offer.plan }),
             }
-            : await this.inventory.modelCapacity(ctx, binding, workflowHolder(workflow), model)
+            : Option.getOrUndefined(await this.inventory.findModelCapacity(ctx, binding, workflowHolder(workflow), model))
           readings.set(id, reading)
         }
         const reading = readings.get(id)
@@ -407,9 +407,10 @@ export class OrganizationResources {
 
   /** Apply only the declared permissions, on exactly the instances bound to this connection. */
   private async regrant(ctx: Writes, input: { readonly workflow: string; readonly connection: string }, checked?: Connection): Promise<void> {
-    const address = this.inventory.addressOf(input.connection)
-    if (!address) return
-    const account = checked ?? await this.inventory.connection(ctx, input.connection)
+    const maybeAddress = this.inventory.findAddress(input.connection)
+    if (Option.isNone(maybeAddress)) return
+    const address = maybeAddress.value
+    const account = checked ?? Option.getOrUndefined(await this.inventory.findConnection(ctx, input.connection))
     if (!account) return
     const holder = workflowHolder(input.workflow)
     const grants: ConnectorGrant[] = []
@@ -434,7 +435,7 @@ export class OrganizationResources {
       if (binding.provider === "compute" && !await this.computeAvailable(ctx, binding.connection, binding.type, instance, permissions)) continue
       for (const permission of permissions) grants.push({
         resourceType: declared.type, instance, permission,
-        ...(mountsFilesystem && permission === "mount" && immutableId !== undefined ? { immutableId } : {}),
+        maybeImmutableId: mountsFilesystem && permission === "mount" ? Option.fromUndefinedOr(immutableId) : Option.none(),
       })
     }
     if (grants.length > MAX_CONNECTOR_GRANTS) throw new Error("Too many connector grants to replace safely")
@@ -481,10 +482,11 @@ export class OrganizationResources {
       throw new ConvexError({ tag: "ResourceTypeMismatch", message: "Worker-provided models cannot be bound to a connector." })
     }
     const what = `resource ${input.resource} of ${input.workflow}`
-    const connection = await this.inventory.connection(ctx, input.connection)
-    if (connection === null) {
+    const maybeConnection = await this.inventory.findConnection(ctx, input.connection)
+    if (Option.isNone(maybeConnection)) {
       throw new ConvexError({ tag: "ConnectionNotTheOrganizations", message: `${what} can't be bound: ${input.connection} is not one of the organization's connections` })
     }
+    const connection = maybeConnection.value
     if (!connection.types.some((type) => type.provider === declared.provider && type.type === declared.type)) {
       const provides = connection.types.length === 0 ? "nothing" : connection.types.map(inWords).join(", ")
       throw new ConvexError({ tag: "ResourceTypeMismatch", message: `${what} is a ${inWords(declared)}, and ${input.connection} (${connection.system}) provides ${provides}` })

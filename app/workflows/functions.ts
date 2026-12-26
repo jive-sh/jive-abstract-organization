@@ -398,7 +398,7 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
             return { status: "refused", reason: "A step can read only its bound filesystem." }
           }
         }
-        const target = await resourceFunctionOf({ addressOf: async () => inventory.addressOf(run.bound.connection), components: input.components, module: args.module, function: args.function, args: args.args })
+        const target = await resourceFunctionOf({ findAddress: async () => inventory.findAddress(run.bound.connection), components: input.components, module: args.module, function: args.function, args: args.args })
         if (target.status === "refused") return target
         const declared = installed(args.workflow).definition.graph.resources?.[args.resource]
         if (!declared || declared.provider !== run.bound.provider || declared.type !== run.bound.type) {

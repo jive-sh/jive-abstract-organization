@@ -8,6 +8,7 @@ import { Array, Option, Record, Result, Schema } from "effect"
 import { pipelineIdentitiesOf } from "../ci-gate/claims"
 import { callerOfCall } from "./caller"
 import { componentFunction, findComponentFunction } from "./component-function"
+import { ProvidedTypes, Refused } from "./connection-answers"
 import type { InstalledConnector } from "./inventory"
 import { passkeySetupOf, passkeySetupValidator, SetupStep } from "./passkey"
 import { declaredSignInOf, signInReachOf } from "./reach"
@@ -67,8 +68,6 @@ type GroupedConnector = Infer<typeof groupedConnector>
 type Category = Infer<typeof connectorGroupsValidator>["categories"][number]
 type LinkedConnector = Infer<typeof linkedConnector>
 const ResourceType = Schema.Struct({ provider: Schema.String, resourceType: Schema.String })
-/** What a connector's `connection.types` answers. */
-const ProvidedTypes = Schema.Array(Schema.Struct({ provider: Schema.String, type: Schema.String }))
 /** What a connector's `connection.offers` answers: each resource type a person can enable. */
 const Offers = Schema.mutable(Schema.Array(Schema.Struct({
   ...ResourceType.fields, label: Schema.String, description: Schema.String, permissions: Schema.mutable(Schema.Array(Schema.String)),
@@ -87,7 +86,7 @@ const AttachedAccount = Schema.Struct({
 })
 const RequestAnswer = Schema.Union([
   Schema.Struct({ status: Schema.Literal("ready"), warning: Schema.String }),
-  Schema.Struct({ status: Schema.Literal("refused"), reason: Schema.String }),
+  Refused,
 ])
 const encodeSetup = Schema.encodeSync(Schema.mutable(Schema.Array(SetupStep)))
 /** The app shows null as unknown. */
@@ -126,7 +125,6 @@ const EXPIRED = refused("This connector sign-in expired. Start it again.")
 const NOT_AN_OWNER = refused("Only an owner of this organization may connect it.")
 const AWAITS_REDIRECT = refused("This connector signs in through a redirect back to Jive, which organization servers don't take yet.")
 
-const Refused = Schema.Struct({ status: Schema.Literal("refused"), reason: Schema.String })
 /** What a connector component's device sign-in shows (`defineDeviceSignIn` in jive-abstract-connector). */
 const DeviceStarted = Schema.Struct({
   status: Schema.Literal("started"),

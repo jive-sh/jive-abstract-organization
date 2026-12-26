@@ -1153,5 +1153,8 @@ check names each line to change, and what is installed stays the same.
 2. In `convex.config.ts`, a component that takes no environment is mounted with an empty one:
    `maple: { component: maple, env: {} }`.
 
+Upgrading to 0.47.0: `ConnectorInventory` answers an Effect `Option` where it answered null, under new names:
+`findAddress`, `findConnection`, `findComputeConnection` and `findModelCapacity`. A grant it gives holds `maybeImmutableId`.
+
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

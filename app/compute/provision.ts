@@ -13,14 +13,15 @@ export function provisionResource(organization: string, inventory: ConnectorInve
     returns: v.null(),
     handler: async (ctx, args) => {
       const source = sourceRepositoryOf(process.env)
-      const address = inventory.addressOf(args.connection)
+      const maybeAddress = inventory.findAddress(args.connection)
       if (args.organization !== organization || Result.isFailure(source) || source.success.immutableId !== args.repository ||
-          !address || !validComputeInstance("filesystem", args.instance) ||
+          Option.isNone(maybeAddress) || !validComputeInstance("filesystem", args.instance) ||
           !Number.isSafeInteger(args.sizeGib) || args.sizeGib <= 0 || !args.region.trim()) throw new Error("Invalid organization filesystem binding")
-      const account = await inventory.computeConnection(ctx, args.connection, "filesystem")
-      if (!account) throw new Error("Filesystem unavailable on this connection")
+      const maybeAccount = await inventory.findComputeConnection(ctx, args.connection, "filesystem")
+      if (Option.isNone(maybeAccount)) throw new Error("Filesystem unavailable on this connection")
+      const account = maybeAccount.value
       const { filesystems } = components[account.mount] as ComputeComponentApi
-      const access = { connection: address.componentConnection, caller: { organization, holder: `repository:${source.success.immutableId}` } }
+      const access = { connection: maybeAddress.value.componentConnection, caller: { organization, holder: `repository:${source.success.immutableId}` } }
       const type = compute.resourceTypes.filesystem
       if (!account.permissions.includes(type.requires.get)) throw new Error("The connector cannot look up this filesystem")
       const current = await ctx.runAction(filesystems.get, { ...access, id: args.instance })

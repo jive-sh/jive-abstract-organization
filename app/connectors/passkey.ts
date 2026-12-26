@@ -19,6 +19,7 @@ import { pipelineIdentitiesOf } from "../ci-gate/claims"
 import { signOrganizationPasskey, type keyTables } from "../keys/index"
 import { callerOfCall } from "./caller"
 import { componentFunction } from "./component-function"
+import { Refused } from "./connection-answers"
 import { ConnectorInventory, type InstalledConnector } from "./inventory"
 
 /**
@@ -94,7 +95,7 @@ const AccountsWithSetup = Schema.Array(Schema.Struct({
 const SetupStepAnswer = Schema.Union([
   Schema.Struct({ status: Schema.Literal("completed") }),
   Schema.Struct({ status: Schema.Literal("missing") }),
-  Schema.Struct({ status: Schema.Literal("refused"), reason: Schema.String }),
+  Refused,
 ])
 const MaybeMount = Schema.OptionFromNullOr(Schema.String)
 const MaybePasskey = Schema.OptionFromNullOr(Schema.Struct({ credentialId: Schema.String }))
@@ -222,7 +223,7 @@ export const passkeyConnectorFunctions = (input: {
         if (who.caller.kind !== "person" || who.caller.role !== "owner") {
           return refused("Only an owner of this organization may complete an account's setup.")
         }
-        const maybeAddress = Option.fromNullOr(inventory.addressOf(connectionId))
+        const maybeAddress = inventory.findAddress(connectionId)
         if (Option.isNone(maybeAddress)) return NOT_CONNECTED
         const { connector: { mount }, componentConnection } = maybeAddress.value
         const accounts = Schema.decodeUnknownSync(AccountsWithSetup)(

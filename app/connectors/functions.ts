@@ -73,13 +73,13 @@ export const connectorFunctions = (input: {
   const connectionModule = (mount: string) => (input.components[connectorNamed(mount).mount] as { connection: { connect: any; allow: any; disconnect: any } }).connection
 
   /** The connection a caller named, if it is one of this organization's. */
-  const ownConnection = async (ctx: any, connection: string): Promise<ConnectionAddress | null> =>
-    (await inventory.connection(ctx, connection)) === null ? null : inventory.addressOf(connection)
+  const findOwnConnection = async (ctx: any, connection: string): Promise<Option.Option<ConnectionAddress>> =>
+    Option.flatMap(await inventory.findConnection(ctx, connection), () => inventory.findAddress(connection))
 
   const call = async (ctx: GenericActionCtx<GenericDataModel>, args: { connection: string; module: string; function: string; args?: unknown }): Promise<unknown> => {
     const who = await callerOfCall(ctx, { organization, pipelineIdentities })
     if (who.status !== "allowed") return refused(who.reason)
-    const target = await resourceFunctionOf({ addressOf: () => ownConnection(ctx, args.connection), components: input.components, module: args.module, function: args.function, args: args.args })
+    const target = await resourceFunctionOf({ findAddress: () => findOwnConnection(ctx, args.connection), components: input.components, module: args.module, function: args.function, args: args.args })
     if (target.status === "refused") return target
     return await ctx.runAction(target.reference, { ...target.args, connection: target.address.componentConnection, caller: callerArgument(who.caller, organization) })
   }
@@ -88,8 +88,9 @@ export const connectorFunctions = (input: {
     const who = await callerOfCall(ctx, { organization, pipelineIdentities })
     if (who.status !== "allowed") return refused(who.reason)
     if (who.caller.kind !== "job") return refused("a credential is made for a job of the CI gate, never a person")
-    const address = await ownConnection(ctx, args.connection)
-    if (address === null) return refused("that is no connection of this organization's")
+    const maybeAddress = await findOwnConnection(ctx, args.connection)
+    if (Option.isNone(maybeAddress)) return refused("that is no connection of this organization's")
+    const address = maybeAddress.value
     const { job } = who.caller
     const connection = (input.components[address.connector.mount] as { connection: { issue: any } }).connection
     return await ctx.runAction(connection.issue, {
@@ -111,7 +112,7 @@ export const connectorFunctions = (input: {
     ...connectionMoveFunctions({
       installed: input.installed,
       components: input.components,
-      ...(input.repositoryAccounts === undefined ? {} : { repositoryAccounts: input.repositoryAccounts }),
+      maybeRepositoryAccounts: Option.fromUndefinedOr(input.repositoryAccounts),
     }),
     ...passkeyConnectorFunctions({
       organization,
@@ -158,8 +159,9 @@ export const connectorFunctions = (input: {
         const targetSpecifier = args.connection ?? args.connectionId
         if (targetSpecifier === undefined || targetSpecifier.trim() === "") return refused("That account is not connected.")
         const resolved = await cli.resolveDisconnectTarget(ctx, targetSpecifier)
-        const address = resolved?.address ?? await ownConnection(ctx, targetSpecifier)
-        if (address === null) return refused("That account is not connected.")
+        const maybeAddress = resolved ? Option.some(resolved.address) : await findOwnConnection(ctx, targetSpecifier)
+        if (Option.isNone(maybeAddress)) return refused("That account is not connected.")
+        const address = maybeAddress.value
         const canonicalId = resolved?.connectionId ?? `${address.connector.mount}:${address.componentConnection}`
         const result = await ctx.runAction(connectionModule(address.connector.mount).disconnect, {
           connection: address.componentConnection,
@@ -214,9 +216,10 @@ export const connectorFunctions = (input: {
         if (who.caller.kind !== "person" || who.caller.role !== "owner") return refused("Only an owner of this organization may grant.")
         if ("repository" in args.holder && !/^[0-9]{1,20}$/.test(args.holder.repository)) return refused("A repository is named by its GitHub repository id.")
         if ("ciRepository" in args.holder && !/^[0-9]{1,20}$/.test(args.holder.ciRepository)) return refused("A repository is named by its GitHub repository id.")
-        const direct = await ownConnection(ctx, args.connection)
-        const address = direct ?? (await cli.resolveDisconnectTarget(ctx, args.connection))?.address ?? null
-        if (address === null) return refused("that is no connection of this organization's")
+        const maybeDirect = await findOwnConnection(ctx, args.connection)
+        const maybeAddress = Option.isSome(maybeDirect) ? maybeDirect : Option.fromNullishOr((await cli.resolveDisconnectTarget(ctx, args.connection))?.address)
+        if (Option.isNone(maybeAddress)) return refused("that is no connection of this organization's")
+        const address = maybeAddress.value
         const holder = "repository" in args.holder
           ? `repository:${args.holder.repository}`
           : "ciRepository" in args.holder
