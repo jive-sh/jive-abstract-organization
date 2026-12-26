@@ -12,35 +12,38 @@ const BootstrapIdentity = "jiveBootstrap:organization"
 const BootstrapIdentifier = "jiveBootstrap.js:organization"
 const FunctionSpec = Schema.fromJsonString(Schema.Struct({
   url: Schema.String,
-  functions: Schema.Array(Schema.Struct({ identifier: Schema.optionalKey(Schema.String) })),
+  functions: Schema.Array(Schema.Struct({ identifier: Schema.OptionFromOptionalKey(Schema.String) })),
 }))
 const ComponentPaths = Schema.Array(Schema.Struct({ path: Schema.String }))
 
 /** Accept only credentials for the single deployment the worker was asked to initialize. */
 export const bootstrapTarget = (input: {
-  readonly hosting: string | undefined
-  readonly url: string | undefined
-  readonly organization: string | undefined
-  readonly deployKey: string | undefined
-  readonly adminKey: string | undefined
+  readonly maybeHosting: Option.Option<string>
+  readonly maybeUrl: Option.Option<string>
+  readonly maybeOrganization: Option.Option<string>
+  readonly maybeDeployKey: Option.Option<string>
+  readonly maybeAdminKey: Option.Option<string>
 }): Effect.Effect<{ readonly organization: string; readonly target: DeploymentTarget }, Error> => Effect.gen(function* () {
-  if (input.organization === undefined || !/^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/.test(input.organization)) {
+  const maybeOrganization = Option.filter(input.maybeOrganization, (name) => /^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/.test(name))
+  if (Option.isNone(maybeOrganization)) {
     return yield* Effect.fail(new Error("Expected an organization name of 3 to 64 lowercase letters, digits and inner hyphens."))
   }
   const url = yield* Effect.try({
-    try: () => new URL(input.url ?? ""),
+    try: () => new URL(Option.getOrThrow(input.maybeUrl)),
     catch: () => new Error("Expected a Convex deployment URL."),
   })
   if (url.username || url.password || url.search || url.hash || url.pathname !== "/" ||
       (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) {
     return yield* Effect.fail(new Error("Expected a Convex HTTPS origin or a loopback HTTP origin."))
   }
-  const { deployKey, adminKey } = input
-  if (input.hosting === "managed" && adminKey === undefined && deployKey !== undefined && /^(prod|dev):[a-z0-9-]+\|\S+$/.test(deployKey)) {
-    return { organization: input.organization, target: { hosting: "managed", url: url.origin, deployKey: Redacted.make(deployKey) } }
+  const organization = maybeOrganization.value
+  const maybeDeployKey = Option.filter(input.maybeDeployKey, (key) => /^(prod|dev):[a-z0-9-]+\|\S+$/.test(key))
+  if (Option.contains(input.maybeHosting, "managed") && Option.isNone(input.maybeAdminKey) && Option.isSome(maybeDeployKey)) {
+    return { organization, target: { hosting: "managed", url: url.origin, deployKey: Redacted.make(maybeDeployKey.value) } }
   }
-  if (input.hosting === "self-hosted" && input.deployKey === undefined && input.adminKey?.trim()) {
-    return { organization: input.organization, target: { hosting: "selfHosted", url: url.origin, adminKey: Redacted.make(input.adminKey) } }
+  const maybeAdminKey = Option.filter(input.maybeAdminKey, (key) => key.trim() !== "")
+  if (Option.contains(input.maybeHosting, "self-hosted") && Option.isNone(input.maybeDeployKey) && Option.isSome(maybeAdminKey)) {
+    return { organization, target: { hosting: "selfHosted", url: url.origin, adminKey: Redacted.make(maybeAdminKey.value) } }
   }
   return yield* Effect.fail(new Error("Expected a deployment-scoped CONVEX_DEPLOY_KEY for managed hosting or CONVEX_SELF_HOSTED_ADMIN_KEY for self-hosted hosting."))
 })
@@ -64,7 +67,7 @@ export const bootstrapOrganization = Effect.fn(function* (input: {
     'export const organization = internalQueryGeneric({ args: {}, handler: () => name })',
     '',
   ].join("\n"), { flag: "wx" })
-  yield* runCommand({ spawner, command: "bun", args: ["install", "--ignore-scripts"], cwd, env: input.base, stdoutMayBeShown: false }).pipe(
+  yield* runCommand({ spawner, command: "bun", args: ["install", "--ignore-scripts"], cwd, env: input.base, stdoutMayBeShown: false, maybeStdin: Option.none() }).pipe(
     Effect.mapError(() => new Error("Could not install the rendered organization template's dependencies.")),
   )
 
@@ -72,8 +75,8 @@ export const bootstrapOrganization = Effect.fn(function* (input: {
   yield* fs.makeDirectory(home)
   const convex = convexCommand({ spawner, cwd, convex: path.join(cwd, "node_modules", ".bin", "convex"), base: { ...input.base, HOME: home } }, input.target)
   // Child diagnostics may echo credentials even when passed through the environment or stdin.
-  const command = (args: ReadonlyArray<string>, description: string, secret?: Redacted.Redacted<string>) =>
-    convex(args, Option.fromUndefinedOr(secret)).pipe(Effect.mapError(() => new Error(description)))
+  const command = (args: ReadonlyArray<string>, description: string, maybeSecret: Option.Option<Redacted.Redacted<string>> = Option.none()) =>
+    convex(args, maybeSecret).pipe(Effect.mapError(() => new Error(description)))
 
   const spec = yield* command(["function-spec"], "Could not inspect the Convex deployment's functions.").pipe(
     Effect.flatMap(({ stdout }) => Schema.decodeUnknownEffect(FunctionSpec)(stdout)),
@@ -82,7 +85,7 @@ export const bootstrapOrganization = Effect.fn(function* (input: {
   if (input.target.hosting === "managed" && spec.url.replace(/\/$/, "") !== input.target.url) {
     return yield* Effect.fail(new Error("The managed deploy key selects a different Convex deployment."))
   }
-  if (spec.functions.some(({ identifier }) => identifier === BootstrapIdentifier)) {
+  if (spec.functions.some(({ identifier }) => Option.contains(identifier, BootstrapIdentifier))) {
     const { stdout } = yield* command(["run", BootstrapIdentity, "{}"], "Could not verify the existing bootstrap.")
     if (stdout.trim() === JSON.stringify(input.organization)) return "already-bootstrapped" as const
   }
@@ -103,10 +106,10 @@ export const bootstrapOrganization = Effect.fn(function* (input: {
   }
 
   if (!variables.has(CONNECTION_KEY_VARIABLE)) {
-    yield* command(["env", "set", CONNECTION_KEY_VARIABLE], "Could not initialize the Convex connection key.", newConnectionKey())
+    yield* command(["env", "set", CONNECTION_KEY_VARIABLE], "Could not initialize the Convex connection key.", Option.some(newConnectionKey()))
   }
   if (!variables.has(WORKER_SIGNING_KEY_VARIABLE)) {
-    yield* command(["env", "set", WORKER_SIGNING_KEY_VARIABLE], "Could not initialize the Convex worker signing key.", Redacted.make(yield* Effect.promise(newWorkerSigningKey)))
+    yield* command(["env", "set", WORKER_SIGNING_KEY_VARIABLE], "Could not initialize the Convex worker signing key.", Option.some(Redacted.make(yield* Effect.promise(newWorkerSigningKey))))
   }
   yield* pushConvex(convex).pipe(Effect.mapError(() => new Error("Could not push the default organization template to Convex.")))
   return "bootstrapped" as const

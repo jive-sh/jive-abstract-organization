@@ -13,7 +13,7 @@ export {
   ciJobHolder, GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE, JOB_TOKEN_MAX_AGE_MS, SHARED_PIPELINE_WORKFLOW_REF, jobHolder, pipelineCiJobOf, pipelineIdentitiesOf, pipelineJobOf,
   type CiGateAnswer, type GateAnswer, type PipelineCiJob, type PipelineIdentity, type PipelineJob,
 } from "./ci-gate/claims"
-export { CI_CALLER_PATH, organizationHttpBase } from "./ci-gate/http"
+export { CI_CALLER_PATH, namedHttpBase, organizationHttpBase } from "./ci-gate/http"
 export { ciPipelineOperation, installCiHttp } from "./ci-gate/http"
 export { computeFunctions } from "./compute/functions"
 export { computeLauncherFunctions } from "./compute/integration"

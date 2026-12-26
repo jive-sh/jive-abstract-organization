@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { resolve } from "node:path"
+import { Option } from "effect"
 
 /**
  * The real CLI's hooks, run as the shared pipeline runs them. The pipeline reads `get-config`'s and `deploy-plan`'s stdout
@@ -20,10 +21,12 @@ beforeAll(() => {
 })
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
 
-const runHook = async (input: { readonly hook: string; readonly cwd: string; readonly env?: Readonly<Record<string, string>> }) => {
+const PATH = Option.getOrThrow(Option.fromUndefinedOr(process.env.PATH))
+
+const runHook = async (input: { readonly hook: string; readonly cwd: string; readonly env: Readonly<Record<string, string>> }) => {
   const child = Bun.spawn([process.execPath, resolve(import.meta.dir, "../src/entrypoints/jive-organization.ts"), "cicd", input.hook], {
     cwd: input.cwd,
-    env: { PATH: process.env.PATH ?? "", HOME: scratch, ...input.env },
+    env: { PATH, HOME: scratch, ...input.env },
     stdout: "pipe",
     stderr: "pipe",
   })
@@ -34,14 +37,14 @@ const runHook = async (input: { readonly hook: string; readonly cwd: string; rea
 const hooks = ["get-config", "build", "audit", "deploy-plan", "upload-artifacts", "deploy"].map((hook) => ({ hook }))
 
 test.each(hooks)("$hook reports its failure on stderr and prints nothing on stdout", async ({ hook }) => {
-  const result = await runHook({ hook, cwd: withoutManifest })
+  const result = await runHook({ hook, cwd: withoutManifest, env: {} })
   expect(result.exitCode).not.toBe(0)
   expect(result.stdout).toBe("")
   expect(result.stderr).toContain(resolve(withoutManifest, "package.json"))
 })
 
 test("deploy-plan's failure names its cause on stderr: outside GitHub Actions there is no ID token", async () => {
-  const result = await runHook({ hook: "deploy-plan", cwd: withManifest })
+  const result = await runHook({ hook: "deploy-plan", cwd: withManifest, env: {} })
   expect(result.exitCode).not.toBe(0)
   expect(result.stdout).toBe("")
   expect(result.stderr).toContain("the organization acme has no Convex server on Jive: GitHub Actions gave the job no ID token for https://api.jive.sh")
@@ -62,33 +65,33 @@ test("deploy-plan's failure on stderr never repeats the bearer that asks GitHub 
 })
 
 test("get-config's failure on an invalid manifest is on stderr", async () => {
-  const result = await runHook({ hook: "get-config", cwd: withoutOrganization })
+  const result = await runHook({ hook: "get-config", cwd: withoutOrganization, env: {} })
   expect(result.exitCode).not.toBe(0)
   expect(result.stdout).toBe("")
   expect(result.stderr).toContain("organization")
 })
 
 test("deploy's failure outside GitHub Actions is on stderr", async () => {
-  const result = await runHook({ hook: "deploy", cwd: withManifest })
+  const result = await runHook({ hook: "deploy", cwd: withManifest, env: {} })
   expect(result.exitCode).not.toBe(0)
   expect(result.stdout).toBe("")
   expect(result.stderr).toContain("GitHub Actions must identify the source repository")
 })
 
 test("an unknown hook's usage error is on stderr", async () => {
-  const result = await runHook({ hook: "unknown", cwd: withManifest })
+  const result = await runHook({ hook: "unknown", cwd: withManifest, env: {} })
   expect(result.exitCode).not.toBe(0)
   expect(result.stdout).toBe("")
   expect(result.stderr).toContain("usage: jive-organization cicd")
 })
 
 test("get-config prints only the jive block on stdout", async () => {
-  const result = await runHook({ hook: "get-config", cwd: withManifest })
+  const result = await runHook({ hook: "get-config", cwd: withManifest, env: {} })
   expect(result).toEqual({ stdout: `${JSON.stringify({ organization: { name: "acme" } })}\n`, stderr: "", exitCode: 0 })
 })
 
 test.each([{ hook: "build" }, { hook: "upload-artifacts" }])("$hook logs on stderr and prints nothing on stdout", async ({ hook }) => {
-  const result = await runHook({ hook, cwd: withManifest })
+  const result = await runHook({ hook, cwd: withManifest, env: {} })
   expect(result.exitCode).toBe(0)
   expect(result.stdout).toBe("")
   expect(result.stderr).toContain("Nothing to")

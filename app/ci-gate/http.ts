@@ -6,7 +6,7 @@ import { PREPARATION_CALLBACK } from "../dependencies/lock-preparation"
 import { organizationAudience } from "../worker-access/claims"
 
 import { CI_CALLER_PATH } from "../../src/shared/organization-ci"
-export { CI_CALLER_PATH, organizationHttpBase } from "../../src/shared/organization-ci"
+export { CI_CALLER_PATH, namedHttpBase, organizationHttpBase } from "../../src/shared/organization-ci"
 
 const identifier = /^[\w-]+$/
 const decode = (part: string) => Uint8Array.from(atob(part.replaceAll("-", "+").replaceAll("_", "/")), (byte) => byte.charCodeAt(0))

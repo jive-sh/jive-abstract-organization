@@ -1,12 +1,20 @@
 export const CI_CALLER_PATH = "/ci/caller"
 
-export const organizationHttpBase = (recorded: string, explicit?: string): string => {
-  const url = new URL(explicit ?? recorded)
+const bareOriginOf = (address: string): URL => {
+  const url = new URL(address)
   if (url.username || url.password || url.search || url.hash || url.pathname !== "/" ||
     (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) {
     throw new Error("Expected an organization HTTP Actions origin")
   }
-  if (explicit !== undefined) return url.origin
+  return url
+}
+
+/** The HTTP Actions origin someone names for an organization's server, checked to be a bare HTTPS origin or a loopback one. */
+export const namedHttpBase = (named: string): string => bareOriginOf(named).origin
+
+/** The HTTP Actions origin that goes with the address Jive recorded for an organization's server on Convex's cloud. */
+export const organizationHttpBase = (recorded: string): string => {
+  const url = bareOriginOf(recorded)
   if (url.hostname.endsWith(".convex.cloud")) url.hostname = url.hostname.replace(/\.convex\.cloud$/, ".convex.site")
   if (!url.hostname.endsWith(".convex.site")) throw new Error("The organization needs an explicit HTTP Actions origin")
   return url.origin

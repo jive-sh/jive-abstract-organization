@@ -1,9 +1,11 @@
 import { renderTemplate, TEMPLATE_DIRECTORY, type TemplateFile } from "jive-abstract-abstraction"
-import { Effect, FileSystem, Path, PlatformError, Schema } from "effect"
+import { Array, Effect, FileSystem, Formatter, Option, Path, PlatformError, Schema } from "effect"
 
 const Manifest = Schema.fromJsonString(Schema.Struct({
   dependencies: Schema.Record(Schema.String, Schema.String),
 }))
+/** The whole of it, each field where it was written: a Struct would move the ones it names to the front. */
+const WholeManifest = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown))
 
 /** Render the installed abstract's published template into the isolated deploy directory. */
 export const writeBootstrapTemplate = Effect.fn(function* (input: {
@@ -14,7 +16,7 @@ export const writeBootstrapTemplate = Effect.fn(function* (input: {
   const fs = yield* FileSystem.FileSystem
   const path = yield* Path.Path
   const root = path.join(input.abstractDirectory, TEMPLATE_DIRECTORY)
-  const files: TemplateFile[] = []
+  const files: Array<TemplateFile> = []
   const readTree = (directory: string): Effect.Effect<void, PlatformError.PlatformError> =>
     Effect.gen(function* () {
       for (const name of yield* fs.readDirectory(directory)) {
@@ -25,10 +27,11 @@ export const writeBootstrapTemplate = Effect.fn(function* (input: {
     })
   yield* readTree(root)
   const rendered = yield* renderTemplate({ files, inputs: { name: input.organization, organization: input.organization } })
-  const manifestFile = rendered.find((file) => file.path === "package.json")
-  if (manifestFile === undefined) return yield* Effect.fail(new Error("The published template has no package.json."))
+  const maybeManifestFile = Array.findFirst(rendered, (file) => file.path === "package.json")
+  if (Option.isNone(maybeManifestFile)) return yield* Effect.fail(new Error("The published template has no package.json."))
   const packageName = "jive-abstract-organization"
-  const manifest = yield* Schema.decodeUnknownEffect(Manifest)(manifestFile.contents)
+  const manifest = yield* Schema.decodeUnknownEffect(Manifest)(maybeManifestFile.value.contents)
+  const wholeManifest = yield* Schema.decodeUnknownEffect(WholeManifest)(maybeManifestFile.value.contents)
   if (!Object.hasOwn(manifest.dependencies, packageName)) {
     return yield* Effect.fail(new Error("The published template does not depend on its organization abstract."))
   }
@@ -36,7 +39,7 @@ export const writeBootstrapTemplate = Effect.fn(function* (input: {
     const destination = path.join(input.destination, file.path)
     yield* fs.makeDirectory(path.dirname(destination), { recursive: true })
     yield* fs.writeFileString(destination, file.path === "package.json"
-      ? JSON.stringify({ ...JSON.parse(file.contents), dependencies: { ...manifest.dependencies, [packageName]: `file:${input.abstractDirectory}` } }, null, 2)
+      ? Formatter.formatJson({ ...wholeManifest, dependencies: { ...manifest.dependencies, [packageName]: `file:${input.abstractDirectory}` } }, { space: 2 })
       : file.contents)
   }
 })

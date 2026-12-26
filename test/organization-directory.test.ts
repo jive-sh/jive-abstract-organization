@@ -1,24 +1,24 @@
 import { afterAll, expect, test } from "bun:test"
-import { Effect, Option, Result, pipe } from "effect"
+import { Effect, Option, Result, Schema, pipe } from "effect"
 import { FetchHttpClient, HttpClient } from "effect/http"
 import { GitHubActionsIdTokenRequester } from "../src/deploy/github-actions-id-token"
 import { JiveServerOrganizationDirectory } from "../src/deploy/organization-directory"
 
-const requests: Array<{ path: string; args: unknown; format?: string; authorization: string | null }> = []
-const audiences: Array<string | null> = []
-let refuse = false
+const decodeRequest = Schema.decodeUnknownSync(Schema.Struct({ path: Schema.String, args: Schema.Unknown, format: Schema.String }))
+const requests: Array<ReturnType<typeof decodeRequest> & { readonly maybeAuthorization: Option.Option<string> }> = []
+const audiences: Array<string> = []
+let recorded = JSON.stringify("https://configured.convex.cloud")
 const server = Bun.serve({
   hostname: "127.0.0.1", port: 0,
   async fetch(request) {
     const url = new URL(request.url)
     if (url.pathname === "/oidc") {
-      audiences.push(url.searchParams.get("audience"))
+      audiences.push(...url.searchParams.getAll("audience"))
       expect(request.headers.get("authorization")).toBe("Bearer request-secret")
       return Response.json({ value: "job-secret" })
     }
-    const body = await request.json() as { path: string; args: unknown; format?: string }
-    requests.push({ ...body, authorization: request.headers.get("authorization") })
-    return Response.json({ status: "success", value: refuse ? null : "https://configured.convex.cloud" })
+    requests.push({ ...decodeRequest(await request.json()), maybeAuthorization: Option.fromNullOr(request.headers.get("authorization")) })
+    return new Response(`{"status":"success","value":${recorded}}`, { headers: { "content-type": "application/json" } })
   },
 })
 afterAll(() => server.stop(true))
@@ -35,7 +35,7 @@ const read = (signed: boolean) => Effect.runPromise(pipe(Effect.gen(function* ()
 test("deploy-plan authenticates the read-only build-plan query with the job's token for Jive's API, without a token argument", async () => {
   expect(await read(true)).toEqual(Result.succeed("https://configured.convex.cloud"))
   expect(audiences).toEqual(["https://api.jive.sh"])
-  expect(requests).toEqual([{ path: "organizationBuildPlan:authenticatedUrl", args: [{ name: "acme" }], format: "convex_encoded_json", authorization: "Bearer job-secret" }])
+  expect(requests).toEqual([{ path: "organizationBuildPlan:authenticatedUrl", args: [{ name: "acme" }], format: "convex_encoded_json", maybeAuthorization: Option.some("Bearer job-secret") }])
 })
 
 test("no identity or a refused read fails closed, without an anonymous fallback or secrets in errors", async () => {
@@ -43,9 +43,11 @@ test("no identity or a refused read fails closed, without an anonymous fallback 
   const unsigned = await read(false)
   expect(Result.isFailure(unsigned)).toBe(true)
   expect(requests).toHaveLength(before)
-  refuse = true
+  recorded = "null"
   const rejected = await read(true)
-  expect(Result.isFailure(rejected)).toBe(true)
+  expect(String(Result.isFailure(rejected) ? rejected.failure : rejected)).toContain("the organization acme has no Convex server on Jive: none is recorded")
+  recorded = JSON.stringify("")
+  expect(String(Result.merge(await read(true)))).toContain("the authenticated build-plan read was refused or unavailable")
   for (const result of [unsigned, rejected]) {
     expect(JSON.stringify(result)).not.toContain("job-secret")
     expect(JSON.stringify(result)).not.toContain("request-secret")

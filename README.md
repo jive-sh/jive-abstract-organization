@@ -1133,5 +1133,8 @@ Upgrading to 0.39.0: `keyFunctions` takes only `organization`. An organization t
 `workerPasskeyRpIds` calls `keyFunctionsWith` with both. `signOrganizationPasskey` and `signOrganizationSsh` name the
 `module`. `withKeyComment` is now `commentedPublicKey`, which answers an `Option`.
 
+Upgrading to 0.40.0: `organizationHttpBase` takes only the address Jive recorded. For an origin someone names, call
+`namedHttpBase`.
+
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

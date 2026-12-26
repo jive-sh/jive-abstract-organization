@@ -36,11 +36,11 @@ const program = Effect.gen(function* () {
     }
     const { bootstrapOrganization, bootstrapTarget } = yield* Effect.promise(() => import("../deploy/bootstrap"))
     const request = yield* bootstrapTarget({
-      organization: hook,
-      hosting,
-      url,
-      deployKey: process.env.CONVEX_DEPLOY_KEY,
-      adminKey: process.env.CONVEX_SELF_HOSTED_ADMIN_KEY,
+      maybeOrganization: Option.fromUndefinedOr(hook),
+      maybeHosting: Option.fromUndefinedOr(hosting),
+      maybeUrl: Option.fromUndefinedOr(url),
+      maybeDeployKey: Option.fromUndefinedOr(process.env.CONVEX_DEPLOY_KEY),
+      maybeAdminKey: Option.fromUndefinedOr(process.env.CONVEX_SELF_HOSTED_ADMIN_KEY),
     })
     const status = yield* bootstrapOrganization({ ...request, abstractDirectory: path.resolve(root, abstractDirectory), base })
     return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify({ status })}\n`))
@@ -81,7 +81,7 @@ const program = Effect.gen(function* () {
     case "build":
       return yield* Effect.logInfo("Nothing to build: deploy pushes the Convex app's source")
     case "audit": {
-      const result = yield* runCommand({ spawner, command: path.join(root, "node_modules", ".bin", "tsc"), args: ["--noEmit", "-p", "tsconfig.json"], cwd: root, env: base, stdoutMayBeShown: true })
+      const result = yield* runCommand({ spawner, command: path.join(root, "node_modules", ".bin", "tsc"), args: ["--noEmit", "-p", "tsconfig.json"], cwd: root, env: base, stdoutMayBeShown: true, maybeStdin: Option.none() })
       return yield* Effect.sync(() => process.stderr.write(result.stdout))
     }
     case "upload-artifacts":

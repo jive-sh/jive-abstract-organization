@@ -1,4 +1,4 @@
-import { Effect, Option } from "effect"
+import { Effect, Option, Record } from "effect"
 import { type AbstractCreate, CreateInput, JiveAccount, type OrganizationHosting } from "jive-abstract-abstraction"
 
 /** The `--hosting` options, each with the hosting the server records. */
@@ -16,13 +16,13 @@ export const abstractCreate = {
     hosting: CreateInput.Choice({ *options() { return [...HOSTING.keys()] } }),
   },
   *afterTemplate({ inputs }) {
-    const name = inputs["organization"]
-    const hosting = HOSTING.get(inputs["hosting"] ?? "")
-    if (name === undefined || hosting === undefined) return yield* Effect.fail("jive gave no organization name or hosting")
+    const maybeHosting = Option.flatMap(Record.get(inputs, "hosting"), (picked) => Option.fromUndefinedOr(HOSTING.get(picked)))
+    const maybeOrganization = Option.all({ name: Record.get(inputs, "organization"), hosting: maybeHosting })
+    if (Option.isNone(maybeOrganization)) return yield* Effect.fail("jive gave no organization name or hosting")
     const maybeAccount = yield* Effect.serviceOption(JiveAccount)
     if (Option.isNone(maybeAccount)) {
       return yield* Effect.fail("this jive can't create an organization on Jive; run `jive upgrade`, remove the new package and create it again")
     }
-    yield* maybeAccount.value.createOrganization({ name, hosting })
+    yield* maybeAccount.value.createOrganization(maybeOrganization.value)
   },
 } satisfies AbstractCreate

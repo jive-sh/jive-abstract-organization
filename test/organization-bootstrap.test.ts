@@ -1,25 +1,73 @@
 import { expect, test } from "bun:test"
 import { BunServices } from "@effect/platform-bun"
-import { Effect, FileSystem, Path, Redacted } from "effect"
+import { Effect, FileSystem, Option, Path, Redacted, Schema } from "effect"
 import { bootstrapOrganization, bootstrapTarget } from "../src/deploy/bootstrap"
+import { writeBootstrapTemplate } from "../src/deploy/bootstrap-template"
 
 const key = "prod:fixture|fixture-deploy-key"
 const url = "https://fixture.convex.cloud"
 const organization = "worker-fixture"
+/** What the fixture's backend and CLI remember between commands. */
+const State = Schema.fromJsonString(Schema.Struct({
+  url: Schema.String, app: Schema.String, table: Schema.String, component: Schema.String, variables: Schema.Array(Schema.String), pushes: Schema.Number, failPush: Schema.Boolean,
+}))
+const decodeState = Schema.decodeSync(State)
+const encodeState = Schema.encodeSync(State)
 
 test("bootstrap accepts only a scoped managed key or a self-hosted admin key", async () => {
-  const request = { organization, url, hosting: "managed", deployKey: key, adminKey: undefined }
-  const managed = await Effect.runPromise(bootstrapTarget(request))
-  expect(managed.target).toEqual({ hosting: "managed", url, deployKey: Redacted.make(key) })
-  for (const deployKey of ["project:fixture|secret", "preview:fixture|secret", "unscoped", undefined]) {
-    await expect(Effect.runPromise(bootstrapTarget({ ...request, deployKey }))).rejects.toThrow("deployment-scoped")
+  const request = {
+    maybeOrganization: Option.some(organization), maybeUrl: Option.some(url), maybeHosting: Option.some("managed"),
+    maybeDeployKey: Option.some(key), maybeAdminKey: Option.none<string>(),
   }
-  await expect(Effect.runPromise(bootstrapTarget({ ...request, adminKey: "ambiguous" }))).rejects.toThrow("deployment-scoped")
-  await expect(Effect.runPromise(bootstrapTarget({ ...request, url: "https://user:secret@fixture.convex.cloud" }))).rejects.toThrow("HTTPS origin")
-  const selfHosted = await Effect.runPromise(bootstrapTarget({
-    ...request, hosting: "self-hosted", url: "http://127.0.0.1:3210", deployKey: undefined, adminKey: "fixture-admin-key",
-  }))
+  const managed = await Effect.runPromise(bootstrapTarget(request))
+  expect(managed).toEqual({ organization, target: { hosting: "managed", url, deployKey: Redacted.make(key) } })
+  for (const maybeDeployKey of [...["project:fixture|secret", "preview:fixture|secret", "unscoped"].map(Option.some), Option.none<string>()]) {
+    await expect(Effect.runPromise(bootstrapTarget({ ...request, maybeDeployKey }))).rejects.toThrow("deployment-scoped")
+  }
+  await expect(Effect.runPromise(bootstrapTarget({ ...request, maybeAdminKey: Option.some("ambiguous") }))).rejects.toThrow("deployment-scoped")
+  await expect(Effect.runPromise(bootstrapTarget({ ...request, maybeUrl: Option.some("https://user:secret@fixture.convex.cloud") }))).rejects.toThrow("HTTPS origin")
+  await expect(Effect.runPromise(bootstrapTarget({ ...request, maybeUrl: Option.none() }))).rejects.toThrow("Expected a Convex deployment URL.")
+  for (const maybeOrganization of [Option.none<string>(), Option.some("Worker_Fixture"), Option.some("ab")]) {
+    await expect(Effect.runPromise(bootstrapTarget({ ...request, maybeOrganization }))).rejects.toThrow("Expected an organization name")
+  }
+  const selfHostedRequest = {
+    ...request, maybeHosting: Option.some("self-hosted"), maybeUrl: Option.some("http://127.0.0.1:3210"), maybeDeployKey: Option.none<string>(), maybeAdminKey: Option.some("fixture-admin-key"),
+  }
+  const selfHosted = await Effect.runPromise(bootstrapTarget(selfHostedRequest))
   expect(selfHosted.target).toEqual({ hosting: "selfHosted", url: "http://127.0.0.1:3210", adminKey: Redacted.make("fixture-admin-key") })
+  for (const refused of [{ maybeAdminKey: Option.some(" ") }, { maybeAdminKey: Option.none<string>() }, { maybeDeployKey: Option.some(key) }, { maybeHosting: Option.none<string>() }]) {
+    await expect(Effect.runPromise(bootstrapTarget({ ...selfHostedRequest, ...refused }))).rejects.toThrow("deployment-scoped")
+  }
+})
+
+test("the published template is written only when it is an organization's, with the installed abstract in place of its own", async () => {
+  await Effect.runPromise(Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    const path = yield* Path.Path
+    const fixture = yield* fs.makeTempDirectoryScoped({ prefix: "jive-bootstrap-template-test-" })
+    const destination = path.join(fixture, "destination")
+    const write = writeBootstrapTemplate({ abstractDirectory: fixture, destination, organization })
+    yield* fs.makeDirectory(path.join(fixture, "template"))
+    yield* fs.writeFileString(path.join(fixture, "template", "README.md.ejs"), "# <%= organization %>")
+    expect(String(yield* Effect.flip(write))).toContain("The published template has no package.json.")
+    const manifest = path.join(fixture, "template", "package.json.ejs")
+    yield* fs.writeFileString(manifest, JSON.stringify({ name: "<%= name %>", dependencies: { effect: "4.1.7" } }))
+    expect(String(yield* Effect.flip(write))).toContain("The published template does not depend on its organization abstract.")
+    expect(yield* fs.exists(destination)).toBe(false)
+    yield* fs.writeFileString(manifest, JSON.stringify({ name: "<%= name %>", dependencies: { "jive-abstract-organization": "link:../..", effect: "4.1.7" }, private: true, jive: {} }))
+    yield* write
+    // Every field stays where the template has it.
+    expect(yield* fs.readFileString(path.join(destination, "package.json"))).toBe(`{
+  "name": "${organization}",
+  "dependencies": {
+    "jive-abstract-organization": "file:${fixture}",
+    "effect": "4.1.7"
+  },
+  "private": true,
+  "jive": {}
+}`)
+    expect(yield* fs.readFileString(path.join(destination, "README.md"))).toBe(`# ${organization}`)
+  }).pipe(Effect.scoped, Effect.provide(BunServices.layer)))
 })
 
 test("worker bootstrap guards the target, preserves keys, and recognizes a completed push", async () => {
@@ -33,11 +81,11 @@ test("worker bootstrap guards the target, preserves keys, and recognizes a compl
     const adminKey = "fixture-admin-key"
     const backend = yield* Effect.acquireRelease(
       Effect.sync(() => Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-        const query = await request.json() as { path: string }
+        const query = Schema.decodeUnknownSync(Schema.Struct({ path: Schema.String }))(await request.json())
         if (request.headers.get("Authorization") !== `Convex ${adminKey}` || query.path !== "_system/frontend/components:list") {
-          return new Response(null, { status: 403 })
+          return new Response("", { status: 403 })
         }
-        const { component } = await Bun.file(state).json()
+        const { component } = decodeState(await Bun.file(state).text())
         return Response.json({ status: "success", value: component ? [{ path: component }] : [] })
       } })),
       (server) => Effect.promise(() => server.stop(true)),
@@ -81,26 +129,26 @@ else if (command === "deploy") {
 else process.exit(5)
 `, { mode: 0o700 })
 
-    const initial = { url, app: "", table: "", component: "", variables: ["CONNECTION_KEY"], pushes: 0, failPush: false }
-    const writeState = (changes: Partial<typeof initial> = {}) => fs.writeFileString(state, JSON.stringify({ ...initial, ...changes }))
-    const readState = () => Effect.map(fs.readFileString(state), (contents): typeof initial => JSON.parse(contents))
+    const initial: typeof State.Type = { url, app: "", table: "", component: "", variables: ["CONNECTION_KEY"], pushes: 0, failPush: false }
+    const writeState = (next: typeof State.Type) => fs.writeFileString(state, encodeState(next))
+    const readState = () => Effect.map(fs.readFileString(state), decodeState)
     const bootstrap = (name = organization, hosting: "managed" | "selfHosted" = "selfHosted") => bootstrapOrganization({
       abstractDirectory: fixture, organization: name, target: hosting === "managed"
         ? { hosting, url, deployKey: Redacted.make(key) }
         : { hosting, url: backend.url.origin, adminKey: Redacted.make(adminKey) },
-      base: { PATH: `${fixture}:${process.env.PATH ?? ""}`, HOME: fixture },
+      base: { PATH: `${fixture}:${Option.getOrThrow(Option.fromUndefinedOr(process.env.PATH))}`, HOME: fixture },
     })
-    yield* writeState({ url: "https://other.convex.cloud" })
+    yield* writeState({ ...initial, url: "https://other.convex.cloud" })
     expect(String(yield* Effect.flip(bootstrap(organization, "managed")))).toMatch(/different Convex deployment/)
 
-    for (const changes of [{ component: "existingComponent" }, { app: "existing" }, { table: "existingTable" }, { variables: ["ORGANIZATION_GITHUB_OWNER_LOGIN"] }]) {
-      yield* writeState(changes)
+    for (const occupied of [{ ...initial, component: "existingComponent" }, { ...initial, app: "existing" }, { ...initial, table: "existingTable" }, { ...initial, variables: ["ORGANIZATION_GITHUB_OWNER_LOGIN"] }]) {
+      yield* writeState(occupied)
       const before = yield* readState()
       expect(String(yield* Effect.flip(bootstrap()))).toMatch(/different Convex deployment|already contains/)
       expect(yield* readState()).toEqual(before)
     }
 
-    yield* writeState({ failPush: true })
+    yield* writeState({ ...initial, failPush: true })
     const failed = yield* Effect.flip(bootstrap())
     expect(String(failed)).toContain("Could not push the default organization template to Convex.")
     expect(String(failed)).not.toContain(adminKey)
@@ -108,7 +156,7 @@ else process.exit(5)
     expect(afterFailure.variables).toEqual(["CONNECTION_KEY", "WORKER_SIGNING_KEY"])
     expect(afterFailure.pushes).toBe(0)
 
-    yield* writeState({ variables: afterFailure.variables })
+    yield* writeState({ ...initial, variables: afterFailure.variables })
     expect(yield* bootstrap()).toBe("bootstrapped")
     expect(yield* bootstrap()).toBe("already-bootstrapped")
     expect(String(yield* Effect.flip(bootstrap("different-org")))).toMatch(/already contains/)

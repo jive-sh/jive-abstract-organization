@@ -1,4 +1,4 @@
-import { Result } from "effect"
+import { Option, Predicate, Result } from "effect"
 
 /**
  * The environment variables that name the organization's own repository, the one its server is deployed from and the
@@ -27,12 +27,13 @@ const NAME = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/
 const NUMERIC_ID = /^[1-9][0-9]{0,15}$/
 
 /** The repository the deploy recorded, or which variable is missing or malformed. */
-export const sourceRepositoryOf = (env: Readonly<Record<string, string | undefined>>): Result.Result<SourceRepository, string> => {
-  const name = env[SOURCE_REPOSITORY_VARIABLE]
-  const immutableId = env[SOURCE_REPOSITORY_ID_VARIABLE]
-  const ownerImmutableId = env[SOURCE_OWNER_ID_VARIABLE]
-  if (name === undefined || !NAME.test(name)) return Result.fail(`this server doesn't know its own repository yet (${SOURCE_REPOSITORY_VARIABLE}); the organization's deploy sets it`)
-  if (immutableId === undefined || !NUMERIC_ID.test(immutableId)) return Result.fail(`this server doesn't know its repository's GitHub id yet (${SOURCE_REPOSITORY_ID_VARIABLE}); the organization's deploy sets it`)
-  if (ownerImmutableId === undefined || !NUMERIC_ID.test(ownerImmutableId)) return Result.fail(`this server doesn't know its repository's owner id yet (${SOURCE_OWNER_ID_VARIABLE}); the organization's deploy sets it`)
-  return Result.succeed({ id: name.toLowerCase(), immutableId, ownerImmutableId, branch: DEPLOYED_BRANCH })
+export const sourceRepositoryOf = (env: Readonly<Record<string, unknown>>): Result.Result<SourceRepository, string> => {
+  const wellFormed = (variable: string, form: RegExp) => Option.filter(Option.liftPredicate(Predicate.isString)(env[variable]), (value) => form.test(value))
+  const maybeName = wellFormed(SOURCE_REPOSITORY_VARIABLE, NAME)
+  const maybeImmutableId = wellFormed(SOURCE_REPOSITORY_ID_VARIABLE, NUMERIC_ID)
+  const maybeOwnerImmutableId = wellFormed(SOURCE_OWNER_ID_VARIABLE, NUMERIC_ID)
+  if (Option.isNone(maybeName)) return Result.fail(`this server doesn't know its own repository yet (${SOURCE_REPOSITORY_VARIABLE}); the organization's deploy sets it`)
+  if (Option.isNone(maybeImmutableId)) return Result.fail(`this server doesn't know its repository's GitHub id yet (${SOURCE_REPOSITORY_ID_VARIABLE}); the organization's deploy sets it`)
+  if (Option.isNone(maybeOwnerImmutableId)) return Result.fail(`this server doesn't know its repository's owner id yet (${SOURCE_OWNER_ID_VARIABLE}); the organization's deploy sets it`)
+  return Result.succeed({ id: maybeName.value.toLowerCase(), immutableId: maybeImmutableId.value, ownerImmutableId: maybeOwnerImmutableId.value, branch: DEPLOYED_BRANCH })
 }

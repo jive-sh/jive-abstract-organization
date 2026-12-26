@@ -30,12 +30,12 @@ export const runCommand = (input: {
   readonly cwd: string
   readonly env: Readonly<Record<string, string>>
   readonly stdoutMayBeShown: boolean
-  readonly maybeStdin?: Option.Option<Redacted.Redacted<string>>
+  readonly maybeStdin: Option.Option<Redacted.Redacted<string>>
 }) =>
   pipe(
     Effect.gen(function* () {
       const stdin = pipe(
-        input.maybeStdin ?? Option.none(),
+        input.maybeStdin,
         Option.match({
           onNone: () => "ignore" as const,
           onSome: (secret) => Stream.make(new TextEncoder().encode(Redacted.value(secret))),

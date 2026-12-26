@@ -1,6 +1,6 @@
 import { ConvexHttpClient } from "convex/browser"
 import { makeFunctionReference } from "convex/server"
-import { Context, Data, Effect, pipe, Redacted, Schema } from "effect"
+import { Context, Data, Effect, Option, pipe, Redacted, Schema } from "effect"
 import type { IGitHubActionsIdTokens } from "./github-actions-id-token"
 
 export class NoConvexServer extends Data.TaggedError("NoConvexServer")<{ readonly organization: string; readonly cause: unknown }> {
@@ -15,6 +15,9 @@ export interface IOrganizationDirectory {
 }
 
 export class OrganizationDirectory extends Context.Service<OrganizationDirectory, IOrganizationDirectory>()("OrganizationDirectory") {}
+
+/** What Jive's server answers: the address it recorded, or null for none. */
+const RecordedUrl = Schema.OptionFromNullOr(Schema.NonEmptyString)
 
 /** The audience a job asks GitHub for when it calls Jive's server. */
 export const JIVE_API_AUDIENCE = "https://api.jive.sh"
@@ -37,7 +40,8 @@ export class JiveServerOrganizationDirectory implements IOrganizationDirectory {
       try: () => client.query(makeFunctionReference<"query", { name: string }, unknown>("organizationBuildPlan:authenticatedUrl"), { name: organization }),
       catch: failed,
     })
-    if (value === null) return yield* Effect.fail(new NoConvexServer({ organization, cause: "none is recorded" }))
-    return yield* pipe(Schema.decodeUnknownEffect(Schema.NonEmptyString)(value), Effect.mapError(failed))
+    const maybeUrl = yield* pipe(Schema.decodeUnknownEffect(RecordedUrl)(value), Effect.mapError(failed))
+    if (Option.isNone(maybeUrl)) return yield* Effect.fail(new NoConvexServer({ organization, cause: "none is recorded" }))
+    return maybeUrl.value
   }
 }
