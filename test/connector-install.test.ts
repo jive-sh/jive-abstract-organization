@@ -57,7 +57,7 @@ describe("a connector the organization doesn't install", () => {
     { outcome: { status: "refused" as const, reason: "Not this one." }, said: refusal("Not this one.") },
   ])("is added the organization's own way where it has one: $outcome.status", async ({ outcome, said }) => {
     const asked: Array<unknown> = []
-    const own: Server = { ...COMMITS, settings: { installConnector: (_ctx, args) => { asked.push(args); return Promise.resolve(outcome) } } }
+    const own: Server = { ...COMMITS, settings: { ...COMMITS.settings, maybeInstallConnector: Option.some((_ctx, args) => { asked.push(args); return Promise.resolve(outcome) }) } }
     expect(await connect(own)).toEqual({ answer: said, calls: [] })
     expect(asked).toEqual([{ package: "jive-connector-sentry" }])
   })

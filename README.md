@@ -41,7 +41,8 @@ server, built from this abstract and deployed from the organization's repository
   `auth.config.ts` imports this from `app/auth-config.js`, which loads neither the workflows nor the connectors'
   functions.
 - For the app's function modules:
-  - `connectorFunctions({ organization, installed, components, signInOf? })`, the functions over the connectors (below).
+  - `connectorFunctions({ ...CONNECTOR_DEFAULTS, organization, installed, components })`, the functions over the connectors (below).
+    What an organization says of its own (`ConnectorSettings`, `signInOf` for one) follows the defaults.
   - `computeFunctions({ organization, mount, system, components })`: `allow`, `run`, `get`, `remove`, `createFilesystem` and
     `removeFilesystem` over the organization's compute connector. Existing apps can also export `createVolume` and
     `removeVolume` as aliases. The HTTP action `workerReport` is routed by `http.ts` at
@@ -1140,6 +1141,12 @@ Upgrading to 0.48.0: the `/ci/pages/*` routes and what served them are gone. In 
    out of `schema.ts`. The rows of those tables stay in the database until someone deletes them.
 2. Right after its deploy, every repository that publishes to GitHub Pages moves to `jive-abstract-app-github-pages` 0.5.0 or
    later. An older one can't publish on the new server, and 0.5.0 can't publish on the old one.
+
+Upgrading to 0.52.0: `connectorFunctions` takes every setting, and an `Option` for one that may be absent. In `connectors.ts` and
+`http.ts`:
+1. Spread the defaults first: `connectorFunctions({ ...CONNECTOR_DEFAULTS, organization, installed: connectors, … })`.
+2. `repositoryAccounts` becomes `maybeRepositoryAccounts: Option.some(repositoryAccounts)`. `installBlocked` and `installConnector`
+   become `maybeInstallBlocked` and `maybeInstallConnector` in the same way.
 
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

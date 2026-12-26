@@ -3,7 +3,7 @@ import { componentsGeneric, defineSchema, makeFunctionReference, queryGeneric } 
 import { convexTest } from "convex-test"
 import { Option } from "effect"
 import { connectionMoveTables } from "../app/connectors/connection-moves"
-import { connectorFunctions } from "../app/connectors/functions"
+import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions"
 import type { InstalledConnector } from "../app/connectors/inventory"
 import { PLAIN } from "./github-pipeline"
 
@@ -18,8 +18,8 @@ const start = () => {
   const pins: Array<{ readonly from: string; readonly to: string }> = []
   const unused = () => Promise.reject(new Error("no move asks for this"))
   const functions = connectorFunctions({
-    organization: "acme", installed: [OLD, NEW], components: componentsGeneric(),
-    repositoryAccounts: { list: unused, resolve: unused, observeJob: unused, reconcileSignIn: unused, movePins: (_ctx, move) => { pins.push(move); return Promise.resolve() } },
+    ...CONNECTOR_DEFAULTS, organization: "acme", installed: [OLD, NEW], components: componentsGeneric(),
+    maybeRepositoryAccounts: Option.some({ list: unused, resolve: unused, observeJob: unused, reconcileSignIn: unused, movePins: (_ctx, move) => { pins.push(move); return Promise.resolve() } }),
   })
   const app = convexTest(defineSchema(connectionMoveTables), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),

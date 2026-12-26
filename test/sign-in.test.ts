@@ -5,7 +5,7 @@ import { Array, Option, Record } from "effect"
 import { githubIdentity } from "jive-connector-github"
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims"
 import { connectorCliTables } from "../app/connectors/cli-tables"
-import { connectorFunctions } from "../app/connectors/functions"
+import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions"
 import type { InstalledConnector } from "../app/connectors/inventory"
 import { GITHUB_ACTIONS_ISSUER, older, PLAIN, WITH_GITHUB } from "./github-pipeline"
 
@@ -58,7 +58,7 @@ interface Server {
   readonly present: object
 }
 const SERVER: Server = {
-  installed: [GITHUB, DIGITALOCEAN, CLOUDFLARE, JIRA], settings: {},
+  installed: [GITHUB, DIGITALOCEAN, CLOUDFLARE, JIRA], settings: CONNECTOR_DEFAULTS,
   request: { status: "ready", warning: "Can read repositories." }, poll: { status: "pending", pollAfterMs: 7000 }, present: started,
 }
 
@@ -164,7 +164,7 @@ describe("the organization's connectors, grouped", () => {
 
   test("say why this organization takes no new connector, where it says so", async () => {
     expect(await start(SERVER).owner.groups()).not.toHaveProperty("installBlocked")
-    expect(await start({ ...SERVER, settings: { installBlocked: "Not now." } }).owner.groups()).toMatchObject({ canConnect: true, installBlocked: "Not now." })
+    expect(await start({ ...SERVER, settings: { ...CONNECTOR_DEFAULTS, maybeInstallBlocked: Option.some("Not now.") } }).owner.groups()).toMatchObject({ canConnect: true, installBlocked: "Not now." })
   })
 
   test("warn of what a new credential may do only for a connector that offers a selection, and pass on its refusal", async () => {
@@ -294,10 +294,10 @@ describe("an owner's sign-in", () => {
   test("settles the account each repository uses before a sign-in starts and after it connects, and not otherwise", async () => {
     const settled: Array<{ readonly mount: string; readonly activate: boolean }> = []
     const unused = () => Promise.reject(new Error("nothing here asks for this"))
-    const settings: Settings = { repositoryAccounts: {
+    const settings: Settings = { ...CONNECTOR_DEFAULTS, maybeRepositoryAccounts: Option.some({
       list: () => Promise.resolve([]), resolve: unused, observeJob: unused,
       reconcileSignIn: (_ctx, mount, activate) => { settled.push({ mount, activate }); return Promise.resolve(NULL) },
-    } }
+    }) }
     const pending = start({ ...SERVER, settings })
     await pending.owner.startSignIn("gitHostGithub")
     expect(settled).toEqual([{ mount: "gitHostGithub", activate: true }])

@@ -4,7 +4,7 @@ import { v } from "convex/values"
 import { convexTest } from "convex-test"
 import { Array, Option, Record, Schema } from "effect"
 import { connectorCliTables } from "../app/connectors/cli-tables"
-import { connectorFunctions } from "../app/connectors/functions"
+import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions"
 import type { InstalledConnector } from "../app/connectors/inventory"
 import type { DeploySetupReport, DeploySetupResourceInput } from "../app/connectors/setup"
 import { PLAIN } from "./github-pipeline"
@@ -129,7 +129,7 @@ const start = async (server: typeof SERVER) => {
     }
     return reply
   }
-  const connectors = connectorFunctions({ organization: ORGANIZATION, installed: server.connectors.map(installedOf), components: server.components })
+  const connectors = connectorFunctions({ ...CONNECTOR_DEFAULTS, organization: ORGANIZATION, installed: server.connectors.map(installedOf), components: server.components })
   const app = convexTest(defineSchema(connectorCliTables), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
     "./convex/connectors.ts": () => Promise.resolve(connectors),

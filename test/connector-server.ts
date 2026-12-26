@@ -6,7 +6,7 @@ import { githubIdentity } from "jive-connector-github"
 import { JOB_TOKEN_MAX_AGE_MS } from "../app/ci-gate/claims"
 import { installCiHttp } from "../app/ci-gate/http"
 import { connectorCliTables } from "../app/connectors/cli-tables"
-import { connectorFunctions } from "../app/connectors/functions"
+import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions"
 import type { InstalledConnector } from "../app/connectors/inventory"
 import { resourceTables } from "../app/workflows/resources"
 import { GITHUB_ACTIONS_ISSUER, PLAIN } from "./github-pipeline"
@@ -95,6 +95,7 @@ const offered = (provider: string, resourceTypes: ReadonlyArray<ReturnType<typeo
   accounts: [],
   answer: { status: "done" },
   signIn: SIGN_IN,
+  disconnect: { status: "disconnected" },
 })
 
 export interface Connector {
@@ -107,6 +108,8 @@ export interface Connector {
   /** What every function of its resource types answers. */
   readonly answer: unknown
   readonly signIn: SignIn
+  /** What it answers when an account is disconnected. */
+  readonly disconnect: object
 }
 /** What a connector answers while a person signs in to it. An account that connects is listed from then on. */
 interface SignIn {
@@ -151,7 +154,7 @@ interface Rows {
 export const NO_ROWS: Rows = { connectorConnectionAliases: [], connectorProviderDefaults: [], connectorRepositoryBindings: [], resourceBindings: [], connectorPendingConnects: [] }
 export const SERVER: Server = {
   installed: [GITHUB, MAPLE, DATADOG],
-  settings: {},
+  settings: CONNECTOR_DEFAULTS,
   connectors: {
     github: { ...offered("git-host", [resourceType("repository", "repositories")]), accounts: [account("gh-1")] },
     observabilityMaple: { ...OBSERVABILITY, accounts: [account("m-1"), account("m-2")] },
@@ -216,9 +219,10 @@ export const start = async (server: Server) => {
           return signIn.connect
         })),
         disconnect: actionGeneric(recording("disconnect", ({ connection }) => {
-          ended.add(connection)
-          return { status: "disconnected" }
+          if (Predicate.hasProperty(connector.disconnect, "status") && connector.disconnect.status === "disconnected") ended.add(connection)
+          return connector.disconnect
         })),
+        issue: actionGeneric(recording("issue", () => ({ status: "issued", credential: "one-use" }))),
       }),
       [`./${mount}/deviceSignIn.ts`]: () => Promise.resolve({
         start: actionGeneric(recording("start", () => signIn.start)),
@@ -227,6 +231,7 @@ export const start = async (server: Server) => {
           return signIn.poll
         })),
         present: queryGeneric(recording("present", () => signIn.present)),
+        diagnostics: queryGeneric(recording("diagnostics", () => ["one attempt"])),
       }),
       ...Object.fromEntries(RESOURCE_MODULES.map((module) => [`./${mount}/${module}.ts`, () => Promise.resolve(
         Object.fromEntries(["create", "get", "list", "update", "remove", "ingestBatch"].map((name) => [name, actionGeneric(recording(`${module}.${name}`, () => connector.answer))])),

@@ -157,10 +157,10 @@ describe("which connection it runs on", () => {
     const unused = () => Promise.reject(new Error("on asks for no such thing"))
     const choosing = (rows: ReadonlyArray<object>, accounts: ReadonlyMap<string, string>) => {
       const asked: Array<unknown> = []
-      const server: Server = { ...bound(...rows), settings: { repositoryAccounts: {
+      const server: Server = { ...bound(...rows), settings: { ...SERVER.settings, maybeRepositoryAccounts: Option.some({
         list: unused, observeJob: unused, reconcileSignIn: unused,
         resolve: (_ctx, mount, repository) => { asked.push({ mount, repository }); return Promise.resolve(Option.getOrNull(Option.fromUndefinedOr(accounts.get(mount)))) },
-      } } }
+      }) } }
       return { asked, server }
     }
     const repository = { id: "42", name: "jive-sh/jive" }

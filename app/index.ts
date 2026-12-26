@@ -23,7 +23,7 @@ export { COMPUTE_PROVIDER, workerReportPath } from "./compute/worker-report"
 export { dependencyFunctions, dependencyTables, DEPENDENCIES_HOLDER, SOURCE_OWNER_ID_VARIABLE, SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE } from "./dependencies/index"
 export { lockCallback } from "./dependencies/lock-callback"
 export { PREPARATION_CALLBACK } from "./dependencies/lock-preparation"
-export { connectorFunctions } from "./connectors/functions"
+export { CONNECTOR_DEFAULTS, connectorFunctions, type ConnectorSettings } from "./connectors/functions"
 export {
   CI_DISCOVER_PATH, CI_ON_PATH, connectorCliTables, DEFAULT_CONNECTORS_MODULE, DEFAULT_DEPENDENCIES_MODULE,
   providerSchemaValidator, serializedOperationValidator, serializedResourceArgumentValidator,

@@ -9,7 +9,7 @@ import { installCiHttp } from "../app/ci-gate/http"
 import { computeFunctions } from "../app/compute/functions"
 import { workerReportPath } from "../app/compute/worker-report"
 import { connectorCliTables } from "../app/connectors/cli-tables"
-import { connectorFunctions } from "../app/connectors/functions"
+import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions"
 import { installConnectors } from "../app/connectors/install"
 import type { InstalledConnector } from "../app/connectors/inventory"
 import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./github-pipeline"
@@ -162,6 +162,7 @@ const startServer = (input: {
   readonly signInOf: Readonly<Record<string, (value: string) => string>>
 }) => {
   const connectors = connectorFunctions({
+    ...CONNECTOR_DEFAULTS,
     organization: ORGANIZATION,
     installed: input.connectorsList,
     components: componentsGeneric(),

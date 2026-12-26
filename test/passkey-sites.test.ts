@@ -4,7 +4,7 @@ import { convexTest } from "convex-test"
 import { Option, Schema } from "effect"
 import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims"
 import { findComponentFunction } from "../app/connectors/component-function"
-import { connectorFunctions } from "../app/connectors/functions"
+import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions"
 import type { InstalledConnector } from "../app/connectors/inventory"
 import { WORKER_ISSUER } from "../app/worker-access/claims"
 import { GITHUB_ACTIONS_ISSUER, older, PLAIN, WITH_GITHUB } from "./github-pipeline"
@@ -48,7 +48,7 @@ const start = async (server: { readonly installed: ReadonlyArray<InstalledConnec
     "./convex/_generated/api.ts": () => Promise.resolve({}),
     "./convex/schema.ts": () => import("./keys/convex/schema"),
     "./convex/keys.ts": () => import("./keys/convex/keys"),
-    "./convex/connectors.ts": () => Promise.resolve(connectorFunctions({ organization: ORGANIZATION, installed: server.installed, components: componentsGeneric() })),
+    "./convex/connectors.ts": () => Promise.resolve(connectorFunctions({ ...CONNECTOR_DEFAULTS, organization: ORGANIZATION, installed: server.installed, components: componentsGeneric() })),
   })
   for (const { mount, identity } of INSTALLED) {
     const made = passkeyConnector({ identity, proves: server.proves })
@@ -173,7 +173,7 @@ describe("a signature from the organization's passkey", () => {
     await configure()
     const rows = JSON.stringify(await app.run(({ db }) => db.query("connectorPasskeySigners").collect()))
     for (const mount of ["signs", "signsElsewhere"]) expect(rows).not.toContain((await signerOf(mount)).key)
-    const functions = connectorFunctions({ organization: ORGANIZATION, installed: INSTALLED, components: componentsGeneric() })
+    const functions = connectorFunctions({ ...CONNECTOR_DEFAULTS, organization: ORGANIZATION, installed: INSTALLED, components: componentsGeneric() })
     for (const one of [functions.signPasskey, functions.configurePasskeySigners, functions._storePasskeySigners, functions._passkeySignerMount]) {
       expect(new Map(Object.entries(one)).get("isInternal")).toBe(true)
     }

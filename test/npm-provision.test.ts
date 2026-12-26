@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test"
 import { getFunctionName, httpRouter, makeFunctionReference } from "convex/server"
+import { Option } from "effect"
 import { GITHUB_OWNER_ID_VARIABLE, SHARED_PIPELINE_WORKFLOW_REF } from "../app/ci-gate/claims"
 import { GITHUB_ACTIONS_ISSUER, PLAIN, WITH_GITHUB } from "./github-pipeline"
 import { installCiHttp } from "../app/ci-gate/http"
-import { connectorFunctions } from "../app/connectors/functions"
+import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions"
+import type { RepositoryAccounts } from "../app/connectors/repository-accounts"
 import { CI_NPM_PROVISION_PATH } from "../app/connectors/npm-provision"
 
 test("the npm CI route uses only the signed repository, its pinned account and the exact requested package", async () => {
@@ -30,6 +32,7 @@ test("the npm CI route uses only the signed repository, its pinned account and t
   let reads = 0
   const mounted = "packageRegistryNpm"
   const config = {
+    ...CONNECTOR_DEFAULTS,
     organization: "acme",
     installed: [{ ...PLAIN, mount: mounted, identity: { system: "npm", name: "npm", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } as never }],
     components: {
@@ -38,12 +41,12 @@ test("the npm CI route uses only the signed repository, its pinned account and t
         resource: { instanceId: makeFunctionReference<"query">("fixture:packageInstance") },
       },
     },
-    repositoryAccounts: {
+    maybeRepositoryAccounts: Option.some<RepositoryAccounts>({
       resolve: async (_ctx, mount, repo) => { pins.push({ mount, repo }); return pinned },
       list: async () => [],
       observeJob: async () => null,
       reconcileSignIn: async () => null,
-    },
+    }),
   } satisfies Parameters<typeof connectorFunctions>[0]
   const connectors = connectorFunctions(config)
   const http = httpRouter()
@@ -127,7 +130,7 @@ test("generic connector calls cannot bypass signed npm publisher selection", asy
   const type = makeFunctionReference<"query">("fixture:npmTypes")
   const attached = makeFunctionReference<"query">("fixture:npmAttached")
   const connector = connectorFunctions({
-    organization: "acme",
+    ...CONNECTOR_DEFAULTS, organization: "acme",
     installed: [{ ...PLAIN, mount: "npm", identity: { system: "npm", name: "npm", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } as never }, ...WITH_GITHUB],
     components: { npm: { connection: { types: type, forOrganization: attached } } },
   })
