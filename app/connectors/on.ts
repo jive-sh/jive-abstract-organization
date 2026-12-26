@@ -1,0 +1,190 @@
+import type { GenericActionCtx, GenericDataModel } from "convex/server"
+import { v, type Infer } from "convex/values"
+import { Array, Option, Order, pipe, Record, Result, Schema } from "effect"
+import { pipelineIdentitiesOf } from "../ci-gate/claims"
+import { readCatalog, type ActiveConnection, type Catalog } from "./catalog"
+import { cliCallerOf, type CliCaller } from "./cli-caller"
+import { findNamed, readCliState, type CliState } from "./cli-state"
+import { isValidActionName, isValidProviderName, isValidResourceName } from "./cli-tables"
+import { Refused } from "./connection-answers"
+import type { InstalledConnector } from "./inventory"
+import type { RepositoryAccounts } from "./repository-accounts"
+import { resourceFunctionOf } from "./resource-function"
+
+const STANDARD_CRUD_ACTIONS: ReadonlySet<string> = new Set(["create", "get", "list", "update", "remove"])
+
+export const resolvedConnectionValidator = v.object({
+  ref: v.string(),
+  connector: v.string(),
+  id: v.string(),
+  mount: v.string(),
+  connectionId: v.string(),
+  source: v.union(v.literal("explicit"), v.literal("binding"), v.literal("default")),
+})
+export type ResolvedConnection = Infer<typeof resolvedConnectionValidator>
+
+export const onResultValidator = v.union(
+  v.object({
+    status: v.literal("answered"),
+    connection: resolvedConnectionValidator,
+    result: v.any(),
+  }),
+  v.object({
+    status: v.literal("refused"),
+    reason: v.string(),
+    connection: v.optional(resolvedConnectionValidator),
+  }),
+)
+export type OnResult = Infer<typeof onResultValidator>
+
+/** One action asked for on a provider's resource type, whichever connection it runs on. */
+export interface OnRequest {
+  readonly provider: string
+  readonly resource: string
+  readonly action: string
+  /** The connection to run it on, as a person names one. */
+  readonly maybeConnector: Option.Option<string>
+  /** The workflow a person asks for, whose bindings then count. */
+  readonly maybeWorkflow: Option.Option<string>
+  /** The action's own arguments, or nothing. */
+  readonly args: unknown
+}
+
+interface Chosen {
+  readonly connection: ActiveConnection
+  readonly source: ResolvedConnection["source"]
+}
+/** A connection the organization bound the caller to, or why that one can't be used. None where it bound the caller to none. */
+type Bound = Option.Option<Result.Result<ActiveConnection, string>>
+
+const refused = (reason: string) => ({ status: "refused" as const, reason })
+
+/**
+ * `on <provider>.<resource> <action>`: runs one action of a connector for its caller. The connection is the one the call
+ * names, else the one the organization bound the caller's repository or workflow to, else the provider's default. The
+ * connector is told who calls (`account:<account>`, `repository:<id>` or `ci-job:<id>`) and checks that holder's grants.
+ */
+export const dispatchOnOf = (input: {
+  readonly organization: string
+  readonly installed: ReadonlyArray<InstalledConnector>
+  readonly components: Readonly<Record<string, object>>
+  /** The Convex module that exports the connector functions, whose `_cliState` this reads. */
+  readonly module: string
+  readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>
+}) => {
+  const { organization, components } = input
+  const pipelineIdentities = pipelineIdentitiesOf(input.installed)
+
+  /** The connection a repository or a workflow is bound to. A binding whose connection can't be used refuses, and nothing else is tried. */
+  const findBound = (
+    { provider, resource }: OnRequest,
+    { bindings }: CliState,
+    { active }: Catalog,
+    scope: { readonly kind: "repository" | "workflow"; readonly id: string; readonly name: string },
+  ): Bound => {
+    const isExact = ({ maybeResource }: CliState["bindings"][number]) => Option.contains(maybeResource, resource)
+    const matches = bindings.filter((row) =>
+      row.scopeKind === scope.kind && row.provider === provider && (Option.isNone(row.maybeResource) || isExact(row)) &&
+      (row.scopeId === scope.id || scope.kind === "repository" && row.scopeId.toLowerCase() === scope.name.toLowerCase()))
+    // A binding by the repository's id comes before one by its name, which can be reused; then one for this very resource.
+    const rank = (row: CliState["bindings"][number]): number => (row.scopeId === scope.id ? 0 : 2) + (isExact(row) ? 0 : 1)
+    return Option.map(Array.head(Array.sortWith(matches, rank, Order.Number)), ({ connectionId }) => usable(active, connectionId, scope, { provider, resource }))
+  }
+
+  const provides = ({ types }: ActiveConnection, { provider, resource }: Pick<OnRequest, "provider" | "resource">): boolean =>
+    types.some((one) => one.provider === provider && one.type === resource)
+
+  const usable = (
+    active: ReadonlyArray<ActiveConnection>, connectionId: string,
+    scope: { readonly kind: string; readonly name: string }, asked: Pick<OnRequest, "provider" | "resource">,
+  ): Result.Result<ActiveConnection, string> => pipe(
+    Array.findFirst(active, (one) => one.connectionId === connectionId),
+    Result.fromOption(() => `The bound connection ${connectionId} for ${scope.kind} ${scope.name} is no longer connected.`),
+    Result.filterOrFail((bound) => provides(bound, asked), () => `The bound connection ${connectionId} does not provide ${asked.provider}.${asked.resource}.`),
+  )
+
+  /** The connection a job's repository is bound to, or the only one an owner chose for that repository. */
+  const findRepositoryConnection = async (ctx: GenericActionCtx<GenericDataModel>, request: OnRequest, state: CliState, catalog: Catalog, repository: { readonly id: string; readonly owner: string; readonly name: string }): Promise<Bound> => {
+    const { id } = repository
+    const name = `${repository.owner}/${repository.name}`
+    const bound = findBound(request, state, catalog, { kind: "repository", id, name })
+    if (Option.isSome(bound) || Option.isNone(input.maybeRepositoryAccounts)) return bound
+    const providing = catalog.active.filter((one) => provides(one, request))
+    const pinned: Array<ActiveConnection> = []
+    for (const mount of Array.dedupe(providing.map(({ connector }) => connector.mount))) {
+      const maybePin = Option.fromNullOr(await input.maybeRepositoryAccounts.value.resolve(ctx, mount, { id, name }))
+      pinned.push(...Array.fromOption(Array.findFirst(providing, (one) => one.connector.mount === mount && Option.contains(maybePin, one.componentConnection))))
+    }
+    return pinned.length === 1 ? Option.map(Array.head(pinned), Result.succeed) : Option.none()
+  }
+
+  /** The connection a workflow is bound to for the command line, or the only one its declared resources of this type are bound to. */
+  const findWorkflowConnection = (request: OnRequest, state: CliState, catalog: Catalog, workflow: string): Bound => {
+    const scope = { kind: "workflow" as const, id: workflow, name: workflow }
+    const bound = findBound(request, state, catalog, scope)
+    if (Option.isSome(bound)) return bound
+    const connections = Array.dedupe(state.workflowResourceBindings
+      .filter((row) => row.workflow === workflow && row.provider === request.provider && row.type === request.resource)
+      .map(({ connection }) => connection))
+    if (connections.length > 1) return Option.some(Result.fail(`Workflow ${workflow} binds multiple connections for ${request.provider}.${request.resource}; pass a connector override.`))
+    return Option.map(Array.head(connections), (connectionId) => usable(catalog.active, connectionId, scope, request))
+  }
+
+  const choose = async (ctx: GenericActionCtx<GenericDataModel>, request: OnRequest, caller: CliCaller): Promise<Result.Result<Chosen, string>> => {
+    const { provider, resource, maybeConnector } = request
+    const state = await readCliState(ctx, input.module)
+    const catalog = await readCatalog(ctx, input, state)
+    if (Option.isSome(maybeConnector)) {
+      return pipe(
+        findNamed(catalog.active, maybeConnector.value),
+        Result.fromOption(() => `Connection ${maybeConnector.value} is not an active connection of this organization.`),
+        Result.filterOrFail((named) => provides(named, request), () => `Connection ${maybeConnector.value} does not provide ${provider}.${resource}.`),
+        Result.map((connection) => ({ connection, source: "explicit" })),
+      )
+    }
+    const maybeBound = caller.kind === "person"
+      ? Option.flatMap(request.maybeWorkflow, (workflow) => findWorkflowConnection(request, state, catalog, workflow))
+      : await findRepositoryConnection(ctx, request, state, catalog, caller.job.repository)
+    if (Option.isSome(maybeBound)) return Result.map(maybeBound.value, (connection) => ({ connection, source: "binding" }))
+    const providing = catalog.active.filter((one) => provides(one, request))
+    return pipe(
+      Option.flatMap(Record.get(catalog.defaults, provider), (chosen) => Array.findFirst(providing, ({ connectionId }) => connectionId === chosen.connectionId)),
+      Option.orElse(() => Array.head(providing)),
+      Result.fromOption(() => `No connected connector provides ${provider}.${resource} for this organization.`),
+      Result.map((connection) => ({ connection, source: "default" })),
+    )
+  }
+
+  return async (ctx: GenericActionCtx<GenericDataModel>, request: OnRequest): Promise<OnResult> => {
+    const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true })
+    if (who.status !== "allowed") return refused(who.reason)
+    const { provider, resource, action, maybeWorkflow } = request
+    if (!isValidProviderName(provider) || !isValidResourceName(resource) || !isValidActionName(action)) return refused("Expected valid provider, resource, and action names.")
+    if (Option.isSome(maybeWorkflow) && who.caller.kind !== "person") return refused("CI jobs may not specify a workflow scope.")
+    if (Option.exists(maybeWorkflow, ({ length }) => length === 0 || length > 200)) return refused("Expected a valid workflow name.")
+
+    const chosen = await choose(ctx, request, who.caller)
+    if (Result.isFailure(chosen)) return refused(chosen.failure)
+    const { connection: { connector, componentConnection, connectionId, id, ref, maybeProviders }, source } = chosen.success
+    const { system } = connector.identity
+    const connection: ResolvedConnection = { ref, connector: system, id, mount: connector.mount, connectionId, source }
+    const refusedOn = (reason: string): OnResult => ({ status: "refused", reason, connection })
+
+    if (Option.isNone(maybeProviders)) return refusedOn(`Connector ${system} does not expose connection.schema; upgrade it to jive-abstract-connector 0.12.0 or later.`)
+    const maybeType = Option.flatMap(Array.findFirst(maybeProviders.value, (one) => one.provider === provider), ({ resourceTypes }) =>
+      Array.findFirst(resourceTypes, ({ name }) => name === resource))
+    if (Option.isNone(maybeType)) return refusedOn(`Connector ${system} does not provide ${provider}.${resource}.`)
+    const { module, operations } = maybeType.value
+    if (!STANDARD_CRUD_ACTIONS.has(action) && !operations.some(({ name }) => name === action)) return refusedOn(`${provider}.${resource} has no action ${action} on ${system}.`)
+
+    const target = await resourceFunctionOf({
+      findAddress: () => Promise.resolve(Option.some({ connector, componentConnection })), components, module, function: action, args: request.args,
+    })
+    if (target.status === "refused") return refusedOn(target.reason)
+    const result: unknown = await ctx.runAction(target.reference, { ...target.args, connection: componentConnection, caller: { holder: who.caller.holder, organization } })
+    return Option.match(Schema.decodeUnknownOption(Refused)(result), {
+      onNone: () => ({ status: "answered" as const, connection, result }),
+      onSome: ({ reason }) => refusedOn(reason),
+    })
+  }
+}

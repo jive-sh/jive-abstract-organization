@@ -1,9 +1,10 @@
-import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric, type GenericSchema } from "convex/server"
+import { actionGeneric, componentsGeneric, defineSchema, httpRouter, makeFunctionReference, mutationGeneric, queryGeneric, type GenericSchema } from "convex/server"
 import { convexTest } from "convex-test"
-import { Array, Option, Predicate, Struct } from "effect"
+import { Array, Option, Predicate, Record, Struct } from "effect"
 import type { ConnectorConnectDeclaration } from "jive-abstract-connector"
 import { githubIdentity } from "jive-connector-github"
 import { JOB_TOKEN_MAX_AGE_MS } from "../app/ci-gate/claims"
+import { installCiHttp } from "../app/ci-gate/http"
 import { connectorCliTables } from "../app/connectors/cli-tables"
 import { connectorFunctions } from "../app/connectors/functions"
 import type { InstalledConnector } from "../app/connectors/inventory"
@@ -51,6 +52,17 @@ export const STRANGERS: ReadonlyArray<{ readonly name: string; readonly maybeIde
   ].map(({ name, identity }) => ({ name, maybeIdentity: Option.some(identity) })),
 ]
 
+const RSA = { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }
+const keys = await crypto.subtle.generateKey(RSA, true, ["sign", "verify"])
+const KEY = { alg: "RS256", kid: "ci-key-1" }
+const PIPELINE_KEYS = `data:application/json,${encodeURIComponent(JSON.stringify({ keys: [{ ...await crypto.subtle.exportKey("jwk", keys.publicKey), ...KEY, use: "sig" }] }))}`
+const encoded = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url")
+/** A job's token as GitHub Actions signs it for this organization. */
+export const tokenOf = async ({ issuer, subject, ...claims }: typeof buildJob): Promise<string> => {
+  const unsigned = `${encoded({ ...KEY, typ: "JWT" })}.${encoded({ ...claims, iss: issuer, sub: subject, aud: `jive-organization:${ORGANIZATION}`, exp: nowInSeconds() + 300 })}`
+  return `${unsigned}.${Buffer.from(await crypto.subtle.sign(RSA.name, keys.privateKey, new TextEncoder().encode(unsigned))).toString("base64url")}`
+}
+
 export const DEVICE_CODE: ConnectorConnectDeclaration = { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] }
 export const CREDENTIAL: ConnectorConnectDeclaration = { inputs: [], steps: [{ kind: "done" }] }
 export const REDIRECT: ConnectorConnectDeclaration = { inputs: [], steps: [{ kind: "oauth-pkce" }, { kind: "done" }] }
@@ -77,6 +89,7 @@ const offered = (provider: string, resourceTypes: ReadonlyArray<ReturnType<typeo
   maybeOffers: Option.some(() => resourceTypes.map(({ name, label, description, permissions }) => ({ provider, resourceType: name, label, description, permissions }))),
   maybeSchema: Option.some(() => [{ provider, resourceTypes }]),
   accounts: [],
+  answer: { status: "done" },
 })
 
 export interface Connector {
@@ -86,6 +99,8 @@ export interface Connector {
   readonly maybeSchema: Option.Option<() => unknown>
   /** The organization's accounts, as `connection.forOrganization` lists them. */
   readonly accounts: ReadonlyArray<object>
+  /** What every function of its resource types answers. */
+  readonly answer: unknown
 }
 const OBSERVABILITY = offered("observability", [resourceType("monitor", "monitors"), resourceType("metric", "metrics", [INGEST])])
 export const account = (connection: string) => ({ connection, account: { id: `id-${connection}`, name: `name-${connection}` }, expiresAt: NULL })
@@ -95,6 +110,8 @@ export interface Server {
   readonly installed: ReadonlyArray<InstalledConnector>
   readonly settings: Settings
   readonly connectors: Readonly<Record<"github" | "observabilityMaple" | "observabilityDatadog" | "taskBoardJira", Connector>>
+  /** The organization's `dependencies` functions, which add a package: none for an organization without them. */
+  readonly maybeDependencies: Option.Option<{ readonly additions: unknown; readonly add: unknown }>
   /** The rows the organization's tables hold to begin with, or none for a schema without those tables. */
   readonly maybeRows: Option.Option<Rows>
 }
@@ -102,8 +119,10 @@ interface Rows {
   readonly connectorConnectionAliases: ReadonlyArray<object>
   readonly connectorProviderDefaults: ReadonlyArray<object>
   readonly connectorRepositoryBindings: ReadonlyArray<object>
+  /** What each resource a workflow declares is bound to. */
+  readonly resourceBindings: ReadonlyArray<object>
 }
-export const NO_ROWS: Rows = { connectorConnectionAliases: [], connectorProviderDefaults: [], connectorRepositoryBindings: [] }
+export const NO_ROWS: Rows = { connectorConnectionAliases: [], connectorProviderDefaults: [], connectorRepositoryBindings: [], resourceBindings: [] }
 export const SERVER: Server = {
   installed: [GITHUB, MAPLE, DATADOG],
   settings: {},
@@ -113,6 +132,7 @@ export const SERVER: Server = {
     observabilityDatadog: { ...OBSERVABILITY, accounts: [account("dd-1")] },
     taskBoardJira: offered("task-board", [resourceType("board", "boards")]),
   },
+  maybeDependencies: Option.none(),
   maybeRows: Option.some(NO_ROWS),
 }
 /** The name the organization gave a connection when it was connected. */
@@ -126,15 +146,23 @@ export interface Call {
   readonly name: string
   readonly args: unknown
 }
+const RESOURCE_MODULES = ["repositories", "monitors", "metrics", "boards"]
 const isTable = (name: string): name is keyof Rows => Predicate.hasProperty(NO_ROWS, name)
 
 export const start = async (server: Server) => {
   const calls: Array<Call> = []
   const functions = connectorFunctions({ ...server.settings, organization: ORGANIZATION, installed: server.installed, components: componentsGeneric() })
+  const routes = httpRouter()
+  installCiHttp(routes, { organization: ORGANIZATION, installed: server.installed, operations: functions.ci, pipelineJwks: PIPELINE_KEYS })
   const tables: GenericSchema = Option.isSome(server.maybeRows) ? { ...connectorCliTables, ...resourceTables } : {}
   const app = convexTest(defineSchema(tables), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
     "./convex/connectors.ts": () => Promise.resolve(functions),
+    "./convex/http.ts": () => Promise.resolve({ default: routes }),
+    ...Record.getSomes({ "./convex/dependencies.ts": Option.map(server.maybeDependencies, ({ additions, add }) => () => Promise.resolve({
+      additions: queryGeneric({ args: {}, handler: () => additions }),
+      add: actionGeneric((_ctx, args: Readonly<Record<string, unknown>>) => { calls.push({ mount: "dependencies", name: "add", args }); return add }),
+    })) }),
   })
   for (const [mount, connector] of Object.entries(server.connectors)) {
     if (!server.installed.some((one) => one.mount === mount)) continue
@@ -159,6 +187,9 @@ export const start = async (server: Server) => {
           return { status: "disconnected" }
         })),
       }),
+      ...Object.fromEntries(RESOURCE_MODULES.map((module) => [`./${mount}/${module}.ts`, () => Promise.resolve(
+        Object.fromEntries(["create", "get", "list", "update", "remove", "ingestBatch"].map((name) => [name, actionGeneric(recording(`${module}.${name}`, () => connector.answer))])),
+      )])),
     })
   }
   if (Option.isSome(server.maybeRows)) {

@@ -7,14 +7,15 @@ import { Option, Record } from "effect"
 import { sealCredential } from "jive-abstract-connector"
 import { COMPUTE_PROVIDER, workerReportPath } from "../compute/worker-report"
 import { callerArgument, callerOfCall } from "./caller"
-import { cliFunctions, type InstallConnectorOutcome } from "./cli"
+import { cliFunctions } from "./cli"
 import { connectionMoveFunctions } from "./connection-moves"
 import { connectionValidator, ConnectorInventory, type ConnectionAddress, type InstalledConnector } from "./inventory"
 import { pipelineIdentitiesOf } from "../ci-gate/claims"
+import type { InstallConnector } from "./missing-connector"
 import { CI_NPM_PROVISION_PATH, npmProvision } from "./npm-provision"
 import { passkeyConnectorFunctions } from "./passkey"
 import { resourceFunctionOf } from "./resource-function"
-import { DEFAULT_CONNECTORS_MODULE } from "./cli-tables"
+import { DEFAULT_CONNECTORS_MODULE, DEFAULT_DEPENDENCIES_MODULE } from "./cli-tables"
 import { DEFAULT_KEYS_MODULE } from "../keys/index"
 import { deploySetupFunctions } from "./setup"
 import { signInFunctions } from "./sign-in"
@@ -48,10 +49,7 @@ export const connectorFunctions = (input: {
   /** The Convex module exporting `dependencyFunctions` (`"dependencies"` by default), used when `connect` auto-installs a missing connector. */
   readonly dependenciesModule?: string
   /** Optional override for auto-installing a missing connector package during `connect`. */
-  readonly installConnector?: (
-    ctx: GenericActionCtx<GenericDataModel>,
-    args: { readonly package: string },
-  ) => Promise<InstallConnectorOutcome>
+  readonly installConnector?: InstallConnector
 }) => {
   const { organization } = input
   const pipelineIdentities = pipelineIdentitiesOf(input.installed)
@@ -60,10 +58,10 @@ export const connectorFunctions = (input: {
     organization,
     installed: input.installed,
     components: input.components,
-    ...(input.module === undefined ? {} : { module: input.module }),
-    ...(input.dependenciesModule === undefined ? {} : { dependenciesModule: input.dependenciesModule }),
-    ...(input.repositoryAccounts === undefined ? {} : { repositoryAccounts: input.repositoryAccounts }),
-    ...(input.installConnector === undefined ? {} : { installConnector: input.installConnector }),
+    module: input.module ?? DEFAULT_CONNECTORS_MODULE,
+    dependenciesModule: input.dependenciesModule ?? DEFAULT_DEPENDENCIES_MODULE,
+    maybeRepositoryAccounts: Option.fromUndefinedOr(input.repositoryAccounts),
+    maybeInstallConnector: Option.fromUndefinedOr(input.installConnector),
   })
   const connectorNamed = (mount: string): InstalledConnector => {
     const connector = input.installed.find((one) => one.mount === mount)
@@ -327,8 +325,9 @@ export const connectorFunctions = (input: {
             provider: args.provider,
             resource: args.resource,
             action: args.action,
-            ...(args.connector === undefined ? {} : { connector: args.connector }),
-            ...(args.args === undefined ? {} : { args: args.args }),
+            maybeConnector: Option.fromUndefinedOr(args.connector),
+            maybeWorkflow: Option.none(),
+            args: args.args,
           }),
         {
           provider: ciArguments.string,

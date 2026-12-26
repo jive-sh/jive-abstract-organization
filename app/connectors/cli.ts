@@ -5,7 +5,6 @@ import {
   makeFunctionReference,
   mutationGeneric,
   queryGeneric,
-  type Auth,
   type GenericActionCtx,
   type GenericDataModel,
   type GenericMutationCtx,
@@ -13,40 +12,30 @@ import {
 } from "convex/server"
 import { v, type Infer } from "convex/values"
 import { Array, Option, Record, Schema } from "effect"
-import { callerOf, type Caller } from "../callers"
-import {
-  ciJobHolder,
-  githubOwnerIdOfServer,
-  pipelineCiJobOf,
-  pipelineIdentitiesOf,
-  type PipelineCiJob,
-  type PipelineIdentity,
-} from "../ci-gate/claims"
+import { pipelineIdentitiesOf } from "../ci-gate/claims"
 import {
   discoveredConnectorValidator, providerDefaultValidator, readCatalog, requestedResourceValidator, type ActiveConnection,
 } from "./catalog"
+import { cliCallerOf, type CliCaller } from "./cli-caller"
 import { CliState, findNamed, readCliState, readStoredCliState, type CliModel } from "./cli-state"
 import {
   CI_DISCOVER_PATH,
   CI_ON_PATH,
-  DEFAULT_CONNECTORS_MODULE,
-  DEFAULT_DEPENDENCIES_MODULE,
-  isValidActionName,
   isValidConnectionAlias,
   isValidConnectorSlug,
   isValidProviderName,
   isValidResourceName,
 } from "./cli-tables"
 import { declarationOf, validInputs } from "./connect-declaration"
-import type { ConnectionAddress, InstalledConnector, InventoryReader } from "./inventory"
+import type { InstalledConnector, InventoryReader } from "./inventory"
+import { installMissing, type InstallConnector } from "./missing-connector"
+import { dispatchOnOf, onResultValidator, type OnResult } from "./on"
 import type { RepositoryAccounts } from "./repository-accounts"
 import { signInReachOf } from "./reach"
-import { resourceFunctionOf } from "./resource-function"
 
 const query: QueryBuilder<CliModel, "public"> = queryGeneric
 const internalQuery: QueryBuilder<CliModel, "internal"> = internalQueryGeneric
 
-const STANDARD_CRUD_ACTIONS: ReadonlySet<string> = new Set(["create", "get", "list", "update", "remove"])
 const CONNECTOR_PACKAGE_PREFIX = "jive-connector-"
 
 export const discoveredBindingValidator = v.object({
@@ -114,44 +103,6 @@ export const connectResultValidator = v.union(
 )
 export type ConnectResult = Infer<typeof connectResultValidator>
 
-export const resolvedConnectionValidator = v.object({
-  ref: v.string(),
-  connector: v.string(),
-  id: v.string(),
-  mount: v.string(),
-  connectionId: v.string(),
-  source: v.union(v.literal("explicit"), v.literal("binding"), v.literal("default")),
-})
-export type ResolvedConnection = Infer<typeof resolvedConnectionValidator>
-
-export const onResultValidator = v.union(
-  v.object({
-    status: v.literal("answered"),
-    connection: resolvedConnectionValidator,
-    result: v.any(),
-  }),
-  v.object({
-    status: v.literal("refused"),
-    reason: v.string(),
-    connection: v.optional(resolvedConnectionValidator),
-  }),
-)
-export type OnResult = Infer<typeof onResultValidator>
-
-export type InstallConnectorOutcome =
-  | { readonly status: "committed"; readonly package: string; readonly version: string; readonly commit: string; readonly repository: string }
-  | { readonly status: "installing"; readonly package: string; readonly version: string; readonly commit: string; readonly repository: string; readonly alreadyPending: boolean }
-  | { readonly status: "needsGitHost"; readonly reason: string }
-  | { readonly status: "refused"; readonly reason: string }
-
-type CliCaller =
-  | Caller
-  | { readonly kind: "ci-job"; readonly holder: string; readonly job: PipelineCiJob }
-
-type CliCallerAnswer =
-  | { readonly status: "allowed"; readonly caller: CliCaller }
-  | { readonly status: "refused"; readonly reason: string }
-
 interface ConnectorComponentShape {
   readonly connection: {
     readonly types: any
@@ -192,48 +143,19 @@ const UNAVAILABLE = "This connector sign-in is unavailable."
 const EXPIRED = "This connector sign-in expired. Start it again."
 const AWAITS_REDIRECT = "This connector signs in through a redirect back to Jive, which organization servers don't take yet."
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
-
-export const cliCallerOf = async (
-  ctx: { readonly auth: Auth },
-  input: {
-    readonly organization: string
-    readonly pipelineIdentities: ReadonlyArray<PipelineIdentity>
-    readonly allowNarrowCiJob: boolean
-  },
-): Promise<CliCallerAnswer> => {
-  const maybeIdentity = Option.fromNullOr(await ctx.auth.getUserIdentity())
-  const expected = {
-    organization: input.organization,
-    maybeGithubOwnerId: githubOwnerIdOfServer(),
-    now: Date.now(),
-    pipelineIdentities: input.pipelineIdentities,
-  }
-  const primary = callerOf(maybeIdentity, expected)
-  if (primary.status === "allowed" || !input.allowNarrowCiJob || Option.isNone(maybeIdentity)) return primary
-  const narrow = pipelineCiJobOf(maybeIdentity, expected)
-  if (narrow.status !== "allowed") return narrow
-  return { status: "allowed", caller: { kind: "ci-job", holder: ciJobHolder(narrow.job), job: narrow.job } }
-}
-
 export const cliFunctions = (input: {
   readonly organization: string
   readonly installed: ReadonlyArray<InstalledConnector>
   readonly components: Readonly<Record<string, object>>
-  readonly module?: string
-  readonly dependenciesModule?: string
-  readonly repositoryAccounts?: RepositoryAccounts
-  readonly installConnector?: (
-    ctx: GenericActionCtx<GenericDataModel>,
-    args: { readonly package: string },
-  ) => Promise<InstallConnectorOutcome>
+  /** The Convex module that exports these functions, for references to its internal ones. */
+  readonly module: string
+  readonly dependenciesModule: string
+  readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>
+  readonly maybeInstallConnector: Option.Option<InstallConnector>
 }) => {
-  const { organization } = input
-  const moduleName = input.module ?? DEFAULT_CONNECTORS_MODULE
-  const dependenciesModule = input.dependenciesModule ?? DEFAULT_DEPENDENCIES_MODULE
+  const { organization, module, dependenciesModule, maybeRepositoryAccounts, maybeInstallConnector } = input
   const pipelineIdentities = pipelineIdentitiesOf(input.installed)
-  const internalRef = (name: string) => makeFunctionReference<any>(`${moduleName}:${name}`) as any
+  const internalRef = (name: string) => makeFunctionReference<any>(`${module}:${name}`) as any
 
   const componentOf = (mount: string): ConnectorComponentShape | undefined =>
     input.components[mount] as ConnectorComponentShape | undefined
@@ -267,332 +189,17 @@ export const cliFunctions = (input: {
     }
   }
 
-  const installMissingConnector = async (
-    ctx: GenericActionCtx<GenericDataModel>,
-    slug: string,
-  ): Promise<ConnectResult> => {
-    const packageName = `${CONNECTOR_PACKAGE_PREFIX}${slug}`
-    if (input.installConnector !== undefined) {
-      const outcome = await input.installConnector(ctx, { package: packageName })
-      switch (outcome.status) {
-        case "committed":
-          return {
-            status: "installing",
-            connector: slug,
-            package: outcome.package,
-            version: outcome.version,
-            commit: outcome.commit,
-            repository: outcome.repository,
-            alreadyPending: false,
-          }
-        case "installing":
-          return {
-            status: "installing",
-            connector: slug,
-            package: outcome.package,
-            version: outcome.version,
-            commit: outcome.commit,
-            repository: outcome.repository,
-            alreadyPending: outcome.alreadyPending,
-          }
-        case "needsGitHost":
-          return outcome
-        case "refused":
-          return outcome
-      }
-    }
-
-    try {
-      const additionsResult = await ctx.runQuery(
-        makeFunctionReference<"query">(`${dependenciesModule}:additions`) as any,
-        {},
-      )
-      if (isRecord(additionsResult) && additionsResult["status"] === "read" && Array.isArray(additionsResult["additions"])) {
-        const pending = additionsResult["additions"].find(
-          (row) => isRecord(row) && row["package"] === packageName && row["deployed"] === false,
-        )
-        if (
-          isRecord(pending) &&
-          typeof pending["version"] === "string" &&
-          typeof pending["commit"] === "string" &&
-          typeof pending["repository"] === "string"
-        ) {
-          return {
-            status: "installing",
-            connector: slug,
-            package: packageName,
-            version: pending["version"],
-            commit: pending["commit"],
-            repository: pending["repository"],
-            alreadyPending: true,
-          }
-        }
-      }
-    } catch {
-      // Proceed to attempt `dependencies:add` directly if `additions` is unavailable.
-    }
-
-    let added: unknown
-    try {
-      added = await ctx.runAction(
-        makeFunctionReference<"action">(`${dependenciesModule}:add`) as any,
-        { package: packageName },
-      )
-    } catch {
-      return refused(`Connector ${packageName} is not installed and automatic connector installation is not enabled on this organization.`)
-    }
-    if (!isRecord(added)) return refused(`Could not install ${packageName}.`)
-    if (
-      added["status"] === "committed" &&
-      typeof added["package"] === "string" &&
-      typeof added["version"] === "string" &&
-      typeof added["commit"] === "string" &&
-      typeof added["repository"] === "string"
-    ) {
-      return {
-        status: "installing",
-        connector: slug,
-        package: added["package"],
-        version: added["version"],
-        commit: added["commit"],
-        repository: added["repository"],
-        alreadyPending: false,
-      }
-    }
-    if (added["status"] === "needsGitHost" && typeof added["reason"] === "string") {
-      return { status: "needsGitHost", reason: added["reason"] }
-    }
-    if (added["status"] === "refused" && typeof added["reason"] === "string") {
-      return refused(added["reason"])
-    }
-    return refused(`Could not install ${packageName}.`)
-  }
-
-  const dispatchOn = async (
-    ctx: GenericActionCtx<GenericDataModel>,
-    args: {
-      readonly provider: string
-      readonly resource: string
-      readonly action: string
-      readonly connector?: string | undefined
-      readonly workflow?: string | undefined
-      readonly args?: unknown
-    },
-  ): Promise<OnResult> => {
-    const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true })
-    if (who.status !== "allowed") return refused(who.reason)
-    if (!isValidProviderName(args.provider) || !isValidResourceName(args.resource) || !isValidActionName(args.action)) {
-      return refused("Expected valid provider, resource, and action names.")
-    }
-    if (args.workflow !== undefined && who.caller.kind !== "person") {
-      return refused("CI jobs may not specify a workflow scope.")
-    }
-    if (args.workflow !== undefined && (args.workflow.length === 0 || args.workflow.length > 200)) {
-      return refused("Expected a valid workflow name.")
-    }
-
-    const state = await readCliState(ctx, moduleName)
-    const catalog = await readCatalog(ctx, input, state)
-    const providesTarget = (entry: ActiveConnection) =>
-      entry.types.some((t) => t.provider === args.provider && t.type === args.resource)
-
-    let selected: ActiveConnection | null = null
-    let source: "explicit" | "binding" | "default" = "default"
-
-    // Precedence 1: Explicit `<connector>.<id>` override when passed.
-    if (args.connector !== undefined) {
-      const maybeExplicit = findNamed(catalog.active, args.connector)
-      if (Option.isNone(maybeExplicit)) return refused(`Connection ${args.connector} is not an active connection of this organization.`)
-      if (!providesTarget(maybeExplicit.value)) {
-        return refused(`Connection ${args.connector} does not provide ${args.provider}.${args.resource}.`)
-      }
-      selected = maybeExplicit.value
-      source = "explicit"
-    }
-
-    // Precedence 2: Organization's declared binding for the calling repository or workflow (if present).
-    if (selected === null && who.caller.kind !== "person") {
-      const repo = who.caller.job.repository
-      const repoName = `${repo.owner}/${repo.name}`.toLowerCase()
-      const matches = state.bindings.filter(
-        (row) =>
-          row.scopeKind === "repository" &&
-          (row.scopeId === repo.id || row.scopeId.toLowerCase() === repoName) &&
-          row.provider === args.provider &&
-          (Option.isNone(row.maybeResource) || row.maybeResource.value === args.resource),
-      )
-      if (matches.length > 0) {
-        matches.sort((a, b) => {
-          const aId = a.scopeId === repo.id ? 0 : 1
-          const bId = b.scopeId === repo.id ? 0 : 1
-          if (aId !== bId) return aId - bId
-          const aExact = Option.contains(a.maybeResource, args.resource) ? 0 : 1
-          const bExact = Option.contains(b.maybeResource, args.resource) ? 0 : 1
-          return aExact - bExact
-        })
-        const chosenBinding = matches[0]!
-        const bound = catalog.active.find((entry) => entry.connectionId === chosenBinding.connectionId)
-        if (bound === undefined) {
-          return refused(`The bound connection ${chosenBinding.connectionId} for repository ${repo.owner}/${repo.name} is no longer connected.`)
-        }
-        if (!providesTarget(bound)) {
-          return refused(`The bound connection ${chosenBinding.connectionId} does not provide ${args.provider}.${args.resource}.`)
-        }
-        selected = bound
-        source = "binding"
-      } else if (input.repositoryAccounts !== undefined) {
-        const candidateMounts = new Set(
-          catalog.active.filter(providesTarget).map((entry) => entry.connector.mount),
-        )
-        const pinned: Array<ActiveConnection> = []
-        for (const mount of candidateMounts) {
-          const resolvedComponentConnection = await input.repositoryAccounts.resolve(ctx, mount, {
-            id: repo.id,
-            name: `${repo.owner}/${repo.name}`,
-          })
-          if (resolvedComponentConnection === null) continue
-          const match = catalog.active.find(
-            (entry) => entry.connector.mount === mount && entry.componentConnection === resolvedComponentConnection,
-          )
-          if (match !== undefined && providesTarget(match)) pinned.push(match)
-        }
-        if (pinned.length === 1) {
-          selected = pinned[0]!
-          source = "binding"
-        }
-      }
-    } else if (selected === null && who.caller.kind === "person" && args.workflow !== undefined) {
-      const workflowName = args.workflow
-      const matches = state.bindings.filter(
-        (row) =>
-          row.scopeKind === "workflow" &&
-          row.scopeId === workflowName &&
-          row.provider === args.provider &&
-          (Option.isNone(row.maybeResource) || row.maybeResource.value === args.resource),
-      )
-      if (matches.length > 0) {
-        matches.sort((a, b) => (Option.contains(a.maybeResource, args.resource) ? 0 : 1) - (Option.contains(b.maybeResource, args.resource) ? 0 : 1))
-        const chosenBinding = matches[0]!
-        const bound = catalog.active.find((entry) => entry.connectionId === chosenBinding.connectionId)
-        if (bound === undefined) {
-          return refused(`The bound connection ${chosenBinding.connectionId} for workflow ${workflowName} is no longer connected.`)
-        }
-        if (!providesTarget(bound)) {
-          return refused(`The bound connection ${chosenBinding.connectionId} does not provide ${args.provider}.${args.resource}.`)
-        }
-        selected = bound
-        source = "binding"
-      } else {
-        const wfBindings = state.workflowResourceBindings.filter(
-          (row) => row.workflow === workflowName && row.provider === args.provider && row.type === args.resource,
-        )
-        const uniqueConnections = [...new Set(wfBindings.map((row) => row.connection))]
-        if (uniqueConnections.length > 1) {
-          return refused(`Workflow ${workflowName} binds multiple connections for ${args.provider}.${args.resource}; pass a connector override.`)
-        }
-        if (uniqueConnections.length === 1) {
-          const connectionId = uniqueConnections[0]!
-          const bound = catalog.active.find((entry) => entry.connectionId === connectionId)
-          if (bound === undefined) {
-            return refused(`The bound connection ${connectionId} for workflow ${workflowName} is no longer connected.`)
-          }
-          if (!providesTarget(bound)) {
-            return refused(`The bound connection ${connectionId} does not provide ${args.provider}.${args.resource}.`)
-          }
-          selected = bound
-          source = "binding"
-        }
-      }
-    }
-
-    // Precedence 3: Organization's default connector for `<resource-provider>`.
-    if (selected === null) {
-      const providerDefault = catalog.defaults[args.provider]
-      const defaultMatch = providerDefault === undefined
-        ? undefined
-        : catalog.active.find(
-            (entry) => entry.connectionId === providerDefault.connectionId && providesTarget(entry),
-          )
-      const fallback = defaultMatch ?? catalog.active.find(providesTarget)
-      if (fallback === undefined) {
-        return refused(`No connected connector provides ${args.provider}.${args.resource} for this organization.`)
-      }
-      selected = fallback
-      source = "default"
-    }
-
-    const resolvedMeta: ResolvedConnection = {
-      ref: selected.ref,
-      connector: selected.connector.identity.system,
-      id: selected.id,
-      mount: selected.connector.mount,
-      connectionId: selected.connectionId,
-      source,
-    }
-
-    if (Option.isNone(selected.maybeProviders)) {
-      return {
-        status: "refused",
-        reason: `Connector ${selected.connector.identity.system} does not expose connection.schema; upgrade it to jive-abstract-connector 0.12.0 or later.`,
-        connection: resolvedMeta,
-      }
-    }
-
-    const providerSchema = selected.maybeProviders.value.find((entry) => entry.provider === args.provider)
-    const resourceType = providerSchema?.resourceTypes.find((rt) => rt.name === args.resource)
-    if (resourceType === undefined) {
-      return {
-        status: "refused",
-        reason: `Connector ${selected.connector.identity.system} does not provide ${args.provider}.${args.resource}.`,
-        connection: resolvedMeta,
-      }
-    }
-
-    const actionDeclared =
-      STANDARD_CRUD_ACTIONS.has(args.action) || resourceType.operations.some((op) => op.name === args.action)
-    if (!actionDeclared) {
-      return {
-        status: "refused",
-        reason: `${args.provider}.${args.resource} has no action ${args.action} on ${selected.connector.identity.system}.`,
-        connection: resolvedMeta,
-      }
-    }
-
-    const address: ConnectionAddress = {
-      connector: selected.connector,
-      componentConnection: selected.componentConnection,
-    }
-    const target = await resourceFunctionOf({
-      findAddress: () => Promise.resolve(Option.some(address)),
-      components: input.components,
-      module: resourceType.module,
-      function: args.action,
-      args: args.args,
-    })
-    if (target.status === "refused") {
-      return { status: "refused", reason: target.reason, connection: resolvedMeta }
-    }
-
-    const reply = await ctx.runAction(target.reference, {
-      ...target.args,
-      connection: target.address.componentConnection,
-      caller: { holder: who.caller.holder, organization },
-    })
-    if (isRecord(reply) && reply["status"] === "refused" && typeof reply["reason"] === "string") {
-      return { status: "refused", reason: reply["reason"], connection: resolvedMeta }
-    }
-    return { status: "answered", connection: resolvedMeta, result: reply }
-  }
+  const dispatchOn = dispatchOnOf(input)
 
   const discoverAction = async (ctx: GenericActionCtx<GenericDataModel>): Promise<DiscoverResult> => {
     const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true })
     if (who.status !== "allowed") return refused(who.reason)
-    return await discoverFor(ctx, who.caller, await readCliState(ctx, moduleName))
+    return await discoverFor(ctx, who.caller, await readCliState(ctx, module))
   }
 
   /** The connection a person names, as one of the organization's that is attached now. */
   const findActive = async (ctx: GenericActionCtx<GenericDataModel>, specifier: string): Promise<Option.Option<ActiveConnection>> =>
-    findNamed((await readCatalog(ctx, input, await readCliState(ctx, moduleName))).active, specifier)
+    findNamed((await readCatalog(ctx, input, await readCliState(ctx, module))).active, specifier)
 
   /** Cleans up stored alias and default rows when a connection is disconnected. */
   const forgetConnectionMetadata = async (
@@ -662,7 +269,7 @@ export const cliFunctions = (input: {
             ? trimmed.slice(CONNECTOR_PACKAGE_PREFIX.length)
             : trimmed
           if (!isValidConnectorSlug(slug)) return refused(`"${args.connector}" is not a valid connector name.`)
-          return await installMissingConnector(ctx, slug)
+          return await installMissing(ctx, { connector: slug, package: `${CONNECTOR_PACKAGE_PREFIX}${slug}`, maybeInstallConnector, dependenciesModule })
         }
 
         const connector = maybeConnector.value
@@ -671,7 +278,7 @@ export const cliFunctions = (input: {
         const signInReach = signInReachOf(connector)
         if (signInReach.status === "refused") return refused(signInReach.reason)
 
-        const state = await readCliState(ctx, moduleName)
+        const state = await readCliState(ctx, module)
         const attached: ReadonlyArray<{ readonly connection: string }> =
           await ctx.runQuery(component.connection.forOrganization, { organization })
         const activeIds = new Set(attached.map(({ connection }) => `${connector.mount}:${connection}`))
@@ -687,8 +294,8 @@ export const cliFunctions = (input: {
         }
 
         if (attached.length > 0) {
-          if (input.repositoryAccounts !== undefined) {
-            await input.repositoryAccounts.reconcileSignIn(ctx, connector.mount, true)
+          if (Option.isSome(maybeRepositoryAccounts)) {
+            await maybeRepositoryAccounts.value.reconcileSignIn(ctx, connector.mount, true)
           } else if (component.connection.activateAdditionalAccounts !== undefined) {
             try {
               await ctx.runMutation(component.connection.activateAdditionalAccounts, { organization })
@@ -735,7 +342,7 @@ export const cliFunctions = (input: {
             alias,
             connectionId,
           })
-          await input.repositoryAccounts?.reconcileSignIn(ctx, connector.mount, false)
+          if (Option.isSome(maybeRepositoryAccounts)) await maybeRepositoryAccounts.value.reconcileSignIn(ctx, connector.mount, false)
           return {
             status: "connected",
             connector: connector.identity.system,
@@ -770,7 +377,7 @@ export const cliFunctions = (input: {
           return refused("This connector does not offer resource selection.")
         }
 
-        await input.repositoryAccounts?.reconcileSignIn(ctx, connector.mount, true)
+        if (Option.isSome(maybeRepositoryAccounts)) await maybeRepositoryAccounts.value.reconcileSignIn(ctx, connector.mount, true)
         const started = (await ctx.runAction(component.deviceSignIn.start, {
           owner: who.caller.account,
           organization,
@@ -894,7 +501,7 @@ export const cliFunctions = (input: {
               connectionId,
             })
             await ctx.runMutation(internalRef("_clearPendingConnect"), { mount: connector.mount, requestId: args.requestId }).catch(() => null)
-            await input.repositoryAccounts?.reconcileSignIn(ctx, connector.mount, false)
+            if (Option.isSome(maybeRepositoryAccounts)) await maybeRepositoryAccounts.value.reconcileSignIn(ctx, connector.mount, false)
             const attached: ReadonlyArray<{ readonly connection: string; readonly account: { readonly id: string; readonly name: string } }> =
               await ctx.runQuery(component.connection.forOrganization, { organization })
             const matchedAccount = attached.find((entry) => entry.connection === result.connectionId)?.account
@@ -935,7 +542,9 @@ export const cliFunctions = (input: {
         args: v.optional(v.any()),
       },
       returns: onResultValidator,
-      handler: dispatchOn,
+      handler: async (ctx, { provider, resource, action, connector, workflow, args }): Promise<OnResult> => await dispatchOn(ctx, {
+        provider, resource, action, maybeConnector: Option.fromUndefinedOr(connector), maybeWorkflow: Option.fromUndefinedOr(workflow), args,
+      }),
     }),
 
     /** Owner-only: configures the organization's default connection (`<connector>.<id>` or `<mount>:<id>`) for `<provider>`. */
