@@ -499,20 +499,51 @@ describe("resolving a linked resource's immutable id", () => {
   })
 
   test.each([
-    { name: "blank", immutableId: "" },
-    { name: "padded", immutableId: " 987654321 " },
-    { name: "control characters", immutableId: "987\u0000" },
-    { name: "a number instead of text", immutableId: 987654321 },
-    { name: "null", immutableId: NULL },
-  ])("omits immutableId when the linked resource's get reports $name", async ({ immutableId }) => {
+    { name: "a number", immutableId: 987654321, leaked: ["987654321"] },
+    { name: "an object", immutableId: { raw: "secret-object-id" }, leaked: ["secret-object-id"] },
+    { name: "an array", immutableId: ["secret-array-id"], leaked: ["secret-array-id"] },
+    { name: "a boolean", immutableId: true, leaked: [] },
+    { name: "null", immutableId: NULL, leaked: [] },
+  ])("fails closed without leaking the value when linked get reports non-string immutableId ($name)", async ({ immutableId, leaked }) => {
     const { setUp, calls, activeGrants } = await start({
       ...SERVER,
       answer: (call) => call.name === "get"
         ? { status: "found", resource: { id: idOf(call), immutableId } }
         : { status: "ready", resource: { id: idOf(call) } },
     })
-    expect(outcomes(await setUp(PACKAGE))).toEqual(["ready"])
-    expect(named(calls, "setup").map(({ args }) => args["repository"])).toEqual([{ ...repository, system: "github" }])
+    const report = await setUp(PACKAGE)
+    expect(report.status).toBe("refused")
+    expect(outcomes(report)).toEqual([
+      "refused: Connector github returned an invalid immutableId for linked resource \"repository\" (git-host.repository).",
+    ])
+    for (const fragment of leaked) expect(JSON.stringify(report)).not.toContain(fragment)
+    expect(calls.filter(({ mount }) => mount === "packageRegistryNpm")).toEqual([])
+    expect(githubAllowGrants(calls)).toEqual([[{ resourceType: "repository", instance: "jive-sh/jive", permission: "read" }], []])
+    expect(activeGrants.size).toBe(0)
+  })
+
+  test.each([
+    { name: "blank", immutableId: "", leaked: [] },
+    { name: "whitespace-only", immutableId: "   ", leaked: ["   "] },
+    { name: "padded", immutableId: " 987654321 ", leaked: ["987654321"] },
+    { name: "control characters", immutableId: "secret-987\u0000", leaked: ["secret-987"] },
+    { name: "a newline", immutableId: "../secret-id\nforged", leaked: ["../secret-id", "forged"] },
+    { name: "a format character", immutableId: "secret\u200bid", leaked: ["secret\u200bid"] },
+  ])("fails closed without leaking the value when linked get reports unsafe string immutableId ($name)", async ({ immutableId, leaked }) => {
+    const { setUp, calls, activeGrants } = await start({
+      ...SERVER,
+      answer: (call) => call.name === "get"
+        ? { status: "found", resource: { id: idOf(call), immutableId } }
+        : { status: "ready", resource: { id: idOf(call) } },
+    })
+    const report = await setUp(PACKAGE)
+    expect(report.status).toBe("refused")
+    expect(outcomes(report)).toEqual([
+      "refused: Connector github returned an invalid immutableId for linked resource \"repository\" (git-host.repository).",
+    ])
+    for (const fragment of leaked) expect(JSON.stringify(report)).not.toContain(fragment)
+    expect(calls.filter(({ mount }) => mount === "packageRegistryNpm")).toEqual([])
+    expect(githubAllowGrants(calls)).toEqual([[{ resourceType: "repository", instance: "jive-sh/jive", permission: "read" }], []])
     expect(activeGrants.size).toBe(0)
   })
 

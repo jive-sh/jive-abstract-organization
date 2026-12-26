@@ -413,7 +413,7 @@ const planLinkedLookup = (input: {
   )
 }
 
-/** Reads a linked resource's authoritative `immutableId` from its connector's `get` answer, failing closed on any miss or refusal. */
+/** Reads a linked resource's authoritative `immutableId` from its connector's `get` answer, failing closed on any miss, refusal, or invalid immutableId. */
 const readLinkedImmutableId = (
   answer: unknown,
   lookup: LinkedResourceLookup,
@@ -430,11 +430,14 @@ const readLinkedImmutableId = (
         Schema.decodeUnknownOption(FoundLinkedResource)(answer),
         Option.filter(({ resource }) => !Array.isArray(resource)),
         Result.fromOption(() => `Connector ${system} returned an invalid found result for linked resource "${lookup.argument}" (${linkedKind}).`),
-        Result.map(({ resource }) =>
-          Option.filter(
-            Record.get(resource, "immutableId"),
-            (value): value is string => Predicate.isString(value) && isSafeResourceId(value),
-          )),
+        Result.flatMap(({ resource }) =>
+          Option.match(Record.get(resource, "immutableId"), {
+            onNone: () => Result.succeed(Option.none<string>()),
+            onSome: (value) =>
+              Predicate.isString(value) && isSafeResourceId(value)
+                ? Result.succeed(Option.some(value))
+                : Result.fail(`Connector ${system} returned an invalid immutableId for linked resource "${lookup.argument}" (${linkedKind}).`),
+          })),
       )
     case "missing":
       return Result.fail(`Linked resource "${lookup.argument}" (${linkedKind} "${lookup.id}") was not found on ${system}.`)
@@ -635,7 +638,7 @@ export const deploySetupFunctions = (input: {
 
   /**
    * Reads a linked resource's authoritative `immutableId` from its own connector under a fresh single-call holder
-   * granted only `requires.get` on that resource. Fails closed on miss, refusal, or error without leaking error text.
+   * granted only `requires.get` on that resource. Fails closed on miss, refusal, invalid immutableId, or error without leaking error text.
    */
   const resolveLinkedImmutableId = async (
     ctx: GenericActionCtx<GenericDataModel>,
