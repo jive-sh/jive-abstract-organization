@@ -9,7 +9,6 @@ export const {
   sshPublicKey,
   signWithSshKey,
   lookupPasskeyInternal,
-  signPasskeyInternal,
   signSshInternal,
   _keyState,
   _storePasskeyKey,

@@ -3,7 +3,8 @@ import type { GenericActionCtx, GenericDataModel } from "convex/server"
 import { actionGeneric, internalActionGeneric, internalQueryGeneric, queryGeneric } from "convex/server"
 import { v } from "convex/values"
 import { ciArguments, ciOperation, ciPipelineOperation, objectOf } from "../ci-gate/http"
-import { seal } from "jive-abstract-connector"
+import { Option } from "effect"
+import { sealCredential } from "jive-abstract-connector"
 import { COMPUTE_PROVIDER, workerReportPath } from "../compute/worker-report"
 import { callerArgument, callerOfCall } from "./caller"
 import { cliFunctions, type InstallConnectorOutcome } from "./cli"
@@ -40,7 +41,7 @@ export const connectorFunctions = (input: {
   readonly signInDiagnosticMounts?: readonly string[]
   readonly signInOf?: Readonly<Record<string, (value: string) => string>>
   readonly keysModule?: string
-  /** The Convex module exporting these functions (`"connectors"` by default), used for internal CLI v2 state references. */
+  /** The Convex module exporting these functions (`"connectors"` by default), used for references to its internal functions. */
   readonly module?: string
   /** The Convex module exporting `dependencyFunctions` (`"dependencies"` by default), used when `connect` auto-installs a missing connector. */
   readonly dependenciesModule?: string
@@ -115,6 +116,7 @@ export const connectorFunctions = (input: {
       installed: input.installed,
       components: input.components,
       ...(input.keysModule === undefined ? {} : { keysModule: input.keysModule }),
+      ...(input.module === undefined ? {} : { module: input.module }),
     }),
     ...deploySetupFunctions({
       organization,
@@ -255,7 +257,7 @@ export const connectorFunctions = (input: {
         const connector = input.installed.find((one) => one.mount === args.mount)
         if (connector === undefined) return refused(`${args.mount} is no connector this organization installs`)
         // The connector's own binding (`bindingOf` in jive-abstract-connector): its organization and system, as JSON.
-        const sealed = await seal(process.env["CONNECTION_KEY"], args.credential, JSON.stringify([organization, connector.identity.system]))
+        const sealed = await sealCredential(Option.fromUndefinedOr(process.env["CONNECTION_KEY"]), args.credential, JSON.stringify([organization, connector.identity.system]))
         if (typeof sealed === "string") return refused(`this server's CONNECTION_KEY can't seal (${sealed})`)
         return { status: "sealed" as const, sealed: sealed.sealed, keyVersion: sealed.keyVersion, organization, system: connector.identity.system }
       },

@@ -8,6 +8,7 @@ export {
   MAX_SSH_SIGN_BYTES,
   openOrganizationKey,
   passkeyKeyBinding,
+  refuseAnotherSitesAssertion,
   refuseInvalidChallenge,
   refuseInvalidCredentialId,
   refuseInvalidOrigin,

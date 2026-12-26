@@ -57,7 +57,7 @@ const runtime = makeFunctionReference<"query">("workflowView:activityRuntime")
 const resetsAt = Date.UTC(2100, 0, 1)
 
 async function fixture(local = false) {
-  const installed = local ? [] : [{ mount: "provider", identity: { system: "fixture", name: "Fixture", connect: null }, modelGroups: true as const }]
+  const installed = local ? [] : [{ mount: "provider", identity: { system: "fixture", name: "Fixture", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } }, modelGroups: true as const }]
   const workflows = [definition(local)]
   const workerModelResources: WorkerModelResources = local ? { [workflow]: ["primary", "backup", "judge"] } : {}
   const components = componentsGeneric()

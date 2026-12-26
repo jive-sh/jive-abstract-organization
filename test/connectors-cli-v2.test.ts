@@ -148,9 +148,9 @@ function createFixture(options?: {
   readonly dependencyAddReply?: Record<string, unknown>
 }) {
   const installed: ReadonlyArray<InstalledConnector> = options?.installed ?? [
-    { mount: "github", identity: { system: "github", name: "GitHub", connect: deviceConnect, pipelineIdentity: GITHUB_PIPELINE }, requestedResources: true },
-    { mount: "observabilityMaple", identity: { system: "maple", name: "Maple", connect: deviceConnect }, requestedResources: true },
-    { mount: "observabilityDatadog", identity: { system: "datadog", name: "Datadog", connect: directConnect } },
+    { mount: "github", identity: { system: "github", name: "GitHub", reach: "repositoryOwner", passkeySites: [], signIn: { _tag: "Offered", declaration: deviceConnect }, pipelineIdentity: GITHUB_PIPELINE }, requestedResources: true },
+    { mount: "observabilityMaple", identity: { system: "maple", name: "Maple", reach: "account", passkeySites: [], signIn: { _tag: "Offered", declaration: deviceConnect } }, requestedResources: true },
+    { mount: "observabilityDatadog", identity: { system: "datadog", name: "Datadog", reach: "account", passkeySites: [], signIn: { _tag: "Offered", declaration: directConnect } } },
   ]
   const schemaByMount: Record<string, ReadonlyArray<ConnectorProviderSchema> | null> = {
     github: GIT_HOST_SCHEMA,
@@ -1034,7 +1034,7 @@ describe("CI HTTP routes (/ci/connectors/discover and /ci/connectors/on)", () =>
 
     installCiHttp(fakeRouter, {
       organization: ORGANIZATION,
-      installed: [{ mount: "github", identity: { system: "github", name: "GitHub", connect: deviceConnect, pipelineIdentity: GITHUB_PIPELINE } }],
+      installed: [{ mount: "github", identity: { system: "github", name: "GitHub", reach: "repositoryOwner", passkeySites: [], signIn: { _tag: "Offered", declaration: deviceConnect }, pipelineIdentity: GITHUB_PIPELINE } }],
       operations: f.api.ci,
       pipelineJwks: jwksDataUrl,
     })

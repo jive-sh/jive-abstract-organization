@@ -1,6 +1,6 @@
 import { internalActionGeneric } from "convex/server"
 import { v } from "convex/values"
-import { Result } from "effect"
+import { Option, Result } from "effect"
 import { sourceRepositoryOf } from "../../src/shared/source-repository"
 import { validComputeInstance } from "../../src/shared/compute-instance"
 import type { ConnectorInventory } from "../connectors/inventory"
@@ -25,10 +25,10 @@ export function provisionResource(organization: string, inventory: ConnectorInve
       if (!account.permissions.includes(type.requires.get)) throw new Error("The connector cannot look up this filesystem")
       const current = await ctx.runAction(filesystems.get, { ...access, id: args.instance })
       const create = () => {
-        const { parts } = type.id.parse(args.instance)!
+        const { parts } = Option.getOrThrow(type.id.parseId(args.instance))
         const spec = { pool: parts["pool"]!, name: parts["name"]!, sizeGib: args.sizeGib, region: args.region }
         if (!account.permissions.includes(type.requires.create) || type.createdIn.id !== type.id ||
-            type.createdIn.read(spec)?.id !== args.instance) {
+            !Option.exists(type.createdIn.readId(spec), ({ id }) => id === args.instance)) {
           throw new Error("The connector does not support creating this filesystem")
         }
         return ctx.runAction(filesystems.create, { ...access, spec })

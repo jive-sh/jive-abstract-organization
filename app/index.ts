@@ -47,8 +47,8 @@ export {
 export { connectionMoveTables } from "./connectors/connection-moves"
 export { connectorGroupsValidator, signInResultValidator } from "./connectors/sign-in"
 export {
-  configurePasskeySignersResultValidator, markPasskeyVerifiedResultValidator, NPM_PASSKEY_RP_ID, passkeySetupValidator,
-  type ConfigurePasskeySignersResult, type MarkPasskeyVerifiedResult, type PasskeySetup,
+  completeSetupStepResultValidator, configurePasskeySignersResultValidator, passkeySetupValidator,
+  type CompleteSetupStepResult, type ConfigurePasskeySignersResult, type PasskeySetup,
 } from "./connectors/passkey"
 export { pipelineArchiveTables, PAGES_UPLOAD_PATH } from "./pipeline-sites/archives"
 export { pipelinePublicationTables } from "./pipeline-sites/publications"

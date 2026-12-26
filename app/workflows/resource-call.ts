@@ -1,4 +1,5 @@
 import type { BoundResource } from "@jive-sh/workflow-platform"
+import { Option } from "effect"
 import { isSafeId, type ProviderDefinition, type ResourceTypeDefinition } from "jive-abstract-connector"
 import { classifier } from "jive-resource-provider-classifier"
 import { compute } from "jive-resource-provider-compute"
@@ -12,7 +13,7 @@ const providers: readonly ProviderDefinition[] = [classifier, compute, gitHost, 
 export function canonicalBindingId(declared: { provider: string; type: string }, instance: string): string {
   if (declared.provider !== gitHost.kind || !Object.hasOwn(gitHost.resourceTypes, declared.type)) return instance
   const type = gitHost.resourceTypes[declared.type as keyof typeof gitHost.resourceTypes]
-  return type.id.parse(instance)?.id ?? instance
+  return Option.match(type.id.parseId(instance), { onNone: () => instance, onSome: ({ id }) => id })
 }
 
 /** The provider owns the mapping from operations to grants. The worker supplies only operation data. */
@@ -42,23 +43,24 @@ export function boundArguments(input: {
   if ((provider === classifier || provider === objectStore || provider === skillFiles) && Object.hasOwn(args, "id")) return null
   const type: ResourceTypeDefinition | undefined = catalog[binding.type]
   if (!type || type.module !== input.module || Object.values(catalog).filter((one) => one.module === input.module).length !== 1) return null
-  const parsed = type.id.parse(instance)
-  if (!parsed || !isSafeId(parsed)) return null
+  const maybeParsed = Option.filter(type.id.parseId(instance), isSafeId)
+  if (Option.isNone(maybeParsed)) return null
+  const parsed = maybeParsed.value
   const id = parsed.id
-  const sameInstance = (value: unknown) => typeof value === "string" && type.id.parse(value)?.id === id
+  const sameInstance = (value: unknown) => typeof value === "string" && Option.exists(type.id.parseId(value), (named) => named.id === id)
   const permits = (permission: string) => type.permissions.includes(permission) && permissions.includes(permission)
   if (args["id"] !== undefined && !sameInstance(args["id"])) return null
   if (operation === "list") return null // A list needs an all-instances grant.
   if (operation === "create" || operation === "update" || operation === "remove" || operation === "get") {
     if (!permits(type.requires[operation]) || Object.hasOwn(type.operations, operation)) return null
     if (operation === "create") {
-      if (type.createdIn.id !== type.id || !args["spec"] || typeof args["spec"] !== "object" || type.createdIn.read(args["spec"])?.id !== id) return null
+      if (type.createdIn.id !== type.id || !args["spec"] || typeof args["spec"] !== "object" || !Option.exists(type.createdIn.readId(args["spec"]), (named) => named.id === id)) return null
       return { spec: args["spec"] }
     }
     if (operation === "update") {
       if (!args["changes"] || typeof args["changes"] !== "object") return null
-      const after = type.idAfter(parsed, args["changes"])
-      return after === "unchanged" || after?.id === id ? { id, changes: args["changes"] } : null
+      const maybeAfter = type.idAfterChanges(parsed, args["changes"])
+      return maybeAfter === "unchanged" || Option.exists(maybeAfter, (after) => after.id === id) ? { id, changes: args["changes"] } : null
     }
     return Object.keys(args).every((key) => key === "id") ? { id } : null
   }
@@ -66,7 +68,7 @@ export function boundArguments(input: {
   const custom = type.operations[operation]
   if (!custom || !permits(custom.requires) ||
       Object.keys(args).some((key) => key !== "id" && !Object.hasOwn(custom.args, key))) return null
-  for (const other of custom.idArguments ?? []) {
+  for (const other of custom.idArguments) {
     if (!Object.hasOwn(args, other.argument)) continue
     if (other.resourceType !== binding.type || !sameInstance(args[other.argument]) || !permits(other.permission)) return null
   }

@@ -1,10 +1,11 @@
 import { ConvexError } from "convex/values"
-import { open, seal, type SealedCredential } from "jive-abstract-connector"
+import { Option } from "effect"
+import { openCredential, sealCredential, type SealedCredential } from "jive-abstract-connector"
 
 /**
  * Cryptographic primitives, input checks and sealing bindings for an organization's P-256 passkey root key and
  * Ed25519 SSH key. Uses Web Crypto only (available in Convex's default runtime) and `jive-abstract-connector`'s
- * AES-256-GCM `seal`/`open` with explicit 3-tuple context bindings so ciphertexts cannot cross organizations, key
+ * AES-256-GCM `sealCredential`/`openCredential` with explicit 3-tuple context bindings so ciphertexts cannot cross organizations, key
  * purposes or connector credential tables.
  */
 
@@ -81,7 +82,7 @@ export const sealOrganizationKey = async (
   privateKeyPkcs8: string,
   binding: string,
 ): Promise<SealedCredential> => {
-  const result = await seal(connectionKey, privateKeyPkcs8, binding)
+  const result = await sealCredential(Option.fromUndefinedOr(connectionKey), privateKeyPkcs8, binding)
   if (typeof result === "string") return refuseUnusable(`this server's CONNECTION_KEY can't seal organization keys (${result})`)
   return result
 }
@@ -92,7 +93,7 @@ export const openOrganizationKey = async (
   sealed: SealedCredential,
   binding: string,
 ): Promise<string> => {
-  const result = await open(connectionKey, sealed, binding)
+  const result = await openCredential(Option.fromUndefinedOr(connectionKey), sealed, binding)
   if (typeof result === "string") return refuseUnusable(`this server's CONNECTION_KEY can't open the organization key (${result})`)
   return result.plaintext
 }
@@ -148,6 +149,21 @@ export const refuseInvalidCredentialId = (credentialId: string): void => {
 export const refuseInvalidSignedBytes = (signedBytes: ArrayBuffer): void => {
   if (signedBytes.byteLength === 0 || signedBytes.byteLength > MAX_PASSKEY_SIGNED_BYTES) {
     refuseInput(`signedBytes must be 1 to ${MAX_PASSKEY_SIGNED_BYTES} bytes.`)
+  }
+}
+
+/** authenticatorData is at least 37 bytes (https://www.w3.org/TR/webauthn-3/#sctn-authenticator-data), and sha256(clientDataJSON) follows it. */
+const SMALLEST_ASSERTION_BYTES = 37 + 32
+
+/**
+ * Refuses to sign an assertion for another site than `rpId`. Every passkey of the organization shares one key, so what a
+ * signature is good for is decided by the signed bytes alone: they start with the site's SHA-256.
+ */
+export const refuseAnotherSitesAssertion = async ({ rpId, signedBytes }: { readonly rpId: string; readonly signedBytes: ArrayBuffer }): Promise<void> => {
+  const site = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rpId)))
+  const named = new Uint8Array(signedBytes).subarray(0, site.length)
+  if (signedBytes.byteLength < SMALLEST_ASSERTION_BYTES || site.some((byte, index) => named[index] !== byte)) {
+    refuseInput(`signedBytes must be a WebAuthn assertion for ${rpId}.`)
   }
 }
 

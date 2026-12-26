@@ -8,6 +8,8 @@ import { v } from "convex/values"
  *   explicit context binding; it never leaves the organization's Convex server.
  * - `organizationPasskeys`: registered WebAuthn passkey credentials per relying party (`rpId`), each referencing the
  *   organization's single P-256 root key and storing only public metadata (`credentialId`, `publicKeySpki`, `rpId`).
+ * - `connectorPasskeySigners`: which installed connector each passkey signing key belongs to. Only the key's hash is kept;
+ *   the connector's own component holds the key (`app/connectors/passkey.ts`).
  * - `organizationSshKeys`: one Ed25519 SSH key per organization, with its PKCS#8 private key sealed under
  *   `CONNECTION_KEY` and its OpenSSH public key line carrying the `jive.sh` comment.
  */
@@ -35,6 +37,13 @@ export const keyTables = {
   })
     .index("by_organization_rp", ["organization", "rpId"])
     .index("by_organization_credential", ["organization", "credentialId"]),
+
+  connectorPasskeySigners: defineTable({
+    organization: v.string(),
+    mount: v.string(),
+    /** SHA-256 of the connector's signing key, base64url. */
+    keyHash: v.string(),
+  }).index("by_organization_key", ["organization", "keyHash"]),
 
   organizationSshKeys: defineTable({
     organization: v.string(),

@@ -4,9 +4,9 @@ import { resolve } from "node:path"
 import { BunServices } from "@effect/platform-bun"
 import { ConvexHttpClient } from "convex/browser"
 import { makeFunctionReference } from "convex/server"
-import { Effect, pipe, Redacted } from "effect"
+import { Effect, Option, pipe, Redacted } from "effect"
 import { ChildProcessSpawner } from "effect/process"
-import { seal } from "jive-abstract-connector"
+import { sealCredential } from "jive-abstract-connector"
 import { ConvexCliDeployer } from "../src/deploy/convex-deployer"
 
 /**
@@ -232,6 +232,44 @@ describe("the CI gate", () => {
   })
 })
 
+// ---- the organization's passkey, through a connector ---------------------------------------------------------------
+
+describe("a connector that declares one passkey site", () => {
+  const SITE = "sign.example"
+  const UNDECLARED = "bank.example"
+  const sha256 = async (value: string) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)))
+  /** A WebAuthn assertion for a site, in the JSON form Convex's CLI takes bytes in. */
+  const assertionFor = async (rpId: string) => ({ $bytes: Buffer.from([...await sha256(rpId), 5, 0, 0, 0, 0, ...await sha256("challenge")]).toString("base64") })
+  const ask = async (rpId: string, signedFor = rpId) =>
+    await runAdmin("ask:sign", { organization: ORGANIZATION, rpId, signedBytes: await assertionFor(signedFor) }, "signer").then(() => "signed", () => "refused")
+
+  beforeAll(async () => {
+    for (const rpId of [SITE, UNDECLARED]) {
+      expect(await answer(async () => client(await personToken()).action(makeFunctionReference<"action">("keys:createPasskey"), { rpId }))).toMatchObject({ rpId })
+    }
+  })
+
+  test("gets a signature there and nowhere else, on a real backend", async () => {
+    expect(await ask(SITE)).toBe("signed")
+    expect(await ask(UNDECLARED)).toBe("refused")
+    expect(await ask(SITE, UNDECLARED)).toBe("refused")
+  })
+
+  test("still does after another deploy replaced its key", async () => {
+    await deploy()
+    expect(await ask(SITE)).toBe("signed")
+    expect(await ask(UNDECLARED)).toBe("refused")
+  })
+
+  test("has its account's step completed by an owner, never by a member or a job", async () => {
+    const { connection } = await runAdmin("connection:connect", { organization: ORGANIZATION, reach: ["*"], requested: [{ provider: "box-host", resourceType: "box" }], blob: "fixture-box-token" }, "signer")
+    const complete = async (token: string | null) => await answer(() => client(token).action(makeFunctionReference<"action">("connectors:completeSetupStep"), { connectionId: `signer:${connection}`, step: "passkey" }))
+    for (const token of [await personToken({ role: "member" }), await jobToken(), null]) expect(await complete(token)).toMatchObject({ status: "refused" })
+    expect(await complete(await personToken())).toEqual({ status: "completed" })
+    expect(await runAdmin("connection:disconnect", { connection, organization: ORGANIZATION }, "signer")).toMatchObject({ status: "disconnected" })
+  })
+})
+
 // ---- connections, stored as a sign-in stores them ------------------------------------------------------------------
 
 type Resource = { readonly provider: string; readonly resourceType: string }
@@ -244,7 +282,7 @@ const DIGITALOCEAN_RESOURCES: ReadonlyArray<Resource> = [{ provider: "compute", 
 /** Stores a connection the way a sign-in does, sealed under this server's key for `organization`, as its admin can. */
 const storeConnection = async (input: { readonly mount: string; readonly system: string; readonly organization: string; readonly reach: ReadonlyArray<string>; readonly blob: string; readonly account: string; readonly resources: ReadonlyArray<Resource> }) => {
   const key = (await cli(["env", "get", "CONNECTION_KEY"])).trim()
-  const sealed = await seal(key, input.blob, JSON.stringify([input.organization, input.system]))
+  const sealed = await sealCredential(Option.fromUndefinedOr(key), input.blob, JSON.stringify([input.organization, input.system]))
   if (typeof sealed === "string") throw new Error(`sealing failed: ${sealed}`)
   const stored = await runAdmin("connection:store", {
     organization: input.organization, system: input.system, account: { id: input.account, name: input.account }, reach: input.reach,
@@ -613,7 +651,7 @@ describe("the app's access token", () => {
     const asOwner = await groupsAs(await personToken())
     expect(asOwner.canConnect).toBe(true)
     const mounts = asOwner.categories.flatMap((category: { connectors: Array<{ mount: string }> }) => category.connectors.map(({ mount }) => mount))
-    expect([...new Set(mounts)].sort()).toEqual(["computeDigitalOcean", "github"])
+    expect([...new Set(mounts)].sort()).toEqual(["computeDigitalOcean", "github", "signer"])
     const github = asOwner.categories.find((category: { kind: string }) => category.kind === "git-host").connectors[0]
     const githubConnections = (await organizationConnections()).filter(({ system }) => system === "github").map(({ connection }) => connection)
     expect(githubConnections.length).toBeGreaterThan(0)

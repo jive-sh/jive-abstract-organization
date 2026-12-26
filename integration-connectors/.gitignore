@@ -1,5 +1,6 @@
 .convex
 .env.local
 convex/_generated
+convex/signer/_generated
 convex/keys.ts
 .keys.json

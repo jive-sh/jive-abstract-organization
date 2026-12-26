@@ -35,7 +35,7 @@ const run = async (reference: string, args: any) => {
   return { status: "answered" }
 }
 const ctxOf = (identity: Record<string, unknown> | null) => ({ auth: { getUserIdentity: async () => identity }, runQuery: run, runAction: run, runMutation: run })
-const installed = [{ mount: "gitHostGithub", identity: { system: "github", name: "github", connect: null, pipelineIdentity: GITHUB_PIPELINE } }, { mount: "computeDigitalOcean", identity: { system: "digitalocean", name: "digitalocean", connect: null } }]
+const installed = [{ mount: "gitHostGithub", identity: { system: "github", name: "github", reach: "repositoryOwner" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const }, pipelineIdentity: GITHUB_PIPELINE } }, { mount: "computeDigitalOcean", identity: { system: "digitalocean", name: "digitalocean", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } } }]
 const connectors = connectorFunctions({ organization: ORGANIZATION, installed, components })
 const compute = computeFunctions({ organization: ORGANIZATION, installed: WITH_GITHUB, mount: "computeDigitalOcean", system: "digitalocean", components })
 const invoke = (fn: unknown, identity: Record<string, unknown> | null, args: unknown = {}): Promise<any> => (fn as any)._handler(ctxOf(identity), args)
@@ -110,7 +110,7 @@ describe("the organization's connection inventory", () => {
 
   test("a compute migration preserves the worker report route of the installed source", async () => {
     const replacement = {
-      mount: "nextCompute", identity: { system: "next-compute", name: "Next compute", connect: null },
+      mount: "nextCompute", identity: { system: "next-compute", name: "Next compute", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } },
       movesFrom: [{ mount: "computeDigitalOcean", covers: [{ provider: "compute", resourceType: "filesystem" }] }],
     }
     const configured = connectorFunctions({

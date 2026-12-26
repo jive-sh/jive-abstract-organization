@@ -15,6 +15,7 @@ import {
   generateSshKey,
   openOrganizationKey,
   passkeyKeyBinding,
+  refuseAnotherSitesAssertion,
   refuseInvalidChallenge,
   refuseInvalidCredentialId,
   refuseInvalidOrigin,
@@ -71,14 +72,42 @@ type PasskeySigningMaterial =
       readonly keyVersion: number
     }
 
+interface PasskeyAssertion {
+  readonly credentialId: string
+  readonly publicKeySpki: string
+  readonly signature: ArrayBuffer
+}
+
+/** The one place a passkey assertion is signed: only over bytes that name `rpId` themselves. */
+const signPasskeyWithMaterial = async ({ organization, rpId, material, signedBytes }: {
+  readonly organization: string
+  readonly rpId: string
+  readonly material: PasskeySigningMaterial
+  readonly signedBytes: ArrayBuffer
+}): Promise<PasskeyAssertion> => {
+  if (material.status === "workerRefused") {
+    throw new ConvexError({ tag: "KeyAccessRefused", message: "This compute worker is no longer active." })
+  }
+  if (material.status === "notFound") throw new ConvexError({ tag: "PasskeyNotFound", message: PASSKEY_NOT_FOUND })
+  if (material.status === "noKey") throw new ConvexError({ tag: "KeyNotInitialized", message: PASSKEY_KEY_NOT_INITIALIZED })
+  await refuseAnotherSitesAssertion({ rpId, signedBytes })
+  const privateKeyPkcs8 = await openOrganizationKey(
+    process.env["CONNECTION_KEY"],
+    { sealed: material.sealedPrivateKey, keyVersion: material.keyVersion },
+    passkeyKeyBinding(organization),
+  )
+  const signature = await signPasskeyBytes(privateKeyPkcs8, new Uint8Array(signedBytes))
+  return { credentialId: material.credentialId, publicKeySpki: material.publicKeySpki, signature: toArrayBuffer(signature) }
+}
+
 /**
  * The organization's passkey and SSH key functions, exported from its Convex `keys` module:
  * - Internal initialization (`initialize`, idempotent, run during deploy) creates the org's single sealed P-256 root
  *   passkey key and sealed Ed25519 SSH key if missing without rotating existing keys.
  * - Public APIs (`createPasskey`, `lookupPasskey`, `listPasskeys`, `signPasskeyAssertion`, `sshPublicKey`,
  *   `signWithSshKey`) reuse the organization's existing `organizationAuthConfig` + `callerOf` / `workerOf` auth.
- * - Internal org-server APIs (`lookupPasskeyInternal`, `signPasskeyInternal`, `signSshInternal`) let connectors mounted
- *   inside the organization's Convex deployment sign directly with no HTTP loopback endpoint.
+ * - Internal org-server APIs: `lookupPasskeyInternal` and `signSshInternal`. No function here signs a passkey assertion for
+ *   a connector: that goes through `connectors:signPasskey`, which holds each connector to the sites it declares.
  */
 export const keyFunctions = (input: KeyFunctionsInput) => {
   const { organization } = input
@@ -108,24 +137,6 @@ export const keyFunctions = (input: KeyFunctionsInput) => {
       sealedPrivateKey: sealed.sealed,
       keyVersion: sealed.keyVersion,
     })
-  }
-
-  const signPasskeyWithMaterial = async (
-    material: PasskeySigningMaterial,
-    signedBytes: ArrayBuffer,
-  ): Promise<{ readonly credentialId: string; readonly publicKeySpki: string; readonly signature: ArrayBuffer }> => {
-    if (material.status === "workerRefused") {
-      throw new ConvexError({ tag: "KeyAccessRefused", message: "This compute worker is no longer active." })
-    }
-    if (material.status === "notFound") throw new ConvexError({ tag: "PasskeyNotFound", message: PASSKEY_NOT_FOUND })
-    if (material.status === "noKey") throw new ConvexError({ tag: "KeyNotInitialized", message: PASSKEY_KEY_NOT_INITIALIZED })
-    const privateKeyPkcs8 = await openOrganizationKey(
-      process.env["CONNECTION_KEY"],
-      { sealed: material.sealedPrivateKey, keyVersion: material.keyVersion },
-      passkeyKeyBinding(organization),
-    )
-    const signature = await signPasskeyBytes(privateKeyPkcs8, new Uint8Array(signedBytes))
-    return { credentialId: material.credentialId, publicKeySpki: material.publicKeySpki, signature: toArrayBuffer(signature) }
   }
 
   const signSshWithMaterial = async (
@@ -158,12 +169,6 @@ export const keyFunctions = (input: KeyFunctionsInput) => {
       "internal",
       { readonly rpId: string },
       PublicPasskey | null
-    >,
-    signPasskeyInternal: internalRef("signPasskeyInternal") as FunctionReference<
-      "action",
-      "internal",
-      { readonly rpId: string; readonly credentialId?: string; readonly signedBytes: ArrayBuffer },
-      { readonly credentialId: string; readonly publicKeySpki: string; readonly signature: ArrayBuffer }
     >,
     signSshInternal: internalRef("signSshInternal") as FunctionReference<
       "action",
@@ -311,7 +316,7 @@ export const keyFunctions = (input: KeyFunctionsInput) => {
             ? { computeWorker: { device: caller.worker.device, workflows: [...caller.worker.workflows] } }
             : {}),
         })) as PasskeySigningMaterial
-        const { signature } = await signPasskeyWithMaterial(material, args.signedBytes)
+        const { signature } = await signPasskeyWithMaterial({ organization, rpId: args.rpId, material, signedBytes: args.signedBytes })
         return { signature }
       },
     }),
@@ -361,26 +366,6 @@ export const keyFunctions = (input: KeyFunctionsInput) => {
           .withIndex("by_organization_rp", (q: any) => q.eq("organization", organization).eq("rpId", args.rpId))
           .unique()
         return row === null ? null : publishedPasskey(row)
-      },
-    }),
-
-    /**
-     * Internal passkey assertion signing for org-server actions and connectors mounted inside the org Convex
-     * deployment (for example `jive-connector-npm` via a Convex function handle), replacing any HTTP loopback.
-     * Verifies `credentialId` (when given) belongs to this organization and `rpId`.
-     */
-    signPasskeyInternal: internalActionGeneric({
-      args: { rpId: v.string(), credentialId: v.optional(v.string()), signedBytes: v.bytes() },
-      returns: v.object({ credentialId: v.string(), publicKeySpki: v.string(), signature: v.bytes() }),
-      handler: async (ctx, args) => {
-        refuseInvalidRpId(args.rpId)
-        if (args.credentialId !== undefined) refuseInvalidCredentialId(args.credentialId)
-        refuseInvalidSignedBytes(args.signedBytes)
-        const material = (await ctx.runQuery(internalRef("_passkeyForSigning"), {
-          rpId: args.rpId,
-          ...(args.credentialId === undefined ? {} : { credentialId: args.credentialId }),
-        })) as PasskeySigningMaterial
-        return await signPasskeyWithMaterial(material, args.signedBytes)
       },
     }),
 
@@ -539,23 +524,28 @@ export const keyFunctions = (input: KeyFunctionsInput) => {
 }
 
 /**
- * Direct org-server helper for signing a passkey assertion inside an action (such as an org action wiring a mounted
- * connector like `jive-connector-npm`), invoking `keys:signPasskeyInternal` in-process with no HTTP loopback.
+ * Signs a passkey assertion inside one of the organization's own actions. It checks that the organization has a passkey
+ * for `rpId` and that the bytes are an assertion for it, not who asks: the calling action decides that.
  */
 export const signOrganizationPasskey = async (
-  ctx: { readonly runAction: (reference: any, args: any) => Promise<any> },
+  ctx: { readonly runQuery: (reference: any, args: any) => Promise<any> },
   input: {
+    readonly organization: string
     readonly module?: string
     readonly rpId: string
     readonly credentialId?: string
     readonly signedBytes: ArrayBuffer
   },
-): Promise<{ readonly credentialId: string; readonly publicKeySpki: string; readonly signature: ArrayBuffer }> =>
-  await ctx.runAction(makeFunctionReference<"action">(`${input.module ?? DEFAULT_KEYS_MODULE}:signPasskeyInternal`), {
-    rpId: input.rpId,
-    ...(input.credentialId === undefined ? {} : { credentialId: input.credentialId }),
-    signedBytes: input.signedBytes,
+): Promise<PasskeyAssertion> => {
+  const { organization, rpId, credentialId, signedBytes } = input
+  refuseInvalidRpId(rpId)
+  if (credentialId !== undefined) refuseInvalidCredentialId(credentialId)
+  refuseInvalidSignedBytes(signedBytes)
+  const material: PasskeySigningMaterial = await ctx.runQuery(makeFunctionReference<"query">(`${input.module ?? DEFAULT_KEYS_MODULE}:_passkeyForSigning`), {
+    rpId, ...(credentialId === undefined ? {} : { credentialId }),
   })
+  return await signPasskeyWithMaterial({ organization, rpId, material, signedBytes })
+}
 
 /**
  * Direct org-server helper for signing SSH data inside an action, invoking `keys:signSshInternal` in-process with no

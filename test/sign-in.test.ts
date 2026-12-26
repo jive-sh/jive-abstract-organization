@@ -23,10 +23,10 @@ const device = { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] 
 const region = { inputs: [{ name: "region", input: { _tag: "Choice", options: ["nyc2", "ams3"] } }], steps: [{ kind: "oauth-pkce" }, { kind: "done" }] } as const
 const zone = { inputs: [{ name: "account", input: { _tag: "FreeText" } }], steps: [{ kind: "device-code" }, { kind: "done" }] } as const
 const installed: ReadonlyArray<InstalledConnector> = [
-  { mount: "gitHostGithub", identity: { system: "github", name: "GitHub", connect: device } },
-  { mount: "computeDigitalOcean", identity: { system: "digitalocean", name: "DigitalOcean", connect: region } },
-  { mount: "domainHostCloudflare", identity: { system: "cloudflare", name: "Cloudflare", connect: zone } },
-  { mount: "taskBoardJira", identity: { system: "jira", name: "Jira", connect: null } },
+  { mount: "gitHostGithub", identity: { system: "github", name: "GitHub", reach: "repositoryOwner", passkeySites: [], signIn: { _tag: "Offered" as const, declaration: device } } },
+  { mount: "computeDigitalOcean", identity: { system: "digitalocean", name: "DigitalOcean", reach: "account", passkeySites: [], signIn: { _tag: "Offered", declaration: region } } },
+  { mount: "domainHostCloudflare", identity: { system: "cloudflare", name: "Cloudflare", reach: "account", passkeySites: [], signIn: { _tag: "Offered", declaration: zone } } },
+  { mount: "taskBoardJira", identity: { system: "jira", name: "Jira", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } },
 ]
 const types: Record<string, ReadonlyArray<{ provider: string; type: string }>> = {
   gitHostGithub: [{ provider: "git-host", type: "repository" }, { provider: "git-host", type: "organization" }],
@@ -117,6 +117,14 @@ describe("the organization's connectors, grouped", () => {
     expect(connector("domainHostCloudflare")).toMatchObject({ connect: zone, connectHosts: ["app"] })
   })
 
+  test("keep the accounts of a connector built before identities declared a sign-in this way, and offer no sign-in to it", async () => {
+    const older = { mount: "gitHostGithub", identity: { system: "github", name: "GitHub", connect: device } as never }
+    const alone = connectorFunctions({ organization: ORGANIZATION, installed: [older], components })
+    const [category] = (await invoke(alone.groups, owner)).categories
+    expect(category.connectors).toMatchObject([{ connect: null, connectHosts: [], connections: [{ connectionId: "gitHostGithub:g1", accountName: "alex-gh" }] }])
+    expect(await invoke(alone.startSignIn, owner, { mount: older.mount, inputs: {} })).toMatchObject({ status: "refused" })
+  })
+
   test("a member reads them, but may not connect", async () => {
     expect((await invoke(connectors.groups, member)).canConnect).toBe(false)
   })
@@ -158,7 +166,7 @@ describe("an owner's sign-in", () => {
     await invoke(alone.pollSignIn, owner, { mount: connector.mount, requestId: "req-1" })
     return toSignIn().find(({ function: name }) => name === `${connector.mount}.deviceSignIn.poll`)?.args.uses
   }
-  const signsInOn = (identity: { readonly system: string; readonly name: string }) => ({ mount: `${identity.system}Connector`, identity: { ...identity, connect: device } })
+  const signsInOn = (identity: { readonly system: string; readonly name: string }) => ({ mount: `${identity.system}Connector`, identity: { ...identity, reach: "account" as const, passkeySites: [], signIn: { _tag: "Offered" as const, declaration: device } } })
 
   test("polls jive-connector-github's own connector with the GitHub owner's login as the reach", async () => {
     expect(await usesPolledWith({ mount: "github", identity: githubIdentity })).toEqual([{ organization: ORGANIZATION, reach: ["jive-sh"] }])
@@ -170,6 +178,24 @@ describe("an owner's sign-in", () => {
     { name: "Convex", connector: signsInOn({ system: "convex", name: "Convex" }) },
   ])("polls $name, where a GitHub login names nothing, with everything as the reach", async ({ connector }) => {
     expect(await usesPolledWith(connector)).toEqual([{ organization: ORGANIZATION, reach: ["*"] }])
+  })
+
+  test("polls any connector that declares the repositories' owner as its reach with that login, whatever its system is called", async () => {
+    const { identity, mount } = signsInOn({ system: "another-git-host", name: "Another git host" })
+    expect(await usesPolledWith({ mount, identity: { ...identity, reach: "repositoryOwner" } })).toEqual([{ organization: ORGANIZATION, reach: ["jive-sh"] }])
+  })
+
+  test("refuses a connector that declares no reach, and one that declares another, before it is asked anything", async () => {
+    for (const declared of [{}, { reach: "everything" }]) {
+      const { identity: { reach: _reach, ...identity }, mount } = signsInOn({ system: "older", name: "Older" })
+      const alone = connectorFunctions({ organization: ORGANIZATION, installed: [{ mount, identity: { ...identity, ...declared } as never }], components: { [mount]: componentOf(mount) } })
+      const refusal = { status: "refused", reason: "Older doesn't say what a sign-in may act on. Update its connector." }
+      expect(await invoke(alone.startSignIn, owner, { mount, inputs: {} })).toEqual(refusal)
+      expect(await invoke(alone.pollSignIn, owner, { mount, requestId: "req-1" })).toEqual(refusal)
+      expect(await invoke(alone.connect, owner, { connector: "older" })).toEqual(refusal)
+      expect(await invoke(alone.pollConnect, owner, { connector: "older", requestId: "req-1" })).toEqual(refusal)
+    }
+    expect(toSignIn()).toEqual([])
   })
 
   test("polls each connector of one server with its own reach, whichever is installed first", async () => {

@@ -11,11 +11,11 @@ import {
   type GenericQueryCtx,
 } from "convex/server"
 import { v, type Infer } from "convex/values"
+import { Option } from "effect"
 import { callerOf, type Caller } from "../callers"
 import {
   ciJobHolder,
   GITHUB_OWNER_ID_VARIABLE,
-  GITHUB_OWNER_LOGIN_VARIABLE,
   pipelineCiJobOf,
   pipelineIdentitiesOf,
   type PipelineCiJob,
@@ -37,6 +37,7 @@ import {
 } from "./cli-tables"
 import type { ConnectionAddress, InstalledConnector } from "./inventory"
 import type { RepositoryAccounts } from "./repository-accounts"
+import { declaredSignInOf, signInReachOf } from "./reach"
 import { resourceFunctionOf } from "./resource-function"
 
 const STANDARD_CRUD_ACTIONS: ReadonlySet<string> = new Set(["create", "get", "list", "update", "remove"])
@@ -329,8 +330,9 @@ const isProviderSchemaList = (value: unknown): value is Array<ConnectorProviderS
   )
 
 const declarationOf = (connector: InstalledConnector): ConnectDeclaration | null => {
-  const connect = connector.identity.connect
-  if (connect === null) return null
+  const maybeSignIn = declaredSignInOf(connector)
+  if (Option.isNone(maybeSignIn)) return null
+  const connect = maybeSignIn.value
   return {
     inputs: connect.inputs.map(({ name, input: field }) => ({
       name,
@@ -371,12 +373,6 @@ const fallbackProvidersFromTypes = (types: ReadonlyArray<{ readonly provider: st
     })
   }
   return [...byProvider.entries()].map(([provider, resourceTypes]) => ({ provider, resourceTypes }))
-}
-
-const usesOf = (organization: string, connector: InstalledConnector) => {
-  const login = process.env[GITHUB_OWNER_LOGIN_VARIABLE]
-  const reach = connector.identity.system === "github" && login !== undefined && login !== "" ? [login.toLowerCase()] : ["*"]
-  return [{ organization, reach }]
 }
 
 /** Reads CLI v2 tables directly from `ctx.db` inside a query/mutation, failing soft if optional tables are absent. */
@@ -1111,6 +1107,8 @@ export const cliFunctions = (input: {
 
         const component = componentOf(connector.mount)
         if (component?.connection === undefined) return refused(UNAVAILABLE)
+        const signInReach = signInReachOf(connector)
+        if (signInReach.status === "refused") return refused(signInReach.reason)
 
         const state = await readCliStateInAction(ctx)
         const attached: ReadonlyArray<{ readonly connection: string }> =
@@ -1159,7 +1157,7 @@ export const cliFunctions = (input: {
               requested = types.map(({ provider, type }) => ({ provider, resourceType: type }))
             }
           }
-          const reach = args.reach && args.reach.length > 0 ? args.reach : usesOf(organization, connector)[0]!.reach
+          const reach = args.reach && args.reach.length > 0 ? args.reach : signInReach.reach
           const connected = (await ctx.runAction(component.connection.connect, {
             organization,
             reach,
@@ -1271,6 +1269,8 @@ export const cliFunctions = (input: {
         if (component?.deviceSignIn === undefined || declaration === null) return refused(UNAVAILABLE)
         if (declaration.steps[0]?.kind === "oauth-pkce") return refused(AWAITS_REDIRECT)
         if (declaration.steps[0]?.kind !== "device-code") return refused(UNAVAILABLE)
+        const signInReach = signInReachOf(connector)
+        if (signInReach.status === "refused") return refused(signInReach.reason)
 
         const pending = (await ctx.runQuery(internalRef("_readPendingConnect"), {
           mount: connector.mount,
@@ -1289,7 +1289,7 @@ export const cliFunctions = (input: {
           owner: who.caller.account,
           requestId: args.requestId,
           organization,
-          uses: usesOf(organization, connector),
+          uses: [{ organization, reach: signInReach.reach }],
         })) as DevicePollReply
 
         switch (result.status) {

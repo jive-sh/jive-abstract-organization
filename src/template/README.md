@@ -23,8 +23,7 @@ or the organization runs it (self-hosted), as the organization chose when it was
 - `keys.ts` exports the organization's passkey (P-256) and SSH (Ed25519) key storage and signing APIs (`keyFunctions`,
   backed by `keyTables` in `schema.ts`). Private keys stay sealed under `CONNECTION_KEY` on this server. On deploy,
   `keys:initialize` idempotently creates missing keys without rotating existing ones, and
-  `connectors:configurePasskeySigners` wires `keys:signPasskeyInternal` into installed `npm` connectors via an internal
-  Convex `FunctionHandle`.
+  `connectors:configurePasskeySigners` lets each connector that declares a passkey site sign for that site only.
 - `jive.organization.name` in `package.json` names the Jive organization whose server this app is deployed to. Its
   deploy job gets the server's address and key from Jive, so the repository holds no secret for it.
 

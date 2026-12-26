@@ -32,7 +32,7 @@ test("competing takes of three queued tasks use two installed models and resume 
     "./convex/_generated/api.ts": async () => ({}),
     "./convex/workflows.ts": async () => workflowFunctions({
       workflowNames: ["thinking"], workflows: [thinking], components: componentsGeneric(),
-      connectors: { organization: "acme", installed: [{ mount: "generator", identity: { system: "generator", name: "Generator", connect: null } }] },
+      connectors: { organization: "acme", installed: [{ mount: "generator", identity: { system: "generator", name: "Generator", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } }] },
     }),
   })
   t.registerComponent("thinking", (await import(path + "schema.ts")).default, modules)

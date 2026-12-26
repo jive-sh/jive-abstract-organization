@@ -445,9 +445,9 @@ function createSetupFixture(options?: {
   readonly setupHandler?: (mount: string, module: string, args: Record<string, unknown>) => unknown
 }) {
   const installed: ReadonlyArray<InstalledConnector> = options?.installed ?? [
-    { mount: "github", identity: { system: "github", name: "GitHub", connect: null } },
-    { mount: "packageRegistryNpm", identity: { system: "npm", name: "npm", connect: null } },
-    { mount: "customVendor", identity: { system: "acme-cloud", name: "Acme Cloud", connect: null } },
+    { mount: "github", identity: { system: "github", name: "GitHub", reach: "repositoryOwner", passkeySites: [], signIn: { _tag: "NotOffered" as const } } },
+    { mount: "packageRegistryNpm", identity: { system: "npm", name: "npm", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } },
+    { mount: "customVendor", identity: { system: "acme-cloud", name: "Acme Cloud", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } },
   ]
   const schemaByMount: Record<string, ReadonlyArray<ConnectorProviderSchema> | null> = {
     github: GIT_HOST_SCHEMA,

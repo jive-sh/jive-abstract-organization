@@ -71,15 +71,16 @@ server, built from this abstract and deployed from the organization's repository
   - `workflowCommentFunctions({ organization, workflows, answeredBy?, linkOf })`: comments on the elements of a
     workflow's diagram, which members add and a workflow answers (Workflow comments, below).
   - `keyFunctions({ organization, module?, workerPasskeyRpIds? })`: the organization's passkey (P-256) and SSH
-    (Ed25519) key storage and signing APIs, plus `signOrganizationPasskey` and `signOrganizationSsh` for in-process
-    org-server signing without an HTTP loopback (Organization keys, below). The app exports them from its `keys`
+    (Ed25519) key storage and signing APIs, plus `signOrganizationPasskey` and `signOrganizationSsh` for this server's
+    own actions (Organization keys, below). The app exports them from its `keys`
     module, whose internal `initialize` runs idempotently on deploy.
 - For `schema.ts`: `resourceTables` (what each declared resource is bound to), `connectorCliTables` (CLI v2
   `<connector>.<id>` aliases, per-provider defaults, generic repository/workflow bindings, and pending connect aliases),
   `workerTables`, `computeLauncherTables` (the platform's launch records), `proposalTables` (proposed versions),
   `commentTables` (workflow comments and their reactions), `spendingLimitTables` (the organization's spending limit,
   0.15.0), `workflowAdmissionTables` (the organization's workflow pause, 0.18.0), and `keyTables` (sealed organization
-  P-256 passkey root key, per-`rpId` passkey credentials, and sealed Ed25519 SSH key).
+  P-256 passkey root key, per-`rpId` passkey credentials, which connector each signing key belongs to, and sealed
+  Ed25519 SSH key).
 
 `bun test ./test` checks these over fakes in memory, and sub-workflows and workflow comments over the workflow
 platform's real component under `convex-test`; `bun run test:integration` runs three fixtures on local Convex
@@ -114,6 +115,7 @@ same-device or cross-device WebAuthn QR passkey registration without localhost p
   - `organizationPasskeys`: per-relying-party (`rpId`) passkey credentials referencing the organization's single P-256
     root key, storing public metadata only (`credentialId` as 16 random bytes base64url, `publicKeySpki` as base64
     SPKI, `rpId`, optional `origin`).
+  - `connectorPasskeySigners`: the mount each connector's signing key belongs to, with the key's SHA-256 only.
   - `organizationSshKeys`: one Ed25519 SSH key per organization whose OpenSSH public key line uses the `jive.sh`
     comment (`SSH_KEY_COMMENT = "jive.sh"`).
 - **Initialization (`keys:initialize`):** internal action, idempotent and safe to run on every deploy. Creates the
@@ -132,11 +134,10 @@ internal functions on `module`, `"keys"` by default):
 | `createPasskey` | public action, `{ rpId, origin?, challenge? }` | Organization `owner` | Site-agnostic passkey registration (`fmt: "none"`, no signing). Idempotent per `rpId`; returns `{ credentialId, publicKeySpki, rpId }` backed by the org's single P-256 root key |
 | `lookupPasskey` | public query, `{ rpId }` | Organization `owner` or `member`, or `work` worker scoped to `rpId` | Returns `{ credentialId, publicKeySpki, rpId }` or `null` so the Jive app's native OS Passkey Provider (or daemon/client) can match `allowCredentials` on `credentials.get` |
 | `listPasskeys` | public query, `{}` | Organization `owner` or `member` | Lists every registered passkey for the organization (public metadata only, sorted by `rpId`) |
-| `signPasskeyAssertion` | public action, `{ rpId, credentialId, signedBytes }` | Organization `owner`, or `work` worker scoped to `rpId` | Verifies `credentialId` belongs to this organization and `rpId`, signs `signedBytes` (`v.bytes()`) with the sealed P-256 root key, and returns `{ signature }` (`v.bytes()`, 64-byte raw ECDSA `r\|\|s`) |
+| `signPasskeyAssertion` | public action, `{ rpId, credentialId, signedBytes }` | Organization `owner`, or `work` worker scoped to `rpId` | Verifies `credentialId` belongs to this organization and `rpId`, checks that `signedBytes` (`v.bytes()`) is an assertion for `rpId`, signs it with the sealed P-256 root key, and returns `{ signature }` (`v.bytes()`, 64-byte raw ECDSA `r\|\|s`) |
 | `sshPublicKey` | public query, `{}` | Organization `owner` or `member` | Returns `{ publicKey }` (`ssh-ed25519 <blob> jive.sh`) or `null` before initialization |
 | `signWithSshKey` | public action, `{ data }` | Organization `owner` | Signs `data` (`v.bytes()`) with the sealed Ed25519 key and returns `{ signature }` (`v.bytes()`, RFC 8709 wire signature `string "ssh-ed25519" \|\| string <64 bytes>`) |
 | `lookupPasskeyInternal` | internal query, `{ rpId }` | Org Convex server / mounted connectors | Reads `{ credentialId, publicKeySpki, rpId } \| null` internally |
-| `signPasskeyInternal` | internal action, `{ rpId, credentialId?, signedBytes }` | Org Convex server / mounted connectors | Signs a passkey assertion in-process with no HTTP loopback; verifies `credentialId` matches `rpId` when provided and returns `{ credentialId, publicKeySpki, signature }` |
 | `signSshInternal` | internal action, `{ data }` | Org Convex server | Signs SSH bytes in-process with no HTTP loopback and returns `{ publicKey, signature }` |
 
 ### Authentication and security guarantees
@@ -156,13 +157,28 @@ Every public function reuses `organizationAuthConfig` and `callerOf` / `workerOf
   workers and unknown roles are refused (`KeyAccessRefused`). Invalid `rpId`s, mismatched `origin`s, malformed
   `challenge` / `credentialId` values, and empty or oversized payloads are refused (`KeyInputRefused`). Credentials from
   another `rpId` are refused (`PasskeyNotFound`).
-- **In-process connector signing:** org-server actions can call `signOrganizationPasskey(ctx, { rpId, credentialId?, signedBytes })`
-  or `signOrganizationSsh(ctx, { data })`, or hand a Convex function handle to `keys:signPasskeyInternal` to a mounted
-  connector component (such as `jive-connector-npm`), removing any need for an HTTP loopback endpoint. When an
-  organization exports `connectors:configurePasskeySigners` as an internal Action (as `src/template/src/convex/connectors.ts`
-  does), `jive-organization cicd deploy` runs it automatically right after `keys:initialize` to register the
-  `keys:signPasskeyInternal` function handle on every installed `npm` connector (`passkeyReference:configureSigner`),
-  failing soft on older pinned `jive-connector-npm` deployments that do not expose it yet.
+- **One site per signature:** every passkey of the organization shares one key, so the signed bytes alone decide where a
+  signature works. The server signs only bytes that start with the SHA-256 of the `rpId` asked for
+  ([WebAuthn's authenticator data](https://www.w3.org/TR/webauthn-3/#sctn-authenticator-data)), and refuses anything else
+  (`KeyInputRefused`).
+- **This server's own actions** can call `signOrganizationPasskey(ctx, { organization, rpId, credentialId?, signedBytes })`
+  or `signOrganizationSsh(ctx, { data })`. They check the passkey and the bytes, not who asks. A connector signs another
+  way, described next.
+
+### What a connector may sign
+
+A connector asks for a signature when its system wants the organization's passkey, as npm does before a guarded write.
+It gets one only for the sites its identity declares (`passkeySites` in `jive-abstract-connector`), and this server
+decides that, not the connector:
+
+1. Each deploy runs `connectors:configurePasskeySigners` after `keys:initialize`. It gives every installed connector that
+   declares a site a handle to `connectors:signPasskey` and a new random key of its own. This server keeps the key's hash.
+2. The connector calls the handle with its key, the site and the bytes.
+3. `signPasskey` finds the connector by its key and refuses a site that connector doesn't declare now. The bytes must name
+   the same site.
+
+A Convex handle doesn't say who runs it, which is why each connector has its own key. A new deploy replaces every key, and
+a connector that no longer declares a site has none.
 
 ## Connectors
 
@@ -178,7 +194,8 @@ no function here.
 | --- | --- | --- |
 | `connections` | internal query, `{}` | The inventory: `[{ connection: "<mount>:<id>", system, types: [{ provider, type }] }]`, every connection of every installed connector, with no credential |
 | `serverEnvironment` | internal action, `{}` | `[{ name, value }]`: the variables the connectors need from this server's own address (a compute connector's `WORKER_REPORT_URL`), which the deploy sets. An action, so on a server that has just started, each connector's first query runs under its own one-second limit |
-| `configurePasskeySigners` | internal action, `{}` | Registers a Convex function handle for `keys:signPasskeyInternal` (`passkeyReference:configureSigner`) on every installed `npm` connector, failing soft on older connector versions (`{ configured, skipped }`); run automatically during deploy right after `keys:initialize` |
+| `configurePasskeySigners` | internal action, `{}` | Gives each installed connector that declares a passkey site its signer and a new key (What a connector may sign, above), and answers `{ configured, skipped }`; run automatically during deploy right after `keys:initialize` |
+| `signPasskey` | internal action, `{ key, rpId, credentialId?, signedBytes }` | Signs for the connector the key belongs to, only for a site it declares. Connectors reach it through the handle they were given |
 | `runDeploySetup` | internal action, `{ resources }` | Generic deploy-time cross-resource `setup` runner: resolves each declared resource's connection (`<connector>.<id>` or configured/unique `<provider>` default), validates its `setup` contract from the connector's live `connection.schema`, constructs `ResourceRef` arguments (`{ provider, resourceType, id, system?, parts? }`), grants and revokes a single-resource ephemeral permission, and invokes `<mount>:<module>:setup` returning per-resource results (`ready`, `inProgress`, `personNeeded`, `passkeyApproval`, `refused`, or `skipped`) |
 | `call` | public action, `{ connection, module, function, args? }` | One resource function of one of the organization's connections (`repositories.get`, `workers.create`), for a CI-gate job or a person, as the caller's holder; never the connection's, sign-in's or `passkeyReference`'s own functions, and the caller never names the connection or the caller in `args` |
 | `issue` | public action, `{ connection, grant, idToken? }` | A connector's credential for one grant, made for a CI-gate job (never a person), with the job's repository, environment and token |
@@ -186,8 +203,9 @@ no function here.
 | `caller` | public query, `{}` | Who the server takes the caller for (`{ status: "allowed", kind, holder }` or `{ status: "refused", reason }`); the deploy checks it with its own job's token |
 | `connectFromVariable` | internal action, `{ mount, reach, value }` | Connects a connector from a pipeline variable's value, as the app's `signInOf[mount]` makes its sign-in; the deploy calls it over HTTP with its key |
 | `sealForImport` | internal action, `{ mount, credential }` | Seals a credential moved from another server under this server's key, bound as the connector binds it: `{ status: "sealed", sealed, keyVersion, organization, system }` |
-| `groups` | public query, `{}` | A member's view of the connectors, grouped by the provider each implements, with each connection's account. Each connection's `resources` is null: no connector's listing runs here yet, so the app shows them as unknown, never as none. Connected `npm` entries also carry optional `passkeySetup` (`{ rpId, tfaSetupUrl, instructions, signerConfigured, verified, verifiedAt }`) from `passkeyReference:setupStatuses` when supported |
-| `markPasskeyVerified` | public mutation, `{ connectionId }` | Owner-only: reads `keys:lookupPasskeyInternal({ rpId: "www.npmjs.com" })` and calls `passkeyReference:markVerified` on the named npm connection, refusing non-owners, non-npm connections, missing org passkeys, or older connectors lacking `markVerified`. Currently verifies the org server holds a passkey for the connector's `rpId`; live provider-side verification of the org's `credentialId` is tracked in [jive-sh/jive-connector-npm#5](https://github.com/jive-sh/jive-connector-npm/issues/5) |
+| `groups` | public query, `{}` | A member's view of the connectors, grouped by the provider each implements, with each connection's account. Each connection's `resources` is null: no connector's listing runs here yet, so the app shows them as unknown, never as none. Each connection carries its `status` (`Connected`, `SetupIncomplete` with the `missing` steps, or `SignInExpired`), and `setup`, the steps a person takes at the connector's system, both as its connector answers them. `passkeySetup` repeats the first step for apps before 0.76.0 |
+| `completeSetupStep` | public action, `{ connectionId, step }` | Owner-only: has the account's connector check one setup step at its own system and record it, only on this organization's account and only when the system confirms it. Refused when the organization has no passkey for the step's site |
+| `markPasskeyVerified` | public mutation, `{ connectionId }` | What apps before 0.76.0 call. It took the owner's word, so it now completes nothing and answers that Jive needs an update |
 | `discover` | public query, `{}` (also `POST /ci/connectors/discover`) | Read-only generic schema and connection discovery: returns installed connectors, their live `connection.schema` (falling back to `connection.types` on pre-`0.12.0` connectors), active `<connector>.<id>` connections, per-provider effective defaults (`configured` or `first-connected`), and visible bindings (CI jobs see only bindings for their own repository) |
 | `connect` | public action, `{ connector, id?, inputs?, requested?, blob?, reach? }` | Owner-only: if `<connector>` is not installed yet, initiates installing `jive-connector-<connector>` through `dependencies:add` (returning `{ status: "installing", ... }`, idempotently reporting `alreadyPending: true` while deploying); once installed, starts a device-code sign-in or completes a direct `blob` connect under `<connector>.<id>` (defaulting `id` to `"default"`, supporting multiple accounts per connector) |
 | `pollConnect` | public action, `{ connector, requestId, id? }` | Owner-only: polls a device-code `connect` request and records the `<connector>.<id>` alias on completion |
@@ -231,10 +249,18 @@ Organizations spreading `...connectorCliTables` into `src/convex/schema.ts` and 
 An owner connects a connector from the Jive app's Connectors page through `startSignIn` and `pollSignIn`, which run the
 connector's own device sign-in inside its component. The sign-in serves this organization, with a reach in the
 connector's own names: a connection's reach names parts of its connector's resource ids (`jive-abstract-connector`).
-On GitHub (the system `github`), the reach is the login of the GitHub account that owns the organization's repositories
-(`ORGANIZATION_GITHUB_OWNER_LOGIN`, which the deploy sets). On any other system a GitHub login names nothing, so the
-reach is everything the signed-in account holds (`*`). A server with no login set gives every sign-in `*`, which
-GitHub's shared sign-in refuses.
+The connector's identity declares which reach it needs (`reach`):
+
+- `"account"`: everything the signed-in account holds (`*`).
+- `"repositoryOwner"`: the login of the account that owns the organization's repositories
+  (`ORGANIZATION_GITHUB_OWNER_LOGIN`, which the deploy sets). A server with no login set gives `*`, which GitHub's shared
+  sign-in refuses.
+
+A connector that declares neither can't be signed in to, here or through the CLI's `connect`. It has to be built with
+`jive-abstract-connector` 0.14.0 or later.
+
+Nothing in this server's code decides by a connector's name. `test/provider-names.test.ts` fails when code does, and
+lists the exceptions left, each with the ticket that removes it.
 
 A credential moved here from another server is sealed by `sealForImport`, then stored by the deployment's admin with
 the connector's own internal `connection:store` (`convex run --component <mount> connection:store '{ organization,
@@ -991,8 +1017,8 @@ An organization package names its Jive organization in `jive.organization.name`,
      HTTP with the server's key, never on a command line;
   6. it runs `keys:initialize` if the deployed app exports it as an internal Action, idempotently initializing the
      organization's sealed P-256 passkey root key and Ed25519 SSH key, and then runs
-     `connectors:configurePasskeySigners` if exported to wire the internal `keys:signPasskeyInternal`
-     `FunctionHandle` into installed `npm` connectors;
+     `connectors:configurePasskeySigners` if exported, which gives each connector that declares a passkey site its
+     signer;
   7. if `jive.organization.namedResources` declares any generic resources with a `setup` block, it runs
      `connectors:runDeploySetup` (internal Action) with those resources in topological dependency order (fast no-op with
      zero extra Convex calls when none are declared). Each resource's `setup` is dispatched generically from the bound

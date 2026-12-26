@@ -1,5 +1,6 @@
 import { getFunctionName } from "convex/server"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { Option } from "effect"
 import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims"
 import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, WITH_GITHUB } from "./github-pipeline"
 import { connectorFunctions } from "../app/connectors/functions"
@@ -165,7 +166,7 @@ describe("publishing a repository's site", () => {
 describe("an owner's grants, a deploy's connect and an import", () => {
   const connectors = connectorFunctions({
     organization: ORGANIZATION,
-    installed: [{ mount: "staticSiteHostGithubPages", identity: { system: "github-pages", name: "github-pages", connect: null, pipelineIdentity: GITHUB_PIPELINE } }, { mount: "packageRegistryNpm", identity: { system: "npm", name: "npm", connect: null } }],
+    installed: [{ mount: "staticSiteHostGithubPages", identity: { system: "github-pages", name: "github-pages", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const }, pipelineIdentity: GITHUB_PIPELINE } }, { mount: "packageRegistryNpm", identity: { system: "npm", name: "npm", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } }],
     components,
     signInOf: { packageRegistryNpm: (token) => JSON.stringify({ token, endable: false }) },
   })
@@ -212,9 +213,9 @@ describe("an owner's grants, a deploy's connect and an import", () => {
       const sealed = await invoke(connectors.sealForImport, null, { mount: "packageRegistryNpm", credential: "the-plaintext-credential" })
       expect(sealed).toMatchObject({ status: "sealed", keyVersion: 1, organization: ORGANIZATION, system: "npm" })
       expect(JSON.stringify(sealed)).not.toContain("the-plaintext-credential")
-      const { open } = await import("jive-abstract-connector")
-      expect(await open(process.env["CONNECTION_KEY"], sealed, JSON.stringify([ORGANIZATION, "npm"]))).toEqual({ plaintext: "the-plaintext-credential" })
-      expect(await open(process.env["CONNECTION_KEY"], sealed, JSON.stringify(["other", "npm"]))).toBe("unreadable")
+      const { openCredential } = await import("jive-abstract-connector")
+      expect(await openCredential(Option.fromUndefinedOr(process.env["CONNECTION_KEY"]), sealed, JSON.stringify([ORGANIZATION, "npm"]))).toEqual({ plaintext: "the-plaintext-credential" })
+      expect(await openCredential(Option.fromUndefinedOr(process.env["CONNECTION_KEY"]), sealed, JSON.stringify(["other", "npm"]))).toBe("unreadable")
     } finally {
       delete process.env["CONNECTION_KEY"]
     }

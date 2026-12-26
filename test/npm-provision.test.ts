@@ -31,7 +31,7 @@ test("the npm CI route uses only the signed repository, its pinned account and t
   const mounted = "packageRegistryNpm"
   const config = {
     organization: "acme",
-    installed: [{ mount: mounted, identity: { system: "npm", name: "npm", connect: null } as never }],
+    installed: [{ mount: mounted, identity: { system: "npm", name: "npm", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } as never }],
     components: {
       [mounted]: {
         packages: { create: makeFunctionReference<"action">("fixture:createPackage") },
@@ -128,7 +128,7 @@ test("generic connector calls cannot bypass signed npm publisher selection", asy
   const attached = makeFunctionReference<"query">("fixture:npmAttached")
   const connector = connectorFunctions({
     organization: "acme",
-    installed: [{ mount: "npm", identity: { system: "npm", name: "npm", connect: null } as never }, ...WITH_GITHUB],
+    installed: [{ mount: "npm", identity: { system: "npm", name: "npm", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" as const } } as never }, ...WITH_GITHUB],
     components: { npm: { connection: { types: type, forOrganization: attached } } },
   })
   const now = Math.floor(Date.now() / 1000)

@@ -89,7 +89,7 @@ const workflow = Workflow.make({
 const components: Record<string, object> = componentsGeneric()
 const installation = {
   organization, mount, workerScopedPool: "jive-compute-test", module: "computeLauncher", workerModule: "workers", components,
-  connectors: { organization, installed: [{ mount, identity: { system: "digitalocean", name: "DigitalOcean", connect: null } }] },
+  connectors: { organization, installed: [{ mount, identity: { system: "digitalocean", name: "DigitalOcean", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } } }] },
   workflows: [workflow],
 }
 
@@ -109,7 +109,7 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
     ...installation, workflows: [definition], mount: connectorMount,
     connectors: { organization, installed: installation.connectors.installed.map((one) => ({ ...one, mount: connectorMount, identity: { ...one.identity, system } })) },
   }
-  if (withModel) input.connectors.installed.push({ mount: "generator", identity: { system: "generator", name: "Generator", connect: null } })
+  if (withModel) input.connectors.installed.push({ mount: "generator", identity: { system: "generator", name: "Generator", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } } })
   const launcher = computeLauncherFunctions(input)
   const workflows = workflowFunctions({ ...input, workflowNames: ["build"] })
   const workers = workerFunctions({ organization, module: "workers", workerScopedPool: input.workerScopedPool,

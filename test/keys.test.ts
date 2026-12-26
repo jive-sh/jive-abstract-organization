@@ -41,7 +41,6 @@ const refs = (moduleName: "keys" | "keysNoWorkers" = "keys") => ({
   sshPublicKey: makeFunctionReference<"query">(`${moduleName}:sshPublicKey`),
   signWithSshKey: makeFunctionReference<"action">(`${moduleName}:signWithSshKey`),
   lookupPasskeyInternal: makeFunctionReference<"query">(`${moduleName}:lookupPasskeyInternal`),
-  signPasskeyInternal: makeFunctionReference<"action">(`${moduleName}:signPasskeyInternal`),
   signSshInternal: makeFunctionReference<"action">(`${moduleName}:signSshInternal`),
 })
 
@@ -109,6 +108,11 @@ const tagOf = async (call: Promise<unknown>): Promise<string> => {
   return "allowed"
 }
 
+/** The bytes of a WebAuthn assertion for `rpId`: its hash, the flags and counter, and the client data's hash. */
+const assertionFor = (rpId: string, text = "challenge"): ArrayBuffer => {
+  const sha256 = (value: string) => [...new Bun.CryptoHasher("sha256").update(value).digest()]
+  return new Uint8Array([...sha256(rpId), 0x05, 0, 0, 0, 0, ...sha256(text)]).buffer
+}
 const bytes = (text: string): ArrayBuffer => new TextEncoder().encode(text).slice().buffer
 
 const fromBase64 = (value: string): Uint8Array<ArrayBuffer> =>
@@ -213,7 +217,6 @@ describe("visibility and configuration", () => {
     for (const name of [
       "initialize",
       "lookupPasskeyInternal",
-      "signPasskeyInternal",
       "signSshInternal",
       "_keyState",
       "_storePasskeyKey",
@@ -227,7 +230,6 @@ describe("visibility and configuration", () => {
     expect(Object.values(fns.references).map((ref) => getFunctionName(ref as any)).sort()).toEqual([
       `${DEFAULT_KEYS_MODULE}:initialize`,
       `${DEFAULT_KEYS_MODULE}:lookupPasskeyInternal`,
-      `${DEFAULT_KEYS_MODULE}:signPasskeyInternal`,
       `${DEFAULT_KEYS_MODULE}:signSshInternal`,
     ])
   })
@@ -332,7 +334,7 @@ describe("passkey creation, lookup, listing and assertion signing", () => {
 
   test("owner signs passkey assertions with raw ECDSA r||s signature that verifies against publicKeySpki", async () => {
     const npm = await owner().action(fn.createPasskey, { rpId: "www.npmjs.com" })
-    const payload = bytes("authenticatorData||sha256(clientDataJSON)")
+    const payload = assertionFor("www.npmjs.com")
     const signed = await owner().action(fn.signPasskeyAssertion, {
       rpId: "www.npmjs.com",
       credentialId: npm.credentialId,
@@ -388,6 +390,16 @@ describe("passkey creation, lookup, listing and assertion signing", () => {
     { name: "not a URL", rpId: "www.npmjs.com", origin: "not-a-url" },
   ])("refuses invalid origin on createPasskey: $name", async ({ rpId, origin }) => {
     expect(await tagOf(owner().action(fn.createPasskey, { rpId, origin }))).toBe("KeyInputRefused")
+  })
+
+  test("refuses to sign anything but an assertion for the credential's own site", async () => {
+    const npm = await owner().action(fn.createPasskey, { rpId: "www.npmjs.com" })
+    await owner().action(fn.createPasskey, { rpId: "github.com" })
+    const sign = (signedBytes: ArrayBuffer) => tagOf(owner().action(fn.signPasskeyAssertion, { rpId: "www.npmjs.com", credentialId: npm.credentialId, signedBytes }))
+    // One key backs every passkey, so this signature would sign in at GitHub.
+    expect(await sign(assertionFor("github.com"))).toBe("KeyInputRefused")
+    expect(await sign(bytes("anything else"))).toBe("KeyInputRefused")
+    expect(await sign(assertionFor("www.npmjs.com").slice(0, 68))).toBe("KeyInputRefused")
   })
 
   test("refuses invalid challenge, credentialId and signedBytes inputs", async () => {
@@ -515,7 +527,7 @@ describe("authentication and role/scope enforcement", () => {
     ]) {
       const worker = t.withIdentity(identity)
       expect(await worker.query(fn.lookupPasskey, { rpId: "www.npmjs.com" })).toEqual(npm)
-      const payload = bytes("worker-assertion")
+      const payload = assertionFor("www.npmjs.com", "worker")
       const signed = await worker.action(fn.signPasskeyAssertion, {
         rpId: "www.npmjs.com",
         credentialId: npm.credentialId,
@@ -565,7 +577,7 @@ describe("authentication and role/scope enforcement", () => {
 })
 
 describe("internal org-server signing helpers (no HTTP loopback)", () => {
-  test("signPasskeyInternal, lookupPasskeyInternal and signSshInternal sign directly inside the org deployment", async () => {
+  test("signOrganizationPasskey, lookupPasskeyInternal and signSshInternal work directly inside the org deployment", async () => {
     const initialized = await t.action(fn.initialize, {})
     const npm = await owner().action(fn.createPasskey, { rpId: "www.npmjs.com" })
     await owner().action(fn.createPasskey, { rpId: "github.com" })
@@ -573,27 +585,21 @@ describe("internal org-server signing helpers (no HTTP loopback)", () => {
     expect(await t.query(fn.lookupPasskeyInternal, { rpId: "www.npmjs.com" })).toEqual(npm)
     expect(await t.query(fn.lookupPasskeyInternal, { rpId: "missing.example" })).toBeNull()
 
-    const payload = bytes("internal-npm-challenge")
+    const payload = assertionFor("www.npmjs.com", "internal")
+    const sign = (input: { readonly rpId: string; readonly credentialId?: string }) =>
+      signOrganizationPasskey({ runQuery: (ref, args) => t.query(ref, args) }, { organization: ORGANIZATION, signedBytes: payload, ...input })
     // With omitted credentialId (resolves by rpId).
-    const signedByRp = await t.action(fn.signPasskeyInternal, { rpId: "www.npmjs.com", signedBytes: payload })
+    const signedByRp = await sign({ rpId: "www.npmjs.com" })
     expect(signedByRp.credentialId).toBe(npm.credentialId)
     expect(signedByRp.publicKeySpki).toBe(npm.publicKeySpki)
     expect(await verifyP256Signature(npm.publicKeySpki, payload, signedByRp.signature)).toBe(true)
 
     // With explicit credentialId.
-    const signedByCred = await t.action(fn.signPasskeyInternal, {
-      rpId: "www.npmjs.com",
-      credentialId: npm.credentialId,
-      signedBytes: payload,
-    })
+    const signedByCred = await sign({ rpId: "www.npmjs.com", credentialId: npm.credentialId })
     expect(await verifyP256Signature(npm.publicKeySpki, payload, signedByCred.signature)).toBe(true)
 
     // Cross-rpId credentialId is still refused internally.
-    expect(await tagOf(t.action(fn.signPasskeyInternal, {
-      rpId: "github.com",
-      credentialId: npm.credentialId,
-      signedBytes: payload,
-    }))).toBe("PasskeyNotFound")
+    expect(await tagOf(sign({ rpId: "github.com", credentialId: npm.credentialId }))).toBe("PasskeyNotFound")
 
     // Internal SSH signing.
     const sshPayload = bytes("internal-ssh-payload")
@@ -601,13 +607,7 @@ describe("internal org-server signing helpers (no HTTP loopback)", () => {
     expect(signedSsh.publicKey).toBe(initialized.sshPublicKey)
     expect(await verifySshSignature(signedSsh.publicKey, sshPayload, signedSsh.signature)).toBe(true)
 
-    // Direct TypeScript helpers dispatch to keys:signPasskeyInternal and keys:signSshInternal.
-    const viaPasskeyHelper = await signOrganizationPasskey(
-      { runAction: (ref, args) => t.action(ref, args) },
-      { rpId: "www.npmjs.com", signedBytes: payload },
-    )
-    expect(await verifyP256Signature(npm.publicKeySpki, payload, viaPasskeyHelper.signature)).toBe(true)
-
+    // The TypeScript helper dispatches to keys:signSshInternal.
     const viaSshHelper = await signOrganizationSsh(
       { runAction: (ref, args) => t.action(ref, args) },
       { data: sshPayload },

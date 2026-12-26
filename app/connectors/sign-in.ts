@@ -1,9 +1,12 @@
 import { actionGeneric, queryGeneric } from "convex/server"
 import { v, type Infer } from "convex/values"
-import { GITHUB_OWNER_LOGIN_VARIABLE, pipelineIdentitiesOf } from "../ci-gate/claims"
+import { accountStatus, setupStepState, type AccountStatus, type SetupStepState } from "jive-abstract-connector"
+import { Option } from "effect"
+import { pipelineIdentitiesOf } from "../ci-gate/claims"
 import { callerOfCall } from "./caller"
 import type { InstalledConnector } from "./inventory"
-import { passkeySetupValidator, readNpmPasskeySetupStatuses } from "./passkey"
+import { passkeySetupOf, passkeySetupValidator } from "./passkey"
+import { declaredSignInOf, signInReachOf } from "./reach"
 import type { RepositoryAccounts } from "./repository-accounts"
 
 /**
@@ -32,6 +35,10 @@ const linkedConnector = v.object({
   /** The connection's resources, or null while nothing lists them: no connector's listing runs here yet, so the app shows them as unknown. */
   resources: v.union(v.array(v.object({ type: v.string(), id: v.string(), name: v.string(), url: v.optional(v.string()) })), v.null()),
   enabled: v.array(requestedResource),
+  /** Whether the account works, as its connector says. Absent for a connector older than jive-abstract-connector 0.14.0, which says nothing. */
+  status: v.optional(accountStatus),
+  /** What a person does at the connector's own system after signing in, and whether it is done. */
+  setup: v.optional(v.array(setupStepState)),
   passkeySetup: v.optional(passkeySetupValidator),
 })
 const groupedConnector = v.object({
@@ -51,6 +58,26 @@ export const connectorGroupsValidator = v.object({
   categories: v.array(v.object({ kind: v.string(), name: v.string(), connectors: v.array(groupedConnector) })),
 })
 type GroupedConnector = Infer<typeof groupedConnector>
+type LinkedConnector = Infer<typeof linkedConnector>
+/** One account as its connector lists it (`connection.forOrganization`). */
+interface AttachedAccount {
+  readonly connection: string
+  readonly account: { readonly id: string; readonly name: string }
+  readonly resources?: ReadonlyArray<RequestedResource>
+  readonly status?: AccountStatus
+  readonly setup?: ReadonlyArray<SetupStepState>
+}
+const linkedConnectorOf = (mount: string, { connection, account, resources, status, setup }: AttachedAccount): LinkedConnector => ({
+  connectionId: `${mount}:${connection}`,
+  accountName: account.name,
+  resources: null,
+  enabled: [...(resources ?? [])],
+  ...(status === undefined ? {} : { status }),
+  ...(setup === undefined || setup.length === 0 ? {} : {
+    setup: [...setup],
+    ...Option.match(passkeySetupOf(setup), { onNone: () => ({}), onSome: (passkeySetup) => ({ passkeySetup }) }),
+  }),
+})
 type ConnectDeclaration = Infer<typeof connectDeclaration>
 
 const deviceStep = v.object({
@@ -91,8 +118,9 @@ const showDevice = (instructions: DeviceStart, pollAfterMs = instructions.pollAf
 
 /** The connector's sign-in as the app draws it, with only the fields the wire contract names. */
 const declarationOf = (connector: InstalledConnector): ConnectDeclaration | null => {
-  const connect = connector.identity.connect
-  if (connect === null) return null
+  const maybeSignIn = declaredSignInOf(connector)
+  if (Option.isNone(maybeSignIn)) return null
+  const connect = maybeSignIn.value
   return {
     inputs: connect.inputs.map(({ name, input: field }) => ({ name, input: field._tag === "Choice" ? { _tag: "Choice" as const, options: [...field.options] } : { _tag: "FreeText" as const } })),
     steps: connect.steps.map(({ kind }) => ({ kind })),
@@ -142,17 +170,6 @@ export const signInFunctions = (input: {
     if (!signsInHere(declaration)) return AWAITS_REDIRECT
     return { connector, declaration }
   }
-  /**
-   * The organization a sign-in serves, and its reach there. A connection's reach is in its own connector's names
-   * (jive-abstract-connector), and a GitHub login is a name only on GitHub (the system `github`). There the reach is the
-   * login of the GitHub account that owns this organization's repositories (`ORGANIZATION_GITHUB_OWNER_LOGIN`, which the
-   * deploy sets). On any other system, or where no login is set, the sign-in reaches everything the account holds (`*`).
-   */
-  const usesOf = (connector: InstalledConnector) => {
-    const login = process.env[GITHUB_OWNER_LOGIN_VARIABLE]
-    const reach = connector.identity.system === "github" && login !== undefined && login !== "" ? [login.toLowerCase()] : ["*"]
-    return [{ organization, reach }]
-  }
 
   return {
     /** The organization's connectors, grouped by the provider each implements, with their connections; any member reads it. */
@@ -165,15 +182,12 @@ export const signInFunctions = (input: {
         const categories = new Map<string, { kind: string; name: string; connectors: Array<GroupedConnector> }>()
         for (const connector of input.installed) {
           const types: ReadonlyArray<{ readonly provider: string; readonly type: string }> = await ctx.runQuery(component(connector.mount).connection.types, {})
-          const attached: ReadonlyArray<{ readonly connection: string; readonly account: { readonly id: string; readonly name: string }; readonly resources?: Array<RequestedResource> }> =
+          const attached: ReadonlyArray<AttachedAccount> =
             await ctx.runQuery(component(connector.mount).connection.forOrganization, { organization })
           const offers = connector.requestedResources === true
             ? await ctx.runQuery(component(connector.mount).connection.offers, {}) as Array<Infer<typeof offer>>
             : []
           const repositories = await input.repositoryAccounts?.list(ctx, connector.mount)
-          const passkeySetupByConnection = attached.length > 0
-            ? await readNpmPasskeySetupStatuses(ctx, { organization, connector, component: input.components[connector.mount] })
-            : undefined
           const declaration = declarationOf(connector)
           const connect = signsInHere(declaration) ? declaration : null
           for (const kind of new Set(types.map(({ provider }) => provider))) {
@@ -185,16 +199,7 @@ export const signInFunctions = (input: {
               connectHosts: connect === null ? [] : ["app"], connect,
               resourceTypes: [...new Set(types.filter(({ provider }) => provider === kind).map(({ type }) => type))].sort(),
               offers,
-              connections: attached.map(({ connection, account, resources }) => {
-                const passkeySetup = passkeySetupByConnection?.get(connection)
-                return {
-                  connectionId: `${connector.mount}:${connection}`,
-                  accountName: account.name,
-                  resources: null,
-                  enabled: resources ?? [],
-                  ...(passkeySetup === undefined ? {} : { passkeySetup }),
-                }
-              }),
+              connections: attached.map((account) => linkedConnectorOf(connector.mount, account)),
             })
           }
         }
@@ -229,6 +234,8 @@ export const signInFunctions = (input: {
         const requested = args.requested ?? []
         if (found.connector.requestedResources === true && requested.length === 0) return refused("Select at least one resource to enable.")
         if (found.connector.requestedResources !== true && requested.length > 0) return refused("This connector does not offer resource selection.")
+        const reach = signInReachOf(found.connector)
+        if (reach.status === "refused") return refused(reach.reason)
         await input.repositoryAccounts?.reconcileSignIn(ctx, args.mount, true)
         const started = await ctx.runAction(component(args.mount).deviceSignIn!.start, {
           owner: owner.account, organization, ...(Object.keys(args.inputs).length === 0 ? {} : { inputs: args.inputs }),
@@ -246,8 +253,10 @@ export const signInFunctions = (input: {
         if ("status" in owner) return owner
         const found = deviceConnector(args.mount)
         if ("status" in found) return found
+        const reach = signInReachOf(found.connector)
+        if (reach.status === "refused") return refused(reach.reason)
         const signIn = component(args.mount).deviceSignIn!
-        const result = await ctx.runAction(signIn.poll, { owner: owner.account, requestId: args.requestId, organization, uses: usesOf(found.connector) }) as DevicePoll
+        const result = await ctx.runAction(signIn.poll, { owner: owner.account, requestId: args.requestId, organization, uses: [{ organization, reach: reach.reach }] }) as DevicePoll
         switch (result.status) {
           case "pending": {
             const instructions = await ctx.runQuery(signIn.present, { owner: owner.account, organization, requestId: args.requestId }) as DeviceStart | null
