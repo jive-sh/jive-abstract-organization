@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { defineSchema, getFunctionName, httpRouter } from "convex/server"
 import { convexTest } from "convex-test"
+import { Option } from "effect"
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE, JOB_TOKEN_MAX_AGE_MS, pipelineCiJobOf } from "../app/ci-gate/claims"
 import { installCiHttp } from "../app/ci-gate/http"
 import { CI_DISCOVER_PATH, CI_ON_PATH, connectorCliTables, type ConnectorProviderSchema } from "../app/connectors/cli-tables"
@@ -990,9 +991,9 @@ describe("auth and security invariants", () => {
   })
 
   test("pipelineCiJobOf enforces narrow CI gate directly", () => {
-    const allowed = pipelineCiJobOf(sameRepoPrJob(), { githubOwnerId: GITHUB_OWNER_ID, now: Date.now(), pipelineIdentities: [GITHUB_PIPELINE] })
+    const allowed = pipelineCiJobOf(Option.some(sameRepoPrJob()), { maybeGithubOwnerId: Option.some(GITHUB_OWNER_ID), now: Date.now(), pipelineIdentities: [GITHUB_PIPELINE] })
     expect(allowed.status).toBe("allowed")
-    const refusedPrTarget = pipelineCiJobOf(buildJob({ event_name: "pull_request_target" }), { githubOwnerId: GITHUB_OWNER_ID, now: Date.now(), pipelineIdentities: [GITHUB_PIPELINE] })
+    const refusedPrTarget = pipelineCiJobOf(Option.some(buildJob({ event_name: "pull_request_target" })), { maybeGithubOwnerId: Option.some(GITHUB_OWNER_ID), now: Date.now(), pipelineIdentities: [GITHUB_PIPELINE] })
     expect(refusedPrTarget.status).toBe("refused")
   })
 })

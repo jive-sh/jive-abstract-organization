@@ -15,7 +15,7 @@ import { Option } from "effect"
 import { callerOf, type Caller } from "../callers"
 import {
   ciJobHolder,
-  GITHUB_OWNER_ID_VARIABLE,
+  githubOwnerIdOfServer,
   pipelineCiJobOf,
   pipelineIdentitiesOf,
   type PipelineCiJob,
@@ -437,14 +437,14 @@ export const cliCallerOf = async (
   const identity = await ctx.auth.getUserIdentity()
   const expected = {
     organization: input.organization,
-    githubOwnerId: process.env[GITHUB_OWNER_ID_VARIABLE],
+    maybeGithubOwnerId: githubOwnerIdOfServer(),
     now: Date.now(),
     pipelineIdentities: input.pipelineIdentities,
   }
-  const primary = callerOf(identity, expected)
+  const primary = callerOf(Option.fromNullOr(identity), expected)
   if (primary.status === "allowed") return primary
   if (!input.allowNarrowCiJob || identity === null) return primary
-  const narrow = pipelineCiJobOf(identity, expected)
+  const narrow = pipelineCiJobOf(Option.some(identity), expected)
   if (narrow.status === "allowed") {
     return { status: "allowed", caller: { kind: "ci-job", holder: ciJobHolder(narrow.job), job: narrow.job } }
   }

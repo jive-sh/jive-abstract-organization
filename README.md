@@ -1115,5 +1115,11 @@ Upgrading to 0.23.0, so that `convex.config.ts` loads the workflows' names inste
    `workflowFunctions` the `workflowNames` from `installed.ts`, and any module calling `workflowViewFunctions` or
    `computeLauncherFunctions`.
 
+Upgrading to 0.37.0: a module of the organization's own that calls `callerOf`, `pipelineJobOf` or `pipelineCiJobOf` gives
+each an Effect `Option` of the identity and of the GitHub owner:
+`callerOf(Option.fromNullOr(await ctx.auth.getUserIdentity()), { …, maybeGithubOwnerId: Option.fromUndefinedOr(process.env[GITHUB_OWNER_ID_VARIABLE]) })`.
+A caller written for an earlier version doesn't compile. `PipelineCiJob` holds `maybeEnvironment` in place of
+`environment`.
+
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

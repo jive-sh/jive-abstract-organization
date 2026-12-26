@@ -1,5 +1,6 @@
+import { Option } from "effect"
 import { httpActionGeneric, type GenericActionCtx, type GenericDataModel, type HttpRouter, type UserIdentity } from "convex/server"
-import { GITHUB_OWNER_ID_VARIABLE, jobHolder, lockPreparationJobOf, pipelineCiJobOf, pipelineIdentitiesOf, pipelineJobOf, type PipelineCiJob, type PipelineIdentity, type PipelineJob } from "./claims"
+import { githubOwnerIdOfServer, jobHolder, lockPreparationJobOf, pipelineCiJobOf, pipelineIdentitiesOf, pipelineJobOf, type PipelineCiJob, type PipelineIdentity, type PipelineJob } from "./claims"
 import type { InstalledConnector } from "../connectors/inventory"
 import { PREPARATION_CALLBACK } from "../dependencies/lock-preparation"
 import { organizationAudience } from "../worker-access/claims"
@@ -125,19 +126,19 @@ export const installCiHttp = (http: HttpRouter, input: {
       return result === undefined ? ciRefused(400, "Invalid arguments.") : Response.json(result, { headers: { "Cache-Control": "no-store" } })
     }) })
   }
-  const expected = () => ({ githubOwnerId: process.env[GITHUB_OWNER_ID_VARIABLE], now: Date.now(), pipelineIdentities })
+  const expected = () => ({ maybeGithubOwnerId: githubOwnerIdOfServer(), now: Date.now(), pipelineIdentities })
   for (const [path, operation] of Object.entries(operations)) {
     const narrow = narrowCiOperations.get(operation)
     if (narrow !== undefined) {
       register(path, (identity) => {
-        const deploy = pipelineJobOf(identity, expected())
+        const deploy = pipelineJobOf(Option.some(identity), expected())
         if (deploy.status === "allowed") return { run: (ctx, args) => narrow(ctx, args, deploy.job) }
-        const ciJob = pipelineCiJobOf(identity, expected())
+        const ciJob = pipelineCiJobOf(Option.some(identity), expected())
         return ciJob.status === "refused" ? ciJob : { run: (ctx, args) => narrow(ctx, args, ciJob.job) }
       })
     } else {
       register(path, (identity) => {
-        const gate = pipelineJobOf(identity, expected())
+        const gate = pipelineJobOf(Option.some(identity), expected())
         return gate.status === "refused" ? gate : { run: (ctx, args) => operation(ctx, args, gate.job) }
       })
     }
@@ -145,7 +146,7 @@ export const installCiHttp = (http: HttpRouter, input: {
   const prepare = input.lockPreparation
   if (prepare !== undefined) {
     register(PREPARATION_CALLBACK, (identity) => {
-      const gate = lockPreparationJobOf(identity, expected())
+      const gate = lockPreparationJobOf(Option.some(identity), expected())
       return gate.status === "refused" ? gate : { run: prepare }
     })
   }

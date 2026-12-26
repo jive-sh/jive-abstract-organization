@@ -1,4 +1,5 @@
 import { ConvexError } from "convex/values"
+import { Option } from "effect"
 import { callerOf, type Caller } from "../callers"
 import { liveLaunch } from "../compute/launcher-tables"
 import { workerOf, type Worker } from "../worker-access/claims"
@@ -40,9 +41,9 @@ export const requireKeyPerson = async (
   ctx: AuthCtx,
   input: { readonly organization: string; readonly ownerOnly: boolean },
 ): Promise<KeyPersonCaller> => {
-  const answer = callerOf(await ctx.auth.getUserIdentity(), {
+  const answer = callerOf(Option.fromNullOr(await ctx.auth.getUserIdentity()), {
     organization: input.organization,
-    githubOwnerId: undefined,
+    maybeGithubOwnerId: Option.none(),
     now: Date.now(),
     pipelineIdentities: [],
   })
@@ -73,9 +74,9 @@ export const requirePasskeyCaller = async (
   },
 ): Promise<PasskeyCaller> => {
   const identity = await ctx.auth.getUserIdentity()
-  const answer = callerOf(identity, {
+  const answer = callerOf(Option.fromNullOr(identity), {
     organization: input.organization,
-    githubOwnerId: undefined,
+    maybeGithubOwnerId: Option.none(),
     now: Date.now(),
     pipelineIdentities: [],
   })

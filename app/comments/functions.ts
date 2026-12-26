@@ -1,5 +1,6 @@
 import { type FunctionReference, mutationGeneric, queryGeneric } from "convex/server"
 import { ConvexError, v } from "convex/values"
+import { Option } from "effect"
 import { callerOf } from "../callers"
 import { workerChecks, type WorkerCtx, type WorkerRun } from "../worker-access/checks"
 import { refuseAgentName, refuseCommentText, refuseElementKey, refuseEmoji, refuseReplyKey, refuseVersion, isThumbsUp } from "./checks"
@@ -76,7 +77,7 @@ export const workflowCommentFunctions = (input: WorkflowCommentsInput) => {
   const { worker, ownRun } = workerChecks({ organization })
 
   const person = async (ctx: WorkerCtx): Promise<string> => {
-    const answer = callerOf(await ctx.auth.getUserIdentity(), { organization, githubOwnerId: undefined, now: Date.now(), pipelineIdentities: [] })
+    const answer = callerOf(Option.fromNullOr(await ctx.auth.getUserIdentity()), { organization, maybeGithubOwnerId: Option.none(), now: Date.now(), pipelineIdentities: [] })
     if (answer.status !== "allowed" || answer.caller.kind !== "person") return refuse("CommentAccessRefused", "Only a member of this organization may read or write its workflow comments.")
     return answer.caller.account
   }
