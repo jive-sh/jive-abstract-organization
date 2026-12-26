@@ -1,5 +1,6 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test"
-import { Result } from "effect"
+import { Option, Record, Result } from "effect"
+import { connectorKind } from "../app/dependencies/kinds"
 import { HttpPackageCatalog } from "../app/dependencies/package-catalog"
 import { publishedConnector, versionDocumentOf } from "./connector-versions"
 
@@ -10,14 +11,16 @@ import { publishedConnector, versionDocumentOf } from "./connector-versions"
 
 let documents: Record<string, unknown> = {}
 let requests: Array<string> = []
+let listing: (asked: URLSearchParams) => Response = () => Response.json([])
 
 const registry = Bun.serve({
   hostname: "127.0.0.1", port: 0,
   fetch(request) {
     const path = new URL(request.url).pathname
     requests.push(path)
-    const document = path.endsWith("/latest") ? documents[decodeURIComponent(path.slice(1, -"/latest".length))] : undefined
-    return document === undefined ? Response.json({ error: "Not found" }, { status: 404 }) : Response.json(document)
+    if (path === "/package-index") return listing(new URL(request.url).searchParams)
+    const maybeDocument = path.endsWith("/latest") ? Record.get(documents, decodeURIComponent(path.slice(1, -"/latest".length))) : Option.none()
+    return Option.match(maybeDocument, { onNone: () => Response.json({ error: "Not found" }, { status: 404 }), onSome: (document) => document instanceof Response ? document : Response.json(document) })
   },
 })
 afterAll(() => registry.stop(true))
@@ -38,7 +41,7 @@ describe("the latest version of a package", () => {
   test("of a version whose manifest has no jive block, no exports or no dependencies", async () => {
     documents["jive-agentic-workflow-plain"] = { name: "jive-agentic-workflow-plain", version: "1.2.3", license: "MIT" }
     expect(await catalog().latest("jive-agentic-workflow-plain")).toEqual(
-      Result.succeed({ name: "jive-agentic-workflow-plain", version: "1.2.3", dependencies: {}, jive: undefined, exports: undefined }),
+      Result.succeed({ name: "jive-agentic-workflow-plain", version: "1.2.3", dependencies: {}, maybeJive: Option.none(), maybeExports: Option.none() }),
     )
   })
 
@@ -46,7 +49,7 @@ describe("the latest version of a package", () => {
     const exports = { ".": "./dist/index.js", "./workflows": "./src/generated/workflows.ts", "./workflow-names": "./src/generated/workflow-names.ts" }
     documents["jive-agentic-workflow-named"] = { name: "jive-agentic-workflow-named", version: "0.2.0", exports }
     expect(await catalog().latest("jive-agentic-workflow-named")).toEqual(
-      Result.succeed({ name: "jive-agentic-workflow-named", version: "0.2.0", dependencies: {}, jive: undefined, exports }),
+      Result.succeed({ name: "jive-agentic-workflow-named", version: "0.2.0", dependencies: {}, maybeJive: Option.none(), maybeExports: Option.some(exports) }),
     )
   })
 
@@ -63,5 +66,38 @@ describe("the latest version of a package", () => {
   ])("refuses $name", async ({ change, package: name, reason }) => {
     change()
     expect(await catalog().latest(name)).toEqual(Result.fail(reason))
+  })
+})
+
+test("npm that fails or doesn't answer is told apart from a package it doesn't have", async () => {
+  documents = { "jive-connector-jira": new Response("busy", { status: 503 }), "jive-connector-npm": new Response("{") }
+  expect(await catalog().latest("jive-connector-jira")).toEqual(Result.fail("npm answered HTTP 503 for jive-connector-jira"))
+  expect(await catalog().latest("jive-connector-npm")).toEqual(Result.fail("npm's latest version of jive-connector-npm isn't a version document this server can read"))
+  // Assigned, not spied on: once any convex-test handler has run in this process, `fetch` is its accessor, which `spyOn` can't wrap.
+  const realFetch = globalThis.fetch
+  globalThis.fetch = Object.assign(() => Promise.reject(new Error("no answer")), { preconnect: realFetch.preconnect })
+  expect(await catalog().latest("jive-connector-jira")).toEqual(Result.fail("npm didn't answer"))
+  expect(await catalog().listed({ name: "jive-connector-jira", kind: connectorKind })).toEqual(Result.fail("Jive's package index didn't answer"))
+  globalThis.fetch = realFetch
+})
+
+describe("Jive's public index", () => {
+  const listed = (name = "jive-connector-jira") => catalog().listed({ name, kind: connectorKind })
+
+  test("is asked for one kind, and lists a package by its name and that kind", async () => {
+    const asked: Array<string> = []
+    listing = (parameters) => { asked.push(parameters.toString()); return Response.json([{ name: "jive-connector-jira", kind: "connector", more: 1 }, { name: "jive-connector-npm", kind: "workflow" }, "x", {}]) }
+    expect(await listed()).toEqual(Result.succeed(true))
+    expect(await listed("jive-connector-npm")).toEqual(Result.succeed(false))
+    expect(await listed("jive-connector-gone")).toEqual(Result.succeed(false))
+    expect(asked).toEqual(["kind=connector", "kind=connector", "kind=connector"])
+  })
+
+  test.each([
+    { name: "fails", answer: () => new Response("busy", { status: 503 }), reason: "Jive's package index answered HTTP 503" }, { name: "is no list", answer: () => Response.json({}), reason: "Jive's package index answered something other than a list" },
+    { name: "is no JSON", answer: () => new Response("["), reason: "Jive's package index answered something other than a list" }, { name: "answers from elsewhere", answer: () => Response.redirect(`${registry.url.origin}/other`), reason: "Jive's package index didn't answer" },
+  ])("lists nothing where it $name", async ({ answer, reason }) => {
+    listing = answer
+    expect(await listed()).toEqual(Result.fail(reason))
   })
 })

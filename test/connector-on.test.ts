@@ -157,7 +157,7 @@ describe("which connection it runs on", () => {
       const asked: Array<unknown> = []
       const server: Server = { ...bound(...rows), settings: { ...SERVER.settings, maybeRepositoryAccounts: Option.some({
         list: unused, observeJob: unused, reconcileSignIn: unused, movePins: unused,
-        resolve: (_ctx, mount, repository) => { asked.push({ mount, repository }); return Promise.resolve(Option.getOrNull(Option.fromUndefinedOr(accounts.get(mount)))) },
+        findAccount: (_ctx, mount, repository) => { asked.push({ mount, repository }); return Promise.resolve(Option.fromUndefinedOr(accounts.get(mount))) },
       }) } }
       return { asked, server }
     }

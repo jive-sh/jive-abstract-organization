@@ -4,7 +4,7 @@ import { currentEnvironment } from "jive-abstract-library"
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { CONVEX_CONFIG_FILE, INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE, kindNamed, type PublishedPackage, type SourceFiles } from "../app/dependencies/kinds"
+import { CONVEX_CONFIG_FILE, INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE, findKind, type PublishedPackage, type SourceFiles } from "../app/dependencies/kinds"
 import { appendToArray, appendToObject, boundNamesOf, withImport } from "../app/dependencies/source-edits"
 import { organizationFiles } from "./connector-versions"
 
@@ -35,8 +35,9 @@ const expectFormatted = async (files: SourceFiles) => {
 
 const Published = Schema.Array(Schema.Struct({ name: Schema.String, version: Schema.String, dependencies: Schema.Record(Schema.String, Schema.String), jive: Schema.Unknown, exports: Schema.Unknown }))
 const PUBLISHED: ReadonlyArray<PublishedPackage> = Schema.decodeUnknownSync(Schema.fromJsonString(Published))(readFileSync(join(import.meta.dir, "published-packages.json"), "utf8"))
+  .map(({ jive, exports, ...published }) => ({ ...published, maybeJive: Option.some(jive), maybeExports: Option.some(exports) }))
 const install = (files: SourceFiles, published: PublishedPackage) =>
-  Result.flatMap(Result.fromOption(Option.fromUndefinedOr(kindNamed(published.name)), () => "no kind"), (kind) => kind.install({ files, published }))
+  Result.flatMap(Result.fromOption(findKind(published.name), () => "no kind"), (kind) => kind.install({ files, published }))
 const ADDABLE = PUBLISHED.filter((published) => Result.isSuccess(install(EMPTIED(), published)))
 /** The template's own files, which installs GitHub's connector and no workflow. */
 function template(): SourceFiles {
@@ -65,7 +66,7 @@ const long = (kind: "connector" | "agentic-workflow", length: number): Published
   const word = "x".repeat(length)
   const connector = { identity: `${word}Identity`, component: `${word}Component`, environment: ["REQUIRE_ACCOUNT_ACTIVATION", "NPM_REGISTRY_URL", "WORKER_REPORT_URL"] }
   return {
-    name: `jive-${kind}-${word}`, version: "1.0.0", dependencies: { "jive-abstract-connector": "1", "jive-resource-provider-x": "1" }, jive: { connector }, exports: { "./workflow-names": "./x.js" },
+    name: `jive-${kind}-${word}`, version: "1.0.0", dependencies: { "jive-abstract-connector": "1", "jive-resource-provider-x": "1" }, maybeJive: Option.some({ connector }), maybeExports: Option.some({ "./workflow-names": "./x.js" }),
   }
 }
 const LONG = [10, 25, 40, 60, 90].flatMap((length) => [long("connector", length), long("agentic-workflow", length)])

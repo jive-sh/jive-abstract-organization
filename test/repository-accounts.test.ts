@@ -40,7 +40,7 @@ const start = async (connected: Readonly<Record<string, ReadonlyArray<string>>>,
     "./convex/others.ts": () => Promise.resolve({
       list: queryGeneric((ctx, args: { readonly mount: string }) => functions.list(ctx, args.mount)),
       movePins: mutationGeneric((ctx, move: { readonly from: string; readonly to: string }) => functions.movePins(ctx, move)),
-      resolve: actionGeneric((ctx, args: { readonly mount: string; readonly repository: typeof ALPHA }) => functions.resolve(ctx, args.mount, args.repository)),
+      findAccount: actionGeneric(async (ctx, args: { readonly mount: string; readonly repository: typeof ALPHA }) => Option.getOrElse(await functions.findAccount(ctx, args.mount, args.repository), () => "none")),
       observeJob: actionGeneric((ctx, { job }: { readonly job: Parameters<typeof functions.observeJob>[1] }) => functions.observeJob(ctx, job)),
       reconcileSignIn: actionGeneric((ctx, args: { readonly mount: string; readonly activate: boolean }) => functions.reconcileSignIn(ctx, args.mount, args.activate)),
     }),
@@ -238,7 +238,7 @@ describe("a connection that moves to another connector", () => {
 
 test("the organization's other functions reach it by its own module", async () => {
   const { act, activated, connect, pins, repositories } = await start({ [mount]: ["first"] })
-  expect(await act("resolve", { mount, repository: ALPHA })).toBe("first")
+  expect([await act("findAccount", { mount, repository: ALPHA }), await act("findAccount", { mount: maple, repository: ALPHA })]).toEqual(["first", "none"])
   const repository = { id: deployJob.repository_id, owner: "jive-sh", name: "jive" }
   await act("observeJob", { job: { repository } })
   expect(await repositories()).toEqual([ALPHA, { id: repository.id, name: deployJob.repository }])

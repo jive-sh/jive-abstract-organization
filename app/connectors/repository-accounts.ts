@@ -113,7 +113,7 @@ export const repositoryAccountFunctions = (input: {
         await pinFirst(ctx, { mount, repositoryId, connection })
       }
     },
-    /** The account a job's repository uses, for `resolve`. */
+    /** The account a job's repository uses, for `findAccount`. */
     ensure: internalMutation({
       args: { ...repository.fields, mount: v.string() },
       returns: accountInUse,
@@ -167,11 +167,12 @@ export const repositoryAccountFunctions = (input: {
     list: async (ctx: Reader, mount: string) => await Promise.all((await repositories(ctx)).map(async (repo) => ({
       ...repo, connectionId: Option.getOrNull(Option.map(await findPin(ctx, mount, repo.id), ({ connection }) => `${mount}:${connection}`)),
     }))),
-    resolve: (ctx: Action, mount: string, repo: Repository) => ctx.runMutation(ensureRef, { mount, ...repo }),
+    /** The component's id of the account a repository uses, for a server action. */
+    findAccount: async (ctx: Action, mount: string, repo: Repository): Promise<Option.Option<string>> => Option.fromNullOr(await ctx.runMutation(ensureRef, { mount, ...repo })),
     observeJob: (ctx: Action, { repository: { id, owner, name } }: PipelineJob) => ctx.runMutation(observeRef, { id, name: `${owner}/${name}` }),
     reconcileSignIn: (ctx: Action, mount: string, activate: boolean) => ctx.runMutation(reconcileRef, { mount, activate }),
   }
 }
 
 /** What the connectors' and the dependencies' functions ask of it. */
-export type RepositoryAccounts = Pick<ReturnType<typeof repositoryAccountFunctions>, "list" | "resolve" | "observeJob" | "reconcileSignIn" | "movePins">
+export type RepositoryAccounts = Pick<ReturnType<typeof repositoryAccountFunctions>, "list" | "findAccount" | "observeJob" | "reconcileSignIn" | "movePins">

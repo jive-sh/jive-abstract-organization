@@ -1,4 +1,4 @@
-import { Result } from "effect"
+import { Array, Option, Predicate, Record, Result } from "effect"
 import { connectorManifestOf } from "./connector-manifest"
 import { appendToArray, appendToObject, boundNamesOf, identifierOf, withImport } from "./source-edits"
 
@@ -7,10 +7,10 @@ export interface PublishedPackage {
   readonly name: string
   readonly version: string
   readonly dependencies: Readonly<Record<string, string>>
-  /** The `jive` block of the version's published manifest, undecoded; undefined where it has none. */
-  readonly jive: unknown
-  /** The `exports` of the version's published manifest, undecoded; undefined where it has none. */
-  readonly exports: unknown
+  /** The `jive` block of the version's published manifest, undecoded. */
+  readonly maybeJive: Option.Option<unknown>
+  /** The `exports` of the version's published manifest, undecoded. */
+  readonly maybeExports: Option.Option<unknown>
 }
 
 /** The organization's source files an install reads and writes, by path from the repository's root. */
@@ -42,7 +42,7 @@ export interface DependencyKind {
 }
 
 const read = (files: SourceFiles, path: string): Result.Result<string, string> =>
-  path in files ? Result.succeed(files[path]!) : Result.fail(`the repository has no ${path}`)
+  Result.fromOption(Record.get(files, path), () => `the repository has no ${path}`)
 
 /** Refused when `source` already binds `name` at its top level, which a second import of it would bind twice. */
 const unbound = (input: { readonly source: string; readonly file: string; readonly name: string }): Result.Result<void, string> => Result.gen(function* () {
@@ -119,8 +119,8 @@ const WORKFLOW_NAMES_EXPORT = "./workflow-names"
 export const WORKFLOW_NAMES_SINCE = "jive-abstract-agentic-workflow 0.5.0"
 
 /** Whether the version's published manifest exports `<package>/workflow-names`. */
-const publishesWorkflowNames = (published: PublishedPackage): boolean =>
-  typeof published.exports === "object" && published.exports !== null && Object.hasOwn(published.exports, WORKFLOW_NAMES_EXPORT)
+const publishesWorkflowNames = ({ maybeExports }: PublishedPackage): boolean =>
+  Option.exists(maybeExports, (exports) => Predicate.isObjectOrArray(exports) && Object.hasOwn(exports, WORKFLOW_NAMES_EXPORT))
 
 /**
  * A workflow package: its workflows' names, which it exports from `<package>/workflow-names`, spread into `installed.ts`'s
@@ -154,5 +154,5 @@ export const workflowKind: DependencyKind = {
 }
 
 /** The kind a package of Jive's public index is, by the prefix its name has. */
-export const kindNamed = (name: string): DependencyKind | undefined =>
-  [connectorKind, workflowKind].find((kind) => name.startsWith(kind.prefix) && name.length > kind.prefix.length)
+export const findKind = (name: string): Option.Option<DependencyKind> =>
+  Array.findFirst([connectorKind, workflowKind], ({ prefix }) => name.startsWith(prefix) && name.length > prefix.length)

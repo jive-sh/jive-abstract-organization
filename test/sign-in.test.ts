@@ -295,7 +295,7 @@ describe("an owner's sign-in", () => {
     const settled: Array<{ readonly mount: string; readonly activate: boolean }> = []
     const unused = () => Promise.reject(new Error("nothing here asks for this"))
     const settings: Settings = { ...CONNECTOR_DEFAULTS, maybeRepositoryAccounts: Option.some({
-      list: () => Promise.resolve([]), resolve: unused, observeJob: unused, movePins: unused,
+      list: () => Promise.resolve([]), findAccount: unused, observeJob: unused, movePins: unused,
       reconcileSignIn: (_ctx, mount, activate) => { settled.push({ mount, activate }); return Promise.resolve(NULL) },
     }) }
     const pending = start({ ...SERVER, settings })

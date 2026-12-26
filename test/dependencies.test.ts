@@ -1,49 +1,26 @@
-import { afterAll, beforeEach, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
-import { getFunctionName } from "convex/server"
-import { Result } from "effect"
-import { canonicalJson, sha256, type LockDispatch, type LockResult } from "../app/dependencies/lock-preparation"
-import { preparationArtifacts, preparationSourceFiles } from "../app/dependencies/preparation-artifacts"
-import { DEPENDENCIES_HOLDER, dependencyFunctions } from "../app/dependencies/functions"
-import { CONVEX_CONFIG_FILE, INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE, workflowKind, type PublishedPackage, type SourceFiles } from "../app/dependencies/kinds"
-import type { PackageCatalog } from "../app/dependencies/package-catalog"
-import { readSourceArchive } from "../app/dependencies/source-archive"
-import { appendToArray, boundNamesOf, identifierOf, withDependency, withImport } from "../app/dependencies/source-edits"
-import { SOURCE_OWNER_ID_VARIABLE, SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE, sourceRepositoryOf } from "../app/dependencies/source-repository"
-import { WORKER_ISSUER } from "../app/worker-access/claims"
-import { withoutReplacedWriters } from "../app/dependencies/writers"
-import { PUBLISHED_CONNECTORS, publishedConnector, TEMPLATE_FILES } from "./connector-versions"
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test"
+import { Array, Option, Predicate, Record, Result, Schema } from "effect"
+import { DEPENDENCIES_HOLDER } from "../app/dependencies/git-host"
+import { CONVEX_CONFIG_FILE, INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE, type PublishedPackage, type SourceFiles } from "../app/dependencies/kinds"
+import { canonicalJson, PREPARATION_WORKFLOW, type LockAnswer, type LockDispatch } from "../app/dependencies/lock-preparation"
+import { withDependency } from "../app/dependencies/source-edits"
+import { SOURCE_REPOSITORY_ID_VARIABLE } from "../app/dependencies/source-repository"
+import { sha256 } from "../app/worker-access/sha256"
+import { JOBS, member, ORGANIZATION, owner, STRANGERS } from "./callers"
+import { publishedConnector, TEMPLATE_FILES } from "./connector-versions"
+import { answerDownloads, catalogOf, PACKAGES, replacedOnce, REPOSITORY, RETIRED, SERVER, start, TOKEN, useDependencyServer, VERSION_OF, WORKFLOW, WORKFLOW_WITHOUT_NAMES, type Repository, type Server } from "./dependency-server"
 
-/**
- * Adding a dependency as the organization's server runs it, against a fake git host: a real git repository in a scratch
- * folder, whose archives `git archive` makes (so they carry git's own commit id) and whose commits are real commits.
- * The fake keeps the git host contract's checks: a call needs its holder's grant, pinned to the repository's id, and a
- * commit is made only on the head it expects. The token it holds is never in what it answers.
- */
-
-const scratch = join(process.cwd(), ".scratch")
-mkdirSync(scratch, { recursive: true })
-const work = mkdtempSync(join(scratch, "dependencies-test-"))
-afterAll(() => rmSync(work, { recursive: true, force: true }))
-
-const git = (cwd: string, ...args: ReadonlyArray<string>): string => {
-  const done = Bun.spawnSync(["git", "-c", "user.name=test", "-c", "user.email=test@example.com", ...args], { cwd, env: { PATH: process.env["PATH"] ?? "", HOME: work, GIT_CONFIG_NOSYSTEM: "1" } })
-  if (done.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${done.stderr.toString()}`)
-  return done.stdout.toString().trim()
-}
-
-/** An organization made from the template: the files the fake repository starts with. */
-const MANIFEST = TEMPLATE_FILES["package.json"]
-const INSTALLED = TEMPLATE_FILES[INSTALLED_FILE]
-const CONFIG = TEMPLATE_FILES[CONVEX_CONFIG_FILE]
-const INSTALLED_WORKFLOWS = TEMPLATE_FILES[INSTALLED_WORKFLOWS_FILE]
-
-/** `text` with `from`, which it must hold exactly once, replaced by `to`. */
-const replacedOnce = (text: string, from: string, to: string): string => {
-  if (text.split(from).length !== 2) throw new Error(`expected exactly one ${from}`)
-  return text.replace(from, () => to)
-}
+/** Adding a connector or a workflow as the organization's server does it, up to the commit it makes. */
+useDependencyServer()
+type Started = ReturnType<typeof start>
+const later = globalThis.setTimeout
+const JIRA = "jive-connector-jira"
+const jira = publishedConnector(JIRA)
+const LOCK = "bun.lock"
+const [INSTALLED, CONFIG, INSTALLED_WORKFLOWS, MANIFEST] = [TEMPLATE_FILES[INSTALLED_FILE], TEMPLATE_FILES[CONVEX_CONFIG_FILE], TEMPLATE_FILES[INSTALLED_WORKFLOWS_FILE], TEMPLATE_FILES["package.json"]]
+const Manifest = Schema.fromJsonString(Schema.Struct({ dependencies: Schema.Record(Schema.String, Schema.String) }))
+const dependenciesOf = (manifest: string) => Schema.decodeUnknownSync(Manifest)(manifest).dependencies
+const refused = (reason: unknown) => ({ status: "refused", reason })
 
 /** The template's GitHub connector, as `installed.ts`, `convex.config.ts` and `package.json` wire it. */
 const TEMPLATE_GITHUB = {
@@ -53,796 +30,536 @@ const TEMPLATE_GITHUB = {
   mount: `  github: { component: github, manifest: githubManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n`,
   dependency: `,\n    "jive-connector-github": "0.7.0"`,
 }
-
 /** An organization made from the template that has removed its GitHub connector. */
-const withoutGitHub = (): SourceFiles => ({
+const WITHOUT_GITHUB: SourceFiles = {
   "package.json": replacedOnce(MANIFEST, TEMPLATE_GITHUB.dependency, ""),
   [INSTALLED_FILE]: replacedOnce(replacedOnce(INSTALLED, TEMPLATE_GITHUB.identityImport, ""), TEMPLATE_GITHUB.entry, ""),
   [CONVEX_CONFIG_FILE]: replacedOnce(replacedOnce(CONFIG, TEMPLATE_GITHUB.componentImport, ""), TEMPLATE_GITHUB.mount, ""),
-})
-
-const ORGANIZATION = "acme"
-const REPOSITORY = { id: "acme/acme-organization", immutableId: "1000", ownerImmutableId: "84" }
-const TOKEN = "gho_the-connections-own-token"
-
-/** The fake git host: one repository, its grants by holder, and every call it was asked. */
-class FakeGitHost {
-  readonly folder = mkdtempSync(join(work, "repository-"))
-  grants: Array<{ readonly holder: string; readonly resourceType: string; readonly instance: string; readonly permission: string; readonly immutableId?: string }> = []
-  calls: Array<{ readonly function: string; readonly args: any }> = []
-  answers: Array<unknown> = []
-  connections = [{ connection: "connection-1" }]
-  /** Set to move the branch once, after the archive is read and before the commit, as a person's push would. */
-  moveBeforeCommit = 0
-  filesMovedBeforeCommit: Readonly<Record<string, string>> = {}
-
-  constructor(files: Readonly<Record<string, string>>) {
-    git(this.folder, "init", "-q", "-b", "main")
-    this.write(files)
-    git(this.folder, "add", "-A")
-    git(this.folder, "commit", "-q", "-m", "Initial commit")
-  }
-
-  write(files: Readonly<Record<string, string>>) {
-    for (const [path, text] of Object.entries(files)) {
-      mkdirSync(join(this.folder, path, ".."), { recursive: true })
-      writeFileSync(join(this.folder, path), text)
-    }
-  }
-
-  head(): string {
-    return git(this.folder, "rev-parse", "HEAD")
-  }
-
-  file(path: string): string {
-    return git(this.folder, "show", `HEAD:${path}`)
-  }
-
-  changedInHead(): ReadonlyArray<string> {
-    return git(this.folder, "diff", "--name-only", "HEAD~1", "HEAD").split("\n").filter((line) => line !== "")
-  }
-
-  archive(commit: string): Uint8Array {
-    const done = Bun.spawnSync(["git", "archive", "--format=tar.gz", `--prefix=acme-acme-organization-${commit.slice(0, 7)}/`, commit], { cwd: this.folder })
-    if (done.exitCode !== 0) throw new Error("git archive failed")
-    return new Uint8Array(done.stdout)
-  }
-
-  private held(holder: string, permission: string): boolean {
-    return this.grants.some((grant) => grant.holder === holder && grant.permission === permission && grant.instance === REPOSITORY.id && grant.immutableId === REPOSITORY.immutableId)
-  }
-
-  run = async (reference: string, args: any): Promise<unknown> => {
-    this.calls.push({ function: reference, args })
-    const answer = this.answer(reference, args)
-    this.answers.push(answer)
-    return answer
-  }
-
-  private answer(reference: string, args: any): unknown {
-    const [mount, module, name] = reference.split(".")
-    if (mount !== "github") return null
-    if (module === "connection" && name === "types") return [{ provider: "git-host", type: "organization" }, { provider: "git-host", type: "repository" }, { provider: "static-site-host", type: "site" }]
-    if (module === "connection" && name === "forOrganization") return args.organization === ORGANIZATION ? this.connections : []
-    if (module === "connection" && name === "allow") {
-      this.grants = [...this.grants.filter((grant) => grant.holder !== args.holder), ...args.grants.map((grant: any) => ({ ...grant, holder: args.holder }))]
-      return null
-    }
-    if (args.connection !== "connection-1" || args.caller?.organization !== ORGANIZATION) return { status: "refused", reason: "not this organization's connection" }
-    if (module === "repositories" && name === "archiveLink") {
-      if (!this.held(args.caller.holder, "read") || args.id !== REPOSITORY.id) return { status: "refused", reason: "no read grant" }
-      return { status: "issued", url: `https://codeload.example/${REPOSITORY.id}/legacy.tar.gz/${this.head()}?token=${TOKEN}`, expiresAt: null }
-    }
-    if (module === "repositories" && name === "commitSource") {
-      if (!this.held(args.caller.holder, "write-source") || args.id !== REPOSITORY.id) return { status: "refused", reason: "no write-source grant" }
-      if (args.repositoryImmutableId !== REPOSITORY.immutableId || args.ownerImmutableId !== REPOSITORY.ownerImmutableId) return { status: "missing" }
-      if (this.moveBeforeCommit > 0) {
-        this.moveBeforeCommit -= 1
-        this.write({ "README.md": `moved ${Math.random()}\n`, ...this.filesMovedBeforeCommit })
-        git(this.folder, "add", "-A")
-        git(this.folder, "commit", "-q", "-m", "A person's push")
-      }
-      if (args.branch !== "main" || args.expectedHead !== this.head()) return { status: "conflict" }
-      this.write(Object.fromEntries(args.files.map(({ path, contents }: { path: string; contents: string }) => [path, Buffer.from(contents, "base64").toString("utf8")])))
-      git(this.folder, "add", "-A")
-      git(this.folder, "commit", "-q", "-m", args.title)
-      return { status: "committed", commit: this.head() }
-    }
-    return { status: "refused", reason: `no ${reference}` }
-  }
 }
-
-/** The `exports` a workflow package's build publishes: its workflows, and since jive-abstract-agentic-workflow 0.5.0 their names. */
-const workflowPackageExports = (input: { readonly names: boolean }) => ({
-  ".": { types: "./src/index.ts", import: "./dist/index.js" },
-  "./README.md": "./README.md",
-  "./workflows": "./src/generated/workflows.ts",
-  ...(input.names ? { "./workflow-names": "./src/generated/workflow-names.ts" } : {}),
-})
-
-/**
- * Jive's public index and npm, as fixed answers: each connector of the redesign as its version document gives it, the
- * retired `jive-connector-task-board-jira` (still in the index, which lists every `jive-connector-` name), a workflow
- * package built with jive-abstract-agentic-workflow 0.5.0, and one built before it, which publishes no names module.
- */
-class FakeCatalog implements PackageCatalog {
-  index: Array<{ readonly name: string; readonly kind: string }> = [
-    ...PUBLISHED_CONNECTORS.map(({ name }) => ({ name, kind: "connector" })),
-    { name: "jive-connector-task-board-jira", kind: "connector" },
-    { name: "jive-agentic-workflow-skill-refinement", kind: "workflow" },
-    { name: "jive-agentic-workflow-comment-answering", kind: "workflow" },
-  ]
-  registry: Record<string, PublishedPackage> = {
-    ...Object.fromEntries(PUBLISHED_CONNECTORS.map(({ name }) => [name, publishedConnector(name)])),
-    "jive-connector-task-board-jira": {
-      name: "jive-connector-task-board-jira", version: "0.2.1", jive: undefined, exports: undefined,
-      dependencies: { "jive-abstract-connector": "0.8.1", "jive-abstract-connector-task-board": "0.1.3" },
-    },
-    "jive-connector-unindexed-thing": { name: "jive-connector-unindexed-thing", version: "1.0.0", dependencies: { "jive-abstract-connector": "0.10.0" }, jive: undefined, exports: undefined },
-    "jive-agentic-workflow-skill-refinement": {
-      name: "jive-agentic-workflow-skill-refinement", version: "0.3.0", dependencies: {}, jive: undefined, exports: workflowPackageExports({ names: true }),
-    },
-    "jive-agentic-workflow-comment-answering": {
-      name: "jive-agentic-workflow-comment-answering", version: "0.3.0", dependencies: {}, jive: undefined, exports: workflowPackageExports({ names: false }),
-    },
-  }
-  async listed({ name, kind }: Parameters<PackageCatalog["listed"]>[0]) {
-    return Result.succeed(this.index.some((entry) => entry.name === name && entry.kind === kind.indexKind))
-  }
-  async latest(name: string) {
-    const found = this.registry[name]
-    return found === undefined ? Result.fail(`npm has no package ${name}`) : Result.succeed(found)
-  }
+/** An organization whose files are the template's but for these. */
+const having = (files: SourceFiles): Server => ({ ...SERVER, files: { ...SERVER.files, ...files } })
+const cataloged = (...packages: ReadonlyArray<PublishedPackage>): Server => ({ ...SERVER, settings: (usual) => ({ ...usual, maybeCatalog: Option.some(catalogOf([...packages, ...PACKAGES])) }) })
+const expectNothingCommitted = async ({ repository, asked, rowsOf }: Started, head: string) => {
+  expect(repository.head()).toBe(head)
+  expect(asked("commitSource")).toEqual([])
+  expect(await rowsOf("dependencyAdditions")).toEqual([])
 }
-
-/** A database in memory with what the additions table needs. */
-class Database {
-  rows: Array<Record<string, unknown>> = []
-  async insert(_table: string, value: Record<string, unknown>) {
-    this.rows.push({ ...value, _id: `row-${this.rows.length}`, _creationTime: this.rows.length })
-  }
-  query(_table: string) {
-    return { order: (_direction: string) => ({ take: async (count: number) => [...this.rows].reverse().slice(0, count) }) }
-  }
-}
-
-const person = (role: string, organization = ORGANIZATION) => ({ issuer: WORKER_ISSUER, subject: "account-alex", organization, role })
-const worker = { issuer: WORKER_ISSUER, subject: "device-1", organization: ORGANIZATION, purpose: "work", device: "device-1", deviceName: "mac", workflows: ["review"] }
-
-let host: FakeGitHost
-let catalog: FakeCatalog
-let db: Database
-let fetched: Array<string>
-
-const components = new Proxy({}, { get: (_target, mount) => new Proxy({}, { get: (_inner, module) => new Proxy({}, { get: (_last, name) => `${String(mount)}.${String(module)}.${String(name)}` }) }) }) as Record<string, object>
-
-const functionsFor = (dependencies: Record<string, string> = {}, resolveBunLock?: Parameters<typeof dependencyFunctions>[0]["resolveBunLock"]) =>
-  dependencyFunctions({ organization: ORGANIZATION, connectors: [{ mount: "github" }], components, dependencies, module: "dependencies", catalog, resolveBunLock })
-
-const env = { [SOURCE_REPOSITORY_VARIABLE]: "Acme/acme-organization", [SOURCE_REPOSITORY_ID_VARIABLE]: REPOSITORY.immutableId, [SOURCE_OWNER_ID_VARIABLE]: REPOSITORY.ownerImmutableId }
-
-const ctxFor = (identity: Record<string, unknown> | null) => ({
-  auth: { getUserIdentity: async () => identity },
-  db,
-  runQuery: host.run,
-  runAction: host.run,
-  runMutation: async (reference: any, args: any) => {
-    if (typeof reference !== "string" && getFunctionName(reference) === "dependencies:recordAddition") {
-      await db.insert("dependencyAdditions", args)
-      return null
-    }
-    return host.run(reference, args)
-  },
-})
-
-const add = (name: string, identity: Record<string, unknown> | null = person("owner")) =>
-  (functionsFor().add as any)._handler(ctxFor(identity), { package: name })
-
-const originalFetch = globalThis.fetch
-beforeEach(() => {
-  host = new FakeGitHost({ "package.json": MANIFEST, [INSTALLED_FILE]: INSTALLED, [CONVEX_CONFIG_FILE]: CONFIG, [INSTALLED_WORKFLOWS_FILE]: INSTALLED_WORKFLOWS, "README.md": "acme\n" })
-  catalog = new FakeCatalog()
-  db = new Database()
-  fetched = []
-  for (const [key, value] of Object.entries(env)) process.env[key] = value
-  globalThis.fetch = (async (url: string | URL) => {
-    fetched.push(String(url))
-    const commit = /legacy\.tar\.gz\/([0-9a-f]{40})/.exec(String(url))?.[1]
-    if (commit === undefined) return new Response("no", { status: 404 })
-    return new Response(Uint8Array.from(host.archive(commit)))
-  }) as typeof fetch
-})
-afterAll(() => {
-  globalThis.fetch = originalFetch
-})
 
 describe("an owner adds a connector", () => {
-  test("one commit to the organization's main pins the latest version and lists it where the template installs it", async () => {
-    const before = host.head()
-    const answer = await add("jive-connector-jira")
-    expect(answer).toEqual({ status: "committed", package: "jive-connector-jira", version: "0.1.1", commit: host.head(), repository: REPOSITORY.id })
-    expect(git(host.folder, "rev-parse", "HEAD~1")).toBe(before)
-    expect(git(host.folder, "log", "-1", "--format=%s")).toBe("Add jive-connector-jira 0.1.1")
-    expect(JSON.parse(host.file("package.json")).dependencies["jive-connector-jira"]).toBe("0.1.1")
-    expect(Object.keys(JSON.parse(host.file("package.json")).dependencies)).toEqual([...Object.keys(JSON.parse(MANIFEST).dependencies), "jive-connector-jira"].sort())
-    expect(host.file(INSTALLED_FILE)).toContain(`import { jiraIdentity } from "jive-connector-jira"`)
-    expect(host.file(INSTALLED_FILE)).toContain(`  { mount: "github", identity: githubIdentity, requestedResources: true, modelGroups: false, movesFrom: [] },\n  { mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true, modelGroups: false, movesFrom: [] },\n]`)
-    expect(host.file(CONVEX_CONFIG_FILE)).toContain(`import taskBoardJira from "jive-connector-jira/convex.config.js"\nimport taskBoardJiraManifest from "jive-connector-jira/package.json"`)
-    expect(host.file(CONVEX_CONFIG_FILE)).toContain(`  github: { component: github, manifest: githubManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n  taskBoardJira: { component: taskBoardJira, manifest: taskBoardJiraManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n}`)
-    expect(db.rows).toMatchObject([{ package: "jive-connector-jira", kind: "connector", version: "0.1.1", commit: host.head(), addedBy: "account-alex" }])
+  test("in one commit on main, which pins its latest version and lists it where the template installs it", async () => {
+    const started = start(SERVER)
+    const { repository, add, rowsOf } = started
+    const before = repository.head()
+    const answer = await add(JIRA)
+    expect(answer).toEqual({ status: "committed", package: JIRA, version: "0.1.1", commit: repository.head(), repository: REPOSITORY.id })
+    expect(repository.git("rev-parse", "HEAD~1")).toBe(before)
+    expect(repository.git("log", "-1", "--format=%s")).toBe("Add jive-connector-jira 0.1.1")
+    expect(repository.changedInHead()).toEqual(["package.json", CONVEX_CONFIG_FILE, INSTALLED_FILE])
+    expect(Object.entries(dependenciesOf(repository.file("package.json")))).toEqual(Object.entries({ ...dependenciesOf(MANIFEST), [JIRA]: "0.1.1" }).toSorted(([one], [other]) => one < other ? -1 : 1))
+    expect(await rowsOf("dependencyAdditions")).toEqual([{ package: JIRA, kind: "connector", version: "0.1.1", commit: repository.head(), repository: REPOSITORY.id, addedBy: owner.subject, addedAt: expect.any(Number) }])
   })
 
-  test("accepts a connector depending on jive-resource-provider-observability", async () => {
-    catalog.index.push({ name: "jive-connector-sentry", kind: "connector" })
-    catalog.registry["jive-connector-sentry"] = {
-      name: "jive-connector-sentry",
-      version: "0.1.0",
-      dependencies: { "jive-abstract-connector": "0.11.0", "jive-resource-provider-observability": "0.1.0" },
-      jive: { connector: { identity: "sentryIdentity", component: "observabilitySentry", environment: ["CONNECTION_KEY", "SENTRY_API_URL"] } },
-      exports: undefined,
-    }
-    const answer = await add("jive-connector-sentry")
-    expect(answer).toEqual({ status: "committed", package: "jive-connector-sentry", version: "0.1.0", commit: host.head(), repository: REPOSITORY.id })
-    expect(JSON.parse(host.file("package.json")).dependencies["jive-connector-sentry"]).toBe("0.1.0")
-    expect(host.file(INSTALLED_FILE)).toContain(`import { sentryIdentity } from "jive-connector-sentry"`)
-    expect(host.file(CONVEX_CONFIG_FILE)).toContain(`import observabilitySentry from "jive-connector-sentry/convex.config.js"\nimport observabilitySentryManifest from "jive-connector-sentry/package.json"`)
-    expect(host.file(CONVEX_CONFIG_FILE)).toContain(`observabilitySentry: { component: observabilitySentry, manifest: observabilitySentryManifest, env: {} }`)
+  test("holding a read and a write-source grant alone, both on its own repository by its id", async () => {
+    const { add, asked } = start(SERVER)
+    await add(JIRA)
+    const pin = { instance: REPOSITORY.id, resourceType: "repository", immutableId: REPOSITORY.immutableId }
+    expect(asked("allow")).toEqual([{ connection: "connection-1", organization: ORGANIZATION, holder: DEPENDENCIES_HOLDER, grants: [{ ...pin, permission: "read" }, { ...pin, permission: "write-source" }] }])
   })
 
-  test("the commit touches only package.json and the template's two install lists", async () => {
-    await add("jive-connector-jira")
-    expect([...host.changedInHead()].sort()).toEqual([CONVEX_CONFIG_FILE, INSTALLED_FILE, "package.json"].sort())
+  test("and the git host's token stays in its connector", async () => {
+    const { add, calls, rowsOf } = start(SERVER)
+    expect(JSON.stringify([await add(JIRA), await rowsOf("dependencyAdditions"), calls])).not.toContain(TOKEN)
   })
 
-  test("the server holds only a read and a write-source grant, both pinned to its own repository's id", async () => {
-    await add("jive-connector-jira")
-    expect(host.grants).toEqual([
-      { holder: DEPENDENCIES_HOLDER, instance: REPOSITORY.id, resourceType: "repository", immutableId: REPOSITORY.immutableId, permission: "read" },
-      { holder: DEPENDENCIES_HOLDER, instance: REPOSITORY.id, resourceType: "repository", immutableId: REPOSITORY.immutableId, permission: "write-source" },
-    ])
+  const push = (repository: Repository) => { repository.commit("A person's push", { "README.md": `moved from ${repository.head()}\n` }) }
+  test("on the branch as it is by then, where it moves between reading and committing", async () => {
+    const { repository, add } = start({ ...SERVER, beforeCommit: [push] })
+    expect(await add(JIRA)).toMatchObject({ status: "committed", commit: repository.head() })
+    expect(repository.git("log", "--format=%s").split("\n")).toEqual(["Add jive-connector-jira 0.1.1", "A person's push", "Initial commit"])
+    expect(repository.file("README.md")).toStartWith("moved from")
   })
 
-  test("the git host's token stays in its connector: it is in no answer of the function and in nothing it stored", async () => {
-    const answer = await add("jive-connector-jira")
-    expect(JSON.stringify(answer)).not.toContain(TOKEN)
-    expect(JSON.stringify(db.rows)).not.toContain(TOKEN)
-    // The archive's own address is the one place the module sees a token, as GitHub's private archive links carry one.
-    expect(host.calls.some((call) => JSON.stringify(call.args).includes(TOKEN))).toBe(false)
-  })
-
-  test("a branch that moves between reading and committing is read again, and the commit lands on the new head", async () => {
-    host.moveBeforeCommit = 1
-    const answer = await add("jive-connector-jira")
-    expect(answer.status).toBe("committed")
-    expect(git(host.folder, "log", "-1", "--format=%s", "HEAD~1")).toBe("A person's push")
-    expect(host.file("README.md")).toStartWith("moved")
-  })
-
-  test("a branch that keeps moving stops after two tries, with nothing committed", async () => {
-    host.moveBeforeCommit = 5
-    const answer = await add("jive-connector-jira")
-    expect(answer).toMatchObject({ status: "refused" })
-    expect(git(host.folder, "log", "-1", "--format=%s")).toBe("A person's push")
-    expect(db.rows).toEqual([])
+  test("or not at all where the branch moves twice", async () => {
+    const { repository, add, rowsOf } = start({ ...SERVER, beforeCommit: [push, push, push] })
+    expect(await add(JIRA)).toEqual(refused(`${REPOSITORY.id}'s main kept moving while ${JIRA} was being added; try again`))
+    expect(repository.git("log", "--format=%s").split("\n")).toEqual(["A person's push", "A person's push", "Initial commit"])
+    expect(await rowsOf("dependencyAdditions")).toEqual([])
   })
 })
 
 /**
  * What Add connector writes for each connector of the redesign, from the `jive.connector` its version document declares:
  * the identity's import and its entry in `installed.ts`'s `connectors`, and the component's import and its entry in
- * `convex.config.ts`'s `components`. For GitHub, Jira, Convex and npm these are jive-sh-organization's lines at aa91cbb
- * (its src/convex/installed.ts and src/convex/convex.config.ts), whose GitHub entry also has the `movesFrom` of its own move
- * off the retired connector. Each connector is mounted under the name its component gives itself, so Cloudflare is
- * `cloudflare` and DigitalOcean `computeDigitalocean`, where jive-sh-organization still has the mounts of the retired
- * packages it swapped them into.
+ * `convex.config.ts`'s `components`. Each connector is mounted under the name its component gives itself.
  */
+const ACTIVATED = `{ REQUIRE_ACCOUNT_ACTIVATION: "true" }`
 const WIRING = [
-  {
-    name: "jive-connector-github",
-    identityImport: `import { githubIdentity } from "jive-connector-github"`,
-    entry: `{ mount: "github", identity: githubIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
-    componentImport: `import github from "jive-connector-github/convex.config.js"\nimport githubManifest from "jive-connector-github/package.json"`,
-    mount: `github: { component: github, manifest: githubManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
-  },
-  {
-    name: "jive-connector-jira",
-    identityImport: `import { jiraIdentity } from "jive-connector-jira"`,
-    entry: `{ mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
-    componentImport: `import taskBoardJira from "jive-connector-jira/convex.config.js"\nimport taskBoardJiraManifest from "jive-connector-jira/package.json"`,
-    mount: `taskBoardJira: { component: taskBoardJira, manifest: taskBoardJiraManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
-  },
-  {
-    name: "jive-connector-convex",
-    identityImport: `import { convexIdentity } from "jive-connector-convex"`,
-    entry: `{ mount: "backendHostConvex", identity: convexIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
-    componentImport: `import backendHostConvex from "jive-connector-convex/convex.config.js"\nimport backendHostConvexManifest from "jive-connector-convex/package.json"`,
-    mount: `backendHostConvex: { component: backendHostConvex, manifest: backendHostConvexManifest, env: {} }`,
-  },
-  {
-    name: "jive-connector-cloudflare",
-    identityImport: `import { cloudflareIdentity } from "jive-connector-cloudflare"`,
-    entry: `{ mount: "cloudflare", identity: cloudflareIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
-    componentImport: `import cloudflare from "jive-connector-cloudflare/convex.config.js"\nimport cloudflareManifest from "jive-connector-cloudflare/package.json"`,
-    mount: `cloudflare: { component: cloudflare, manifest: cloudflareManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
-  },
-  {
-    name: "jive-connector-digitalocean",
-    identityImport: `import { digitalOceanIdentity } from "jive-connector-digitalocean"`,
-    entry: `{ mount: "computeDigitalocean", identity: digitalOceanIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
-    componentImport: `import computeDigitalocean from "jive-connector-digitalocean/convex.config.js"\nimport computeDigitaloceanManifest from "jive-connector-digitalocean/package.json"`,
-    mount: `computeDigitalocean: { component: computeDigitalocean, manifest: computeDigitaloceanManifest, env: {} }`,
-  },
-  {
-    name: "jive-connector-npm",
-    identityImport: `import { npmIdentity } from "jive-connector-npm"`,
-    entry: `{ mount: "packageRegistryNpm", identity: npmIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
-    componentImport: `import packageRegistryNpm from "jive-connector-npm/convex.config.js"\nimport packageRegistryNpmManifest from "jive-connector-npm/package.json"`,
-    mount: `packageRegistryNpm: { component: packageRegistryNpm, manifest: packageRegistryNpmManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
-  },
-] as const
+  { name: "jive-connector-github", identity: "githubIdentity", component: "github", env: ACTIVATED }, { name: JIRA, identity: "jiraIdentity", component: "taskBoardJira", env: ACTIVATED },
+  { name: "jive-connector-convex", identity: "convexIdentity", component: "backendHostConvex", env: "{}" }, { name: "jive-connector-cloudflare", identity: "cloudflareIdentity", component: "cloudflare", env: ACTIVATED },
+  { name: "jive-connector-digitalocean", identity: "digitalOceanIdentity", component: "computeDigitalocean", env: "{}" }, { name: "jive-connector-npm", identity: "npmIdentity", component: "packageRegistryNpm", env: ACTIVATED },
+]
 
-describe("each connector of the redesign, added to an organization made from the template", () => {
-  test("every published connector has its wiring here", () => {
-    expect(WIRING.map(({ name }) => name).sort()).toEqual(PUBLISHED_CONNECTORS.map(({ name }) => name).sort())
-  })
-
+describe("each connector of the redesign", () => {
   const LAST_INSTALLED_IMPORT = `import type { InstalledConnector } from "jive-abstract-organization/app/index.js"\n`
   const LAST_CONFIG_IMPORT = `import { connectors, workflowNames } from "./installed"\n`
 
-  /** The two files with the connector added and nothing else changed: each import after the last, each entry last in its list. */
-  const expectedFiles = (input: { readonly files: SourceFiles; readonly wiring: (typeof WIRING)[number] }) => {
-    const { files, wiring } = input
-    const installed = replacedOnce(files[INSTALLED_FILE]!, LAST_INSTALLED_IMPORT, `${LAST_INSTALLED_IMPORT}${wiring.identityImport}\n`)
-    const config = replacedOnce(files[CONVEX_CONFIG_FILE]!, LAST_CONFIG_IMPORT, `${LAST_CONFIG_IMPORT}${wiring.componentImport}\n`)
-    return wiring.name === "jive-connector-github"
-      ? {
-          // The lists the template's GitHub connector left empty take the entry on their one line.
-          [INSTALLED_FILE]: replacedOnce(installed, "= [\n]", `= [${wiring.entry}]`),
-          [CONVEX_CONFIG_FILE]: replacedOnce(config, "const components = {\n}", `const components = { ${wiring.mount} }`),
-        }
-      : {
-          [INSTALLED_FILE]: replacedOnce(installed, `${TEMPLATE_GITHUB.entry}]`, `${TEMPLATE_GITHUB.entry}  ${wiring.entry},\n]`),
-          [CONVEX_CONFIG_FILE]: replacedOnce(config, `${TEMPLATE_GITHUB.mount}}`, `${TEMPLATE_GITHUB.mount}  ${wiring.mount},\n}`),
-        }
-  }
-
-  test.each(WIRING)("$name: one commit of the dependency, its identity in installed.ts and its component in convex.config.ts", async (wiring) => {
+  test.each(WIRING)("adds $name with its identity in installed.ts and its component in convex.config.ts, and changes nothing else", async ({ name, identity, component, env }) => {
+    const isGitHub = name === "jive-connector-github"
     // The template already installs GitHub, so GitHub is added to an organization that removed it.
-    const files = wiring.name === "jive-connector-github" ? withoutGitHub() : TEMPLATE_FILES
-    host = new FakeGitHost(files)
-    const { version } = PUBLISHED_CONNECTORS.find(({ name }) => name === wiring.name)!
-    expect(await add(wiring.name)).toMatchObject({ status: "committed", package: wiring.name, version })
-    expect([...host.changedInHead()].sort()).toEqual([CONVEX_CONFIG_FILE, INSTALLED_FILE, "package.json"].sort())
-    expect(JSON.parse(host.file("package.json")).dependencies[wiring.name]).toBe(version)
-    const expected = expectedFiles({ files, wiring })
-    // `git show` drops the files' last newline.
-    expect(host.file(INSTALLED_FILE)).toBe(expected[INSTALLED_FILE].trimEnd())
-    expect(host.file(CONVEX_CONFIG_FILE)).toBe(expected[CONVEX_CONFIG_FILE].trimEnd())
-  })
+    const files = isGitHub ? WITHOUT_GITHUB : TEMPLATE_FILES
+    const { repository, add } = start({ ...SERVER, files })
+    const version = Option.getOrThrow(Record.get(VERSION_OF, name))
+    expect(await add(name)).toMatchObject({ status: "committed", package: name, version })
+    expect(repository.changedInHead()).toEqual(["package.json", CONVEX_CONFIG_FILE, INSTALLED_FILE])
+    expect(dependenciesOf(repository.file("package.json"))).toMatchObject({ [name]: version })
 
-  test.each(WIRING)("$name: the edits the shared CI runner prepares a lockfile with are the server's", (wiring) => {
-    const files = wiring.name === "jive-connector-github" ? withoutGitHub() : TEMPLATE_FILES
-    expect(preparationArtifacts(files, publishedConnector(wiring.name)).config).toEqual(expectedFiles({ files, wiring }))
+    const textOf = (path: string) => Option.getOrThrow(Record.get(files, path))
+    const installed = replacedOnce(textOf(INSTALLED_FILE), LAST_INSTALLED_IMPORT, `${LAST_INSTALLED_IMPORT}import { ${identity} } from "${name}"\n`)
+    const config = replacedOnce(textOf(CONVEX_CONFIG_FILE), LAST_CONFIG_IMPORT, `${LAST_CONFIG_IMPORT}import ${component} from "${name}/convex.config.js"\nimport ${component}Manifest from "${name}/package.json"\n`)
+    const entry = `{ mount: "${component}", identity: ${identity}, requestedResources: true, modelGroups: false, movesFrom: [] }`
+    const mount = `${component}: { component: ${component}, manifest: ${component}Manifest, env: ${env} }`
+    // The lists the template's GitHub connector left empty take the entry on their one line.
+    const expected = isGitHub
+      ? [replacedOnce(installed, "= [\n]", `= [${entry}]`), replacedOnce(config, "const components = {\n}", `const components = { ${mount} }`)]
+      : [replacedOnce(installed, `${TEMPLATE_GITHUB.entry}]`, `${TEMPLATE_GITHUB.entry}  ${entry},\n]`), replacedOnce(config, `${TEMPLATE_GITHUB.mount}}`, `${TEMPLATE_GITHUB.mount}  ${mount},\n}`)]
+    expect([repository.file(INSTALLED_FILE), repository.file(CONVEX_CONFIG_FILE)]).toEqual(expected.map((text) => text.trimEnd()))
   })
 })
 
-describe("what is refused, with nothing committed", () => {
-  const nothingCommitted = (before: string) => {
-    expect(host.head()).toBe(before)
-    expect(db.rows).toEqual([])
-  }
+test("an owner adds a workflow by its names in installed.ts and its definitions in installedWorkflows.ts", async () => {
+  const { repository, add, rowsOf } = start(SERVER)
+  expect(await add(WORKFLOW.name)).toMatchObject({ status: "committed", version: "0.3.0" })
+  expect(dependenciesOf(repository.file("package.json"))).toMatchObject({ [WORKFLOW.name]: "0.3.0" })
+  const lastInstalledImport = `import type { InstalledConnector } from "jive-abstract-organization/app/index.js"\n`
+  const lastDefinitionsImport = `import type { Workflow } from "@jive-sh/workflow-platform"\n`
+  expect(repository.file(INSTALLED_FILE)).toBe(replacedOnce(
+    replacedOnce(INSTALLED, lastInstalledImport, `${lastInstalledImport}import { workflowNames as skillRefinementWorkflowNames } from "${WORKFLOW.name}/workflow-names"\n`),
+    "export const workflowNames: ReadonlyArray<string> = []", "export const workflowNames: ReadonlyArray<string> = [...skillRefinementWorkflowNames]",
+  ).trimEnd())
+  expect(repository.file(INSTALLED_WORKFLOWS_FILE)).toBe(replacedOnce(
+    replacedOnce(INSTALLED_WORKFLOWS, lastDefinitionsImport, `${lastDefinitionsImport}import { workflows as skillRefinement } from "${WORKFLOW.name}/workflows"\n`), "= []", "= [...skillRefinement]",
+  ).trimEnd())
+  expect(repository.changedInHead()).toEqual(["package.json", INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE])
+  expect(await rowsOf("dependencyAdditions")).toMatchObject([{ kind: "workflow" }])
+})
 
-  test("a member who isn't an owner", async () => {
-    const before = host.head()
-    expect(await add("jive-connector-jira", person("member"))).toMatchObject({ status: "refused" })
-    nothingCommitted(before)
-    expect(host.calls).toEqual([])
-  })
-
-  test("a token for another organization, a worker's token and no token", async () => {
-    const before = host.head()
-    for (const identity of [person("owner", "other"), worker, null, { ...person("owner"), issuer: "https://token.actions.githubusercontent.com" }]) {
-      expect(await add("jive-connector-jira", identity)).toMatchObject({ status: "refused" })
+/** A person's token but for who signed it. */
+const FORGED = { name: "an owner by another issuer's word", maybeIdentity: Option.some({ ...owner, issuer: "https://issuer.example" }) }
+describe("nothing is committed", () => {
+  const NOT_OWNERS = [...STRANGERS, ...JOBS, FORGED, { name: "a member who is no owner", maybeIdentity: Option.some(member) }]
+  test("for anyone who is no owner of the organization, whose call reaches no connector", async () => {
+    const started = start(SERVER)
+    const head = started.repository.head()
+    for (const { name, maybeIdentity } of NOT_OWNERS) {
+      expect({ name, answer: await started.as(maybeIdentity).act("add", { package: JIRA }) }).toEqual({ name, answer: refused("Only an owner of the organization adds a connector or a workflow.") })
+      expect({ name, answer: await started.as(maybeIdentity).act("installAvailability") }).toEqual({ name, answer: { available: false, reason: "Owners only" } })
     }
-    nothingCommitted(before)
-    expect(host.calls).toEqual([])
+    await expectNothingCommitted(started, head)
+    expect(started.calls).toEqual([])
   })
 
-  test("a package that isn't in Jive's public index", async () => {
-    const before = host.head()
-    expect(await add("jive-connector-unindexed-thing")).toEqual({ status: "refused", reason: "jive-connector-unindexed-thing isn't in Jive's public package index" })
-    nothingCommitted(before)
+  test("for a token that names a worker's purpose or a device beside an owner's role", async () => {
+    for (const claim of [{ purpose: "work" }, { device: "device-1" }]) {
+      const { as, calls } = start(SERVER)
+      expect(await as(Option.some({ ...owner, ...claim })).act("add", { package: JIRA })).toMatchObject({ status: "refused" })
+      expect(calls).toEqual([])
+    }
   })
 
-  test("a package that is neither a connector nor a workflow", async () => {
-    const before = host.head()
-    for (const name of ["left-pad", "jive-abstract-organization", "jive-connector-"]) expect(await add(name)).toMatchObject({ status: "refused" })
-    nothingCommitted(before)
+  const importing = (line: string, entry: string) => replacedOnce(replacedOnce(INSTALLED, TEMPLATE_GITHUB.identityImport, `${TEMPLATE_GITHUB.identityImport}${line}\n`), TEMPLATE_GITHUB.entry, `${TEMPLATE_GITHUB.entry}${entry}`)
+  const configuring = (line: string, mount: string) => replacedOnce(replacedOnce(CONFIG, TEMPLATE_GITHUB.componentImport, `${TEMPLATE_GITHUB.componentImport}${line}\n`), TEMPLATE_GITHUB.mount, `${TEMPLATE_GITHUB.mount}${mount}`)
+  const files = (...left: ReadonlyArray<string>) => Record.filter(SERVER.files, (_text, path) => !left.includes(path))
+  const connectorWith = (maybeJive: Option.Option<unknown>) => cataloged({ ...jira, maybeJive })
+  const lockfile = (path: string) => refused(`${REPOSITORY.id} commits ${path}, which a commit of package.json alone would leave stale and its pipeline's frozen install would refuse`)
+  test.each([
+    { name: "a package that is neither a connector nor a workflow", server: SERVER, add: "left-pad", answer: refused("left-pad is neither a connector nor a workflow package") },
+    { name: "a prefix without a name", server: SERVER, add: "jive-connector-", answer: refused("jive-connector- is neither a connector nor a workflow package") },
+    { name: "a package Jive's public index doesn't list", server: { ...SERVER, settings: (usual) => ({ ...usual, maybeCatalog: Option.some(catalogOf(PACKAGES, [JIRA])) }) }, add: JIRA, answer: refused(`${JIRA} isn't in Jive's public package index`) },
+    { name: "a package that is a dependency already", server: SERVER, add: "jive-connector-github", answer: refused("jive-connector-github is already a dependency, at 0.7.0") },
+    { name: "a retired connector", server: SERVER, add: RETIRED.name, answer: refused(expect.stringContaining("isn't a connector of the connector redesign")) },
+    { name: "a connector published before its build declared how to install it", server: connectorWith(Option.none()), add: JIRA, answer: refused(expect.stringContaining("'s manifest declares no jive.connector")) },
+    { name: "a connector whose declaration this server can't read", server: connectorWith(Option.some({ connector: { identity: "jira-identity", component: "taskBoardJira", environment: [] } })), add: JIRA, answer: refused(expect.stringContaining("a jive.connector this server can't read")) },
+    { name: "a connector whose identity's name is taken", server: having({ [INSTALLED_FILE]: importing(`import { jiraIdentity } from "./jira"`, "") }), add: JIRA, answer: refused(`${INSTALLED_FILE} already imports or declares jiraIdentity`) },
+    { name: "a connector whose mount is taken", server: having({ [INSTALLED_FILE]: importing(`import { old } from "./old"`, `  { mount: "taskBoardJira", identity: old },\n`) }), add: JIRA, answer: refused(`${INSTALLED_FILE} already lists a connector mounted as taskBoardJira`) },
+    { name: "a connector whose component's name is taken", server: having({ [CONVEX_CONFIG_FILE]: configuring(`import taskBoardJira from "./task-board/convex.config"`, `  taskBoard: { component: taskBoardJira },\n`) }), add: JIRA, answer: refused(`${CONVEX_CONFIG_FILE} already imports or declares taskBoardJira`) },
+    { name: "a connector whose manifest's name is taken", server: having({ [CONVEX_CONFIG_FILE]: configuring(`import taskBoardJiraManifest from "./other.json"`, "") }), add: JIRA, answer: refused(`${CONVEX_CONFIG_FILE} already imports or declares taskBoardJiraManifest`) },
+    { name: "a workflow package that publishes no names", server: SERVER, add: WORKFLOW_WITHOUT_NAMES.name, answer: refused(expect.stringContaining(`publishes no ${WORKFLOW_WITHOUT_NAMES.name}/workflow-names`)) },
+    { name: "an organization without installedWorkflows.ts", server: { ...SERVER, files: files(INSTALLED_WORKFLOWS_FILE) }, add: WORKFLOW.name, answer: refused(`the repository has no ${INSTALLED_WORKFLOWS_FILE}`) },
+    { name: "an organization without a package.json", server: { ...SERVER, files: files("package.json") }, add: JIRA, answer: refused(`${REPOSITORY.id} has no package.json`) },
+    { name: "a repository that commits bun.lock", server: having({ [LOCK]: "{}\n" }), add: JIRA, answer: lockfile(LOCK) },
+    { name: "a repository that commits another lockfile, though it may track Bun's", server: { ...having({ "yarn.lock": "x\n" }), settings: (usual) => ({ ...usual, trackedLockAdd: true }) }, add: JIRA, answer: lockfile("yarn.lock") },
+    { name: "an organization without a git host connection", server: { ...SERVER, connections: { github: [] } }, add: JIRA, answer: { status: "needsGitHost", reason: `Needs a git-host account that can write to ${REPOSITORY.id}` } },
+    { name: "an organization with two connections", server: { ...SERVER, connections: { github: ["connection-1", "connection-2"] } }, add: JIRA, answer: refused("Choose one GitHub account for this repository.") },
+  ] satisfies ReadonlyArray<{ readonly name: string; readonly server: Server; readonly add: string; readonly answer: object }>)("for $name", async ({ server, add, answer }) => {
+    const started = start(server)
+    const head = started.repository.head()
+    expect(await started.add(add)).toEqual(answer)
+    await expectNothingCommitted(started, head)
   })
 
-  test("a package that is already a dependency", async () => {
-    const before = host.head()
-    expect(await add("jive-connector-github")).toEqual({ status: "refused", reason: "jive-connector-github is already a dependency, at 0.7.0" })
-    nothingCommitted(before)
+  test("by a server whose deploy hasn't recorded its repository", async () => {
+    Reflect.deleteProperty(process.env, SOURCE_REPOSITORY_ID_VARIABLE)
+    const started = start(SERVER)
+    expect(await started.add(JIRA)).toEqual(refused(expect.stringContaining(SOURCE_REPOSITORY_ID_VARIABLE)))
+    expect(await started.act("proveLockPreparation", { package: JIRA })).toEqual(refused(expect.stringContaining(SOURCE_REPOSITORY_ID_VARIABLE)))
+    expect(await started.as(Option.some(owner)).act("installAvailability")).toEqual({ available: false, reason: "The organization’s deployment repository is unavailable." })
+    expect(started.calls).toEqual([])
   })
 
-  test("a retired connector, which depends on a jive-abstract-connector-<kind> where a connector of the redesign depends on a resource provider", async () => {
-    const before = host.head()
-    expect(await add("jive-connector-task-board-jira")).toEqual({
-      status: "refused",
-      reason: "jive-connector-task-board-jira@0.2.1 isn't a connector of the connector redesign: one depends on jive-abstract-connector and on at least one jive-resource-provider-<kind> (or legacy jive-abstract-resource-provider-<kind>) package",
-    })
-    nothingCommitted(before)
-  })
-
-  test("a connector published before its build declared jive.connector, as every connector is until rebuilt", async () => {
-    catalog.registry["jive-connector-jira"] = { ...publishedConnector("jive-connector-jira"), jive: undefined }
-    const before = host.head()
-    expect(await add("jive-connector-jira")).toEqual({
-      status: "refused",
-      reason: "jive-connector-jira@0.1.1's manifest declares no jive.connector, which says how to install it: rebuild it with jive-abstract-connector 0.10.2 or later and publish it again",
-    })
-    nothingCommitted(before)
-  })
-
-  test("a jive.connector this server can't read", async () => {
-    catalog.registry["jive-connector-jira"] = { ...publishedConnector("jive-connector-jira"), jive: { connector: { identity: "jira-identity", component: "taskBoardJira", environment: [] } } }
-    const before = host.head()
-    expect(await add("jive-connector-jira")).toEqual({
-      status: "refused",
-      reason: "jive-connector-jira@0.1.1's manifest declares a jive.connector this server can't read: it needs the identity's export name, the component's name and its environment variables",
-    })
-    nothingCommitted(before)
-  })
-
-  test("jive-connector-github, to an organization made from the older template, which imports the retired connector's githubIdentity", async () => {
-    host = new FakeGitHost({
-      "package.json": replacedOnce(MANIFEST, `"jive-connector-github": "0.7.0"`, `"jive-connector-git-host-github": "0.3.3"`),
-      [INSTALLED_FILE]: replacedOnce(replacedOnce(INSTALLED, TEMPLATE_GITHUB.identityImport, `import { githubIdentity } from "jive-connector-git-host-github"\n`),
-        TEMPLATE_GITHUB.entry, `  { mount: "gitHostGithub", identity: githubIdentity },\n`),
-      [CONVEX_CONFIG_FILE]: replacedOnce(replacedOnce(CONFIG, TEMPLATE_GITHUB.componentImport, `import gitHostGithub from "jive-connector-git-host-github/convex.config.js"\n`),
-        TEMPLATE_GITHUB.mount, `  gitHostGithub: { component: gitHostGithub },\n`),
-    })
-    const before = host.head()
-    expect(await add("jive-connector-github")).toEqual({ status: "refused", reason: `${INSTALLED_FILE} already imports or declares githubIdentity` })
-    nothingCommitted(before)
-  })
-
-  test("jive-connector-jira, to an organization that mounts the retired Jira connector under taskBoardJira, the name it gives itself", async () => {
-    host = new FakeGitHost({
-      "package.json": replacedOnce(MANIFEST, `"jive-connector-github": "0.7.0"`, `"jive-connector-github": "0.7.0",\n    "jive-connector-task-board-jira": "0.2.1"`),
-      [INSTALLED_FILE]: replacedOnce(replacedOnce(INSTALLED, TEMPLATE_GITHUB.identityImport,
-        `${TEMPLATE_GITHUB.identityImport}import { jiraIdentity as taskBoardJiraIdentity } from "jive-connector-task-board-jira"\n`),
-        TEMPLATE_GITHUB.entry, `${TEMPLATE_GITHUB.entry}  { mount: "taskBoardJira", identity: taskBoardJiraIdentity },\n`),
-      [CONVEX_CONFIG_FILE]: replacedOnce(replacedOnce(CONFIG, TEMPLATE_GITHUB.componentImport,
-        `${TEMPLATE_GITHUB.componentImport}import taskBoardJira from "jive-connector-task-board-jira/convex.config.js"\n`),
-        TEMPLATE_GITHUB.mount, `${TEMPLATE_GITHUB.mount}  taskBoardJira: { component: taskBoardJira },\n`),
-    })
-    const before = host.head()
-    expect(await add("jive-connector-jira")).toEqual({ status: "refused", reason: `${INSTALLED_FILE} already lists a connector mounted as taskBoardJira` })
-    nothingCommitted(before)
-  })
-
-  test("jive-connector-jira, to an organization whose convex.config.ts already imports a component of its own as taskBoardJira, the name the connector's component gives itself", async () => {
-    host = new FakeGitHost({
-      "package.json": MANIFEST,
-      [INSTALLED_FILE]: INSTALLED,
-      [CONVEX_CONFIG_FILE]: replacedOnce(replacedOnce(CONFIG, TEMPLATE_GITHUB.componentImport,
-        `${TEMPLATE_GITHUB.componentImport}import taskBoardJira from "./task-board/convex.config"\n`),
-        TEMPLATE_GITHUB.mount, `${TEMPLATE_GITHUB.mount}  taskBoard: { component: taskBoardJira },\n`),
-    })
-    const before = host.head()
-    expect(await add("jive-connector-jira")).toEqual({ status: "refused", reason: `${CONVEX_CONFIG_FILE} already imports or declares taskBoardJira` })
-    nothingCommitted(before)
-  })
-
-  test("a repository that commits a lockfile", async () => {
-    host.write({ "bun.lock": "{}\n" })
-    git(host.folder, "add", "-A")
-    git(host.folder, "commit", "-q", "-m", "lockfile")
-    const before = host.head()
-    expect((await add("jive-connector-jira")).reason).toContain("bun.lock")
-    nothingCommitted(before)
-  })
-
-  test("an organization with no git host connection", async () => {
-    host.connections = []
-    expect(await add("jive-connector-jira")).toMatchObject({ status: "needsGitHost" })
-  })
-
-  test("a server whose deploy hasn't recorded its repository", async () => {
-    delete process.env[SOURCE_REPOSITORY_ID_VARIABLE]
-    const before = host.head()
-    expect((await add("jive-connector-jira")).reason).toContain(SOURCE_REPOSITORY_ID_VARIABLE)
-    nothingCommitted(before)
-  })
-
-  test("a workflow package built before jive-abstract-agentic-workflow 0.5.0, which publishes no names module", async () => {
-    const before = host.head()
-    expect(await add("jive-agentic-workflow-comment-answering")).toEqual({
-      status: "refused",
-      reason: "jive-agentic-workflow-comment-answering@0.3.0 publishes no jive-agentic-workflow-comment-answering/workflow-names, which lists its workflows' names: rebuild it with jive-abstract-agentic-workflow 0.5.0 or later and publish it again",
-    })
-    nothingCommitted(before)
-  })
-
-  test("a workflow, to an organization made from a template before 0.23.0, which has no installedWorkflows.ts", async () => {
-    host = new FakeGitHost({ "package.json": MANIFEST, [INSTALLED_FILE]: INSTALLED, [CONVEX_CONFIG_FILE]: CONFIG, "README.md": "acme\n" })
-    const before = host.head()
-    expect(await add("jive-agentic-workflow-skill-refinement")).toEqual({ status: "refused", reason: `the repository has no ${INSTALLED_WORKFLOWS_FILE}` })
-    nothingCommitted(before)
+  test.each([
+    { name: "can't be downloaded", answer: () => Promise.resolve(new Response("no", { status: 502 })), reason: `the git host answered HTTP 502 for ${REPOSITORY.id}'s archive` },
+    { name: "never comes", answer: () => Promise.reject(new Error("timed out")), reason: `the git host didn't send ${REPOSITORY.id}'s archive` },
+    { name: "is no archive", answer: () => Promise.resolve(new Response("x")), reason: "the repository's archive couldn't be read" },
+  ])("where the repository's archive $name", async ({ answer, reason }) => {
+    answerDownloads(answer)
+    const started = start(SERVER)
+    const head = started.repository.head()
+    expect(await started.add(JIRA)).toEqual(refused(reason))
+    await expectNothingCommitted(started, head)
   })
 })
 
-describe("an owner adds a workflow", () => {
-  test("its names are spread into installed.ts from the package's workflow-names, and its definitions into installedWorkflows.ts from its workflows", async () => {
-    const answer = await add("jive-agentic-workflow-skill-refinement")
-    expect(answer).toMatchObject({ status: "committed", version: "0.3.0" })
-    expect(JSON.parse(host.file("package.json")).dependencies["jive-agentic-workflow-skill-refinement"]).toBe("0.3.0")
-    const lastInstalledImport = `import type { InstalledConnector } from "jive-abstract-organization/app/index.js"\n`
-    const lastDefinitionsImport = `import type { Workflow } from "@jive-sh/workflow-platform"\n`
-    // `git show` drops the files' last newline.
-    expect(host.file(INSTALLED_FILE)).toBe(replacedOnce(
-      replacedOnce(INSTALLED, lastInstalledImport, `${lastInstalledImport}import { workflowNames as skillRefinementWorkflowNames } from "jive-agentic-workflow-skill-refinement/workflow-names"\n`),
-      "export const workflowNames: ReadonlyArray<string> = []", "export const workflowNames: ReadonlyArray<string> = [...skillRefinementWorkflowNames]",
-    ).trimEnd())
-    expect(host.file(INSTALLED_WORKFLOWS_FILE)).toBe(replacedOnce(
-      replacedOnce(INSTALLED_WORKFLOWS, lastDefinitionsImport, `${lastDefinitionsImport}import { workflows as skillRefinement } from "jive-agentic-workflow-skill-refinement/workflows"\n`),
-      "= []", "= [...skillRefinement]",
-    ).trimEnd())
-    expect([...host.changedInHead()].sort()).toEqual([INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE, "package.json"].sort())
+describe("the account that commits", () => {
+  const accounts = (maybeConnection: Option.Option<string>) => (usual: Parameters<Server["settings"]>[0]) => {
+    const unused = () => Promise.reject(new Error("unused"))
+    const findAccount = (_ctx: unknown, mount: string) => Promise.resolve(Option.filter(maybeConnection, () => mount === "github"))
+    return { ...usual, maybeRepositoryAccounts: Option.some({ list: unused, observeJob: unused, reconcileSignIn: unused, movePins: unused, findAccount }) }
+  }
+  const two = { github: ["connection-1", "connection-2"] }
+  const committedBy = ({ asked }: Started) => Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ connection: Schema.String })))(asked("commitSource")).map(({ connection }) => connection)
+
+  test("is the one the repository keeps to, where each repository keeps to one", async () => {
+    const started = start({ ...SERVER, connections: two, settings: accounts(Option.some("connection-2")) })
+    expect(await started.add(JIRA)).toMatchObject({ status: "committed" })
+    expect(committedBy(started)).toEqual(["connection-2"])
+    expect(await start({ ...SERVER, connections: two, settings: accounts(Option.none()) }).add(JIRA)).toMatchObject({ status: "needsGitHost" })
   })
 
-  test("the shared CI runner reads the files this server edits, and refuses the package this server refuses", () => {
-    expect(preparationSourceFiles("jive-agentic-workflow-skill-refinement")).toEqual(["package.json", INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE])
-    expect(preparationSourceFiles("jive-connector-jira")).toEqual(["package.json", INSTALLED_FILE, CONVEX_CONFIG_FILE])
-    expect(() => preparationArtifacts(TEMPLATE_FILES, catalog.registry["jive-agentic-workflow-comment-answering"]!)).toThrow(
-      "publishes no jive-agentic-workflow-comment-answering/workflow-names",
-    )
+  test("shows that it can write first, where that is asked, under a grant to read that ends with the answer", async () => {
+    const settings: Server["settings"] = (usual) => ({ ...accounts(Option.some("connection-2"))(usual), checkWriteAccess: true })
+    const started = start({ ...SERVER, connections: two, settings })
+    expect(await started.add(JIRA)).toMatchObject({ status: "committed" })
+    const [given, taken] = started.asked("allow")
+    const holder = expect.stringMatching(new RegExp(`^${DEPENDENCIES_HOLDER}:access:[0-9a-f-]{36}$`))
+    expect(given).toEqual({ connection: "connection-2", organization: ORGANIZATION, holder, grants: [{ resourceType: "repository", instance: REPOSITORY.id, permission: "read", immutableId: REPOSITORY.immutableId }] })
+    expect(taken).toEqual({ connection: "connection-2", organization: ORGANIZATION, holder, grants: [] })
+    expect(started.asked("sourceWriteAccess")).toEqual([{ connection: "connection-2", caller: { organization: ORGANIZATION, holder }, id: REPOSITORY.id, repositoryImmutableId: REPOSITORY.immutableId, ownerImmutableId: REPOSITORY.ownerImmutableId }])
+  })
+
+  test.each([
+    { name: "says it can't", access: () => ({ writable: false }) }, { name: "refuses to say", access: () => ({ status: "refused", reason: "no" }) }, { name: "says neither", access: () => ({ writable: "yes" }) },
+    { name: "fails", access: () => { throw new Error("no answer") } },
+  ])("is none that $name, and its grant to read ends all the same", async ({ access }) => {
+    const started = start({ ...SERVER, settings: (usual) => ({ ...accounts(Option.some("connection-1"))(usual), checkWriteAccess: true }), access })
+    const head = started.repository.head()
+    expect(await started.add(JIRA)).toEqual({ status: "needsGitHost", reason: `Needs a git-host account that can write to ${REPOSITORY.id}` })
+    await expectNothingCommitted(started, head)
+    expect([...started.grants.values()].flatMap(({ grants }) => grants)).toEqual([])
+  })
+
+  test("is of a git host, and of the connector that replaces another once both can write", async () => {
+    const replacing = { mount: "github", movesFrom: [{ mount: "legacy", covers: [] }] }
+    const connectors = (...listed: ReadonlyArray<typeof replacing>): Server["settings"] => (usual) => ({ ...usual, connectors: listed })
+    const legacy = { mount: "legacy", movesFrom: [] }
+    const both = start({ ...SERVER, connections: { legacy: ["old"], github: ["new"], sites: ["site"] }, settings: connectors(legacy, replacing, { mount: "sites", movesFrom: [] }) })
+    expect(await both.add(JIRA)).toMatchObject({ status: "committed" })
+    expect(committedBy(both)).toEqual(["new"])
+    const before = start({ ...SERVER, connections: { legacy: ["old"], github: [] }, settings: connectors(legacy, replacing) })
+    expect(await before.add(JIRA)).toMatchObject({ status: "committed" })
+    expect(committedBy(before)).toEqual(["old"])
+    expect(await start({ ...SERVER, connections: { legacy: ["old"], github: ["new"] }, settings: connectors(legacy, { mount: "github", movesFrom: [] }) }).add(JIRA)).toEqual(refused("Choose one GitHub account for this repository."))
   })
 })
 
-describe("tracked Bun lockfile", () => {
-  const trackLock = () => {
-    host.write({ "bun.lock": "old lock\n" })
-    git(host.folder, "add", "bun.lock")
-    git(host.folder, "commit", "-qm", "Track lock")
+describe("the deployed branch's head, read apart from the connector", () => {
+  const headed = (head: (repository: Option.Option<Repository>) => Option.Option<string>) => {
+    const repositories: Array<Repository> = []
+    const started = start({ ...SERVER, settings: (usual) => ({ ...usual, maybeSourceHead: Option.some(() => Promise.resolve(head(Array.head(repositories)))) }) })
+    repositories.push(started.repository)
+    return started
   }
 
-  /** What the shared CI runner returns: the edits it makes to the files it reads for the package, which the template holds. */
-  const result = async (dispatch: LockDispatch, base: string, lockfile: string, template: SourceFiles = TEMPLATE_FILES) => {
-    const files = Object.fromEntries(preparationSourceFiles(dispatch.package).map((path) => [path, template[path]!]))
-    const artifacts = preparationArtifacts(files, catalog.registry[dispatch.package]!)
-    return { ...dispatch, ...artifacts, manifestSha256: await sha256(artifacts.manifest), baseLockSha256: await sha256(base), lockfile }
+  test("is the commit whose archive is read, held to the repository's own ids", async () => {
+    const started = headed((maybeRepository) => Option.map(maybeRepository, (repository) => repository.head()))
+    const head = started.repository.head()
+    expect(await started.add(JIRA)).toMatchObject({ status: "committed" })
+    expect(started.asked("archiveLink")).toMatchObject([{ ref: head, pin: { repositoryImmutableId: REPOSITORY.immutableId, ownerImmutableId: REPOSITORY.ownerImmutableId } }])
+    const byName = start(SERVER)
+    await byName.add(JIRA)
+    expect(byName.asked("archiveLink")).toEqual([{ connection: "connection-1", caller: { holder: DEPENDENCIES_HOLDER, organization: ORGANIZATION }, id: REPOSITORY.id, ref: "main" }])
+  })
+
+  test.each([{ name: "isn't known", head: Option.none() }, { name: "is no commit", head: Option.some("main") }])("commits nothing where it $name", async ({ head }) => {
+    const started = headed(() => head)
+    const before = started.repository.head()
+    expect(await started.add(JIRA)).toEqual(refused("Could not verify the repository’s deployment branch."))
+    await expectNothingCommitted(started, before)
+  })
+
+  test("commits nothing on an archive of any other commit", async () => {
+    const started = headed((maybeRepository) => Option.map(maybeRepository, (repository) => repository.head()))
+    const { repository } = started
+    const before = repository.head()
+    const other = repository.archive(before)
+    repository.commit("A person's push", { "README.md": "moved\n" })
+    answerDownloads(() => Promise.resolve(new Response(other)))
+    const head = repository.head()
+    expect(await started.add(JIRA)).toEqual(refused("The archive does not match the verified deployment head."))
+    await expectNothingCommitted(started, head)
+  })
+})
+
+/** Adds the package on the answer the pipeline gives, as `change` leaves it. */
+const answerFor = async (repository: Repository, dispatch: LockDispatch, one: PublishedPackage, more: { readonly oldLock: string; readonly newLock: string } = { oldLock: "old lock\n", newLock: "new lock\n" }): Promise<LockAnswer> => {
+  const manifest = Result.getOrThrow(withDependency({ manifest: repository.git("show", `${dispatch.expectedHead}:package.json`).concat("\n"), name: one.name, version: one.version }))
+  return { ...dispatch, manifest, jiveSha256: await sha256(canonicalJson(one.maybeJive)), manifestSha256: await sha256(manifest), baseLockSha256: await sha256(more.oldLock), lockfile: more.newLock }
+}
+const TRACKING = having({ [LOCK]: "old lock\n" })
+
+describe("a repository that tracks bun.lock", () => {
+  /** Resolves a lockfile without a pipeline, as `change` leaves its answer. */
+  const resolving = (change: (answer: LockAnswer) => LockAnswer | Promise<LockAnswer>, server: Server = TRACKING, one: PublishedPackage = jira) => {
+    const repositories: Array<Repository> = []
+    const dispatches: Array<LockDispatch> = []
+    const started = start({ ...server, settings: (usual) => ({ ...server.settings(usual), maybeResolveBunLock: Option.some(async ({ dispatch, source }) => {
+      dispatches.push(dispatch)
+      expect(source).toEqual({ ...REPOSITORY, branch: "main" })
+      const repository = Option.getOrThrow(Array.head(repositories))
+      const oldLock = `${repository.file(LOCK)}\n`
+      return Result.succeed(await change(await answerFor(repository, dispatch, one, { oldLock, newLock: `new from ${oldLock}` })))
+    }) }) })
+    repositories.push(started.repository)
+    return { ...started, dispatches }
   }
 
   test.each([
-    ["jive-connector-jira", "0.1.1", [CONVEX_CONFIG_FILE]],
-    ["jive-agentic-workflow-skill-refinement", "0.3.0", [INSTALLED_WORKFLOWS_FILE]],
-  ] as const)("commits the lock and source edits together for %s", async (name, version, extra) => {
-    trackLock()
-    const before = host.head()
-    const { add } = functionsFor({}, async ({ dispatch, source }) => {
-      expect(dispatch).toEqual({ package: name, version, expectedHead: before })
-      expect(source).toMatchObject(REPOSITORY)
-      return Result.succeed(await result(dispatch, "old lock\n", "new lock\n"))
-    })
-    const added = await (add as any)._handler(ctxFor(person("owner")), { package: name })
-    expect(added).toMatchObject({ status: "committed", commit: host.head() })
-    expect(git(host.folder, "rev-parse", "HEAD~1")).toBe(before)
-    expect([...host.changedInHead()].sort()).toEqual(["bun.lock", "package.json", INSTALLED_FILE, ...extra].sort())
-    expect(host.file("bun.lock")).toBe("new lock")
+    ...WIRING.map(({ name }) => ({ one: Option.getOrThrow(Array.findFirst(PACKAGES, (published) => published.name === name)), files: name === "jive-connector-github" ? WITHOUT_GITHUB : TEMPLATE_FILES, lists: [CONVEX_CONFIG_FILE, INSTALLED_FILE] })),
+    { one: WORKFLOW, files: TEMPLATE_FILES, lists: [INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE] },
+  ].map((entry) => ({ ...entry, name: entry.one.name })))("gets $name and the lockfile in one commit", async ({ one, files, lists }) => {
+    const { repository, add, dispatches } = resolving((answer) => answer, { ...SERVER, files: { ...files, [LOCK]: "old lock\n" } }, one)
+    const head = repository.head()
+    expect(await add(one.name)).toMatchObject({ status: "committed", commit: repository.head() })
+    expect(dispatches).toEqual([{ package: one.name, version: one.version, expectedHead: head }])
+    expect(repository.git("rev-parse", "HEAD~1")).toBe(head)
+    expect(repository.changedInHead()).toEqual([LOCK, "package.json", ...lists])
+    expect(repository.file(LOCK)).toBe("new from old lock")
   })
 
-  test("resolves again from the new lock when the branch moves", async () => {
-    trackLock()
-    host.moveBeforeCommit = 1
-    host.filesMovedBeforeCommit = { "bun.lock": "moved lock\n" }
-    const heads: string[] = []
-    const { add } = functionsFor({}, async ({ dispatch }) => {
-      heads.push(dispatch.expectedHead)
-      const lockfile = heads.length === 1 ? "old lock\n" : "moved lock\n"
-      return Result.succeed(await result(dispatch, lockfile, `updated ${lockfile}`))
-    })
-    expect(await (add as any)._handler(ctxFor(person("owner")), { package: "jive-connector-jira" }))
-      .toMatchObject({ status: "committed", commit: host.head() })
-    expect(heads).toEqual([git(host.folder, "rev-parse", "HEAD~2"), git(host.folder, "rev-parse", "HEAD~1")])
-    expect(host.file("bun.lock")).toBe("updated moved lock")
-    expect(db.rows).toHaveLength(1)
-  })
-
-  test("refuses changed manifest or config bytes before issuing a source write", async () => {
-    trackLock()
-    const before = host.head()
-    for (const kind of ["manifest", "config", "extra"] as const) {
-      const { add } = functionsFor({}, async ({ dispatch }) => {
-        const value = await result(dispatch, "old lock\n", "new lock\n")
-        if (kind === "manifest") {
-          const manifest = value.manifest + "\n"
-          return Result.succeed({ ...value, manifest, manifestSha256: await sha256(manifest) })
-        }
-        return Result.succeed({ ...value, config: { ...value.config, [kind === "config" ? INSTALLED_FILE : "README.md"]: "different" } })
-      })
-      expect(await (add as any)._handler(ctxFor(person("owner")), { package: "jive-connector-jira" }))
-        .toMatchObject({ status: "refused" })
-    }
-    expect(host.calls.some(({ function: name }) => name.endsWith(".commitSource"))).toBe(false)
-    expect(host.head()).toBe(before)
-    expect(db.rows).toEqual([])
-  })
-
-  /** Adds `name` with the pipeline's answer changed by `change`. */
-  const addWith = async (name: string, change: (answer: Awaited<ReturnType<typeof result>>) => LockResult | Promise<LockResult>) => {
-    const { add } = functionsFor({}, async ({ dispatch }) => Result.succeed(await change(await result(dispatch, "old lock\n", "new lock\n"))))
-    return (add as any)._handler(ctxFor(person("owner")), { package: name })
-  }
-  const nothingCommitted = (before: string) => {
-    expect(host.calls.some(({ function: called }) => called.endsWith(".commitSource"))).toBe(false)
-    expect(host.head()).toBe(before)
-    expect(db.rows).toEqual([])
-  }
-  const different = { status: "refused", reason: "the prepared lockfile was generated from different inputs" }
-
-  test.each([
-    ["another package", (answer) => ({ ...answer, package: "jive-connector-npm" })],
-    ["another version", (answer) => ({ ...answer, version: "9.9.9" })],
-    ["another commit", (answer) => ({ ...answer, expectedHead: "0".repeat(40) })],
-    ["another package.json", async (answer) => ({ ...answer, manifest: `${answer.manifest}\n`, manifestSha256: await sha256(`${answer.manifest}\n`) })],
-    ["another package.json under the right one's hash", (answer) => ({ ...answer, manifest: `${answer.manifest}\n` })],
-    ["another package.json than its hash says", async (answer) => ({ ...answer, manifestSha256: await sha256("other") })],
-    ["another old lockfile", async (answer) => ({ ...answer, baseLockSha256: await sha256("other lock\n") })],
-  ] satisfies ReadonlyArray<readonly [string, Parameters<typeof addWith>[1]]>)("refuses an answer for %s, and commits nothing", async (_name, change) => {
-    trackLock()
-    const before = host.head()
-    expect(await addWith("jive-connector-jira", change)).toEqual(different)
-    nothingCommitted(before)
-  })
-
-  /** What a pipeline that edits only package.json returns: no edited files, and the hash of the `jive` block it read from npm. */
-  const withoutEdits = async ({ config: _, ...answer }: Awaited<ReturnType<typeof result>>, jive: unknown = catalog.registry[answer.package]!.jive) =>
-    ({ ...answer, jiveSha256: await sha256(canonicalJson(jive)) })
-
-  test.each([...PUBLISHED_CONNECTORS.map(({ name }) => name), "jive-agentic-workflow-skill-refinement"])("commits the same files for %s whether the pipeline sends its edits or not", async (name) => {
-    const files = name === "jive-connector-github" ? withoutGitHub() : TEMPLATE_FILES
-    const committed = async (change: (answer: Awaited<ReturnType<typeof result>>) => LockResult | Promise<LockResult>) => {
-      host = new FakeGitHost(files)
-      trackLock()
-      const { add } = functionsFor({}, async ({ dispatch }) => Result.succeed(await change(await result(dispatch, "old lock\n", "new lock\n", files))))
-      expect(await (add as any)._handler(ctxFor(person("owner")), { package: name })).toMatchObject({ status: "committed", package: name })
-      return git(host.folder, "rev-parse", "HEAD^{tree}")
-    }
-    const today = await committed((answer) => answer)
-    expect(await committed(withoutEdits)).toBe(today)
-    expect(await committed(({ config: _, ...answer }) => answer)).toBe(today)
-    expect(await committed(async (answer) => ({ ...(await withoutEdits(answer)), config: answer.config }))).toBe(today)
+  test("gets one made from the lockfile the branch has by then, where it moves", async () => {
+    const server = { ...TRACKING, beforeCommit: [(repository: Repository) => { repository.commit("A person's push", { [LOCK]: "moved lock\n" }) }] }
+    const { repository, add, dispatches, rowsOf } = resolving((answer) => answer, server)
+    expect(await add(JIRA)).toMatchObject({ status: "committed", commit: repository.head() })
+    expect(dispatches.map(({ expectedHead }) => expectedHead)).toEqual([repository.git("rev-parse", "HEAD~2"), repository.git("rev-parse", "HEAD~1")])
+    expect(repository.file(LOCK)).toBe("new from moved lock")
+    expect(await rowsOf("dependencyAdditions")).toHaveLength(1)
   })
 
   test("reads the package's jive block as the same whatever order npm gives its keys in", async () => {
-    trackLock()
-    const jive = { connector: { environment: ["REQUIRE_ACCOUNT_ACTIVATION"], component: "taskBoardJira", identity: "jiraIdentity" } }
-    const reordered = { connector: { identity: "jiraIdentity", component: "taskBoardJira", environment: ["REQUIRE_ACCOUNT_ACTIVATION"] } }
-    expect(JSON.stringify(jive)).not.toBe(JSON.stringify(reordered))
-    catalog.registry["jive-connector-jira"] = { ...catalog.registry["jive-connector-jira"]!, jive }
-    expect(await addWith("jive-connector-jira", (answer) => withoutEdits(answer, reordered))).toMatchObject({ status: "committed" })
+    const maybeJive = Option.some({ connector: { environment: ["REQUIRE_ACCOUNT_ACTIVATION"], component: "taskBoardJira", identity: "jiraIdentity" } })
+    const reordered = Option.some({ connector: { identity: "jiraIdentity", component: "taskBoardJira", environment: ["REQUIRE_ACCOUNT_ACTIVATION"] } })
+    const { add } = resolving(async (answer) => ({ ...answer, jiveSha256: await sha256(canonicalJson(reordered)) }), { ...cataloged({ ...jira, maybeJive }), files: TRACKING.files })
+    expect(await add(JIRA)).toMatchObject({ status: "committed" })
   })
 
+  const different = "the prepared lockfile was generated from different inputs"
   test.each([
-    ["another jive block", (answer) => withoutEdits(answer, { connector: { identity: "otherIdentity", component: "taskBoardJira", environment: [] } })],
-    ["no jive block", (answer) => withoutEdits(answer, "")],
-    ["another jive block beside the right edits", async (answer) => ({ ...(await withoutEdits(answer, {})), config: answer.config })],
-    ["other edits beside the right jive block", async (answer) => ({ ...(await withoutEdits(answer)), config: { ...answer.config, [INSTALLED_FILE]: "different" } })],
-    ["no edits and another package", async (answer) => ({ ...(await withoutEdits(answer)), package: "jive-connector-npm" })],
-    ["no edits and another version", async (answer) => ({ ...(await withoutEdits(answer)), version: "9.9.9" })],
-    ["no edits and another commit", async (answer) => ({ ...(await withoutEdits(answer)), expectedHead: "0".repeat(40) })],
-    ["no edits and another package.json", async (answer) => ({ ...(await withoutEdits(answer)), manifest: `${answer.manifest}\n`, manifestSha256: await sha256(`${answer.manifest}\n`) })],
-    ["no edits and another old lockfile", async (answer) => ({ ...(await withoutEdits(answer)), baseLockSha256: await sha256("other lock\n") })],
-  ] satisfies ReadonlyArray<readonly [string, Parameters<typeof addWith>[1]]>)("refuses an answer with %s, and commits nothing", async (_name, change) => {
-    trackLock()
-    const before = host.head()
-    expect(await addWith("jive-connector-jira", change)).toEqual(different)
-    nothingCommitted(before)
+    { name: "another package", change: (answer: LockAnswer) => ({ ...answer, package: "jive-connector-npm" }), reason: different }, { name: "another version", change: (answer: LockAnswer) => ({ ...answer, version: "9.9.9" }), reason: different },
+    { name: "another commit", change: (answer: LockAnswer) => ({ ...answer, expectedHead: "0".repeat(40) }), reason: different },
+    { name: "another package.json", change: async (answer: LockAnswer) => ({ ...answer, manifest: `${answer.manifest}\n`, manifestSha256: await sha256(`${answer.manifest}\n`) }), reason: different },
+    { name: "another package.json under the right one's hash", change: (answer: LockAnswer) => ({ ...answer, manifest: `${answer.manifest}\n` }), reason: different },
+    { name: "another package.json than its hash says", change: async (answer: LockAnswer) => ({ ...answer, manifestSha256: await sha256("other") }), reason: different },
+    { name: "another old lockfile", change: async (answer: LockAnswer) => ({ ...answer, baseLockSha256: await sha256("other lock\n") }), reason: different },
+    { name: "another jive block", change: async (answer: LockAnswer) => ({ ...answer, jiveSha256: await sha256(canonicalJson(Option.some({ connector: {} }))) }), reason: different },
+    { name: "no jive block", change: async (answer: LockAnswer) => ({ ...answer, jiveSha256: await sha256("") }), reason: different }, { name: "a hash that is none", change: (answer: LockAnswer) => ({ ...answer, manifestSha256: "x" }), reason: different },
+    { name: "the old lockfile", change: (answer: LockAnswer) => ({ ...answer, lockfile: "old lock\n" }), reason: "Bun returned no updated lockfile" }, { name: "a blank lockfile", change: (answer: LockAnswer) => ({ ...answer, lockfile: " \n" }), reason: "Bun returned no updated lockfile" },
+  ])("gets nothing on an answer for $name", async ({ change, reason }) => {
+    const started = resolving(change)
+    const head = started.repository.head()
+    expect(await started.add(JIRA)).toEqual(refused(reason))
+    await expectNothingCommitted(started, head)
   })
 
-  test("refuses a resolver failure before issuing a source write", async () => {
-    trackLock()
-    const before = host.head()
-    const { add } = functionsFor({}, async () => Result.fail("Bun resolution failed"))
-    expect(await (add as any)._handler(ctxFor(person("owner")), { package: "jive-connector-jira" }))
-      .toEqual({ status: "refused", reason: "Bun resolution failed" })
-    expect(host.head()).toBe(before)
-    expect(db.rows).toEqual([])
-  })
-})
-
-describe("the additions", () => {
-  test("each reads deploying until the running server was built with its version, and members read them too", async () => {
-    await add("jive-connector-jira")
-    const read = (dependencies: Record<string, string>, identity: Record<string, unknown> = person("member")) => (functionsFor(dependencies).additions as any)._handler(ctxFor(identity), {})
-    expect((await read({})).additions).toMatchObject([{ package: "jive-connector-jira", deployed: false }])
-    expect((await read({ "jive-connector-jira": "0.1.1" })).additions).toMatchObject([{ deployed: true }])
-    expect(await read({}, worker)).toMatchObject({ status: "refused" })
-  })
-})
-
-describe("the pieces", () => {
-  test("an archive git made says which commit it is", () => {
-    const read = readSourceArchive({ archive: host.archive(host.head()), wanted: ["package.json"] })
-    expect(Result.isSuccess(read) && read.success.commit).toBe(host.head())
-    expect(Result.isSuccess(read) && read.success.files["package.json"]).toBe(MANIFEST)
+  const NEEDS_MORE: ReadonlyArray<{ readonly name: string; readonly files: SourceFiles }> = [
+    { name: "has workspaces", files: { "package.json": MANIFEST.replace("{", `{\n  "workspaces": [],`) } }, { name: "patches a package", files: { "package.json": MANIFEST.replace("{", `{\n  "patchedDependencies": {},`) } },
+    { name: "has a bunfig.toml", files: { "bunfig.toml": "" } }, { name: "has an .npmrc", files: { ".npmrc": "" } },
+  ]
+  test.each([...NEEDS_MORE])("gets nothing where it $name, which the pipeline doesn't read", async ({ files }) => {
+    const started = resolving((answer) => answer, having({ [LOCK]: "old lock\n", ...files }))
+    const head = started.repository.head()
+    expect(await started.add(JIRA)).toEqual(refused("updating bun.lock for this project requires its workspace, patches or install configuration"))
+    expect(started.dispatches).toEqual([])
+    await expectNothingCommitted(started, head)
   })
 
-  test("an archive without git's commit id is refused", () => {
-    const done = Bun.spawnSync(["tar", "czf", "-", "README.md"], { cwd: host.folder })
-    expect(readSourceArchive({ archive: new Uint8Array(done.stdout), wanted: [] })).toEqual(Result.fail("the repository's archive doesn't say which commit it is"))
+  test("is proved by no lockfile that a pipeline didn't sign", async () => {
+    const started = resolving((answer) => answer)
+    const head = started.repository.head()
+    expect(await started.act("proveLockPreparation", { package: JIRA })).toEqual(refused("No signed lockfile preparation result was received."))
+    await expectNothingCommitted(started, head)
   })
 
-  test.each([
-    { name: "an empty list", source: "export const workflows: X = []\n", entry: "...a", expected: "export const workflows: X = [...a]\n" },
-    { name: "a one-line list", source: "export const workflows: X = [...a]\n", entry: "...b", expected: "export const workflows: X = [...a, ...b]\n" },
-    { name: "a list over lines without a trailing comma", source: "export const c = [\n  1\n]\n", entry: "2", expected: "export const c = [\n  1,\n  2,\n]\n" },
-    { name: "a list with a comment holding a bracket", source: "export const c = [\n  1, // ]\n]\n", entry: "2", expected: "export const c = [\n  1, // ],\n  2,\n]\n" },
-  ])("appends to $name", ({ source, entry, expected }) => {
-    const anchor = source.startsWith("export const workflows") ? "export const workflows" : "export const c"
-    const appended = appendToArray({ source, file: "f.ts", anchor, entry })
-    expect(appended).toEqual(Result.succeed(expected))
-  })
-
-  test("a list it can't find, or finds twice, is refused rather than guessed", () => {
-    expect(Result.isFailure(appendToArray({ source: "const x = 1\n", file: "f.ts", anchor: "export const c", entry: "1" }))).toBe(true)
-    expect(Result.isFailure(appendToArray({ source: "export const c = []\nexport const c = []\n", file: "f.ts", anchor: "export const c", entry: "1" }))).toBe(true)
-  })
-
-  test("an import is added after the last one, once", () => {
-    expect(withImport({ source: "import a from \"a\"\n\nx()\n", file: "f.ts", line: "import b from \"b\"" })).toEqual(Result.succeed("import a from \"a\"\nimport b from \"b\"\n\nx()\n"))
-    expect(Result.isFailure(withImport({ source: "import a from \"a\"\n", file: "f.ts", line: "import a from \"a\"" }))).toBe(true)
-  })
-
-  test("package.json keeps its indentation and its dependencies in name order", () => {
-    const pinned = withDependency({ manifest: "{\n    \"dependencies\": {\n        \"b\": \"1\"\n    }\n}\n", name: "a", version: "2" })
-    expect(pinned).toEqual(Result.succeed("{\n    \"dependencies\": {\n        \"a\": \"2\",\n        \"b\": \"1\"\n    }\n}\n"))
-  })
-
-  test("a workflow package's name becomes the identifier installed.ts imports its workflows as", () => {
-    expect(identifierOf({ name: "jive-agentic-workflow-skill-refinement", prefix: workflowKind.prefix })).toBe("skillRefinement")
-  })
-
-  test("the names an organization's installed.ts and convex.config.ts bind, as the template writes them", () => {
-    expect(boundNamesOf({ source: INSTALLED, file: INSTALLED_FILE })).toEqual(Result.succeed(["githubIdentity", "InstalledConnector", "workflowNames", "connectors"]))
-    expect(boundNamesOf({ source: CONFIG, file: CONVEX_CONFIG_FILE })).toEqual(Result.succeed(["defineApp", "workflowPlatform", "github", "githubManifest", "connectorAppEnv", "installConnectors", "installWorkflows", "connectors", "workflowNames", "components", "app"]))
-  })
-
-  test.each([
-    { name: "every form of import on one line", source: `import a from "a"\nimport b, { c as d, type e } from "b"\nimport * as f from "f"\nimport type { g } from "g"\nimport type h from "h"\nimport "side-effect"\n`, names: ["a", "b", "d", "e", "f", "g", "h"] },
-    { name: "declarations at the start of a line, and none inside a block or a re-export", source: `export const a = 1\nfunction b() {\n  const inner = 2\n}\nexport { c } from "./c"\nclass D {}\n`, names: ["a", "b", "D"] },
-    { name: "no import inside a comment", source: `/**\n * import x from "y"\n */\nimport z from "z"\n`, names: ["z"] },
-  ])("binds $name", ({ source, names }) => {
-    expect(boundNamesOf({ source, file: "f.ts" })).toEqual(Result.succeed(names))
-  })
-
-  test("the repository comes from the deploy's variables, lowercased, and each missing one is named", () => {
-    expect(sourceRepositoryOf(env)).toEqual(Result.succeed({ id: REPOSITORY.id, immutableId: "1000", ownerImmutableId: "84", branch: "main" }))
-    for (const variable of Object.keys(env)) {
-      const read = sourceRepositoryOf({ ...env, [variable]: undefined })
-      expect(Result.isFailure(read) && read.failure).toContain(variable)
+  test("gets nothing where the lockfile can't be resolved", async () => {
+    for (const { resolve, reason } of [{ resolve: () => Promise.resolve(Result.fail("Bun resolution failed")), reason: "Bun resolution failed" }, { resolve: () => Promise.reject(new Error("no answer")), reason: "Bun couldn't update the lockfile" }]) {
+      const started = start({ ...TRACKING, settings: (usual) => ({ ...usual, maybeResolveBunLock: Option.some(resolve) }) })
+      const head = started.repository.head()
+      expect(await started.add(JIRA)).toEqual(refused(reason))
+      await expectNothingCommitted(started, head)
     }
   })
 })
 
-describe("the git host account that writes the commit", () => {
-  const legacy = { mount: "gitHostGithub", connection: "legacy-1" }
-  const replacing = { mount: "github", connection: "new-1" }
-  const connectors = [{ mount: "gitHostGithub" }, { mount: "github", movesFrom: [{ mount: "gitHostGithub" }] }]
-
-  test("a replaced connector's writer gives way to the connector replacing it", () => {
-    expect(withoutReplacedWriters({ writers: [legacy, replacing], connectors })).toEqual([replacing])
+describe("a lockfile the organization's pipeline prepares", () => {
+  const POLL_MS = 2_000
+  const tracked = (server: Server): Server => ({ ...server, settings: (usual) => ({ ...server.settings(usual), trackedLockAdd: true }) })
+  /** Runs `each` whenever the server has waited for the pipeline, and moves the clock on by as long. */
+  const whileWaiting = (each: () => Promise<unknown>) => {
+    setSystemTime(new Date(1_800_000_000_000))
+    const waitFor = async (run: () => void) => {
+      await each()
+      run()
+    }
+    globalThis.setTimeout = Object.assign((run: () => void, ms: number, ...more: ReadonlyArray<unknown>) => {
+      if (ms !== POLL_MS) return later(run, ms, ...more)
+      setSystemTime(new Date(Date.now() + ms))
+      return later(waitFor, 0, run)
+    }, later)
+  }
+  afterEach(() => {
+    globalThis.setTimeout = later
+    setSystemTime()
   })
 
-  test("the replaced connector still writes while its replacement can't", () => {
-    expect(withoutReplacedWriters({ writers: [legacy], connectors })).toEqual([legacy])
+  const claimsOf = (head: string) => ({
+    run_id: "321", run_attempt: "1", repository: "Acme/acme-organization", repository_id: REPOSITORY.immutableId, repository_owner_id: REPOSITORY.ownerImmutableId,
+    workflow_ref: "Acme/acme-organization/.github/workflows/pipeline.yml@refs/heads/main", job_workflow_ref: PREPARATION_WORKFLOW, ref: "refs/heads/main", event_name: "workflow_dispatch", runner_environment: "github-hosted", sha: head,
+  })
+  const deliver = async ({ change, repository }: Started, head: string) =>
+    change("acceptLockResult", { claims: claimsOf(head), result: await answerFor(repository, { package: JIRA, version: jira.version, expectedHead: head }, jira) })
+
+  test("is waited for, committed with the package, and forgotten", async () => {
+    const started = start(tracked(TRACKING))
+    const head = started.repository.head()
+    const said: Array<unknown> = []
+    whileWaiting(async () => { said.push((await started.rowsOf("dependencyLockRuns")).length, await deliver(started, head)) })
+    expect(await started.add(JIRA)).toMatchObject({ status: "committed" })
+    expect(said).toEqual([1, { status: "accepted" }])
+    expect(started.asked("dispatchLockPreparation")).toEqual([{
+      connection: "connection-1", caller: { holder: DEPENDENCIES_HOLDER, organization: ORGANIZATION }, id: REPOSITORY.id, branch: "main", repositoryImmutableId: REPOSITORY.immutableId, ownerImmutableId: REPOSITORY.ownerImmutableId,
+      package: JIRA, version: jira.version, expectedHead: head,
+    }])
+    expect(started.repository.file(LOCK)).toBe("new lock")
+    expect(await started.rowsOf("dependencyLockRuns")).toEqual([])
   })
 
-  test("two writers no replacement relates both stay, so the commit still needs one chosen", () => {
-    const other = { mount: "gitlab", connection: "other-1" }
-    expect(withoutReplacedWriters({ writers: [legacy, other], connectors: [{ mount: "gitHostGithub" }, { mount: "gitlab" }] })).toEqual([legacy, other])
+  test("is prepared too where the server's variable says so", async () => {
+    process.env["JIVE_TRACKED_LOCK_ADD"] = "enabled"
+    try {
+      const started = start(TRACKING)
+      const head = started.repository.head()
+      whileWaiting(() => deliver(started, head))
+      expect(await started.add(JIRA)).toMatchObject({ status: "committed" })
+    } finally {
+      Reflect.deleteProperty(process.env, "JIVE_TRACKED_LOCK_ADD")
+    }
   })
+
+  test("that never comes commits nothing, is no longer waited for, and leaves no run behind", async () => {
+    const started = start(tracked(TRACKING))
+    const head = started.repository.head()
+    const waits: Array<number> = []
+    whileWaiting(() => { waits.push(Date.now()); return Promise.resolve() })
+    expect(await started.add(JIRA)).toEqual(refused("the organization workflow did not return a prepared lock"))
+    expect(waits).toHaveLength(115)
+    await expectNothingCommitted(started, head)
+    expect(await started.rowsOf("dependencyLockRuns")).toEqual([])
+  })
+
+  test("that never comes because the branch had moved is asked for again on the new head", async () => {
+    const started = start(tracked(TRACKING))
+    const head = started.repository.head()
+    const heads = () => Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ expectedHead: Schema.String })))(started.asked("dispatchLockPreparation")).map(({ expectedHead }) => expectedHead)
+    whileWaiting(async () => {
+      if (started.repository.head() === head) started.repository.commit("A person's push", { "README.md": "moved\n" })
+      if (heads().length === 2) await deliver(started, started.repository.head())
+    })
+    expect(await started.add(JIRA)).toMatchObject({ status: "committed" })
+    expect(heads()).toEqual([head, started.repository.git("rev-parse", "HEAD~1")])
+  })
+
+  test.each([
+    { name: "the connector refuses", dispatched: { status: "refused", reason: "no" }, reason: "the organization workflow could not be dispatched" }, { name: "the repository is gone", dispatched: { status: "missing" }, reason: "the organization workflow could not be dispatched" },
+    { name: "the branch keeps moving", dispatched: { status: "conflict" }, reason: `${REPOSITORY.id}'s main kept moving while ${JIRA} was being added; try again` },
+  ])("is never started where $name", async ({ dispatched, reason }) => {
+    const started = start(tracked({ ...TRACKING, dispatched: () => dispatched }))
+    const head = started.repository.head()
+    expect(await started.add(JIRA)).toEqual(refused(reason))
+    await expectNothingCommitted(started, head)
+    expect(await started.rowsOf("dependencyLockRuns")).toEqual([])
+  })
+
+  test("can be proved without a commit", async () => {
+    const started = start(TRACKING)
+    const head = started.repository.head()
+    whileWaiting(() => deliver(started, head))
+    expect(await started.act("proveLockPreparation", { package: JIRA })).toEqual({ status: "prepared", repository: REPOSITORY.id, head, runId: "321" })
+    await expectNothingCommitted(started, head)
+  })
+
+  test.each([
+    { name: "a repository without a lockfile", server: SERVER, add: JIRA, answer: refused("The repository has no tracked Bun lockfile.") }, { name: "a package that is no connector or workflow", server: TRACKING, add: "left-pad", answer: refused("The package is not indexed.") },
+    { name: "a package the index doesn't list", server: { ...TRACKING, settings: (usual) => ({ ...usual, maybeCatalog: Option.some(catalogOf(PACKAGES, [JIRA])) }) }, add: JIRA, answer: refused("The package is not indexed.") },
+    { name: "an organization without a connection", server: { ...TRACKING, connections: { github: [] } }, add: JIRA, answer: { status: "needsGitHost", reason: `Needs a git-host account that can write to ${REPOSITORY.id}` } },
+    { name: "an organization with two connections", server: { ...TRACKING, connections: { github: ["connection-1", "connection-2"] } }, add: JIRA, answer: { status: "needsGitHost", reason: `Needs a git-host account that can write to ${REPOSITORY.id}` } },
+    { name: "a branch that moved", server: { ...TRACKING, dispatched: () => ({ status: "conflict" }) }, add: JIRA, answer: refused("The source branch changed during preparation.") },
+    { name: "a lockfile that came from no pipeline", server: { ...TRACKING, settings: (usual) => ({ ...usual, maybeResolveBunLock: Option.some(() => Promise.resolve(Result.fail("resolved elsewhere"))) }) }, add: JIRA, answer: refused("resolved elsewhere") },
+  ] satisfies ReadonlyArray<{ readonly name: string; readonly server: Server; readonly add: string; readonly answer: object }>)("is not proved by $name", async ({ server, add, answer }) => {
+    const started = start(server)
+    const head = started.repository.head()
+    expect(await started.act("proveLockPreparation", { package: add })).toEqual(answer)
+    await expectNothingCommitted(started, head)
+  })
+})
+
+describe("whether an owner can add a package", () => {
+  const available = async (server: Server, who: object = owner) => start(server).as(Option.some(who)).act("installAvailability")
+  const blocked: Server = { ...SERVER, settings: (usual) => ({ ...usual, maybeInstallBlocked: Option.some("Lockfiles can't be prepared.") }) }
+
+  test("is said with why not", async () => {
+    expect(await available(SERVER)).toEqual({ available: true })
+    expect(await available(SERVER, member)).toEqual({ available: false, reason: "Owners only" })
+    expect(await available({ ...SERVER, connections: { github: [] } })).toEqual({ available: false, reason: `Needs a git-host account that can write to ${REPOSITORY.id}` })
+    expect(await available(blocked)).toEqual({ available: false, reason: "Lockfiles can't be prepared." })
+    expect(await available({ ...blocked, settings: (usual) => ({ ...blocked.settings(usual), trackedLockAdd: true }) })).toEqual({ available: true })
+  })
+})
+
+describe("the packages owners added", () => {
+  test("are read by a member, each as deploying until the server was built with its version", async () => {
+    const read = async (dependencies: Readonly<Record<string, string>>) => {
+      const { add, as } = start({ ...SERVER, settings: (usual) => ({ ...usual, dependencies }) })
+      await add(JIRA)
+      return as(Option.some(member)).read("additions")
+    }
+    const addition = { package: JIRA, kind: "connector", version: "0.1.1", commit: expect.stringMatching(/^[0-9a-f]{40}$/), repository: REPOSITORY.id, addedBy: owner.subject, addedAt: expect.any(Number) }
+    expect(await read({})).toEqual({ status: "read", additions: [{ ...addition, deployed: false }] })
+    expect(await read({ [JIRA]: "0.1.0" })).toMatchObject({ additions: [{ deployed: false }] })
+    expect(await read({ [JIRA]: "0.1.1" })).toMatchObject({ additions: [{ deployed: true }] })
+  })
+
+  test("come newest first, fifty at most", async () => {
+    const { app, as } = start(SERVER)
+    await app.run(async ({ db }) => { for (const index of Array.range(1, 51)) await db.insert("dependencyAdditions", { package: `p${index}`, kind: "connector", version: "1.0.0", commit: "c", repository: "r", addedBy: "a", addedAt: index }) })
+    const { additions } = Schema.decodeUnknownSync(Schema.Struct({ additions: Schema.Array(Schema.Struct({ package: Schema.String })) }))(await as(Option.some(member)).read("additions"))
+    expect(additions.map((one) => one.package)).toEqual(Array.range(2, 51).toReversed().map((index) => `p${index}`))
+  })
+
+  test("are read by no one else", async () => {
+    const { as } = start(SERVER)
+    for (const { name, maybeIdentity } of [...STRANGERS, ...JOBS, FORGED]) expect({ name, answer: await as(maybeIdentity).read("additions") }).toEqual({ name, answer: refused("Only a member of the organization reads its additions.") })
+  })
+})
+
+test("a browser reaches only the functions a person calls", () => {
+  const isPublic = (fn: unknown): boolean => Predicate.hasProperty(fn, "isPublic") && fn.isPublic === true
+  expect(Object.entries(start(SERVER).functions).filter(([, fn]) => isPublic(fn)).map(([name]) => name).toSorted()).toEqual(["add", "additions", "installAvailability"])
 })

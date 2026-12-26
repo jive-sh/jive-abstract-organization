@@ -1,158 +1,132 @@
-import { expect, test } from "bun:test"
-import { getFunctionName, httpRouter } from "convex/server"
-import { Option } from "effect"
-import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims"
-import { GITHUB_ACTIONS_ISSUER, WITH_GITHUB } from "./github-pipeline"
-import { CI_CALLER_PATH, CI_HTTP_DEFAULTS, installCiHttp } from "../app/ci-gate/http"
-import { lockCallback } from "../app/dependencies/lock-callback"
-import { dependencyFunctions } from "../app/dependencies/functions"
-import { isLockDispatch, isLockResult, matchesLockRun, PREPARATION_CALLBACK, PREPARATION_WORKFLOW, type LockRun } from "../app/dependencies/lock-preparation"
+import { describe, expect, test } from "bun:test"
+import { makeFunctionReference } from "convex/server"
+import { Array, Option, Struct } from "effect"
+import { findLockAnswer, isLockDispatch, matchesLockRun, PREPARATION_WORKFLOW } from "../app/dependencies/lock-preparation"
+import type { LockRun } from "../app/dependencies/tables"
+import { NULL } from "./callers"
+import { SERVER, start, useDependencyServer } from "./dependency-server"
+import { GITHUB_ACTIONS_ISSUER } from "./github-pipeline"
 
-const fixture = () => {
-  const expectedHead = "a".repeat(40)
-  const dispatch = { package: "jive-connector-task-board-jira", version: "0.2.1", expectedHead }
-  const result = { ...dispatch, manifest: "pinned", config: { "src/convex/installed.ts": "installed", "src/convex/convex.config.ts": "config" }, manifestSha256: "a".repeat(64), baseLockSha256: "b".repeat(64), lockfile: "{}" }
-  const run: LockRun = { source: { id: "acme/org", immutableId: "101", ownerImmutableId: "201", branch: "main" },
-    dispatch, runId: "321" }
-  const claims = { run_id: "321", run_attempt: "1", repository: "Acme/org", repository_id: "101", repository_owner_id: "201",
-    workflow_ref: "Acme/org/.github/workflows/pipeline.yml@refs/heads/main", job_workflow_ref: PREPARATION_WORKFLOW,
-    ref: "refs/heads/main", event_name: "workflow_dispatch", runner_environment: "github-hosted", sha: expectedHead }
-  return { run, claims, result, dispatch }
+/** The answer of the organization's own pipeline, which prepares a lockfile for one package, version and commit. */
+useDependencyServer()
+const HEAD = "a".repeat(40)
+const DISPATCH = { package: "jive-connector-task-board-jira", version: "0.2.1", expectedHead: HEAD }
+const ANSWER = { ...DISPATCH, manifest: "pinned", jiveSha256: "c".repeat(64), manifestSha256: "a".repeat(64), baseLockSha256: "b".repeat(64), lockfile: "{}" }
+const RUN: LockRun = { source: { id: "acme/org", immutableId: "101", ownerImmutableId: "201", branch: "main" }, dispatch: DISPATCH, runId: "321", expiresAt: 0 }
+const CLAIMS = {
+  run_id: "321", run_attempt: "1", repository: "Acme/org", repository_id: "101", repository_owner_id: "201", workflow_ref: "Acme/org/.github/workflows/pipeline.yml@refs/heads/main", job_workflow_ref: PREPARATION_WORKFLOW,
+  ref: "refs/heads/main", event_name: "workflow_dispatch", runner_environment: "github-hosted", sha: HEAD,
 }
+const without = (record: object, name: string) => Object.fromEntries(Object.entries(record).filter(([key]) => key !== name))
+/** Claims of another run, or of a job that isn't the shared pipeline's on the repository's branch. */
+const OTHER_CLAIMS = [
+  { run_id: "322" }, { run_attempt: "2" }, { repository_id: "102" }, { repository_owner_id: "202" }, { repository: "Acme/other", workflow_ref: "Acme/other/.github/workflows/pipeline.yml@refs/heads/main" },
+  { workflow_ref: "Acme/org/.github/workflows/custom.yml@refs/heads/main" }, { workflow_ref: "Acme/org/.github/workflows/pipeline.yml@refs/heads/other" }, { job_workflow_ref: PREPARATION_WORKFLOW.replace("/main", "/test") },
+  { ref: "refs/heads/other" }, { event_name: "push" }, { runner_environment: "self-hosted" }, { sha: "b".repeat(40) },
+]
 
-test("only the GitHub-signed identity of the bound preparation run can return the exact inputs", () => {
-  const { run, claims, result, dispatch } = fixture()
-  expect(matchesLockRun(run, claims, result)).toBe(true)
-  expect(matchesLockRun({ ...run, runId: null }, claims, result)).toBe(false)
-  for (const change of [{ run_id: "322" }, { run_attempt: "2" }, { repository_id: "102" },
-    { repository_owner_id: "202" }, { job_workflow_ref: PREPARATION_WORKFLOW.replace("/main", "/test") },
-    { sha: "b".repeat(40) }, { workflow_ref: claims.workflow_ref.replace("pipeline", "custom") }, { event_name: "push" }]) {
-    expect(matchesLockRun(run, { ...claims, ...change }, result)).toBe(false)
-  }
-  expect(matchesLockRun(run, claims, { ...result, version: "0.2.2" })).toBe(false)
-  expect(isLockDispatch({ ...dispatch, version: "latest" })).toBe(false)
+describe("a run's answer", () => {
+  test("is taken from that run alone, for what it was asked", () => {
+    expect(matchesLockRun(RUN, CLAIMS, ANSWER)).toBe(true)
+    for (const other of OTHER_CLAIMS) expect({ other, matches: matchesLockRun(RUN, { ...CLAIMS, ...other }, ANSWER) }).toEqual({ other, matches: false })
+    for (const name of Object.keys(CLAIMS)) expect({ name, matches: matchesLockRun(RUN, without(CLAIMS, name), ANSWER) }).toEqual({ name, matches: false })
+    for (const other of [{ package: "jive-connector-npm" }, { version: "0.2.2" }, { expectedHead: "b".repeat(40) }]) expect(matchesLockRun(RUN, CLAIMS, { ...ANSWER, ...other })).toBe(false)
+  })
+
+  test("is for a connector or a workflow, at one version, on one commit", () => {
+    for (const right of [{}, { package: "jive-agentic-workflow-review" }, { version: "1.0.0-rc.1+build.5" }]) expect(isLockDispatch({ ...DISPATCH, ...right })).toBe(true)
+    for (const wrong of [
+      { package: "left-pad" }, { package: "jive-connector-" }, { package: "jive-connector-Jira" }, { package: "jive-connector-a/../b" }, { package: `jive-connector-${"a".repeat(200)}` },
+      { version: "latest" }, { version: "^1.0.0" }, { version: "1.0" }, { version: `1.0.0-${"a".repeat(124)}` }, { expectedHead: "main" }, { expectedHead: "A".repeat(40) }, { version: 1 },
+    ]) expect({ wrong, is: isLockDispatch({ ...DISPATCH, ...wrong }) }).toEqual({ wrong, is: false })
+  })
+
+  test("holds what it was made from, and nothing it shouldn't", () => {
+    expect(findLockAnswer(ANSWER)).toEqual(Option.some(ANSWER))
+    for (const large of [{ manifest: "é".repeat(50_000) }, { manifest: "x", lockfile: "é".repeat(350_000) }, { manifest: "x".repeat(50_000), lockfile: "x".repeat(690_000) }]) expect(Option.isSome(findLockAnswer({ ...ANSWER, ...large }))).toBe(true)
+    const wrong: ReadonlyArray<unknown> = [
+      ...Object.keys(ANSWER).filter((name) => name !== "jiveSha256").map((name) => without(ANSWER, name)), { ...ANSWER, config: {} }, { ...ANSWER, extra: "" }, { ...ANSWER, jive: {} },
+      { ...ANSWER, jiveSha256: "c".repeat(63) }, { ...ANSWER, jiveSha256: 1 }, { ...ANSWER, manifestSha256: "" }, { ...ANSWER, baseLockSha256: "B".repeat(64) },
+      { ...ANSWER, manifest: "" }, { ...ANSWER, manifest: "x".repeat(100_001) }, { ...ANSWER, manifest: "é".repeat(50_001) }, { ...ANSWER, lockfile: "" }, { ...ANSWER, lockfile: "x".repeat(700_001) }, { ...ANSWER, lockfile: "é".repeat(350_001) },
+      { ...ANSWER, manifest: "x".repeat(50_000), lockfile: "x".repeat(690_001) }, { ...ANSWER, package: "left-pad" }, { ...ANSWER, version: "latest" }, { ...ANSWER, expectedHead: "main" }, [], NULL, "x",
+    ]
+    for (const answer of wrong) expect({ answer, is: Option.isSome(findLockAnswer(answer)) }).toEqual({ answer, is: false })
+  })
 })
 
-test("an answer has the edited files or leaves them out, and nothing it shouldn't", () => {
-  const { result } = fixture()
-  const { config, ...bare } = result
-  const jiveSha256 = "c".repeat(64)
-  for (const answer of [result, bare, { ...bare, jiveSha256 }, { ...result, jiveSha256 }]) expect(isLockResult(answer)).toBe(true)
-  const wrong: ReadonlyArray<Record<string, unknown>> = [
-    { ...bare, jiveSha256: "c".repeat(63) },
-    { ...bare, jiveSha256: 1 },
-    { ...bare, jive: {} },
-    { ...result, extra: "" },
-    { ...result, config: {} },
-    { ...result, config: { ...config, "src/other.ts": "x" } },
-    { ...result, config: { "src/convex/installed.ts": "x", "src/other.ts": "x" } },
-    { ...result, config: { ...config, "src/convex/installed.ts": "" } },
-    { ...result, config: { ...config, "src/convex/installed.ts": 1 } },
-    { ...result, config: ["x", "x"] },
-    { ...result, config: { ...config, "src/convex/installed.ts": "é".repeat(50_000) } },
-    { ...bare, manifest: "" },
-    { ...bare, manifest: "x".repeat(100_001) },
-    { ...bare, manifest: "é".repeat(50_001) },
-    { ...bare, lockfile: "" },
-    { ...bare, lockfile: "x".repeat(700_001) },
-    { ...bare, lockfile: "é".repeat(350_001) },
-    { ...bare, manifest: "x".repeat(50_000), lockfile: "x".repeat(690_001) },
-    { ...bare, manifestSha256: "" },
-    { ...bare, baseLockSha256: "B".repeat(64) },
-    { ...bare, package: "left-pad" },
-    { ...bare, version: "latest" },
-    { ...bare, expectedHead: "main" },
-    ...Object.keys(bare).map((left) => Object.fromEntries(Object.entries(bare).filter(([name]) => name !== left))),
-  ]
-  for (const answer of wrong) expect(isLockResult(answer), JSON.stringify(answer).slice(0, 300)).toBe(false)
+/** An answer of a pipeline from before 0.66.0: with the files it edited beside package.json, or silent about the jive block it read. */
+const OLDER = [{ ...ANSWER, config: { "src/convex/installed.ts": "installed", "src/convex/convex.config.ts": "config" } }, without(ANSWER, "jiveSha256")]
+test("the answer of an older pipeline is none", () => {
+  for (const answer of OLDER) expect(findLockAnswer(answer)).toEqual(Option.none())
 })
 
-test("an early or replayed callback cannot store a result", async () => {
-  const { run, claims, result } = fixture()
-  const handlers = dependencyFunctions({ organization: "acme", connectors: [], components: {}, dependencies: {}, module: "dependencies" })
-  const accept = (handlers.acceptLockResult as any)._handler
-  const bound = { ...run, _id: "bound", expiresAt: Date.now() + 60_000, result: undefined as typeof result | undefined }
-  let row: typeof bound | null = null
-  let writes = 0
-  const ctx = { db: {
-    query: () => ({ withIndex: () => ({ unique: async () => row }) }),
-    patch: async (_id: string, value: { result: typeof result }) => { writes++; bound.result = value.result },
-  } }
-  expect(await accept(ctx, { claims, result })).toEqual({ status: "unbound" })
-  expect(writes).toBe(0)
-  row = bound
-  expect(await accept(ctx, { claims: { ...claims, run_id: "wrong" }, result })).toEqual({ status: "refused" })
-  expect(await accept(ctx, { claims, result })).toEqual({ status: "accepted" })
-  expect(await accept(ctx, { claims, result })).toEqual({ status: "refused" })
-  expect(writes).toBe(1)
+describe("keeping an answer for the run that waits for it", () => {
+  const { source, dispatch, runId } = RUN
+  const bound = async (expiresAt: number) => {
+    const started = start(SERVER)
+    await started.change("bindLockRun", { source, dispatch, runId, expiresAt })
+    return { ...started, accept: (claims: object = CLAIMS, more: object = {}) => started.change("acceptLockResult", { claims, result: { ...ANSWER, ...more } }) }
+  }
+
+  test("does so once, after the run was started, and gives it to whoever reads that run", async () => {
+    const unbound = start(SERVER)
+    expect(await unbound.change("acceptLockResult", { claims: CLAIMS, result: ANSWER })).toEqual({ status: "unbound" })
+    expect(await unbound.rowsOf("dependencyLockRuns")).toEqual([])
+    const { accept, read, change } = await bound(Date.now() + 60_000)
+    expect(await read("readLockRun", { runId })).toEqual(NULL)
+    expect(await accept()).toEqual({ status: "accepted" })
+    expect(await accept()).toEqual({ status: "refused" })
+    expect(await read("readLockRun", { runId })).toEqual(ANSWER)
+    expect(await read("readLockRun", { runId: "322" })).toEqual(NULL)
+    await change("clearLockRun", { runId: "322" })
+    expect(await read("readLockRun", { runId })).toEqual(ANSWER)
+    await change("clearLockRun", { runId })
+    expect(await read("readLockRun", { runId })).toEqual(NULL)
+  })
+
+  test("is refused for every other run or job, and for another package, version or commit", async () => {
+    const { accept, answers } = await bound(Date.now() + 60_000)
+    for (const other of OTHER_CLAIMS) expect(await accept({ ...CLAIMS, ...other })).toEqual({ status: "run_id" in other ? "unbound" : "refused" })
+    for (const claims of [{ ...CLAIMS, run_id: "321 " }, { ...CLAIMS, run_id: "" }, Struct.omit(CLAIMS, ["run_id"])]) expect(await accept(claims)).toEqual({ status: "refused" })
+    for (const more of [{ version: "0.2.2" }, { package: "jive-connector-npm" }, { expectedHead: "b".repeat(40) }, { manifestSha256: "x" }]) expect(await accept(CLAIMS, more)).toEqual({ status: "refused" })
+    expect(await answers()).toEqual([Option.none()])
+  })
+
+  test("is refused once the run's time is up, and a run is started once", async () => {
+    const { accept, change, answers } = await bound(Date.now())
+    expect(await accept()).toEqual({ status: "refused" })
+    expect(await answers()).toEqual([Option.none()])
+    await expect(change("bindLockRun", { source, dispatch, runId, expiresAt: 1 })).rejects.toThrow("Run already bound")
+  })
+
+  test("a run nobody clears is cleared when its time is up", async () => {
+    const { app, rowsOf } = await bound(Date.now())
+    await app.finishAllScheduledFunctions(() => {})
+    expect(await rowsOf("dependencyLockRuns")).toEqual([])
+  })
 })
 
-test.each(["with", "without"] as const)("a signed dispatch without a deploy environment reaches only the bound lock callback, %s the edited files", async (form) => {
-  const { run, claims, result: today } = fixture()
-  const { config, ...bare } = today
-  const result = form === "with" ? { ...bare, config } : { ...bare, jiveSha256: "c".repeat(64) }
-  const keys = await crypto.subtle.generateKey({
-    name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256",
-  }, true, ["sign", "verify"])
-  const publicKey = { ...await crypto.subtle.exportKey("jwk", keys.publicKey), kid: "fixture", alg: "RS256" }
-  const jwks = `data:application/json,${encodeURIComponent(JSON.stringify({ keys: [publicKey] }))}`
-  const b64url = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64url")
-  const segment = (json: object) => b64url(new TextEncoder().encode(JSON.stringify(json)))
-  const now = Math.floor(Date.now() / 1000)
-  const token = async (changes: Record<string, unknown> = {}) => {
-    const unsigned = segment({ alg: "RS256", kid: "fixture" }) + "." + segment({
-      ...claims, sub: "fixture dispatch", iss: GITHUB_ACTIONS_ISSUER, aud: "jive-organization:acme", iat: now, exp: now + 60, ...changes,
-    })
-    return unsigned + "." + b64url(new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", keys.privateKey, new TextEncoder().encode(unsigned))))
+describe("the callback a pipeline returns its answer to", () => {
+  const identity = { issuer: GITHUB_ACTIONS_ISSUER, subject: "fixture dispatch", tokenIdentifier: "x", iat: 1, ...CLAIMS }
+  const returned = async (maybeIdentity: Option.Option<object>, answer: object) => {
+    const { app, change, answers } = start(SERVER)
+    await change("bindLockRun", { ...Struct.omit(RUN, ["expiresAt"]), expiresAt: Date.now() + 60_000 })
+    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (one) => app.withIdentity(one) })
+    const said: unknown = await caller.action(makeFunctionReference<"action">("callback:take"), { ...answer })
+    return { said, kept: Array.getSomes(await answers()).length }
   }
-  const http = httpRouter()
-  installCiHttp(http, { ...CI_HTTP_DEFAULTS, organization: "acme", installed: WITH_GITHUB, operations: {}, maybePipelineJwks: Option.some(jwks), maybeLockPreparation: Option.some(lockCallback("dependencies")) })
-  const handlers = dependencyFunctions({ organization: "acme", connectors: [], components: {}, dependencies: {}, module: "dependencies" })
-  const row = { ...run, _id: "bound", expiresAt: Date.now() + 60_000, result: undefined as typeof result | undefined }
-  let writes = 0
-  let callbacks = 0
-  const mutationCtx = { db: {
-    query: () => ({ withIndex: () => ({ unique: async () => row }) }),
-    patch: async (_id: string, { result }: { result: typeof row.result }) => { row.result = result; writes++ },
-  } }
-  const request = (path: string, bearer: string, body: unknown): Promise<Response> => {
-    const handler = http.lookup(path, "POST")?.[0] as any
-    return handler._handler({
-      auth: { getUserIdentity: async () => { throw new Error("Use the verified bearer") } },
-      runMutation: (reference: Parameters<typeof getFunctionName>[0], args: unknown) => {
-        expect(getFunctionName(reference)).toBe("dependencies:acceptLockResult")
-        callbacks++
-        return (handlers.acceptLockResult as any)._handler(mutationCtx, args)
-      },
-    }, new Request("https://example.test" + path, {
-      method: "POST", headers: { Authorization: `Bearer ${bearer}` }, body: JSON.stringify(body),
-    }))
-  }
-  const previousOwner = process.env[GITHUB_OWNER_ID_VARIABLE]
-  process.env[GITHUB_OWNER_ID_VARIABLE] = "201"
-  try {
-    const signed = await token()
-    const badSignature = signed.slice(0, signed.lastIndexOf(".") + 1) + "tampered"
-    expect((await request(PREPARATION_CALLBACK, badSignature, result)).status).toBe(401)
-    expect((await request(PREPARATION_CALLBACK, await token({ aud: "jive-organization:other" }), result)).status).toBe(401)
-    for (const change of [{ repository_owner_id: "202" }, { event_name: "push" }, { ref: "refs/heads/another" }, { runner_environment: "self-hosted" }]) {
-      expect((await request(PREPARATION_CALLBACK, await token(change), result)).status).toBe(403)
-    }
-    const caller = await request(CI_CALLER_PATH, signed, {})
-    expect(caller.status).toBe(403)
-    expect(await caller.text()).toContain("no GitHub Actions environment")
-    expect(callbacks).toBe(0)
 
-    const wrongRun = await request(PREPARATION_CALLBACK, await token({ run_id: "322" }), result)
-    expect(await wrongRun.json()).toEqual({ status: "refused" })
-    expect(writes).toBe(0)
-    const prepared = await request(PREPARATION_CALLBACK, signed, result)
-    expect(prepared.status).toBe(200)
-    expect(await prepared.json()).toEqual({ status: "accepted" })
-    expect(row.result).toEqual(result)
-    expect(writes).toBe(1)
-  } finally {
-    if (previousOwner === undefined) delete process.env[GITHUB_OWNER_ID_VARIABLE]
-    else process.env[GITHUB_OWNER_ID_VARIABLE] = previousOwner
-  }
+  test("hands it on with the claims GitHub signed that are text", async () => {
+    expect(await returned(Option.some(identity), ANSWER)).toEqual({ said: { status: "accepted" }, kept: 1 })
+    expect(await returned(Option.some({ ...identity, run_id: "322" }), ANSWER)).toEqual({ said: { status: "unbound" }, kept: 0 })
+  })
+
+  test("takes none from anyone else, and nothing that is no answer", async () => {
+    for (const maybeIdentity of [Option.none(), Option.some({ ...identity, issuer: "https://gitlab.example" })]) expect(await returned(maybeIdentity, ANSWER)).toEqual({ said: "not taken", kept: 0 })
+    for (const answer of [{}, { ...ANSWER, config: {} }, without(ANSWER, "lockfile")]) expect(await returned(Option.some(identity), answer)).toEqual({ said: "not taken", kept: 0 })
+  })
+
+  test("takes none of an older pipeline's", async () => {
+    for (const answer of OLDER) expect(await returned(Option.some(identity), answer)).toEqual({ said: "not taken", kept: 0 })
+  })
 })

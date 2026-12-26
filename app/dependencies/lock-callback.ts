@@ -1,11 +1,20 @@
 import { makeFunctionReference, type GenericActionCtx, type GenericDataModel } from "convex/server"
-import { isLockResult, type LockResult } from "./lock-preparation"
+import { Option, Predicate, Record } from "effect"
+import { findLockAnswer, type LockAnswer } from "./lock-preparation"
 
-/** Register only behind installCiHttp, which verifies GitHub's signature, issuer and organization audience. */
-export const lockCallback = (module: string) => async (ctx: GenericActionCtx<GenericDataModel>, args: Record<string, unknown>) => {
-  const identity = await ctx.auth.getUserIdentity()
-  if (identity === null || identity.issuer !== "https://token.actions.githubusercontent.com" || !isLockResult(args)) return undefined
-  const claims = Object.fromEntries(Object.entries(identity).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
-  const accept = makeFunctionReference<"mutation", { claims: Record<string, string>; result: LockResult }, { status: string }>(`${module}:acceptLockResult`)
-  return ctx.runMutation(accept, { claims, result: args })
+const GITHUB_ACTIONS_ISSUER = "https://token.actions.githubusercontent.com"
+
+/**
+ * Hands a prepared lockfile to the run that waits for it, or answers nothing for what can't be one, as an operation of
+ * `installCiHttp` does. Register it only there, which verifies GitHub's signature, issuer and organization audience.
+ */
+export const lockCallback = (module: string) => {
+  const accept = makeFunctionReference<"mutation", { claims: Record<string, string>; result: LockAnswer }, unknown>(`${module}:acceptLockResult`)
+  return async (ctx: GenericActionCtx<GenericDataModel>, args: Readonly<Record<string, unknown>>): Promise<unknown> => {
+    const maybeIdentity = Option.filter(Option.fromNullOr(await ctx.auth.getUserIdentity()), ({ issuer }) => issuer === GITHUB_ACTIONS_ISSUER)
+    const maybeAsked = Option.all({ identity: maybeIdentity, result: findLockAnswer(args) })
+    if (Option.isNone(maybeAsked)) return
+    const { identity, result } = maybeAsked.value
+    return await ctx.runMutation(accept, { claims: Record.filter({ ...identity }, Predicate.isString), result })
+  }
 }

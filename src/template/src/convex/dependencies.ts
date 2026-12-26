@@ -1,5 +1,6 @@
 import { componentsGeneric } from "convex/server";
-import { dependencyFunctions } from "jive-abstract-organization/app/index.js";
+import { Option } from "effect";
+import { DEPENDENCY_DEFAULTS, dependencyFunctions } from "jive-abstract-organization/app/index.js";
 import manifest from "../../package.json";
 import { connectors, organization } from "./installed";
 
@@ -9,9 +10,13 @@ import { connectors, organization } from "./installed";
  * built with, which tells a deployed addition from one still deploying.
  */
 export const { add, additions, recordAddition, bindLockRun, readLockRun, clearLockRun, acceptLockResult } = dependencyFunctions({
+  ...DEPENDENCY_DEFAULTS,
   organization,
   connectors,
   components: componentsGeneric(),
   dependencies: manifest.dependencies,
   module: "dependencies",
+  maybeRepositoryAccounts: Option.none(),
+  checkWriteAccess: false,
+  maybeSourceHead: Option.none(),
 });

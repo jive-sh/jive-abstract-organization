@@ -1,55 +1,29 @@
-import type { RepositoryAccounts } from "../connectors/repository-accounts"
-import { actionGeneric, defineTable, internalActionGeneric, internalMutationGeneric, internalQueryGeneric, makeFunctionReference, queryGeneric, type FunctionReference } from "convex/server"
+import {
+  actionGeneric, internalActionGeneric, internalMutationGeneric, internalQueryGeneric, makeFunctionReference, queryGeneric,
+  type ActionBuilder, type Auth, type GenericQueryCtx, type MutationBuilder, type QueryBuilder,
+} from "convex/server"
 import { v } from "convex/values"
-import { Option, Result } from "effect"
-import { canonicalJson, isLockDispatch, isLockResult, lockAnswerOf, matchesLockRun, sha256, type LockDispatch, type LockResult } from "./lock-preparation"
-import { kindNamed, type DependencyKind, type PublishedPackage, type SourceFiles } from "./kinds"
+import { Array, Option, Record, Result } from "effect"
+import { callerOf } from "../callers"
+import { dependencyCommitter, refused, type CommitSettings, type Outcome } from "./commit"
+import { gitHosts, type DependencyContext, type GitHostInput } from "./git-host"
+import { findKind, type DependencyKind, type PublishedPackage } from "./kinds"
+import { findLockAnswer, matchesLockRun } from "./lock-preparation"
 import { HttpPackageCatalog, JIVE_PACKAGE_INDEX_URL, NPM_REGISTRY_URL, type PackageCatalog } from "./package-catalog"
-import { personOf } from "./person"
-import { readSourceArchive } from "./source-archive"
-import { withDependency } from "./source-edits"
 import { sourceRepositoryOf, type SourceRepository } from "./source-repository"
-import { withoutReplacedWriters, type ReplacingConnector } from "./writers"
+import { additionValidator, lockResultValidator, lockRunValidator, type Addition, type DependencyModel } from "./tables"
 
-/**
- * The holder whose grants the organization's server uses to commit to its own repository. It gets them at the moment an
- * owner adds a package, and only on that repository: read (for its archive) and write-source, both pinned to the
- * repository's GitHub id.
- */
-export const DEPENDENCIES_HOLDER = "organization-server:dependencies"
+const query: QueryBuilder<DependencyModel, "public"> = queryGeneric
+const action: ActionBuilder<DependencyModel, "public"> = actionGeneric
+const internalQuery: QueryBuilder<DependencyModel, "internal"> = internalQueryGeneric
+const internalMutation: MutationBuilder<DependencyModel, "internal"> = internalMutationGeneric
+const internalAction: ActionBuilder<DependencyModel, "internal"> = internalActionGeneric
 
-/** The files a commit may touch, whatever a kind asks: the manifest and the template's install lists. */
-const MANIFEST_FILE = "package.json"
-
-/** Lockfiles: a repository that commits one would fail its frozen install on a commit that changes only package.json. */
-const BUN_LOCKFILE = "bun.lock"
-const LOCKFILES = [BUN_LOCKFILE, "bun.lockb", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"]
+/** Convex sends null for a function that returns nothing. */
+const answerNull = (): void => {}
 
 /** How many times a commit is tried when the branch moved between reading it and committing. */
 const ATTEMPTS = 2
-
-/** One package an owner added, and the commit that added it. Big text is never stored: these are names and ids. */
-const lockDispatchFields = { package: v.string(), version: v.string(), expectedHead: v.string() }
-const lockResult = v.object({ ...lockDispatchFields, manifest: v.string(), config: v.optional(v.record(v.string(), v.string())), jiveSha256: v.optional(v.string()), manifestSha256: v.string(), baseLockSha256: v.string(), lockfile: v.string() })
-const lockSource = v.object({ id: v.string(), immutableId: v.string(), ownerImmutableId: v.string(), branch: v.string() })
-const LOCK_WAIT_MS = 230_000
-
-export const dependencyTables = {
-  dependencyLockRuns: defineTable({
-    runId: v.string(), source: lockSource, dispatch: v.object(lockDispatchFields), expiresAt: v.number(), result: v.optional(lockResult),
-  }).index("by_run", ["runId"]),
-  dependencyAdditions: defineTable({
-    package: v.string(),
-    kind: v.union(v.literal("connector"), v.literal("workflow")),
-    version: v.string(),
-    commit: v.string(),
-    repository: v.string(),
-    addedBy: v.string(),
-    addedAt: v.number(),
-  }).index("by_package", ["package"]),
-}
-
-const addition = v.object({ package: v.string(), kind: v.union(v.literal("connector"), v.literal("workflow")), version: v.string(), commit: v.string(), repository: v.string(), addedBy: v.string(), addedAt: v.number() })
 
 const answer = v.union(
   v.object({ status: v.literal("committed"), package: v.string(), version: v.string(), commit: v.string(), repository: v.string() }),
@@ -58,306 +32,63 @@ const answer = v.union(
   v.object({ status: v.literal("refused"), reason: v.string() }),
 )
 type Answer = typeof answer.type
-type Prepared = { readonly status: "prepared"; readonly repository: string; readonly head: string; readonly runId: string }
-type CommitResult = Answer | Prepared | "conflict"
 
-/** One of a git host connector's connections, as a call to it names it. */
-interface GitHostConnection {
-  readonly mount: string
-  readonly connection: string
+export interface DependencyInput extends GitHostInput, Pick<CommitSettings, "maybeSourceHead" | "maybeResolveBunLock"> {
+  /** What the running server was built with (its own `package.json`'s `dependencies`), which tells a deployed addition from one still deploying. */
+  readonly dependencies: Readonly<Record<string, string>>
+  /** The app module these functions are exported from (`dependencies`), for the internal records. */
+  readonly module: string
+  /** Whether a package is also added to a repository that tracks `bun.lock`. The variable `JIVE_TRACKED_LOCK_ADD`, set to `enabled`, turns it on too. */
+  readonly trackedLockAdd: boolean
+  /** Why the app says that nothing can be added while `trackedLockAdd` is off, or none for an organization where that keeps nothing from being added. */
+  readonly maybeInstallBlocked: Option.Option<string>
+  /** Where the packages are read. With none, Jive's public index and npm. */
+  readonly maybeCatalog: Option.Option<PackageCatalog>
 }
 
 /**
- * What this module calls on a connector whose connections provide git-host repositories (jive-connector-github's): the
- * connection functions every connector has, and the repository operations of `jive-resource-provider-git-host`.
+ * What an organization that says nothing else gets: no package is added to a repository that tracks a lockfile, and
+ * packages are read from Jive's public index and npm. Spread it first. It leaves out `maybeRepositoryAccounts`,
+ * `checkWriteAccess` and `maybeSourceHead`: without them more accounts may write, and less is checked of the branch, so
+ * an organization always says which it means.
  */
-interface GitHostComponent {
-  readonly connection: {
-    readonly types: FunctionReference<"query", "internal", Record<string, never>, ReadonlyArray<{ provider: string; type: string }>>
-    readonly forOrganization: FunctionReference<"query", "internal", { organization: string }, ReadonlyArray<{ connection: string }>>
-    readonly allow: FunctionReference<"mutation", "internal", { connection: string; organization: string; holder: string; grants: Array<{ resourceType: string; instance: string; permission: string; immutableId?: string }> }, null>
-  }
-  readonly repositories: {
-    readonly sourceWriteAccess?: FunctionReference<"action", "internal", {
-      connection: string; caller: { holder: string; organization: string }; id: string
-      repositoryImmutableId: string; ownerImmutableId: string
-    }, { writable: boolean } | { status: "refused"; reason: string }>
-    readonly dispatchLockPreparation?: FunctionReference<"action", "internal", {
-      connection: string; caller: { holder: string; organization: string }; id: string
-      repositoryImmutableId: string; ownerImmutableId: string; branch: string
-    } & LockDispatch, { status: "dispatched"; runId: string } | { status: "conflict" | "missing" } | { status: "refused"; reason: string }>
-
-    readonly archiveLink: FunctionReference<"action", "internal", { connection: string; caller: { holder: string; organization: string }; id: string; ref: string
-      pin?: { repositoryImmutableId: string; ownerImmutableId: string } },
-      { status: "issued"; url: string; expiresAt: number | null } | { status: "missing" } | { status: "refused"; reason: string }>
-    readonly commitSource: FunctionReference<"action", "internal", {
-      connection: string; caller: { holder: string; organization: string }; id: string; repositoryImmutableId: string; ownerImmutableId: string
-      branch: string; expectedHead: string; title: string; files: Array<{ path: string; contents: string }>
-    }, { status: "committed"; commit: string } | { status: "conflict" } | { status: "missing" } | { status: "refused"; reason: string }>
-  }
-}
-
-const base64Of = (text: string): string => {
-  const bytes = new TextEncoder().encode(text)
-  let binary = ""
-  for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000))
-  return btoa(binary)
-}
-
-const refused = (reason: string): Answer => ({ status: "refused", reason })
-
-/** Whether the pipeline made `result` from what this server read and wrote itself: the dispatch, both manifests, the old lockfile and what npm says of the package. */
-const madeFrom = async (result: LockResult, own: {
-  readonly dispatch: LockDispatch
-  readonly manifest: string
-  readonly oldLock: string
-  readonly installed: SourceFiles
-  readonly published: PublishedPackage
-}): Promise<boolean> => {
-  const maybeAnswer = lockAnswerOf(result)
-  if (Option.isNone(maybeAnswer)) return false
-  const answer = maybeAnswer.value
-  const [manifestSha256, baseLockSha256, jiveSha256] = await Promise.all([sha256(own.manifest), sha256(own.oldLock), sha256(canonicalJson(own.published.jive))])
-  return answer.package === own.dispatch.package && answer.version === own.dispatch.version && answer.expectedHead === own.dispatch.expectedHead &&
-    answer.manifest === own.manifest && answer.manifestSha256 === manifestSha256 && answer.baseLockSha256 === baseLockSha256 &&
-    // A pipeline that edits the files that install the package sends them, and they are this server's letter for letter.
-    Option.match(answer.config, {
-      onNone: () => true,
-      onSome: (config) => Object.keys(config).length === Object.keys(own.installed).length && Object.entries(own.installed).every(([path, text]) => config[path] === text),
-    }) &&
-    Option.match(answer.jiveSha256, { onNone: () => true, onSome: (sent) => sent === jiveSha256 })
+export const DEPENDENCY_DEFAULTS: Pick<DependencyInput, "trackedLockAdd" | "maybeInstallBlocked" | "maybeCatalog" | "maybeResolveBunLock"> = {
+  trackedLockAdd: false, maybeInstallBlocked: Option.none(), maybeCatalog: Option.none(), maybeResolveBunLock: Option.none(),
 }
 
 /**
  * The functions that add a connector or a workflow package to the organization: an owner names a package of Jive's
  * public index, and this server commits it to its own repository's deployed branch, through its own git host connector,
  * as one commit that pins the package's latest version in `package.json` and lists it where the template installs it.
- * The organization's pipeline then deploys that commit. The git host's token never leaves its connector: this server
- * holds only a grant on its own repository.
- *
- * `organization` is this organization's name on Jive. `connectors` is the organization's list of installed connectors,
- * the one `installConnectors` mounts; the git host connectors among them are found by the provider they declare, and a
- * connector that replaces another (`movesFrom`) is used instead of it when both can write to the repository.
- * `components` is the app's `components`. `dependencies` is what the running server was built with (its own
- * `package.json`'s `dependencies`), which tells a deployed addition from one still deploying. `module` is the app
- * module these are exported from (`dependencies`), for the internal record.
+ * The organization's pipeline then deploys that commit.
  */
-export const dependencyFunctions = (input: {
-  readonly organization: string
-  readonly connectors: ReadonlyArray<ReplacingConnector>
-  readonly components: Readonly<Record<string, object>>
-  readonly dependencies: Readonly<Record<string, string>>
-  readonly module: string
-  /** Tests give fakes; unset, Jive's public index and npm. */
-  readonly catalog?: PackageCatalog
-  /** Dispatches a preparation run and awaits its verified result. Unset, tracked-lock Add stays disabled. */
-  readonly repositoryAccounts?: RepositoryAccounts
-  readonly checkWriteAccess?: boolean
-  readonly trackedLockAdd?: boolean
-  readonly sourceHead?: (repository: SourceRepository) => Promise<string | null>
-  readonly installBlocked?: string
-  readonly resolveBunLock?: (input: {
-    readonly dispatch: LockDispatch
-    readonly source: SourceRepository
-  }) => Promise<Result.Result<LockResult, string>>
-}) => {
-  const { organization } = input
-  const trackedLockAdd = () => input.trackedLockAdd === true || process.env["JIVE_TRACKED_LOCK_ADD"] === "enabled"
-  const record = makeFunctionReference<"mutation", typeof addition.type, null>(`${input.module}:recordAddition`)
-  const bindLockRun = makeFunctionReference<"mutation", { runId: string; source: SourceRepository; dispatch: LockDispatch; expiresAt: number }>(`${input.module}:bindLockRun`)
-  const readLockRun = makeFunctionReference<"query", { runId: string }, LockResult | null>(`${input.module}:readLockRun`)
-  const clearLockRun = makeFunctionReference<"mutation", { runId: string }>(`${input.module}:clearLockRun`)
-  const lookupRun = (ctx: any, runId: string) => ctx.db.query("dependencyLockRuns").withIndex("by_run", (q: any) => q.eq("runId", runId)).unique()
-  const catalog = (): PackageCatalog => input.catalog ?? new HttpPackageCatalog({
-    index: process.env["JIVE_PACKAGE_INDEX_URL"] ?? JIVE_PACKAGE_INDEX_URL,
-    registry: process.env["NPM_REGISTRY_URL"] ?? NPM_REGISTRY_URL,
-  })
-  // Convex types `componentsGeneric()` loosely; each git host mount is a connector component of the git-host contract.
-  const componentOf = (mount: string) => input.components[mount] as GitHostComponent | undefined
+export const dependencyFunctions = (input: DependencyInput) => {
+  const { organization, module, checkWriteAccess, maybeSourceHead, maybeResolveBunLock } = input
+  const tracksLock = () => input.trackedLockAdd || process.env["JIVE_TRACKED_LOCK_ADD"] === "enabled"
+  const record = makeFunctionReference<"mutation", Addition>(`${module}:recordAddition`)
+  const clearLockRun = makeFunctionReference<"mutation", { runId: string }>(`${module}:clearLockRun`)
+  const variable = (name: string, otherwise: string) => Option.getOrElse(Option.fromUndefinedOr(process.env[name]), () => otherwise)
+  const catalog = (): PackageCatalog => Option.getOrElse(input.maybeCatalog, () => new HttpPackageCatalog({
+    index: variable("JIVE_PACKAGE_INDEX_URL", JIVE_PACKAGE_INDEX_URL), registry: variable("NPM_REGISTRY_URL", NPM_REGISTRY_URL),
+  }))
+  const { writersOf, grantCommit, accessThrough } = gitHosts(input)
+  const commitOnce = dependencyCommitter({ module, tracksLock, maybeSourceHead, maybeResolveBunLock })
 
-  /** Every connection of every installed connector that provides git-host repositories. */
-  const gitHostConnections = async (ctx: { runQuery: (reference: any, args: any) => Promise<any> }): Promise<ReadonlyArray<GitHostConnection>> => {
-    const found: Array<GitHostConnection> = []
-    for (const { mount } of input.connectors) {
-      const component = componentOf(mount)
-      if (component?.connection === undefined) continue
-      const types: ReadonlyArray<{ provider: string; type: string }> = await ctx.runQuery(component.connection.types, {})
-      if (!types.some((type) => type.provider === "git-host" && type.type === "repository")) continue
-      const connections: ReadonlyArray<{ connection: string }> = await ctx.runQuery(component.connection.forOrganization, { organization })
-      for (const { connection } of connections) found.push({ mount, connection })
-    }
-    return found
+  /** The person of this organization a call is from, or none for a call without a token, with another organization's, a worker's or a job's. */
+  const findPerson = async (ctx: { readonly auth: Auth }) => {
+    const who = callerOf(Option.fromNullOr(await ctx.auth.getUserIdentity()), { organization, maybeGithubOwnerId: Option.none(), now: Date.now(), pipelineIdentities: [] })
+    return who.status === "allowed" && who.caller.kind === "person" ? Option.some(who.caller) : Option.none()
   }
+  const findOwner = async (ctx: { readonly auth: Auth }) => Option.filter(await findPerson(ctx), ({ role }) => role === "owner")
+  const needsWriter = (repository: SourceRepository) => ({ status: "needsGitHost" as const, reason: `Needs a git-host account that can write to ${repository.id}` })
+  const findRun = async (ctx: Pick<GenericQueryCtx<DependencyModel>, "db">, runId: string) =>
+    Option.fromNullOr(await ctx.db.query("dependencyLockRuns").withIndex("by_run", (q) => q.eq("runId", runId)).unique())
 
-  async function pinnedGit(ctx: Parameters<RepositoryAccounts["resolve"]>[0] & {
-    runQuery: (reference: any, args: any) => Promise<any>
-    runAction: (reference: any, args: any) => Promise<any>
-  }, repository: SourceRepository) {
-    const connections = await gitHostConnections(ctx)
-    const accounts = input.repositoryAccounts
-    if (accounts === undefined) return withoutReplacedWriters({ writers: connections, connectors: input.connectors })
-    const writers = (await Promise.all([...new Set(connections.map(({ mount }) => mount))].map(async (mount) => {
-      const connection = await accounts.resolve(ctx, mount, { id: repository.immutableId, name: repository.id })
-      if (connection === null) return []
-      if (!input.checkWriteAccess) return [{ mount, connection }]
-      const component = componentOf(mount)!
-      const probe = component.repositories.sourceWriteAccess
-      if (probe === undefined) return []
-      const holder = `${DEPENDENCIES_HOLDER}:access:${crypto.randomUUID()}`
-      const grant = { connection, organization, holder }
-      try {
-        await ctx.runMutation(component.connection.allow, {
-          ...grant,
-          grants: [{ resourceType: "repository", instance: repository.id, permission: "read", immutableId: repository.immutableId }],
-        })
-        const access = await ctx.runAction(probe, {
-          connection, caller: { organization, holder }, id: repository.id,
-          repositoryImmutableId: repository.immutableId, ownerImmutableId: repository.ownerImmutableId,
-        })
-        return access.writable === true ? [{ mount, connection }] : []
-      } catch {
-        return []
-      } finally {
-        await ctx.runMutation(component.connection.allow, { ...grant, grants: [] }).catch(() => {})
-      }
-    }))).flat()
-    return withoutReplacedWriters({ writers, connectors: input.connectors })
-  }
-
-  const needsWriter = (repository: string) => ({ status: "needsGitHost" as const, reason: `Needs a git-host account that can write to ${repository}` })
-  const grantCommit = (ctx: Parameters<RepositoryAccounts["resolve"]>[0], git: GitHostConnection, repository: SourceRepository) => {
-    const pin = { instance: repository.id, resourceType: "repository", immutableId: repository.immutableId }
-    return ctx.runMutation(componentOf(git.mount)!.connection.allow, {
-      connection: git.connection, organization, holder: DEPENDENCIES_HOLDER,
-      grants: [{ ...pin, permission: "read" }, { ...pin, permission: "write-source" }],
-    })
-  }
-
-  /** One commit of the package on the branch as it is now: `conflict` when the branch moved since the archive was read. */
-  const commitOnce = async (ctx: any, args: {
-    readonly git: GitHostConnection
-    readonly repository: SourceRepository
-    readonly kind: DependencyKind
-    readonly published: PublishedPackage
-    readonly proof?: boolean
-  }): Promise<CommitResult> => {
-    const { git, repository, kind, published } = args
-    const component = componentOf(git.mount)!
-    const caller = { holder: DEPENDENCIES_HOLDER, organization }
-    const head = input.sourceHead === undefined ? repository.branch : await input.sourceHead(repository)
-    if (head === null || (input.sourceHead !== undefined && !/^[0-9a-f]{40}$/.test(head))) return refused("Could not verify the repository’s deployment branch.")
-    const archiveArgs = {
-      connection: git.connection, caller, id: repository.id, ref: head,
-      ...(input.sourceHead === undefined ? {} : { pin: { repositoryImmutableId: repository.immutableId, ownerImmutableId: repository.ownerImmutableId } }),
-    }
-    const link = await ctx.runAction(component.repositories.archiveLink, archiveArgs)
-    if (link.status !== "issued") return refused(link.status === "refused" ? link.reason : `${repository.id} has no ${repository.branch} branch the connection can read`)
-    let archive: Uint8Array
-    try {
-      const response = await fetch(link.url, { signal: AbortSignal.timeout(30_000) })
-      if (!response.ok) return refused(`the git host answered HTTP ${response.status} for ${repository.id}'s archive`)
-      archive = new Uint8Array(await response.arrayBuffer())
-    } catch {
-      return refused(`the git host didn't send ${repository.id}'s archive`)
-    }
-    const snapshot = readSourceArchive({ archive, wanted: [MANIFEST_FILE, BUN_LOCKFILE, ...kind.files] })
-    if (Result.isFailure(snapshot)) return refused(snapshot.failure)
-    if (input.sourceHead !== undefined && snapshot.success.commit !== head) return refused("The archive does not match the verified deployment head.")
-    const enabled = args.proof === true || trackedLockAdd()
-    const lockfile = snapshot.success.paths.find((path) => LOCKFILES.includes(path) && (path !== BUN_LOCKFILE || (!enabled && input.resolveBunLock === undefined)))
-    if (lockfile !== undefined) return refused(`${repository.id} commits ${lockfile}, which a commit of package.json alone would leave stale and its pipeline's frozen install would refuse`)
-    const manifest = snapshot.success.files[MANIFEST_FILE]
-    if (manifest === undefined) return refused(`${repository.id} has no ${MANIFEST_FILE}`)
-    const pinned = withDependency({ manifest, name: published.name, version: published.version })
-    if (Result.isFailure(pinned)) return refused(pinned.failure)
-    const installed = kind.install({ files: snapshot.success.files, published })
-    if (Result.isFailure(installed)) return refused(installed.failure)
-    const files: Record<string, string> = { ...installed.success, [MANIFEST_FILE]: pinned.success }
-    const allowed = new Set([MANIFEST_FILE, ...kind.files])
-    const outside = Object.keys(files).filter((path) => !allowed.has(path))
-    if (outside.length > 0) return refused(`adding ${published.name} would change ${outside.join(", ")}, which it may not`)
-    const oldLock = snapshot.success.files[BUN_LOCKFILE]
-    if (args.proof === true && oldLock === undefined) return refused("The repository has no tracked Bun lockfile.")
-    if (oldLock !== undefined) {
-      // This seam accepts only two files. Refuse layouts whose resolver also needs project files or configuration.
-      const previous = JSON.parse(manifest)
-      if (previous.workspaces !== undefined || previous.patchedDependencies !== undefined ||
-          snapshot.success.paths.some((path) => path === "bunfig.toml" || path === ".npmrc")) {
-        return refused("updating bun.lock for this project requires its workspace, patches or install configuration")
-      }
-      try {
-        const dispatch = { package: published.name, version: published.version, expectedHead: snapshot.success.commit }
-        if (!isLockDispatch(dispatch)) return refused("the package or version cannot be dispatched for lock preparation")
-        let result: LockResult
-        let proofRunId: string | undefined
-        if (input.resolveBunLock !== undefined) {
-          const resolved = await input.resolveBunLock({ dispatch, source: repository })
-          if (Result.isFailure(resolved)) return refused(resolved.failure)
-          result = resolved.success
-        } else {
-          const dispatchAction = component.repositories.dispatchLockPreparation
-          if (dispatchAction === undefined) return refused("the git host cannot dispatch lock preparation")
-          const sent = await ctx.runAction(dispatchAction, {
-            ...dispatch, connection: git.connection, caller, id: repository.id, branch: repository.branch,
-            repositoryImmutableId: repository.immutableId, ownerImmutableId: repository.ownerImmutableId,
-          })
-          if (sent.status === "conflict") return "conflict"
-          if (sent.status !== "dispatched") return refused("the organization workflow could not be dispatched")
-          proofRunId = sent.runId
-          const expiresAt = Date.now() + LOCK_WAIT_MS
-          await ctx.runMutation(bindLockRun, { runId: sent.runId, source: repository, dispatch, expiresAt })
-          try {
-            let received: LockResult | null = null
-            while (received === null && Date.now() < expiresAt) {
-              received = await ctx.runQuery(readLockRun, { runId: sent.runId })
-              if (received === null) await new Promise((resolve) => setTimeout(resolve, 2000))
-            }
-            if (received === null) {
-              // A branch can advance after the connector's dispatch preflight. Only a fresh archive proves a retry is safe.
-              if (input.sourceHead !== undefined) {
-                const latest = await input.sourceHead(repository)
-                if (latest !== null && latest !== dispatch.expectedHead) return "conflict"
-                return refused("the organization workflow did not return a prepared lock")
-              }
-              const current = await ctx.runAction(component.repositories.archiveLink, archiveArgs)
-              if (current.status === "issued") {
-                const response = await fetch(current.url, { signal: AbortSignal.timeout(10_000) })
-                if (response.ok) {
-                  const latest = readSourceArchive({ archive: new Uint8Array(await response.arrayBuffer()), wanted: [] })
-                  if (Result.isSuccess(latest) && latest.success.commit !== dispatch.expectedHead) return "conflict"
-                }
-              }
-              return refused("the organization workflow did not return a prepared lock")
-            }
-            result = received
-          } finally {
-            await ctx.runMutation(clearLockRun, { runId: sent.runId })
-          }
-        }
-        if (!(await madeFrom(result, { dispatch, manifest: pinned.success, oldLock, installed: installed.success, published }))) {
-          return refused("the prepared lockfile was generated from different inputs")
-        }
-        if (result.lockfile.trim() === "" || result.lockfile === oldLock) return refused("Bun returned no updated lockfile")
-        if (args.proof === true && proofRunId !== undefined) {
-          return { status: "prepared", repository: repository.id, head: dispatch.expectedHead, runId: proofRunId }
-        }
-        files[BUN_LOCKFILE] = result.lockfile
-      } catch {
-        return refused("Bun couldn't update the lockfile")
-      }
-    }
-    if (args.proof === true) return refused("No signed lockfile preparation result was received.")
-    const written = await ctx.runAction(component.repositories.commitSource, {
-      connection: git.connection, caller, id: repository.id,
-      repositoryImmutableId: repository.immutableId, ownerImmutableId: repository.ownerImmutableId,
-      branch: repository.branch, expectedHead: snapshot.success.commit,
-      title: `Add ${published.name} ${published.version}`,
-      files: Object.entries(files).map(([path, text]) => ({ path, contents: base64Of(text) })),
-    })
-    if (written.status === "conflict") return "conflict"
-    if (written.status === "missing") return refused(`${repository.id} isn't the repository this server's deploy recorded, or it's gone`)
-    if (written.status === "refused") return refused(written.reason)
-    return { status: "committed", package: published.name, version: published.version, commit: written.commit, repository: repository.id }
+  /** One try to commit a package through the one connection that may write to the repository. */
+  const committing = async (ctx: DependencyContext, writer: Parameters<typeof accessThrough>[0], asked: { readonly repository: SourceRepository; readonly kind: DependencyKind; readonly published: PublishedPackage; readonly isProof: boolean }) => {
+    await grantCommit(ctx, writer, asked.repository)
+    const access = accessThrough(writer, asked.repository)
+    return (): Promise<Outcome> => commitOnce(ctx, { access, ...asked })
   }
 
   return {
@@ -366,127 +97,126 @@ export const dependencyFunctions = (input: {
      * version, to the organization's own repository, which the organization's pipeline then deploys. Answers the
      * commit, or why nothing was committed.
      */
-    add: actionGeneric({
+    add: action({
       args: { package: v.string() },
       returns: answer,
-      handler: async (ctx, args): Promise<Answer> => {
-        const person = personOf(await ctx.auth.getUserIdentity(), organization)
-        if (person === null || person.role !== "owner") return refused("Only an owner of the organization adds a connector or a workflow.")
-        const kind = kindNamed(args.package)
-        if (kind === undefined) return refused(`${args.package} is neither a connector nor a workflow package`)
-        const listed = await catalog().listed({ name: args.package, kind })
+      handler: async (ctx, { package: name }): Promise<Answer> => {
+        const maybeOwner = await findOwner(ctx)
+        if (Option.isNone(maybeOwner)) return refused("Only an owner of the organization adds a connector or a workflow.")
+        const maybeKind = findKind(name)
+        if (Option.isNone(maybeKind)) return refused(`${name} is neither a connector nor a workflow package`)
+        const kind = maybeKind.value
+        const listed = await catalog().listed({ name, kind })
         if (Result.isFailure(listed)) return refused(listed.failure)
-        if (!listed.success) return refused(`${args.package} isn't in Jive's public package index`)
-        const repository = sourceRepositoryOf(process.env)
-        if (Result.isFailure(repository)) return refused(repository.failure)
-        const pinned = await pinnedGit(ctx, repository.success)
-        if (pinned.length !== 1) return input.checkWriteAccess || pinned.length === 0 ? needsWriter(repository.success.id) : refused("Choose one GitHub account for this repository.")
-        const git = pinned[0]!
-        const published = await catalog().latest(args.package)
+        if (!listed.success) return refused(`${name} isn't in Jive's public package index`)
+        const source = sourceRepositoryOf(process.env)
+        if (Result.isFailure(source)) return refused(source.failure)
+        const repository = source.success
+        const writers = await writersOf(ctx, repository)
+        const maybeWriter = Option.filter(Array.head(writers), () => writers.length === 1)
+        if (Option.isNone(maybeWriter)) return checkWriteAccess || writers.length === 0 ? needsWriter(repository) : refused("Choose one GitHub account for this repository.")
+        const published = await catalog().latest(name)
         if (Result.isFailure(published)) return refused(published.failure)
-        await grantCommit(ctx, git, repository.success)
-        for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
-          const outcome = await commitOnce(ctx, { git, repository: repository.success, kind, published: published.success })
-          if (outcome === "conflict") continue
+        const commit = await committing(ctx, maybeWriter.value, { repository, kind, published: published.success, isProof: false })
+        for (const _ of Array.range(1, ATTEMPTS)) {
+          const outcome = await commit()
+          if (outcome.status === "conflict") continue
           if (outcome.status === "prepared") return refused("Installation did not commit.")
-          if (outcome.status === "committed") {
-            await ctx.runMutation(record, {
-              package: outcome.package, kind: kind.indexKind, version: outcome.version, commit: outcome.commit,
-              repository: outcome.repository, addedBy: person.account, addedAt: Date.now(),
-            })
-          }
+          if (outcome.status === "refused") return outcome
+          const { package: added, version, commit: made, repository: id } = outcome
+          await ctx.runMutation(record, { package: added, kind: kind.indexKind, version, commit: made, repository: id, addedBy: maybeOwner.value.account, addedAt: Date.now() })
           return outcome
         }
-        return refused(`${repository.success.id}'s ${repository.success.branch} kept moving while ${args.package} was being added; try again`)
+        return refused(`${repository.id}'s ${repository.branch} kept moving while ${name} was being added; try again`)
       },
     }),
-    installAvailability: actionGeneric({
+    installAvailability: action({
       args: {},
       handler: async (ctx) => {
-        const person = personOf(await ctx.auth.getUserIdentity(), organization)
-        if (person?.role !== "owner") return { available: false, reason: "Owners only" }
-        const repository = sourceRepositoryOf(process.env)
-        if (Result.isFailure(repository)) return { available: false, reason: "The organization’s deployment repository is unavailable." }
-        if ((await pinnedGit(ctx, repository.success)).length !== 1) return { available: false, reason: needsWriter(repository.success.id).reason }
-        const blocked = trackedLockAdd() ? undefined : input.installBlocked
-        return blocked === undefined ? { available: true } : { available: false, reason: blocked }
+        const unavailable = (reason: string) => ({ available: false, reason })
+        if (Option.isNone(await findOwner(ctx))) return unavailable("Owners only")
+        const source = sourceRepositoryOf(process.env)
+        if (Result.isFailure(source)) return unavailable("The organization’s deployment repository is unavailable.")
+        if ((await writersOf(ctx, source.success)).length !== 1) return unavailable(needsWriter(source.success).reason)
+        return Option.match(Option.filter(input.maybeInstallBlocked, () => !tracksLock()), { onNone: () => ({ available: true }), onSome: unavailable })
       },
     }),
     /** Internal live proof: accepts the real signed preparation result without writing a source commit. */
-    proveLockPreparation: internalActionGeneric({
+    proveLockPreparation: internalAction({
       args: { package: v.string() },
-      handler: async (ctx, args) => {
-        const repository = sourceRepositoryOf(process.env)
-        if (Result.isFailure(repository)) return refused(repository.failure)
-        const kind = kindNamed(args.package)
-        if (kind === undefined) return refused("The package is not indexed.")
-        const listed = await catalog().listed({ name: args.package, kind })
+      handler: async (ctx, { package: name }) => {
+        const source = sourceRepositoryOf(process.env)
+        if (Result.isFailure(source)) return refused(source.failure)
+        const repository = source.success
+        const maybeKind = findKind(name)
+        if (Option.isNone(maybeKind)) return refused("The package is not indexed.")
+        const kind = maybeKind.value
+        const listed = await catalog().listed({ name, kind })
         if (Result.isFailure(listed) || !listed.success) return refused("The package is not indexed.")
-        const published = await catalog().latest(args.package)
+        const published = await catalog().latest(name)
         if (Result.isFailure(published)) return refused(published.failure)
-        const pinned = await pinnedGit(ctx, repository.success)
-        if (pinned.length !== 1) return needsWriter(repository.success.id)
-        const git = pinned[0]!
-        await grantCommit(ctx, git, repository.success)
-        const result = await commitOnce(ctx, { git, repository: repository.success, kind, published: published.success, proof: true })
-        return result === "conflict" ? refused("The source branch changed during preparation.") : result
+        const writers = await writersOf(ctx, repository)
+        const maybeWriter = Option.filter(Array.head(writers), () => writers.length === 1)
+        if (Option.isNone(maybeWriter)) return needsWriter(repository)
+        const prove = await committing(ctx, maybeWriter.value, { repository, kind, published: published.success, isProof: true })
+        const outcome = await prove()
+        return outcome.status === "conflict" ? refused("The source branch changed during preparation.") : outcome
       },
     }),
     /**
      * The packages owners added, newest first, each marked deployed once the running server was built with that
      * version (`dependencies`), and deploying until then. A member of the organization may read it.
      */
-    additions: queryGeneric({
+    additions: query({
       args: {},
       handler: async (ctx) => {
-        const person = personOf(await ctx.auth.getUserIdentity(), organization)
-        if (person === null) return { status: "refused" as const, reason: "Only a member of the organization reads its additions." }
+        if (Option.isNone(await findPerson(ctx))) return { status: "refused" as const, reason: "Only a member of the organization reads its additions." }
         const rows = await ctx.db.query("dependencyAdditions").order("desc").take(50)
         return {
           status: "read" as const,
-          additions: rows.map(({ _id, _creationTime, ...row }: any) => ({ ...row, deployed: input.dependencies[row.package] === row.version })),
+          additions: rows.map(({ _id, _creationTime, ...row }) => ({ ...row, deployed: Option.contains(Record.get(input.dependencies, row.package), row.version) })),
         }
       },
     }),
-    bindLockRun: internalMutationGeneric({
-      args: { runId: v.string(), source: lockSource, dispatch: v.object(lockDispatchFields), expiresAt: v.number() },
+    bindLockRun: internalMutation({
+      args: lockRunValidator.fields,
       handler: async (ctx, run) => {
-        if (await lookupRun(ctx, run.runId) !== null) throw new Error("Run already bound")
+        if (Option.isSome(await findRun(ctx, run.runId))) throw new Error("Run already bound")
         await ctx.db.insert("dependencyLockRuns", run)
         await ctx.scheduler.runAt(run.expiresAt, clearLockRun, { runId: run.runId })
       },
     }),
-    readLockRun: internalQueryGeneric({
+    readLockRun: internalQuery({
+      args: { runId: v.string() },
+      handler: async (ctx, { runId }) => Option.getOrNull(Option.flatMap(await findRun(ctx, runId), ({ result }) => Option.fromUndefinedOr(result))),
+    }),
+    clearLockRun: internalMutation({
       args: { runId: v.string() },
       handler: async (ctx, { runId }) => {
-        const row = await lookupRun(ctx, runId)
-        return row?.result ?? null
+        const maybeRun = await findRun(ctx, runId)
+        if (Option.isSome(maybeRun)) await ctx.db.delete(maybeRun.value._id)
       },
     }),
-    clearLockRun: internalMutationGeneric({
-      args: { runId: v.string() },
-      handler: async (ctx, { runId }) => {
-        const row = await lookupRun(ctx, runId)
-        if (row !== null) await ctx.db.delete(row._id)
-      },
-    }),
-    acceptLockResult: internalMutationGeneric({
-      args: { claims: v.record(v.string(), v.string()), result: lockResult },
+    /** Keeps a prepared lockfile for the run that waits for it. A run is answered once, in its time, and by its own pipeline run. */
+    acceptLockResult: internalMutation({
+      args: { claims: v.record(v.string(), v.string()), result: lockResultValidator },
       handler: async (ctx, { claims, result }) => {
-        if (!isLockResult(result) || !/^\d+$/.test(claims["run_id"] ?? "")) return { status: "refused" }
-        const row = await lookupRun(ctx, claims["run_id"]!)
-        if (row === null) return { status: "unbound" }
-        if (row.expiresAt <= Date.now() || row.result !== undefined || !matchesLockRun(row, claims, result)) return { status: "refused" }
-        await ctx.db.patch(row._id, { result })
+        const maybeAsked = Option.all({ answer: findLockAnswer(result), runId: Option.filter(Record.get(claims, "run_id"), (id) => /^\d+$/.test(id)) })
+        if (Option.isNone(maybeAsked)) return { status: "refused" }
+        const maybeRun = await findRun(ctx, maybeAsked.value.runId)
+        if (Option.isNone(maybeRun)) return { status: "unbound" }
+        const run = maybeRun.value
+        if (run.expiresAt <= Date.now() || Option.isSome(Option.fromUndefinedOr(run.result)) || !matchesLockRun(run, claims, maybeAsked.value.answer)) return { status: "refused" }
+        await ctx.db.patch(run._id, { result })
         return { status: "accepted" }
       },
     }),
-    recordAddition: internalMutationGeneric({
-      args: addition.fields,
+    recordAddition: internalMutation({
+      args: additionValidator.fields,
       returns: v.null(),
-      handler: async (ctx, args) => {
-        await ctx.db.insert("dependencyAdditions", args)
-        return null
+      handler: async (ctx, addition) => {
+        await ctx.db.insert("dependencyAdditions", addition)
+        return answerNull()
       },
     }),
   }

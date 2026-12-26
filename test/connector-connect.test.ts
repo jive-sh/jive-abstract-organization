@@ -330,7 +330,7 @@ test("a server without the tables that keep it goes by the name the poll gives",
 test("the repositories' accounts are brought up to date before a sign-in and after it", async () => {
   const told: Array<unknown> = []
   const unused = () => Promise.reject(new Error("connect asks for no such thing"))
-  const settings: Server["settings"] = { ...SERVER.settings, maybeRepositoryAccounts: Option.some({ list: unused, observeJob: unused, resolve: unused, movePins: unused, reconcileSignIn: (_ctx, mount, starting) => { told.push({ mount, starting }); return Promise.resolve(NULL) } }) }
+  const settings: Server["settings"] = { ...SERVER.settings, maybeRepositoryAccounts: Option.some({ list: unused, observeJob: unused, findAccount: unused, movePins: unused, reconcileSignIn: (_ctx, mount, starting) => { told.push({ mount, starting }); return Promise.resolve(NULL) } }) }
   const { owner: person, calls } = await start({ ...withMaple({ ...maple, accounts: [account("m-1")], signIn: { ...maple.signIn, maybeActivate: Option.some(() => NULL) } }), settings })
   const starting = { mount: "observabilityMaple", starting: true }
   await person.act("connect", { connector: "maple", id: "eu" })

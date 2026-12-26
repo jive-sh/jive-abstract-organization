@@ -114,7 +114,7 @@ export const onFunction = (input: {
     const providing = catalog.active.filter((one) => provides(one, request))
     const pinned: Array<ActiveConnection> = []
     for (const mount of Array.dedupe(providing.map(({ connector }) => connector.mount))) {
-      const maybePin = Option.fromNullOr(await input.maybeRepositoryAccounts.value.resolve(ctx, mount, { id, name }))
+      const maybePin = await input.maybeRepositoryAccounts.value.findAccount(ctx, mount, { id, name })
       pinned.push(...Array.fromOption(Array.findFirst(providing, (one) => one.connector.mount === mount && Option.contains(maybePin, one.componentConnection))))
     }
     return pinned.length === 1 ? Option.map(Array.head(pinned), Result.succeed) : Option.none()

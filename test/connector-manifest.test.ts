@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { Result } from "effect"
+import { Option, Result } from "effect"
 import { connectorManifestOf } from "../app/dependencies/connector-manifest"
 import type { PublishedPackage } from "../app/dependencies/kinds"
 import { publishedConnector } from "./connector-versions"
@@ -25,8 +25,8 @@ describe("how a connector of the redesign is installed, read from its version do
       name: "jive-connector-sentry",
       version: "0.1.0",
       dependencies: { "jive-abstract-connector": "0.11.0", "jive-resource-provider-observability": "0.1.0" },
-      jive: { connector: manifest },
-      exports: undefined,
+      maybeJive: Option.some({ connector: manifest }),
+      maybeExports: Option.none(),
     }
     expect(connectorManifestOf(published)).toEqual(Result.succeed(manifest))
   })
@@ -41,8 +41,8 @@ describe("how a connector of the redesign is installed, read from its version do
         "jive-resource-provider-observability": "0.1.0",
         "jive-abstract-resource-provider-git-host": "0.3.0",
       },
-      jive: { connector: manifest },
-      exports: undefined,
+      maybeJive: Option.some({ connector: manifest }),
+      maybeExports: Option.none(),
     }
     expect(connectorManifestOf(published)).toEqual(Result.succeed(manifest))
   })
@@ -50,7 +50,7 @@ describe("how a connector of the redesign is installed, read from its version do
 
 describe("what is refused", () => {
   const jira = publishedConnector("jive-connector-jira")
-  const withConnector = (connector: unknown): PublishedPackage => ({ ...jira, jive: { connector } })
+  const withConnector = (connector: unknown): PublishedPackage => ({ ...jira, maybeJive: Option.some({ connector }) })
   const NOT_REDESIGNED = "jive-connector-jira@0.1.1 isn't a connector of the connector redesign: one depends on jive-abstract-connector and on at least one jive-resource-provider-<kind> (or legacy jive-abstract-resource-provider-<kind>) package"
   const UNDECLARED = "jive-connector-jira@0.1.1's manifest declares no jive.connector, which says how to install it: rebuild it with jive-abstract-connector 0.10.2 or later and publish it again"
   const UNREADABLE = "jive-connector-jira@0.1.1's manifest declares a jive.connector this server can't read: it needs the identity's export name, the component's name and its environment variables"
@@ -61,8 +61,8 @@ describe("what is refused", () => {
     { name: "a jive-resource-provider-<kind> with no connector abstract", published: { ...jira, dependencies: { "jive-resource-provider-observability": "0.1.0" } }, reason: NOT_REDESIGNED },
     { name: "a bare jive-resource-provider- prefix with no kind", published: { ...jira, dependencies: { "jive-abstract-connector": "0.11.0", "jive-resource-provider-": "0.1.0" } }, reason: NOT_REDESIGNED },
     { name: "a bare jive-abstract-resource-provider- prefix with no kind", published: { ...jira, dependencies: { "jive-abstract-connector": "0.11.0", "jive-abstract-resource-provider-": "0.1.0" } }, reason: NOT_REDESIGNED },
-    { name: "a manifest with no jive block", published: { ...jira, jive: undefined }, reason: UNDECLARED },
-    { name: "a jive block with no connector", published: { ...jira, jive: { cicd: {} } }, reason: UNDECLARED },
+    { name: "a manifest with no jive block", published: { ...jira, maybeJive: Option.none() }, reason: UNDECLARED }, { name: "a jive block that is text", published: { ...jira, maybeJive: Option.some("connector") }, reason: UNDECLARED },
+    { name: "a jive block with no connector", published: { ...jira, maybeJive: Option.some({ cicd: {} }) }, reason: UNDECLARED },
     { name: "an identity that isn't an export name", published: withConnector({ identity: "jira-identity", component: "taskBoardJira", environment: [] }), reason: UNREADABLE },
     { name: "a component that isn't a mount name", published: withConnector({ identity: "jiraIdentity", component: "task board", environment: [] }), reason: UNREADABLE },
     { name: "an environment that isn't a list of variable names", published: withConnector({ identity: "jiraIdentity", component: "taskBoardJira", environment: "CONNECTION_KEY" }), reason: UNREADABLE },

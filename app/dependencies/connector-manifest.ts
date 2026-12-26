@@ -1,4 +1,4 @@
-import { Result, Schema } from "effect"
+import { Option, Predicate, Result, Schema } from "effect"
 import type { PublishedPackage } from "./kinds"
 
 /** The build that writes `jive.connector` into a connector's published manifest; a connector published earlier has none. */
@@ -44,9 +44,9 @@ export const connectorManifestOf = (published: PublishedPackage): Result.Result<
   if (!Object.hasOwn(published.dependencies, CONNECTOR_ABSTRACT) || providers.length === 0) {
     return Result.fail(`${named} isn't a connector of the connector redesign: one depends on ${CONNECTOR_ABSTRACT} and on at least one ${RESOURCE_PROVIDER_PREFIX}<kind> (or legacy ${LEGACY_PROVIDER_ABSTRACT_PREFIX}<kind>) package`)
   }
-  const declared = typeof published.jive === "object" && published.jive !== null && Object.hasOwn(published.jive, "connector")
-  if (!declared) return Result.fail(`${named}'s manifest declares no jive.connector, which says how to install it: rebuild it with ${CONNECTOR_MANIFEST_SINCE} or later and publish it again`)
-  return Result.mapBoth(decodeJive(published.jive), {
+  const maybeDeclared = Option.filter(published.maybeJive, (jive) => Predicate.isObjectOrArray(jive) && Object.hasOwn(jive, "connector"))
+  if (Option.isNone(maybeDeclared)) return Result.fail(`${named}'s manifest declares no jive.connector, which says how to install it: rebuild it with ${CONNECTOR_MANIFEST_SINCE} or later and publish it again`)
+  return Result.mapBoth(decodeJive(maybeDeclared.value), {
     onFailure: () => `${named}'s manifest declares a jive.connector this server can't read: it needs the identity's export name, the component's name and its environment variables`,
     onSuccess: ({ connector }) => connector,
   })

@@ -19,7 +19,7 @@ const start = () => {
   const unused = () => Promise.reject(new Error("no move asks for this"))
   const functions = connectorFunctions({
     ...CONNECTOR_DEFAULTS, organization: "acme", installed: [OLD, NEW], components: componentsGeneric(),
-    maybeRepositoryAccounts: Option.some({ list: unused, resolve: unused, observeJob: unused, reconcileSignIn: unused, movePins: (_ctx, move) => { pins.push(move); return Promise.resolve() } }),
+    maybeRepositoryAccounts: Option.some({ list: unused, findAccount: unused, observeJob: unused, reconcileSignIn: unused, movePins: (_ctx, move) => { pins.push(move); return Promise.resolve() } }),
   })
   const app = convexTest(defineSchema(connectionMoveTables), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),

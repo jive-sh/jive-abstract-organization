@@ -75,8 +75,9 @@ server, built from this abstract and deployed from the organization's repository
     the workflow platform integration (Compute, below), with `organizationWorkerJwks`, the HTTP action `http.ts` routes at
     `ORGANIZATION_WORKER_JWKS_PATH`.
   - `workerFunctions` and `workerHttp`, the restricted interface the organization's workers use (below).
-  - `dependencyFunctions({ organization, connectors, components, dependencies, module })`: Add connector and Add
-    workflow, which commit a package an owner adds to the organization's own repository (below).
+  - `dependencyFunctions({ ...DEPENDENCY_DEFAULTS, organization, connectors, components, dependencies, module,
+    maybeRepositoryAccounts, checkWriteAccess, maybeSourceHead })`: Add connector and Add workflow, which commit a
+    package an owner adds to the organization's own repository (below).
   - `workflowCommentFunctions({ organization, workflows, maybeAnsweredBy, linkOf })`: comments on the elements of a
     workflow's diagram, which members add and a workflow answers (Workflow comments, below).
   - `keyFunctions({ organization })`: the organization's passkey (P-256) and SSH
@@ -411,17 +412,20 @@ Jive's shared CI runner resolves the lockfile, and the commit carries it with th
 the runner's result only for the package, version and commit it asked for, made from the same old `bun.lock` and the same
 `package.json` with the package pinned.
 
-Since 0.53.0 the runner may leave out the other files that install the package (`config`), because the lockfile doesn't
-depend on them. Two more things are checked when they are there:
+The runner also says which `jive` block of the package npm gave it (`jiveSha256`), and the server accepts the result only
+when npm gave it the same one. It is the SHA-256 of the block as JSON without spaces, with the keys of every object
+sorted, or of nothing when the package has no such block (`canonicalJson` in `app/dependencies/lock-preparation.ts`).
 
-- `config`: the edited files are the server's, letter for letter. A runner that sends them writes them with this
-  package's `preparationArtifacts`, bundled from `app/dependencies/preparation-artifacts.ts`, and gives it npm's document
-  of the same version, `jive` block and `exports` included. It reads the files `preparationSourceFiles` names for the
-  package, from the same bundle: `package.json` and each file the package's kind edits, which for a workflow package
-  includes `src/convex/installedWorkflows.ts` since 0.23.0.
-- `jiveSha256`: npm told the runner and the server the same `jive` block of the package. It is the SHA-256 of the block as
-  JSON without spaces, with the keys of every object sorted, or of nothing when the package has no such block
-  (`canonicalJson` in `app/dependencies/lock-preparation.ts`).
+### What an organization decides
+
+`dependencyFunctions` has no default for three settings, because each says who may write or what is checked first:
+
+- `maybeRepositoryAccounts`: the account each repository keeps to (`repositoryAccountFunctions`). With none, the
+  organization's one git host connection commits, and with several nothing does.
+- `checkWriteAccess`: whether that account has to show that it can write to the repository before it is used.
+- `maybeSourceHead`: reads which commit `main` is at from the git host itself, as a function that answers an Option. The
+  connector's archive is then refused unless it is of that commit and of the repository with the organization's own ids.
+  With none, the archive is the one the connector gives for `main`.
 
 ## Workflow views (0.9.0)
 
@@ -1247,6 +1251,18 @@ Upgrading to 0.64.0: `workflowFunctions` always takes `workerModelResources` and
 Upgrading to 0.65.0: `installCiHttp` takes what may be absent as an Option. In `src/convex/http.ts`, spread `CI_HTTP_DEFAULTS` first, and write
 `maybeLockPreparation: Option.some(lockCallback("dependencies"))` for `lockPreparation` and `maybeObserveJob: Option.some(…)` for `observeJob`.
 `operations` is always given: `{}` for an organization with none.
+
+Upgrading to 0.66.0: `dependencyFunctions` takes what may be absent as an Option. In `src/convex/dependencies.ts`:
+1. Spread `DEPENDENCY_DEFAULTS` first.
+2. Give the three settings that have no default ([what an organization decides](#what-an-organization-decides)). An organization
+   that gave none of them adds `maybeRepositoryAccounts: Option.none()`, `checkWriteAccess: false` and
+   `maybeSourceHead: Option.none()`.
+3. `repositoryAccounts` becomes `maybeRepositoryAccounts: Option.some(repositoryAccounts)`, and `installBlocked`, `catalog` and
+   `resolveBunLock` become `maybeInstallBlocked`, `maybeCatalog` and `maybeResolveBunLock` the same way.
+4. `sourceHead` becomes `maybeSourceHead`, whose function answers an Option where it answered null.
+
+A shared pipeline that prepares lockfiles sends `jiveSha256` and no `config`, as @jive-sh/jive's has since its copy of
+`preparation-artifacts.ts` went, which this package no longer has either.
 
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.
