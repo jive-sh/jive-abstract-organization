@@ -1,5 +1,4 @@
 import { Result } from "effect"
-import type { connectorAppEnv } from "../connectors/install"
 import { connectorManifestOf } from "./connector-manifest"
 import { appendToArray, appendToObject, boundNamesOf, identifierOf, withImport } from "./source-edits"
 
@@ -54,37 +53,27 @@ const unbound = (input: { readonly source: string; readonly file: string; readon
 const CONNECTOR_PREFIX = "jive-connector-"
 
 /**
- * The variables of the organization's app (`connectorAppEnv`) a connector gets, when its component declares one, as
- * `app.env.<name>`: a compute connector's `WORKER_REPORT_URL`, which the deploy sets, and the npm connector's
- * `NPM_REGISTRY_URL`, which tests set. The app's Jira and Convex OAuth client variables go to no connector: where those
- * secrets live is still open, so jive-sh-organization mounts both connectors without them.
- */
-const APP_VARIABLES_FOR_CONNECTORS = ["WORKER_REPORT_URL", "NPM_REGISTRY_URL"] as const satisfies ReadonlyArray<keyof typeof connectorAppEnv>
-
-/**
  * Set to "true" for every connector whose component declares it, as the template sets it for GitHub: the organization
  * stays on the first account it connects there until the app activates more (`repositoryAccounts`).
  */
 const ACCOUNT_ACTIVATION = "REQUIRE_ACCOUNT_ACTIVATION"
 
 /**
- * The environment `convex.config.ts` gives a connector's component, from the variables the component declares: account
- * activation on, and each app variable it declares. `CONNECTION_KEY` comes from `installConnectors`, and the rest (an API
- * address a test points elsewhere, an OAuth client) stay unset.
+ * The static overrides `convex.config.ts` gives a connector's component, from the variables the component declares:
+ * account activation on when declared. Every other variable declared in the connector's manifest is declared on the
+ * app by `connectorAppEnv(components)` and wired by `installConnectors` from `app.env`, along with `CONNECTION_KEY`.
  */
-const componentEnvOf = (declared: ReadonlyArray<string>): ReadonlyArray<string> => declared.flatMap((variable) => {
-  if (variable === ACCOUNT_ACTIVATION) return [`${variable}: "true"`]
-  return APP_VARIABLES_FOR_CONNECTORS.some((name) => name === variable) ? [`${variable}: app.env.${variable}`] : []
-})
+const componentEnvOf = (declared: ReadonlyArray<string>): ReadonlyArray<string> =>
+  declared.includes(ACCOUNT_ACTIVATION) ? [`${ACCOUNT_ACTIVATION}: "true"`] : []
 
 /**
  * A connector of the connector redesign, `jive-connector-<system>`: one package per account type. Its published
- * manifest's `jive.connector` says how it is installed (`connectorManifestOf`), and the edits are the ones
- * jive-sh-organization makes for each of its connectors: `installed.ts` imports the identity the package's main entry
- * exports and lists it, with `requestedResources`, under the name the connector's component gives itself, which
- * `installConnectors` and `connectorFunctions` both read; `convex.config.ts` imports the component under that name and
- * mounts it there, with the environment above. A name either file already has, or a mount `installed.ts` already lists,
- * is refused: it would install a second connector over the first.
+ * manifest's `jive.connector` says how it is installed (`connectorManifestOf`), and the edits match the template:
+ * `installed.ts` imports the identity the package's main entry exports and lists it, with `requestedResources`, under
+ * the name the connector's component gives itself, which `installConnectors` and `connectorFunctions` both read;
+ * `convex.config.ts` imports the component and its `package.json` manifest and mounts it in `components`, with any
+ * static override above. A name either file already has, or a mount `installed.ts` already lists, is refused: it would
+ * install a second connector over the first.
  */
 export const connectorKind: DependencyKind = {
   indexKind: "connector",
@@ -95,9 +84,11 @@ export const connectorKind: DependencyKind = {
     const inventory = yield* read(files, INSTALLED_FILE)
     const config = yield* read(files, CONVEX_CONFIG_FILE)
     const mount = JSON.stringify(connector.component)
+    const manifestName = `${connector.component}Manifest`
     if (inventory.includes(`mount: ${mount}`)) return yield* Result.fail(`${INSTALLED_FILE} already lists a connector mounted as ${connector.component}`)
     yield* unbound({ source: inventory, file: INSTALLED_FILE, name: connector.identity })
     yield* unbound({ source: config, file: CONVEX_CONFIG_FILE, name: connector.component })
+    yield* unbound({ source: config, file: CONVEX_CONFIG_FILE, name: manifestName })
     const imported = yield* withImport({ source: inventory, file: INSTALLED_FILE, line: `import { ${connector.identity} } from ${JSON.stringify(published.name)}` })
     const installed = yield* appendToArray({
       source: imported, file: INSTALLED_FILE, anchor: "export const connectors",
@@ -107,10 +98,14 @@ export const connectorKind: DependencyKind = {
       source: config, file: CONVEX_CONFIG_FILE,
       line: `import ${connector.component} from ${JSON.stringify(`${published.name}/convex.config.js`)}`,
     })
+    const withManifest = yield* withImport({
+      source: component, file: CONVEX_CONFIG_FILE,
+      line: `import ${manifestName} from ${JSON.stringify(`${published.name}/package.json`)}`,
+    })
     const env = componentEnvOf(connector.environment)
     const mounted = yield* appendToObject({
-      source: component, file: CONVEX_CONFIG_FILE, anchor: "components:",
-      entry: `${connector.component}: { component: ${connector.component}, env: ${env.length === 0 ? "{}" : `{ ${env.join(", ")} }`} }`,
+      source: withManifest, file: CONVEX_CONFIG_FILE, anchor: "const components",
+      entry: `${connector.component}: { component: ${connector.component}, manifest: ${manifestName}, env: ${env.length === 0 ? "{}" : `{ ${env.join(", ")} }`} }`,
     })
     return { [INSTALLED_FILE]: installed, [CONVEX_CONFIG_FILE]: mounted }
   }),

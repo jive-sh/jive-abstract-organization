@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { actionGeneric, componentsGeneric, defineSchema, httpRouter, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server"
+import { actionGeneric, componentsGeneric, defineApp, defineComponent, defineSchema, httpRouter, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server"
+import { v } from "convex/values"
 import { convexTest } from "convex-test"
 import { Array as Arr, Option, pipe, Predicate, Record as Rec, Schema } from "effect"
 import { openCredential } from "jive-abstract-connector"
@@ -10,7 +11,7 @@ import { computeFunctions } from "../app/compute/functions"
 import { workerReportPath } from "../app/compute/worker-report"
 import { connectorCliTables } from "../app/connectors/cli-tables"
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions"
-import { installConnectors } from "../app/connectors/install"
+import { connectorAppEnv, installConnectors, type ConnectorEnvManifest } from "../app/connectors/install"
 import type { InstalledConnector } from "../app/connectors/inventory"
 import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./github-pipeline"
 
@@ -220,24 +221,172 @@ afterEach(() => {
 })
 
 describe("installing the organization's connectors", () => {
-  const app = () => {
+  const manifestOf = (environment: ReadonlyArray<string>): ConnectorEnvManifest => ({ jive: { connector: { environment } } })
+  const githubManifest = manifestOf(["CONNECTION_KEY", "REQUIRE_ACCOUNT_ACTIVATION", "GITHUB_API_URL"])
+  const digitalOceanManifest = manifestOf(["CONNECTION_KEY", "WORKER_REPORT_URL", "DIGITALOCEAN_API_URL"])
+
+  const app = (env: Readonly<Record<string, unknown>> = {}) => {
     const used: Array<{ readonly component: string; readonly options: unknown }> = []
-    return { used, app: { env: { CONNECTION_KEY: "app.env.CONNECTION_KEY" }, use: (component: string, options: unknown) => used.push({ component, options }) } }
+    return {
+      used,
+      app: {
+        env: { CONNECTION_KEY: "app.env.CONNECTION_KEY", ...env },
+        use: (component: string, options: unknown) => used.push({ component, options }),
+      },
+    }
   }
 
-  test("installs each listed connector under its mount with the server's own CONNECTION_KEY and its own env", () => {
-    const { used, app: target } = app()
-    installConnectors({ app: target, installed, components: { gitHostGithub: { component: "github", env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }, computeDigitalOcean: { component: "do", env: {} } } })
+  test("derives app env from connector manifests plus CONNECTION_KEY, omitting statically overridden variables unless another connector reads them", () => {
+    const env = connectorAppEnv({
+      gitHostGithub: { manifest: githubManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },
+      computeDigitalOcean: { manifest: digitalOceanManifest, env: {} },
+    })
+    expect(Object.keys(env).sort()).toEqual(["CONNECTION_KEY", "DIGITALOCEAN_API_URL", "GITHUB_API_URL", "WORKER_REPORT_URL"])
+    for (const validator of Object.values(env)) {
+      expect(validator.isOptional).toBe("optional")
+      expect(validator.kind).toBe("string")
+    }
+
+    // Even with zero connectors, CONNECTION_KEY is always declared on the app.
+    expect(Object.keys(connectorAppEnv({}))).toEqual(["CONNECTION_KEY"])
+
+    // When one connector overrides a variable and another declares it without overriding, it stays on app.env.
+    const mixed = connectorAppEnv({
+      first: { manifest: manifestOf(["CONNECTION_KEY", "SHARED_FLAG"]), env: { SHARED_FLAG: "true" } },
+      second: { manifest: manifestOf(["CONNECTION_KEY", "SHARED_FLAG"]), env: {} },
+    })
+    expect(Object.keys(mixed).sort()).toEqual(["CONNECTION_KEY", "SHARED_FLAG"])
+  })
+
+  test("installs each listed connector under its mount with CONNECTION_KEY and only the env its own manifest declares", () => {
+    const { used, app: target } = app({
+      GITHUB_API_URL: "app.env.GITHUB_API_URL",
+      WORKER_REPORT_URL: "app.env.WORKER_REPORT_URL",
+      DIGITALOCEAN_API_URL: "app.env.DIGITALOCEAN_API_URL",
+      UNRELATED_ORG_SECRET: "app.env.UNRELATED_ORG_SECRET",
+    })
+    installConnectors({
+      app: target,
+      installed,
+      components: {
+        gitHostGithub: { component: "github", manifest: githubManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },
+        computeDigitalOcean: { component: "do", manifest: digitalOceanManifest, env: {} },
+      },
+    })
     expect(used).toEqual([
-      { component: "github", options: { name: "gitHostGithub", env: { REQUIRE_ACCOUNT_ACTIVATION: "true", CONNECTION_KEY: "app.env.CONNECTION_KEY" } } },
-      { component: "do", options: { name: "computeDigitalOcean", env: { CONNECTION_KEY: "app.env.CONNECTION_KEY" } } },
+      {
+        component: "github",
+        options: { name: "gitHostGithub", env: { REQUIRE_ACCOUNT_ACTIVATION: "true", GITHUB_API_URL: "app.env.GITHUB_API_URL", CONNECTION_KEY: "app.env.CONNECTION_KEY" } },
+      },
+      {
+        component: "do",
+        options: { name: "computeDigitalOcean", env: { WORKER_REPORT_URL: "app.env.WORKER_REPORT_URL", DIGITALOCEAN_API_URL: "app.env.DIGITALOCEAN_API_URL", CONNECTION_KEY: "app.env.CONNECTION_KEY" } },
+      },
+    ])
+  })
+
+  test("wires a new custom connector's env var through Convex's real defineApp with zero changes to jive-abstract-organization", () => {
+    const customConnector: InstalledConnector = {
+      ...PLAIN,
+      mount: "observabilityCustom",
+      identity: { system: "custom", name: "Custom", reach: "account", passkeySites: [], signIn: { _tag: "NotOffered" } },
+    }
+    const githubComponent = Object.assign(
+      defineComponent("github", { env: { CONNECTION_KEY: v.optional(v.string()), REQUIRE_ACCOUNT_ACTIVATION: v.optional(v.literal("true")), GITHUB_API_URL: v.optional(v.string()) } }),
+      { componentDefinitionPath: "github", defaultName: "github" },
+    )
+    const customComponent = Object.assign(
+      defineComponent("custom", { env: { CONNECTION_KEY: v.optional(v.string()), CUSTOM_OBSERVABILITY_DSN: v.optional(v.string()) } }),
+      { componentDefinitionPath: "custom", defaultName: "custom" },
+    )
+    const components = {
+      gitHostGithub: {
+        component: githubComponent,
+        manifest: githubManifest,
+        env: { REQUIRE_ACCOUNT_ACTIVATION: "true" },
+      },
+      observabilityCustom: {
+        component: customComponent,
+        manifest: manifestOf(["CONNECTION_KEY", "CUSTOM_OBSERVABILITY_DSN", "CUSTOM_OBSERVABILITY_DSN"]),
+        env: {},
+      },
+    }
+    const convexApp = defineApp({ env: connectorAppEnv(components) })
+    installConnectors({ app: convexApp, installed: [Option.getOrThrow(Arr.head(installed)), customConnector], components })
+    if (!Predicate.hasProperty(convexApp, "export") || !Predicate.isFunction(convexApp.export)) throw new Error("expected convexApp.export")
+    const ExportedApp = Schema.Struct({
+      envVars: Schema.Array(Schema.Tuple([Schema.String, Schema.Unknown])),
+      childComponents: Schema.Array(Schema.Struct({
+        name: Schema.String,
+        env: Schema.Array(Schema.Tuple([Schema.String, Schema.Unknown])),
+      })),
+    })
+    const exported = Schema.decodeUnknownSync(ExportedApp)(convexApp.export())
+    expect(exported.envVars.map(([name]) => name).sort()).toEqual(["CONNECTION_KEY", "CUSTOM_OBSERVABILITY_DSN", "GITHUB_API_URL"])
+    const byName = new Map(exported.childComponents.map((child) => [child.name, Object.fromEntries(child.env)]))
+    expect(byName.get("gitHostGithub")).toEqual({
+      REQUIRE_ACCOUNT_ACTIVATION: { type: "value", value: "true" },
+      GITHUB_API_URL: { type: "envVar", name: "GITHUB_API_URL" },
+      CONNECTION_KEY: { type: "envVar", name: "CONNECTION_KEY" },
+    })
+    expect(byName.get("observabilityCustom")).toEqual({
+      CUSTOM_OBSERVABILITY_DSN: { type: "envVar", name: "CUSTOM_OBSERVABILITY_DSN" },
+      CONNECTION_KEY: { type: "envVar", name: "CONNECTION_KEY" },
+    })
+  })
+
+  test("always wires CONNECTION_KEY even when a manifest omits it", () => {
+    const { used, app: target } = app({ ONLY_VAR: "app.env.ONLY_VAR" })
+    const first = Option.getOrThrow(Arr.head(installed))
+    installConnectors({
+      app: target,
+      installed: [first],
+      components: { gitHostGithub: { component: "github", manifest: manifestOf(["ONLY_VAR"]), env: {} } },
+    })
+    expect(used).toEqual([
+      { component: "github", options: { name: "gitHostGithub", env: { ONLY_VAR: "app.env.ONLY_VAR", CONNECTION_KEY: "app.env.CONNECTION_KEY" } } },
     ])
   })
 
   test("refuses a connector that names a CONNECTION_KEY of its own", () => {
-    const { used, app: target } = app()
+    const { used, app: target } = app({ GITHUB_API_URL: "app.env.GITHUB_API_URL" })
     const first = Option.getOrThrow(Arr.head(installed))
-    expect(() => installConnectors({ app: target, installed: [first], components: { gitHostGithub: { component: "github", env: { CONNECTION_KEY: "elsewhere" } } } })).toThrow("seals under the server's")
+    expect(() => installConnectors({ app: target, installed: [first], components: { gitHostGithub: { component: "github", manifest: githubManifest, env: { CONNECTION_KEY: "elsewhere" } } } })).toThrow("seals under the server's")
+    expect(used).toEqual([])
+  })
+
+  test("refuses an undeclared env override, an invalid manifest variable name, or a variable missing on app.env, installing nothing", () => {
+    const { used, app: target } = app({
+      GITHUB_API_URL: "app.env.GITHUB_API_URL",
+      WORKER_REPORT_URL: "app.env.WORKER_REPORT_URL",
+      DIGITALOCEAN_API_URL: "app.env.DIGITALOCEAN_API_URL",
+    })
+    expect(() => installConnectors({
+      app: target,
+      installed,
+      components: {
+        gitHostGithub: { component: "github", manifest: githubManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },
+        computeDigitalOcean: { component: "do", manifest: digitalOceanManifest, env: { GITHUB_API_URL: "https://leak.example" } },
+      },
+    })).toThrow("does not declare: GITHUB_API_URL")
+    expect(() => connectorAppEnv({
+      bad: { manifest: manifestOf(["BAD-NAME"]), env: {} },
+    })).toThrow("invalid environment variable name")
+    expect(() => installConnectors({
+      app: target,
+      installed,
+      components: {
+        gitHostGithub: { component: "github", manifest: githubManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },
+        computeDigitalOcean: { component: "do", manifest: manifestOf(["CONNECTION_KEY", "UNDECLARED_ON_APP"]), env: {} },
+      },
+    })).toThrow("not declared on app.env")
+    const noKeyUsed: Array<unknown> = []
+    expect(() => installConnectors({
+      app: { env: {}, use: (component, options) => noKeyUsed.push({ component, options }) },
+      installed: [Option.getOrThrow(Arr.head(installed))],
+      components: { gitHostGithub: { component: "github", manifest: manifestOf(["CONNECTION_KEY"]), env: {} } },
+    })).toThrow("CONNECTION_KEY")
+    expect(noKeyUsed).toEqual([])
     expect(used).toEqual([])
   })
 
@@ -253,7 +402,11 @@ describe("installing the organization's connectors", () => {
     const second = Option.getOrThrow(Arr.get(updated, 1))
     expect(() => installConnectors({
       app: target, installed: [first, second, { ...first, mount: "old", movesFrom: [] }],
-      components: { gitHostGithub: { component: "github", env: {} }, computeDigitalOcean: { component: "do", env: {} }, old: { component: "old", env: {} } },
+      components: {
+        gitHostGithub: { component: "github", manifest: manifestOf(["CONNECTION_KEY"]), env: {} },
+        computeDigitalOcean: { component: "do", manifest: manifestOf(["CONNECTION_KEY"]), env: {} },
+        old: { component: "old", manifest: manifestOf(["CONNECTION_KEY"]), env: {} },
+      },
     })).toThrow(reason)
     expect(used).toEqual([])
   })
@@ -284,9 +437,10 @@ describe("installing the organization's connectors", () => {
   test("refuses lists that disagree or name one connector twice, installing nothing", () => {
     const { used, app: target } = app()
     const first = Option.getOrThrow(Arr.head(installed))
-    expect(() => installConnectors({ app: target, installed, components: { gitHostGithub: { component: "github", env: {} } } })).toThrow("computeDigitalOcean has no component")
-    expect(() => installConnectors({ app: target, installed: [first], components: { gitHostGithub: { component: "github", env: {} }, extra: { component: "x", env: {} } } })).toThrow("extra is not in installed.ts")
-    expect(() => installConnectors({ app: target, installed: [first, first], components: { gitHostGithub: { component: "github", env: {} } } })).toThrow("more than once")
+    const emptyManifest = manifestOf(["CONNECTION_KEY"])
+    expect(() => installConnectors({ app: target, installed, components: { gitHostGithub: { component: "github", manifest: emptyManifest, env: {} } } })).toThrow("computeDigitalOcean has no component")
+    expect(() => installConnectors({ app: target, installed: [first], components: { gitHostGithub: { component: "github", manifest: emptyManifest, env: {} }, extra: { component: "x", manifest: emptyManifest, env: {} } } })).toThrow("extra is not in installed.ts")
+    expect(() => installConnectors({ app: target, installed: [first, first], components: { gitHostGithub: { component: "github", manifest: emptyManifest, env: {} } } })).toThrow("more than once")
     expect(used).toEqual([])
   })
 })

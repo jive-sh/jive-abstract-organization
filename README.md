@@ -17,12 +17,19 @@ server, built from this abstract and deployed from the organization's repository
 
 - The CLI `jive-organization cicd <hook>`, which runs an organization package's six CI/CD hooks (below).
 - For `convex.config.ts`:
+  - `connectorAppEnv(components)` derives the Convex app's environment declaration
+    (`defineApp({ env: connectorAppEnv(components) })`) from each mounted connector's `manifest`
+    (`jive.connector.environment` in `<package>/package.json`) plus the organization's own `CONNECTION_KEY`, all
+    optional. Static overrides supplied in a mount's `env` are omitted from the app's env unless another connector
+    reads them from `app.env`.
   - `installConnectors({ app, installed, components })` mounts each connector the organization lists in `installed.ts`
     (`{ mount, system }`, the system read from the connector package's identity) under its mount name, with the
-    component `convex.config.ts` imports for it and the environment it takes. Every connector gets this server's own
-    `CONNECTION_KEY`, and a connector that names its own is refused (`ConnectionKeyOverridden`). The app declares
-    `connectorAppEnv`: `CONNECTION_KEY`, `WORKER_REPORT_URL`, `NPM_REGISTRY_URL` and the Jira and Convex OAuth client
-    variables, all optional. A mount listed in one place and not the other, or twice, is refused.
+    component and `package.json` manifest `convex.config.ts` imports for it and any static overrides in `env`. Every
+    connector receives this server's own `CONNECTION_KEY` plus only the environment variables its own manifest
+    declares (static overrides from `env`, or references from `app.env`), never another connector's variables.
+    Overriding `CONNECTION_KEY` (`ConnectionKeyOverridden`), setting an undeclared variable (`ConnectorEnvUndeclared`),
+    naming an invalid variable in a manifest (`ConnectorManifestInvalid`), or listing mounts that disagree or repeat is
+    refused before anything is installed.
   - `installWorkflows({ app, component, workflowNames })` installs `@jive-sh/workflow-platform`'s component once for
     each name in the organization's list of its workflows' names, under that name, so each workflow has one queue, one
     set of budgets and one lock. A list naming a workflow twice is refused (`WorkflowListedTwice`). The list is
@@ -338,21 +345,23 @@ published manifest says how to install it, under `jive.connector`, which jive-ab
 - `environment`: every environment variable the component declares.
 
 npm's version document carries the whole published manifest, so the server reads the block from there and never runs
-or parses the connector's code. The commit adds four lines, in the form jive-sh-organization uses for its connectors.
+or parses the connector's code. The commit adds five lines, in the form the template uses for its connectors.
 For `jive-connector-jira`:
 
 - `installed.ts` imports the identity: `import { jiraIdentity } from "jive-connector-jira"`.
 - `installed.ts` lists the connector last in `connectors`:
   `{ mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`.
 - `convex.config.ts` imports the component: `import taskBoardJira from "jive-connector-jira/convex.config.js"`.
+- `convex.config.ts` imports the manifest: `import taskBoardJiraManifest from "jive-connector-jira/package.json"`.
 - `convex.config.ts` mounts it last in `components`:
-  `taskBoardJira: { component: taskBoardJira, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`.
+  `taskBoardJira: { component: taskBoardJira, manifest: taskBoardJiraManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`.
 
-The `env` holds only variables in `environment`. `REQUIRE_ACCOUNT_ACTIVATION` is set to `"true"`, as the template sets it
-for GitHub. `WORKER_REPORT_URL` and `NPM_REGISTRY_URL` come from the app, as `app.env.WORKER_REPORT_URL` and
-`app.env.NPM_REGISTRY_URL`. No other variable is set. `installConnectors` gives every component `CONNECTION_KEY`, and the
-Jira and Convex OAuth client variables stay unset while where their secrets live is still open. A component that
-declares none of these variables is mounted with an empty `env`: `backendHostConvex: { component: backendHostConvex, env: {} }`.
+The `env` holds only static overrides for variables in `environment`: `REQUIRE_ACCOUNT_ACTIVATION` is set to `"true"`
+when declared, as the template sets it for GitHub, and a component that does not declare it is mounted with an empty
+`env` (`backendHostConvex: { component: backendHostConvex, manifest: backendHostConvexManifest, env: {} }`). Every
+other variable in the connector's `jive.connector.environment` (such as `WORKER_REPORT_URL` or `NPM_REGISTRY_URL`, or
+any custom connector's variables) is declared on the app by `connectorAppEnv(components)` and wired to that connector
+alone by `installConnectors` alongside `CONNECTION_KEY`.
 
 Add connector writes only these lines. A compute connector also needs `computeFunctions` and its worker report route in
 `http.ts` (Compute, below). The npm connector's sign-in from a pipeline variable also needs `jive.organization.connect`
@@ -1157,6 +1166,14 @@ Upgrading to 0.52.0: `connectorFunctions` takes every setting, and an `Option` f
 1. Spread the defaults first: `connectorFunctions({ ...CONNECTOR_DEFAULTS, organization, installed: connectors, … })`.
 2. `repositoryAccounts` becomes `maybeRepositoryAccounts: Option.some(repositoryAccounts)`. `installBlocked` and `installConnector`
    become `maybeInstallBlocked` and `maybeInstallConnector` in the same way.
+
+Upgrading to 0.58.0 (manifest-derived `connectorAppEnv`): `connectorAppEnv` is now a function of `components`,
+deriving each connector's app environment variables from its `<package>/package.json` (`jive.connector.environment`)
+plus `CONNECTION_KEY` with no hardcoded connector variables in `jive-abstract-organization`. In `src/convex/convex.config.ts`:
+1. Import each connector's `package.json` manifest (e.g. `import githubManifest from "jive-connector-github/package.json"`).
+2. Define `const components = { ... }` with each mount's `{ component, manifest, env }` (keeping only static overrides
+   such as `REQUIRE_ACCOUNT_ACTIVATION: "true"` or `WORKER_SCOPED_POOL` in `env`, dropping manual `app.env.*` entries).
+3. Pass `defineApp({ env: connectorAppEnv(components) })` and `installConnectors({ app, installed: connectors, components })`.
 
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

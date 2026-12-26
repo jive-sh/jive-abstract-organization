@@ -17,8 +17,6 @@ const EXCEPTIONS: Readonly<Record<string, string>> = {
   // https://github.com/jive-sh/jive-abstract-organization/issues/16
   "app/connectors/npm-provision.ts": "creating npm packages",
   "app/connectors/resource-function.ts": "creating npm packages",
-  // https://github.com/jive-sh/jive-abstract-organization/issues/17
-  "app/connectors/install.ts": "connectors' own settings",
 }
 
 /** The systems Jive has connectors for. A comparison with any other name is caught by what it is compared with. */

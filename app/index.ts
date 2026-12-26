@@ -52,7 +52,7 @@ export {
   completeSetupStepResultValidator, configurePasskeySignersResultValidator, passkeySetupValidator,
   type CompleteSetupStepResult, type ConfigurePasskeySignersResult, type PasskeySetup,
 } from "./connectors/passkey"
-export { connectorAppEnv, installConnectors, type ConnectorMount } from "./connectors/install"
+export { connectorAppEnv, installConnectors, type ConnectorAppEnv, type ConnectorEnvManifest, type ConnectorMount } from "./connectors/install"
 export { ConnectorInventory, connectionValidator, type Connection, type InstalledConnector } from "./connectors/inventory"
 export { encodedTaskFields } from "./workflows/task-fields"
 export { workflowFunctions } from "./workflows/functions"

@@ -1,20 +1,25 @@
 import { defineApp } from "convex/server"
-import { v } from "convex/values"
 import computeDigitalOcean from "jive-connector-digitalocean/convex.config.js"
+import digitalOceanManifest from "jive-connector-digitalocean/package.json"
 import github from "jive-connector-github/convex.config.js"
-import { connectorAppEnv, installConnectors } from "../../app/index"
+import githubManifest from "jive-connector-github/package.json"
+import { connectorAppEnv, installConnectors, type ConnectorEnvManifest } from "../../app/index"
 import { connectors } from "./installed"
 import signer from "./signer/convex.config"
 
-/** The fixture's own addresses for GitHub's and DigitalOcean's APIs: fakes the test serves on this machine. */
-const app = defineApp({ env: { ...connectorAppEnv, GITHUB_API_URL: v.optional(v.string()), DIGITALOCEAN_API_URL: v.optional(v.string()) } })
-installConnectors({
-  app,
-  installed: connectors,
-  components: {
-    github: { component: github, env: { REQUIRE_ACCOUNT_ACTIVATION: "true", GITHUB_API_URL: app.env.GITHUB_API_URL } },
-    computeDigitalOcean: { component: computeDigitalOcean, env: { WORKER_SCOPED_POOL: "jive-compute-test", WORKER_REPORT_URL: app.env.WORKER_REPORT_URL, DIGITALOCEAN_API_URL: app.env.DIGITALOCEAN_API_URL } },
-    signer: { component: signer, env: {} },
-  },
-})
+const signerManifest: ConnectorEnvManifest = {
+  jive: { connector: { environment: ["CONNECTION_KEY", "SIGNER_CUSTOM_TAG"] } },
+}
+
+/**
+ * Every connector's app env (including `GITHUB_API_URL`, `WORKER_REPORT_URL`, `DIGITALOCEAN_API_URL`, and the custom
+ * connector's `SIGNER_CUSTOM_TAG`) is derived from each connector's manifest plus `CONNECTION_KEY`.
+ */
+const components = {
+  github: { component: github, manifest: githubManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },
+  computeDigitalOcean: { component: computeDigitalOcean, manifest: digitalOceanManifest, env: { WORKER_SCOPED_POOL: "jive-compute-test" } },
+  signer: { component: signer, manifest: signerManifest, env: {} },
+}
+const app = defineApp({ env: connectorAppEnv(components) })
+installConnectors({ app, installed: connectors, components })
 export default app

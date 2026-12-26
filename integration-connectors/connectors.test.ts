@@ -230,6 +230,7 @@ beforeAll(async () => {
   await cli(["env", "set", "JIVE_ACCESS_JWKS"], Option.some(dataUri(accessJwks)))
   await cli(["env", "set", "GITHUB_API_URL"], Option.some(githubApi.url.origin))
   await cli(["env", "set", "CI_FIXTURE_JWKS"], Option.some(githubApi.url.origin + "/fixture-jwks"))
+  await cli(["env", "set", "SIGNER_CUSTOM_TAG"], Option.some("fixture-custom-env-value"))
   await deploy()
 })
 
@@ -300,6 +301,21 @@ describe("the deploy", () => {
   test("sets the gate's GitHub owner and the compute connector's report address to this server's own route", async () => {
     expect((await cli(["env", "get", "ORGANIZATION_GITHUB_OWNER_ID"])).trim()).toBe(OWNER_ID)
     expect((await cli(["env", "get", "WORKER_REPORT_URL"])).trim()).toBe(`${site}/connectors/compute/digitalocean/worker-report`)
+  })
+
+  test("wires each connector only CONNECTION_KEY and the env vars its own manifest declares, including a custom connector's env var", async () => {
+    const connectionKey = (await cli(["env", "get", "CONNECTION_KEY"])).trim()
+    const visible = await runAdmin("ask:readEnv", {
+      names: ["CONNECTION_KEY", "SIGNER_CUSTOM_TAG", "GITHUB_API_URL", "WORKER_REPORT_URL", "DIGITALOCEAN_API_URL", "ORGANIZATION_GITHUB_OWNER_ID"],
+    }, Option.some("signer"))
+    expect(visible).toEqual({
+      CONNECTION_KEY: connectionKey,
+      SIGNER_CUSTOM_TAG: "fixture-custom-env-value",
+      GITHUB_API_URL: NULL,
+      WORKER_REPORT_URL: NULL,
+      DIGITALOCEAN_API_URL: NULL,
+      ORGANIZATION_GITHUB_OWNER_ID: NULL,
+    })
   })
 })
 

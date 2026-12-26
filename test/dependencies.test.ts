@@ -49,8 +49,8 @@ const replacedOnce = (text: string, from: string, to: string): string => {
 const TEMPLATE_GITHUB = {
   identityImport: `import { githubIdentity } from "jive-connector-github"\n`,
   entry: `  { mount: "github", identity: githubIdentity, requestedResources: true, modelGroups: false, movesFrom: [] },\n`,
-  componentImport: `import github from "jive-connector-github/convex.config.js"\n`,
-  mount: `  github: { component: github, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n`,
+  componentImport: `import github from "jive-connector-github/convex.config.js"\nimport githubManifest from "jive-connector-github/package.json"\n`,
+  mount: `  github: { component: github, manifest: githubManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n`,
   dependency: `,\n    "jive-connector-github": "0.7.0"`,
 }
 
@@ -267,8 +267,8 @@ describe("an owner adds a connector", () => {
     expect(Object.keys(JSON.parse(host.file("package.json")).dependencies)).toEqual([...Object.keys(JSON.parse(MANIFEST).dependencies), "jive-connector-jira"].sort())
     expect(host.file(INSTALLED_FILE)).toContain(`import { jiraIdentity } from "jive-connector-jira"`)
     expect(host.file(INSTALLED_FILE)).toContain(`  { mount: "github", identity: githubIdentity, requestedResources: true, modelGroups: false, movesFrom: [] },\n  { mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true, modelGroups: false, movesFrom: [] },\n]`)
-    expect(host.file(CONVEX_CONFIG_FILE)).toContain(`import taskBoardJira from "jive-connector-jira/convex.config.js"`)
-    expect(host.file(CONVEX_CONFIG_FILE)).toContain(`  github: { component: github, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n  taskBoardJira: { component: taskBoardJira, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n} })`)
+    expect(host.file(CONVEX_CONFIG_FILE)).toContain(`import taskBoardJira from "jive-connector-jira/convex.config.js"\nimport taskBoardJiraManifest from "jive-connector-jira/package.json"`)
+    expect(host.file(CONVEX_CONFIG_FILE)).toContain(`  github: { component: github, manifest: githubManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n  taskBoardJira: { component: taskBoardJira, manifest: taskBoardJiraManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },\n}`)
     expect(db.rows).toMatchObject([{ package: "jive-connector-jira", kind: "connector", version: "0.1.1", commit: host.head(), addedBy: "account-alex" }])
   })
 
@@ -278,14 +278,15 @@ describe("an owner adds a connector", () => {
       name: "jive-connector-sentry",
       version: "0.1.0",
       dependencies: { "jive-abstract-connector": "0.11.0", "jive-resource-provider-observability": "0.1.0" },
-      jive: { connector: { identity: "sentryIdentity", component: "observabilitySentry", environment: ["CONNECTION_KEY"] } },
+      jive: { connector: { identity: "sentryIdentity", component: "observabilitySentry", environment: ["CONNECTION_KEY", "SENTRY_API_URL"] } },
       exports: undefined,
     }
     const answer = await add("jive-connector-sentry")
     expect(answer).toEqual({ status: "committed", package: "jive-connector-sentry", version: "0.1.0", commit: host.head(), repository: REPOSITORY.id })
     expect(JSON.parse(host.file("package.json")).dependencies["jive-connector-sentry"]).toBe("0.1.0")
     expect(host.file(INSTALLED_FILE)).toContain(`import { sentryIdentity } from "jive-connector-sentry"`)
-    expect(host.file(CONVEX_CONFIG_FILE)).toContain(`import observabilitySentry from "jive-connector-sentry/convex.config.js"`)
+    expect(host.file(CONVEX_CONFIG_FILE)).toContain(`import observabilitySentry from "jive-connector-sentry/convex.config.js"\nimport observabilitySentryManifest from "jive-connector-sentry/package.json"`)
+    expect(host.file(CONVEX_CONFIG_FILE)).toContain(`observabilitySentry: { component: observabilitySentry, manifest: observabilitySentryManifest, env: {} }`)
   })
 
   test("the commit touches only package.json and the template's two install lists", async () => {
@@ -340,43 +341,43 @@ const WIRING = [
     name: "jive-connector-github",
     identityImport: `import { githubIdentity } from "jive-connector-github"`,
     entry: `{ mount: "github", identity: githubIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
-    componentImport: `import github from "jive-connector-github/convex.config.js"`,
-    mount: `github: { component: github, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
+    componentImport: `import github from "jive-connector-github/convex.config.js"\nimport githubManifest from "jive-connector-github/package.json"`,
+    mount: `github: { component: github, manifest: githubManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
   },
   {
     name: "jive-connector-jira",
     identityImport: `import { jiraIdentity } from "jive-connector-jira"`,
     entry: `{ mount: "taskBoardJira", identity: jiraIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
-    componentImport: `import taskBoardJira from "jive-connector-jira/convex.config.js"`,
-    mount: `taskBoardJira: { component: taskBoardJira, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
+    componentImport: `import taskBoardJira from "jive-connector-jira/convex.config.js"\nimport taskBoardJiraManifest from "jive-connector-jira/package.json"`,
+    mount: `taskBoardJira: { component: taskBoardJira, manifest: taskBoardJiraManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
   },
   {
     name: "jive-connector-convex",
     identityImport: `import { convexIdentity } from "jive-connector-convex"`,
     entry: `{ mount: "backendHostConvex", identity: convexIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
-    componentImport: `import backendHostConvex from "jive-connector-convex/convex.config.js"`,
-    mount: `backendHostConvex: { component: backendHostConvex, env: {} }`,
+    componentImport: `import backendHostConvex from "jive-connector-convex/convex.config.js"\nimport backendHostConvexManifest from "jive-connector-convex/package.json"`,
+    mount: `backendHostConvex: { component: backendHostConvex, manifest: backendHostConvexManifest, env: {} }`,
   },
   {
     name: "jive-connector-cloudflare",
     identityImport: `import { cloudflareIdentity } from "jive-connector-cloudflare"`,
     entry: `{ mount: "cloudflare", identity: cloudflareIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
-    componentImport: `import cloudflare from "jive-connector-cloudflare/convex.config.js"`,
-    mount: `cloudflare: { component: cloudflare, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
+    componentImport: `import cloudflare from "jive-connector-cloudflare/convex.config.js"\nimport cloudflareManifest from "jive-connector-cloudflare/package.json"`,
+    mount: `cloudflare: { component: cloudflare, manifest: cloudflareManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
   },
   {
     name: "jive-connector-digitalocean",
     identityImport: `import { digitalOceanIdentity } from "jive-connector-digitalocean"`,
     entry: `{ mount: "computeDigitalocean", identity: digitalOceanIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
-    componentImport: `import computeDigitalocean from "jive-connector-digitalocean/convex.config.js"`,
-    mount: `computeDigitalocean: { component: computeDigitalocean, env: { WORKER_REPORT_URL: app.env.WORKER_REPORT_URL } }`,
+    componentImport: `import computeDigitalocean from "jive-connector-digitalocean/convex.config.js"\nimport computeDigitaloceanManifest from "jive-connector-digitalocean/package.json"`,
+    mount: `computeDigitalocean: { component: computeDigitalocean, manifest: computeDigitaloceanManifest, env: {} }`,
   },
   {
     name: "jive-connector-npm",
     identityImport: `import { npmIdentity } from "jive-connector-npm"`,
     entry: `{ mount: "packageRegistryNpm", identity: npmIdentity, requestedResources: true, modelGroups: false, movesFrom: [] }`,
-    componentImport: `import packageRegistryNpm from "jive-connector-npm/convex.config.js"`,
-    mount: `packageRegistryNpm: { component: packageRegistryNpm, env: { NPM_REGISTRY_URL: app.env.NPM_REGISTRY_URL, REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
+    componentImport: `import packageRegistryNpm from "jive-connector-npm/convex.config.js"\nimport packageRegistryNpmManifest from "jive-connector-npm/package.json"`,
+    mount: `packageRegistryNpm: { component: packageRegistryNpm, manifest: packageRegistryNpmManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } }`,
   },
 ] as const
 
@@ -397,11 +398,11 @@ describe("each connector of the redesign, added to an organization made from the
       ? {
           // The lists the template's GitHub connector left empty take the entry on their one line.
           [INSTALLED_FILE]: replacedOnce(installed, "= [\n]", `= [${wiring.entry}]`),
-          [CONVEX_CONFIG_FILE]: replacedOnce(config, "components: {\n} })", `components: { ${wiring.mount} } })`),
+          [CONVEX_CONFIG_FILE]: replacedOnce(config, "const components = {\n}", `const components = { ${wiring.mount} }`),
         }
       : {
           [INSTALLED_FILE]: replacedOnce(installed, `${TEMPLATE_GITHUB.entry}]`, `${TEMPLATE_GITHUB.entry}  ${wiring.entry},\n]`),
-          [CONVEX_CONFIG_FILE]: replacedOnce(config, `${TEMPLATE_GITHUB.mount}} })`, `${TEMPLATE_GITHUB.mount}  ${wiring.mount},\n} })`),
+          [CONVEX_CONFIG_FILE]: replacedOnce(config, `${TEMPLATE_GITHUB.mount}}`, `${TEMPLATE_GITHUB.mount}  ${wiring.mount},\n}`),
         }
   }
 
@@ -807,7 +808,7 @@ describe("the pieces", () => {
 
   test("the names an organization's installed.ts and convex.config.ts bind, as the template writes them", () => {
     expect(boundNamesOf({ source: INSTALLED, file: INSTALLED_FILE })).toEqual(Result.succeed(["githubIdentity", "InstalledConnector", "workflowNames", "connectors"]))
-    expect(boundNamesOf({ source: CONFIG, file: CONVEX_CONFIG_FILE })).toEqual(Result.succeed(["defineApp", "workflowPlatform", "github", "connectorAppEnv", "installConnectors", "installWorkflows", "connectors", "workflowNames", "app"]))
+    expect(boundNamesOf({ source: CONFIG, file: CONVEX_CONFIG_FILE })).toEqual(Result.succeed(["defineApp", "workflowPlatform", "github", "githubManifest", "connectorAppEnv", "installConnectors", "installWorkflows", "connectors", "workflowNames", "components", "app"]))
   })
 
   test.each([
