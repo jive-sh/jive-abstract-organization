@@ -914,6 +914,10 @@ A child key or path stays in the request. For example, a step listing `inputs` c
 | `skill-files.library` | `libraries:readFile` | `path` | `read` |
 | `skill-files.library` | `libraries:writeFile` | `path`, `text`, `ifHash` | `write` |
 
+The answer is the connector's own, passed on unchanged. `getObject`'s `ready` answer is
+`{ status: "ready", url, expiresAt, headers, version }` (0.70.0): the step sends a GET to `url` with `headers`, a map of
+header name to value, each exactly as answered. The map is empty when the download needs none.
+
 The server reads the module, argument names and permissions from the provider package. It resolves the
 action on the installed component for the bound connection. An operation without a trusted provider
 definition is refused. Model generation separately requires the run's admitted model.
@@ -1275,6 +1279,10 @@ with an exclamation mark (`let backend!: Backend`), which TypeScript lets code r
 
 Upgrading to 0.68.0: a workflow's step that makes, changes or removes a bucket itself declares `write` on it. Before, `read` was enough,
 though no connector does any of the three yet.
+
+Upgrading to 0.70.0: `getObject`'s `ready` answer has `headers`, of jive-resource-provider-object-store 0.4.0. This package
+passes on whatever the connector answers, so the connector and the workflows that download move together: 0.4.0's client
+refuses a `ready` answer without `headers`, and an older client leaves them out of the download.
 
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

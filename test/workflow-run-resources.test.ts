@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Option, Record } from "effect";
+import type { GetObjectResult } from "jive-resource-provider-object-store";
 import { ORGANIZATION } from "./callers";
 import { BOUND, SERVER, start, type Server } from "./workflow-server";
 
@@ -83,6 +84,40 @@ describe("a run's call", () => {
         calls: [],
       });
     }
+  });
+
+  const ready: GetObjectResult = {
+    status: "ready",
+    url: "https://storage.example/report.json?signed",
+    expiresAt: 1_900_000_000_000,
+    headers: { "if-match": '"etag-1"', "X-Signed": " kept as it is " },
+    version: "etag-1",
+  };
+  const answers: ReadonlyArray<{ readonly name: string; readonly answer: GetObjectResult }> = [
+    { name: "a download with the headers to send with it", answer: ready },
+    { name: "a download that needs no headers", answer: { ...ready, headers: {} } },
+    { name: "that there is no such object", answer: { status: "missing" } },
+  ];
+  test.each([...answers])("answers what the bucket's connector does, unchanged: $name", async ({ answer }) => {
+    const bucket = {
+      workflow: "review",
+      resource: "inputs",
+      provider: "object-store",
+      type: "bucket",
+      connection: "compute:c1",
+      instance: "account-1/default/reports",
+    };
+    const server: Server = {
+      ...RUNNING,
+      resources: { inputs: { provider: "object-store", type: "bucket", permissions: ["read"] } },
+      lists: ["inputs"],
+      bindings: [bucket],
+      answers: { "buckets.getObject": answer },
+    };
+    expect(await call(server, { resource: "inputs", module: "buckets", function: "getObject", args: { key: "report.json" } })).toStrictEqual({
+      answer,
+      calls: [{ name: "buckets.getObject", args: { key: "report.json", id: bucket.instance, connection: "c1", caller } }],
+    });
   });
 
   const notCallable = "is not a resource function a caller may call";

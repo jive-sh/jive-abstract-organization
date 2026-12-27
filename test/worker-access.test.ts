@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { getFunctionName } from "convex/server";
 import { Option, Schema } from "effect";
+import type { GetObjectResult } from "jive-resource-provider-object-store";
 import { WORKER_ACCESS_DEFAULTS } from "../app/worker-access";
 import { NULL } from "./callers";
 import { compute, intake, launchOf, machine, managed, SERVER, signAsServer, start, TAKEN, type Server } from "./worker-server";
@@ -337,6 +338,19 @@ describe("a call on a resource", () => {
       await worker.call("resourceCall", args);
       expect(findAsked("callResource")).toEqual(Option.some({ ...asked, args: {}, workflow: "review", step: "write" }));
     }
+  });
+
+  test("answers a download as the connector does, with the headers to send with it", async () => {
+    const ready: GetObjectResult = {
+      status: "ready",
+      url: "https://storage.example/report.json?signed",
+      expiresAt: 1_900_000_000_000,
+      headers: { "if-match": '"etag-1"', "X-Signed": " kept as it is " },
+      version: "etag-1",
+    };
+    const { machine: worker } = await start({ ...SERVER, resourceAnswer: ready });
+    const download = { run: "r1", resource: "inputs", module: "buckets", function: "getObject", args: { key: "report.json" } };
+    expect(await worker.call("resourceCall", download)).toStrictEqual(ready);
   });
 
   test("is refused by an organization that gives its workers none, and with too much", async () => {

@@ -94,6 +94,8 @@ export interface Server {
   readonly claims: ReadonlyArray<object>;
   /** What a connector says of an instance's capacity. */
   readonly capacity: (instance: string) => object;
+  /** What a connector's function answers, by its module and name. One that isn't named says it found what it was asked for. */
+  readonly answers: Readonly<Record<string, object>>;
   readonly provides: ReadonlyArray<{ readonly provider: string; readonly type: string }>;
   readonly workerModels: ReadonlyArray<string>;
   /** `review`'s definition, of the one with this server's graph. */
@@ -126,6 +128,7 @@ export const SERVER: Server = {
   recent: [],
   claims: [],
   capacity: () => ({ available: true }),
+  answers: {},
   provides: [
     { provider: "agentic", type: "generative-inference" },
     { provider: "classifier", type: "classifier" },
@@ -289,19 +292,21 @@ export const start = async (server: Server) => {
         allow: mutationGeneric(recording("allow", () => NULL)),
       }),
   });
-  /** A resource function of a connector, which answers that it did what it was asked. */
-  const operation = (name: string) => actionGeneric(recording(name, () => ({ status: "found" })));
+  /** A resource function of a connector, which answers what the test says. */
+  const operation = (name: string) => actionGeneric(recording(name, () => Option.getOrElse(Record.get(server.answers, name), () => ({ status: "found" }))));
   app.registerComponent("compute", defineSchema({}), {
     ...accounts(
       "compute",
       [
         { provider: "compute", type: "worker", permissions: ["run"] },
         { provider: "compute", type: "filesystem", permissions: ["mount", "administer"] },
+        { provider: "object-store", type: "bucket", permissions: ["read"] },
       ],
       "c1",
       "c2",
     ),
     "./compute/filesystems.ts": () => Promise.resolve({ get: operation("filesystems.get"), remove: operation("filesystems.remove") }),
+    "./compute/buckets.ts": () => Promise.resolve({ getObject: operation("buckets.getObject") }),
   });
   app.registerComponent("github", defineSchema({}), {
     ...accounts("github", [{ provider: "git-host", type: "repository" }], "g1", "g2"),

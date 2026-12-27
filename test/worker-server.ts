@@ -71,6 +71,8 @@ export interface Server {
   readonly settings: Settings;
   /** Whether the organization lets its workers call its resources. */
   readonly callsResources: boolean;
+  /** What the workflows' `callResource` answers. */
+  readonly resourceAnswer: unknown;
   /** What the internal `take` answers. */
   readonly taken: unknown;
   /** What each workflow registered. */
@@ -94,6 +96,7 @@ export const SERVER: Server = {
     maybeFeedback: Option.some({ workflow: "review", textFile: "item.md", earlierTriesFile: "earlier-tries.md", fieldsOf: (fields) => fields }),
   },
   callsResources: true,
+  resourceAnswer: { status: "found" },
   taken: TAKEN,
   registered: {
     package: { name: "review-workflow", version: "1.0.0" },
@@ -147,7 +150,7 @@ export const start = async (server: Server) => {
           ]),
         ),
         workflow: internalQueryGeneric(answering("workflow", server.registered)),
-        callResource: internalActionGeneric(answering("callResource", { status: "found" })),
+        callResource: internalActionGeneric(answering("callResource", server.resourceAnswer)),
       }),
   });
   await app.run(async ({ db }) => {
