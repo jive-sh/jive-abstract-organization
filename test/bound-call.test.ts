@@ -124,6 +124,19 @@ describe("a call on a bound bucket", () => {
     for (const more of [{ id: BUCKET }, { id: "account-1/default/other" }, { bucket: "other" }, { connection: "c:2" }])
       expect(bucket("read", "write")("putObject", { ...written, ...more })).toEqual(refused);
   });
+
+  test("makes, changes and removes the bucket itself by the permission to write, never by read alone", () => {
+    const spec = { account: "account-1", location: "default", name: "reports" };
+    const calls = [
+      { operation: "create", args: { spec }, sent: { spec } },
+      { operation: "update", args: { changes: {} }, sent: { id: BUCKET, changes: {} } },
+      { operation: "remove", args: {}, sent: { id: BUCKET } },
+    ];
+    for (const { operation, args, sent } of calls) {
+      expect(bucket("write")(operation, args)).toEqual(Option.some(sent));
+      expect(bucket("read")(operation, args)).toEqual(refused);
+    }
+  });
 });
 
 test("a call on a service that takes data only never names an id", () => {

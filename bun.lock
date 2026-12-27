@@ -14,7 +14,7 @@
         "jive-resource-provider-classifier": "0.2.1",
         "jive-resource-provider-compute": "0.2.1",
         "jive-resource-provider-git-host": "0.2.0",
-        "jive-resource-provider-object-store": "0.3.0",
+        "jive-resource-provider-object-store": "0.3.1",
         "jive-resource-provider-skill-files": "0.2.2",
         "nanotar": "0.3.0",
       },
@@ -227,7 +227,7 @@
 
     "jive-resource-provider-git-host": ["jive-resource-provider-git-host@0.2.0", "", { "dependencies": { "jive-abstract-resource-provider": "0.3.1" }, "peerDependencies": { "convex": "^1.48.0", "effect": "^4.0.0", "typescript": "^5.9.3" } }, "sha512-ZwzL2954VQUGWg+M2YK0/xQsKLBuLh0cg3JCFG/ccgJGz4AFDrKyFFl/29jfnko44MqX6gXC8aUXJxUNm5ku2A=="],
 
-    "jive-resource-provider-object-store": ["jive-resource-provider-object-store@0.3.0", "", { "dependencies": { "jive-abstract-resource-provider": "0.3.1" }, "peerDependencies": { "convex": "^1.48.0", "effect": "^4.0.0", "typescript": "^5.9.3" } }, "sha512-J4OHa4SHeykZq4mo0yN0xIjQpAXaFv+UsKq0c8d0TXASTvC2t/cukHMsl6ac/c1UuNUK50zOw5HY9rkGr+23Og=="],
+    "jive-resource-provider-object-store": ["jive-resource-provider-object-store@0.3.1", "", { "dependencies": { "jive-abstract-resource-provider": "0.3.1" }, "peerDependencies": { "convex": "^1.48.0", "effect": "^4.0.0", "typescript": "^5.9.3" } }, "sha512-w40FPZXZtKpQNPWV4e6Gi7Xh/mUY080XLN/GS14ql4yo7c4tsCXF/cJvc2XlWjFmoThabuVCOr0j/Mui/Q2kcw=="],
 
     "jive-resource-provider-skill-files": ["jive-resource-provider-skill-files@0.2.2", "", { "dependencies": { "jive-abstract-resource-provider": "0.3.1" }, "peerDependencies": { "@jive-sh/workflow-platform": "^2.2.0 || ^4.0.0 || ^5.0.0", "convex": "^1.48.0", "effect": "^4.0.0", "typescript": "^5.9.3" }, "optionalPeers": ["@jive-sh/workflow-platform"] }, "sha512-TuPG9e6W7YpA2EZKpsPzrxhJehCLwDHmk7w03a1sFUa+VjQKIyi7nAwIExg9kThrQhVqFEC7N/3JCUxvR6ztOQ=="],
 

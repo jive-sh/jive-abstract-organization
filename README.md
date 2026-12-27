@@ -1271,5 +1271,8 @@ Upgrading to 0.67.0: `jive-organization cicd audit` runs jive-abstract-library 0
 type-checks every TypeScript file git tracks, where it only named those that no `tsconfig.json` reads, and it refuses a variable declared
 with an exclamation mark (`let backend!: Backend`), which TypeScript lets code read before it holds anything.
 
+Upgrading to 0.68.0: a workflow's step that makes, changes or removes a bucket itself declares `write` on it. Before, `read` was enough,
+though no connector does any of the three yet.
+
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.
