@@ -8,7 +8,7 @@ import {
 } from "@jive-sh/workflow-platform";
 import type { GenericId } from "convex/values";
 import { Array, Option, Record } from "effect";
-import type { ConnectorInventory } from "../connectors/inventory";
+import { NO_WINDOWS, type ConnectorInventory } from "../connectors/inventory";
 import { findGroup, permissionsOf, resourcesOfStep, type WorkflowDeclarations } from "./declarations";
 import { groupsOf, type Group, type ModelReport } from "./model-offers";
 import { workflowHolder, type Bindings, type Reads } from "./resources";
@@ -34,6 +34,17 @@ interface Reading {
   /** What the platform is told of the model. */
   readonly shown: ActivityModelBinding;
 }
+
+type Windows = NonNullable<ActivityModelBinding["windows"]>;
+/** What is said of a model's allowance: null where nobody said it. */
+const allowanceOf = (maybeWindows: Option.Option<Windows>): Pick<ActivityModelBinding, "windows"> =>
+  Option.match(maybeWindows, { onNone: () => NO_WINDOWS, onSome: (windows) => ({ windows }) });
+/** The lookup the platform asks for each choice of a group. It answers nothing for a model without a reading. */
+const shownModel = (findModel: (choice: ModelChoice) => Option.Option<Reading>) => (choice: ModelChoice) => {
+  const maybeReading = findModel(choice);
+  if (Option.isNone(maybeReading)) return;
+  return maybeReading.value.shown;
+};
 
 export const isGeneration = ({ provider, type }: Pick<BoundResource, "provider" | "type">): boolean =>
   provider === "agentic" && type === "generative-inference";
@@ -127,12 +138,12 @@ export class OrganizationModels {
   /** What a worker's report says of one of its own models. */
   private readOffer({ resource, model }: ModelChoice, maybeReport: Option.Option<ModelReport>): Option.Option<ActivityModelBinding> {
     const maybeOffer = Option.flatMap(maybeReport, ({ offers }) => Array.findFirst(offers, (one) => one.resource === resource && one.model === model));
-    return Option.map(maybeOffer, ({ connector, available, windows, plan }) => ({
+    return Option.map(maybeOffer, (offer) => ({
       icon: "",
-      connector,
-      available,
-      windows: Option.getOrNull(Option.fromNullishOr(windows)),
-      ...Record.getSomes({ plan: Option.fromUndefinedOr(plan) }),
+      connector: offer.connector,
+      available: offer.available,
+      ...allowanceOf(Option.fromNullishOr(offer.windows)),
+      ...Record.getSomes({ plan: Option.fromUndefinedOr(offer.plan) }),
     }));
   }
 
@@ -140,7 +151,7 @@ export class OrganizationModels {
   private async readModels(ctx: Reads, workflow: string, groups: ReadonlyArray<Group>, bound: Bindings, maybeReport: Option.Option<ModelReport>) {
     const local = this.declarations.workerResources(workflow);
     const readings = new Map<string, Option.Option<ActivityModelBinding>>();
-    const windows = new Map<string, ActivityModelBinding["windows"]>();
+    const windows = new Map<string, Option.Option<Windows>>();
     const models = new Map<string, Reading>();
     const read = async (choice: ModelChoice, account: Account, binding: BoundResource): Promise<Option.Option<ActivityModelBinding>> => {
       const id = JSON.stringify([account.connection, account.instance, binding.provider, binding.type, choice.model]);
@@ -171,14 +182,14 @@ export class OrganizationModels {
       const maybeReading = await read(choice, account, binding);
       if (Option.isNone(maybeReading)) continue;
       const allowance = isProvided ? resource : binding.connection;
-      if (!windows.has(allowance)) windows.set(allowance, maybeReading.value.windows);
+      if (!windows.has(allowance)) windows.set(allowance, Option.fromNullishOr(maybeReading.value.windows));
       const maybeSlot = await this.findSlot(ctx, account);
       models.set(keyOf(choice), {
         binding,
         maybeSlot,
         shown: {
           ...maybeReading.value,
-          windows: Option.getOrNull(Option.fromNullishOr(windows.get(allowance))),
+          ...allowanceOf(Option.flatten(Option.fromUndefinedOr(windows.get(allowance)))),
           available: maybeReading.value.available && Option.isSome(maybeSlot),
           // Only tells the platform which choices share a subscription. It publishes a number in its place.
           account: JSON.stringify([isProvided ? "worker" : "connection", allowance]),
@@ -191,9 +202,7 @@ export class OrganizationModels {
   /** The first model of a group that a run may take now. */
   async selectModel(ctx: Reads, workflow: string, group: Group, bound: Bindings, maybeReport: Option.Option<ModelReport>): Promise<Option.Option<FreeModel>> {
     const findModel = await this.readModels(ctx, workflow, [group], bound, maybeReport);
-    const maybeSelected = Option.fromNullOr(
-      firstAvailableModel({ group, resolve: (choice) => Option.getOrUndefined(Option.map(findModel(choice), ({ shown }) => shown)) }),
-    );
+    const maybeSelected = Option.fromNullOr(firstAvailableModel({ group, resolve: shownModel(findModel) }));
     return Option.flatMap(maybeSelected, ({ resource, model, connector }) =>
       Option.flatMap(findModel({ resource, model }), ({ binding, maybeSlot }) =>
         Option.map(maybeSlot, (slot) => ({ resource, binding, ...slot, maybeChoice: Option.some({ resource, model, connector }) })),
@@ -245,6 +254,6 @@ export class OrganizationModels {
   async readGroups(ctx: Reads, workflow: string, bound: Bindings, maybeReport: Option.Option<ModelReport>) {
     const graph = Option.getOrThrow(this.declarations.findGraph(workflow));
     const findModel = await this.readModels(ctx, workflow, Object.values(groupsOf(graph)), bound, maybeReport);
-    return activityModelGroups({ graph, resolve: (choice) => Option.getOrUndefined(Option.map(findModel(choice), ({ shown }) => shown)) });
+    return activityModelGroups({ graph, resolve: shownModel(findModel) });
   }
 }

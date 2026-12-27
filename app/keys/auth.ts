@@ -108,8 +108,8 @@ export const isLiveComputeLaunch = async (db: LaunchReader, organization: string
   try {
     const maybeLaunch = await findLiveLaunch(db, device, workflows);
     // A launch from before receipts names no organization: this server's own is the only one it can be of.
-    return Option.exists(maybeLaunch, ({ receipt }) =>
-      Option.match(Option.fromUndefinedOr(receipt), { onNone: () => true, onSome: (one) => one.organization === organization }),
+    return Option.exists(maybeLaunch, (launch) =>
+      Option.match(Option.fromUndefinedOr(launch.receipt), { onNone: () => true, onSome: (receipt) => receipt.organization === organization }),
     );
   } catch {
     return false;

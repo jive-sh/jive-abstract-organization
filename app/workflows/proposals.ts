@@ -82,16 +82,10 @@ export const proposalFunctions = (input: { readonly organization: string }) => {
       args: { workflow: v.string(), ref: v.string() },
       handler: async (ctx, args) => {
         await member(ctx);
-        return Option.getOrNull(
-          Option.map(await findProposal(ctx, args), ({ workflow, ref, title, source, graph, updatedAt }) => ({
-            workflow,
-            ref,
-            title,
-            source,
-            graph,
-            updatedAt,
-          })),
-        );
+        const maybeProposal = await findProposal(ctx, args);
+        if (Option.isNone(maybeProposal)) return answerNull();
+        const { workflow, ref, title, source, graph, updatedAt } = maybeProposal.value;
+        return { workflow, ref, title, source, graph, updatedAt };
       },
     }),
     /** Adds a proposal, or replaces the one under the same workflow and ref. A graph the platform would refuse to run is refused. */

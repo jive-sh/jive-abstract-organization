@@ -1,7 +1,7 @@
 import { generativeResourceNames, type BoundResource } from "@jive-sh/workflow-platform";
 import { makeFunctionReference, type GenericActionCtx } from "convex/server";
 import { v, type Infer, type ObjectType } from "convex/values";
-import { Option, Predicate, Record } from "effect";
+import { Equal, Option, Predicate, Record } from "effect";
 import { resourceFunctionOf } from "../connectors/resource-function";
 import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflows";
 import { findGroup, permissionsOf } from "./declarations";
@@ -45,9 +45,11 @@ export const runResourceReader = ({ installed, declarations, resources, models }
     Option.fromNullOr(await ctx.runQuery(installed(workflow).component.worker.runOf, { run }));
 
   /** A resource that is no model of the step's: any live run of the step may call it, but a model by none that didn't take it. */
-  const ofOrdinary = async (ctx: Reads, { workflow, step, run, generation }: Infer<typeof asked>, resolved: Bound): Promise<ResourceOfTaken> => {
-    if (generation === true || isGeneration(resolved.bound)) return refused("inference requires the run's selected model resource");
-    const maybeId = Option.fromUndefinedOr(run);
+  const ofOrdinary = async (ctx: Reads, args: Infer<typeof asked>, resolved: Bound): Promise<ResourceOfTaken> => {
+    const { workflow, step } = args;
+    if (Option.contains(Option.fromUndefinedOr(args.generation), true) || isGeneration(resolved.bound))
+      return refused("inference requires the run's selected model resource");
+    const maybeId = Option.fromUndefinedOr(args.run);
     if (Option.isNone(maybeId)) return refused("resource calls require a running step");
     const isOwn = Option.exists(
       await readRun(ctx, workflow, maybeId.value),
@@ -67,7 +69,7 @@ export const runResourceReader = ({ installed, declarations, resources, models }
     const { bound } = resolved;
     const { graph } = installed(workflow).definition;
     const maybeStep = declarations.findStep(workflow, step);
-    const namesGroup = Option.exists(maybeStep, ({ modelGroup }) => Option.isSome(Option.fromUndefinedOr(modelGroup)));
+    const namesGroup = Option.exists(maybeStep, (one) => Option.isSome(Option.fromUndefinedOr(one.modelGroup)));
     const isCandidate = Option.exists(maybeStep, (one) => generativeResourceNames(graph, one).includes(resource));
     const maybeId = Option.fromUndefinedOr(args.run);
     const maybeClaim = Option.filter(
@@ -81,7 +83,7 @@ export const runResourceReader = ({ installed, declarations, resources, models }
     if (Option.isNone(maybeRun)) return refused("the inference resource requires a live run of this step");
     if (Option.isNone(maybeClaim)) return refused("the run did not take this inference resource");
     const [run, claim] = [maybeRun.value, maybeClaim.value];
-    const isSame = (name: keyof BoundResource): boolean => bound[name] === claim.binding[name];
+    const isSame = (name: keyof BoundResource): boolean => Equal.equals(Option.fromUndefinedOr(bound[name]), Option.fromUndefinedOr(claim.binding[name]));
     if (!(isSame("connection") && isSame("instance") && isSame("provider") && isSame("type") && isSame("immutableId"))) {
       return refused("the inference resource binding changed after the run took it");
     }

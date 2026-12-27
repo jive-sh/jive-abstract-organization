@@ -12,7 +12,7 @@ import {
 import { ConvexError, v } from "convex/values";
 import { budgetsValidator, generativeResourceNames, placeRefValidator, SpendingLimit, type activityModelGroups } from "@jive-sh/workflow-platform";
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js";
-import { Option, Record } from "effect";
+import { Option, Predicate, Record } from "effect";
 import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflows";
 import { workflowsPaused, writeWorkflowPause, type AdmissionModel } from "./admission";
 import { installedWorkflowsOf, readInstalledOverview, type OrganizationWorkflow } from "./installed";
@@ -30,10 +30,13 @@ const spendingMutation: MutationBuilder<SpendingModel, "public"> = mutationGener
 type Run =
   FunctionReturnType<ComponentApi["steps"]["stepRuns"]>["page"][number] | NonNullable<FunctionReturnType<ComponentApi["tasks"]["get"]>>["stepRuns"][number];
 /** Historical labels come from the claim. Keep the private resource reference inside the component. */
-const memberRun = <One extends Run>({ modelChoice, ...run }: One) => ({
-  ...run,
-  ...Record.getSomes({ modelChoice: Option.map(Option.fromUndefinedOr(modelChoice), ({ model, connector }) => ({ model, connector })) }),
-});
+const memberRun = <One extends Run>(run: One) => {
+  const { modelChoice: _modelChoice, ...shown } = run;
+  return {
+    ...shown,
+    ...Record.getSomes({ modelChoice: Option.map(Option.fromUndefinedOr(run.modelChoice), ({ model, connector }) => ({ model, connector })) }),
+  };
+};
 
 type Counts = FunctionReturnType<ComponentApi["workflows"]["counts"]>;
 /** The organization's own readings of a workflow, which know the accounts its connectors have: `workflowFunctions` makes both. */
@@ -112,11 +115,11 @@ export const workflowViewFunctions = (input: {
       handler: async (ctx, args) => {
         await member(ctx);
         const { component, definition } = installed(args.workflow);
-        const runtime = await ctx.runQuery(component.steps.activityRuntime, args);
-        const hasGroups = Option.isSome(Option.fromUndefinedOr(definition.graph.modelGroups));
-        if (!hasGroups || Option.isNone(Option.fromNullOr(runtime))) return runtime;
+        const runtime: unknown = await ctx.runQuery(component.steps.activityRuntime, args);
+        const maybeRuntime = Option.liftPredicate(Predicate.isObject)(runtime);
+        if (Option.isNone(maybeRuntime) || Option.isNone(Option.fromUndefinedOr(definition.graph.modelGroups))) return runtime;
         const maybeGroups = Option.fromNullOr(await ctx.runQuery(own.modelGroups, { workflow: args.workflow }));
-        return { ...runtime, ...Record.getSomes({ modelGroups: maybeGroups }) };
+        return { ...maybeRuntime.value, ...Record.getSomes({ modelGroups: maybeGroups }) };
       },
     }),
     /** The tasks on each line, in each step and at each end state of a workflow. */
@@ -209,7 +212,9 @@ export const workflowViewFunctions = (input: {
       handler: async (ctx, args) => {
         await member(ctx);
         const maybeTask = Option.fromNullOr(await ctx.runQuery(componentOf(args.workflow).tasks.get, { task: args.task }));
-        return Option.getOrNull(Option.map(maybeTask, ({ stepRuns, ...task }) => ({ ...task, stepRuns: stepRuns.map(memberRun) })));
+        if (Option.isNone(maybeTask)) return answerNull();
+        const { stepRuns, ...task } = maybeTask.value;
+        return { ...task, stepRuns: stepRuns.map(memberRun) };
       },
     }),
   };

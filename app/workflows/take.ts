@@ -5,7 +5,7 @@ import { compareValues, v, type ObjectType } from "convex/values";
 import { Array, Equal, Option, Order, Record } from "effect";
 import { findGroup, resourcesOfStep } from "./declarations";
 import type { Installation, WorkflowModel } from "./installation";
-import { findPackage, type InstalledWorkflow } from "./installed";
+import { findPackage, NOT_REGISTERED, type InstalledWorkflow } from "./installed";
 import { modelReport, permittedOffers, type ModelReport } from "./model-offers";
 import type { FreeModel } from "./models";
 import { readSpendingLimit } from "./spending-limit";
@@ -65,13 +65,14 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
     );
     if (Option.isNone(maybePreparation)) return false;
     const { component, definition } = installed(maybeName.value);
+    const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow: maybeName.value }));
     return computeTakeAllowed({
       db: ctx.db,
       device: worker,
       steps,
       definition,
       ...Record.getSomes({ workerScopedPool: Option.fromUndefinedOr(maybePreparation.value.workerScopedPool) }),
-      registered: await ctx.runQuery(component.workflows.get, { workflow: maybeName.value }),
+      ...Option.match(maybeRegistered, { onNone: () => NOT_REGISTERED, onSome: (registered) => ({ registered }) }),
       requirements: await resources.requirementsFor(ctx, maybeName.value),
     });
   };
@@ -80,7 +81,7 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
   const readReports = async (ctx: Context, args: Taking): Promise<Reported> => {
     const reports = new Map<string, ModelReport>();
     const draining = new Map<string, WorkflowGraph>();
-    const mayOffer = args.managed === true && args.modelGroups === true;
+    const mayOffer = Option.contains(Option.fromUndefinedOr(args.managed), true) && Option.contains(Option.fromUndefinedOr(args.modelGroups), true);
     for (const { workflow, account, device, version, offers } of Option.getOrElse(Option.fromUndefinedOr(args.modelReports), () => [])) {
       if (device !== args.worker || isComputeDevice(device) || !args.steps.some((one) => one.workflow === workflow)) continue;
       const { component, definition } = installed(workflow);
@@ -89,7 +90,10 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
       const maybeKnown = Option.filter(Option.all({ source: findPackage(definition), registered: maybeRegistered }), ({ source, registered }) =>
         Option.exists(
           Option.fromUndefinedOr(registered.package),
-          (one) => one.version === version && one.name === source.name && one.repository === source.repository,
+          (one) =>
+            one.version === version &&
+            one.name === source.name &&
+            Equal.equals(Option.fromUndefinedOr(one.repository), Option.fromUndefinedOr(source.repository)),
         ),
       );
       if (grants.length === 0 || Option.isNone(maybeKnown)) continue;
@@ -154,12 +158,12 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
     const using = (model: FreeModel): Eligible => ({ offered, drainOnly: false, maybeModel: Option.some(model) });
     if (Option.isSome(Option.fromUndefinedOr(step.modelGroup))) {
       const maybeGroup = findGroup(graph, step);
-      if (args.modelGroups !== true || Option.isNone(maybeGroup) || !(await isWaiting())) return Option.none();
+      if (!Option.contains(Option.fromUndefinedOr(args.modelGroups), true) || Option.isNone(maybeGroup) || !(await isWaiting())) return Option.none();
       return Option.map(await models.selectModel(ctx, name, maybeGroup.value, await readBound(), maybeReport), using);
     }
     const names = generativeResourceNames(graph, step);
     if (names.length === 0) return Option.some({ offered, drainOnly: false, maybeModel: Option.none() });
-    if (args.modelPriority !== true || !(await isWaiting())) return Option.none();
+    if (!Option.contains(Option.fromUndefinedOr(args.modelPriority), true) || !(await isWaiting())) return Option.none();
     return Option.map(await models.findAvailableModel(ctx, name, names, await readBound()), using);
   };
 

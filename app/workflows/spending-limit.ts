@@ -39,9 +39,9 @@ const findRow = async (ctx: Reads) => Option.fromNullOr(await ctx.db.query("spen
 export const readSpendingLimit = async (ctx: Reads): Promise<SpendingLimit.SpendingLimitState> => {
   const maybeRow = await findRow(ctx);
   return SpendingLimit.judgeSpending({
-    limit: Option.flatMap(maybeRow, ({ limit }) => Option.fromUndefinedOr(limit)),
-    reading: Option.flatMap(maybeRow, ({ reading }) => Option.fromUndefinedOr(reading)),
-    failedSince: Option.flatMap(maybeRow, ({ failedSince }) => Option.fromUndefinedOr(failedSince)),
+    limit: Option.flatMap(maybeRow, (row) => Option.fromUndefinedOr(row.limit)),
+    reading: Option.flatMap(maybeRow, (row) => Option.fromUndefinedOr(row.reading)),
+    failedSince: Option.flatMap(maybeRow, (row) => Option.fromUndefinedOr(row.failedSince)),
   });
 };
 
@@ -66,7 +66,7 @@ export const setSpendingLimit = (ctx: Writes, input: { readonly limit: number; r
 export const recordSpendingReading = async (ctx: Writes, input: { readonly read: (typeof spendingReadArgs.read)["type"] }): Promise<void> => {
   const { read } = input;
   const at = read.kind === "read" ? read.reading.readAt : read.failure.at;
-  const isOlder = Option.exists(await findRow(ctx), ({ reading }) => Option.exists(Option.fromUndefinedOr(reading), ({ readAt }) => readAt > at));
+  const isOlder = Option.exists(await findRow(ctx), (row) => Option.exists(Option.fromUndefinedOr(row.reading), ({ readAt }) => readAt > at));
   if (isOlder) return;
   await writeRow(
     ctx,

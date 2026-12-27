@@ -16,16 +16,21 @@ export interface LaunchReader {
  * legacy launch has no step. It keeps the original one-workflow scope until its deadline.
  */
 export const findLiveLaunch = async (db: LaunchReader, device: string, workflows: ReadonlyArray<string>): Promise<Option.Option<Launch>> => {
-  const row = await db
-    .query("computeLaunches")
-    .withIndex("by_worker", (q) => q.eq("worker", device.slice("compute:".length)))
-    .unique();
+  const maybeRow = Option.fromNullOr(
+    await db
+      .query("computeLaunches")
+      .withIndex("by_worker", (q) => q.eq("worker", device.slice("compute:".length)))
+      .unique(),
+  );
   const isFor = (maybeWorkflow: Option.Option<string>, holder: string) =>
     Option.exists(maybeWorkflow, (workflow) => workflows.length === 1 && workflows.includes(workflow) && holder === workflowHolder(workflow));
   return Option.filter(
-    Option.fromNullOr(row),
-    ({ workflow, holder, state, result, deadline }) =>
-      isFor(Option.fromNullOr(workflow), holder) && state !== "ended" && Option.isNone(Option.fromUndefinedOr(result)) && deadline > Date.now(),
+    maybeRow,
+    (launch) =>
+      isFor(Option.fromNullOr(launch.workflow), launch.holder) &&
+      launch.state !== "ended" &&
+      Option.isNone(Option.fromUndefinedOr(launch.result)) &&
+      launch.deadline > Date.now(),
   );
 };
 
@@ -45,7 +50,7 @@ export const machineLaunchUses: ResourceUseRecords = {
       .collect();
     return findNewest(
       launches.flatMap((launch) => {
-        if (launch.resource !== resource || launch.state !== "ended") return [];
+        if (!Option.contains(Option.fromUndefinedOr(launch.resource), resource) || launch.state !== "ended") return [];
         const maybeResult = Option.filter(Option.fromUndefinedOr(launch.result), (result) => !NEUTRAL_ENDS.has(result));
         if (Option.isNone(maybeResult) && Option.isSome(Option.fromUndefinedOr(launch.result))) return [];
         const exit = Option.match(Option.fromNullishOr(launch.exitCode), { onNone: () => "", onSome: (code) => ` (exit ${code})` });

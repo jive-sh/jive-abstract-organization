@@ -220,11 +220,16 @@ export const adminClient = (input: { readonly url: string; readonly key: Redacte
   return client;
 };
 
+/** Convex takes a component's path as an argument before the function's own, undefined for the app itself. */
+const encodeAdminCall = Schema.encodeSync(
+  Schema.Tuple([Schema.String, Schema.OptionFromUndefinedOr(Schema.String), Schema.Record(Schema.String, Schema.Unknown)]),
+);
+
 /** Runs any function of the app, or of the component at `maybeComponent`, internal ones included, as the deployment's admin. */
-const runAsAdmin = (
+export const runAsAdmin = (
   input: { readonly url: string; readonly key: Redacted.Redacted<string> },
   call: { readonly maybeComponent: Option.Option<string>; readonly name: string; readonly args: Readonly<Record<string, unknown>> },
-): Promise<unknown> => adminClient(input).function(call.name, Option.getOrUndefined(call.maybeComponent), call.args);
+): Promise<unknown> => adminClient(input).function(...encodeAdminCall([call.name, call.maybeComponent, call.args]));
 
 /** A deployment without the plan export cannot opt in to connector migration. */
 const confirmMigrationPlanAbsent = (input: { readonly url: string; readonly key: Redacted.Redacted<string> }) =>
@@ -458,7 +463,7 @@ export class ConvexCliDeployer implements IConvexDeployer {
         if (requiredMoveExports.every(exportsInternal)) yield* moveConnections({ organization: setup.organization, access: deploymentAccess });
         yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:register`, "{}"]);
       });
-      if (!prepares) return yield* heldSteps;
+      if (!prepares) return yield* Effect.asVoid(heldSteps);
       const activate = convex(["run", "computeLauncher:prepare", JSON.stringify({ organization: setup.organization, activate: true })]);
       // A failure reopens starts unless the bindings may be mixed. Before the first bind and after the last one returns,
       // a machine can reach only what it could before this deploy or after it succeeds: the migration commits whole, each

@@ -6,18 +6,18 @@ import { deviceResources, groupsOf, type Group, type WorkerModelResources } from
 type Step = WorkflowGraph["steps"][number];
 
 /** The resources a step's access lists. */
-export const resourcesOfStep = ({ access }: Step): ReadonlyArray<string> =>
+export const resourcesOfStep = (step: Step): ReadonlyArray<string> =>
   Option.getOrElse(
-    Option.flatMap(Option.fromUndefinedOr(access), ({ resources }) => Option.fromUndefinedOr(resources)),
+    Option.flatMap(Option.fromUndefinedOr(step.access), (access) => Option.fromUndefinedOr(access.resources)),
     () => [],
   );
 
 /** What may be done with a declared resource. A declaration that says nothing permits nothing. */
-export const permissionsOf = ({ permissions }: ResourceDeclaration): ReadonlyArray<string> => Option.getOrElse(Option.fromUndefinedOr(permissions), () => []);
+export const permissionsOf = (declared: ResourceDeclaration): ReadonlyArray<string> => Option.getOrElse(Option.fromUndefinedOr(declared.permissions), () => []);
 
 /** The models a step's agent may take one of: none for a step that names no group, or one its workflow doesn't declare. */
-export const findGroup = (graph: WorkflowGraph, { modelGroup }: Step): Option.Option<Group> =>
-  Option.flatMap(Option.fromUndefinedOr(modelGroup), (name) => Record.get(groupsOf(graph), name));
+export const findGroup = (graph: WorkflowGraph, step: Step): Option.Option<Group> =>
+  Option.flatMap(Option.fromUndefinedOr(step.modelGroup), (name) => Record.get(groupsOf(graph), name));
 
 /** What the organization's installed workflows declare: their steps, the resources they depend on and the models they may use. */
 export class WorkflowDeclarations {
@@ -42,7 +42,7 @@ export class WorkflowDeclarations {
   /** Each resource a workflow depends on, by its name: nothing for a workflow that isn't installed. */
   resourcesOf(workflow: string): Readonly<Record<string, ResourceDeclaration>> {
     return Option.getOrElse(
-      Option.flatMap(this.findGraph(workflow), ({ resources }) => Option.fromUndefinedOr(resources)),
+      Option.flatMap(this.findGraph(workflow), (graph) => Option.fromUndefinedOr(graph.resources)),
       () => ({}),
     );
   }

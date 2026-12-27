@@ -42,7 +42,8 @@ const Report = Schema.Struct({
 const decodeReport = Schema.decodeUnknownOption(Schema.fromJsonString(Report));
 const encodeReport = Schema.encodeSync(Report);
 const isAccepted = Schema.is(Schema.Struct({ status: Schema.Literal("accepted") }));
-const answerOnly = (status: number) => new Response(Option.getOrNull(Option.none()), { status });
+const NO_BODY = Schema.encodeSync(Schema.Tuple([Schema.OptionFromNullOr(Schema.Never)]))([Option.none()]);
+const answerOnly = (status: number) => new Response(...NO_BODY, { status });
 
 const maybeText = Option.liftPredicate(Predicate.isString);
 
@@ -117,12 +118,13 @@ export const computeFunctions = (input: {
         holder: v.union(v.object({ repository: v.string() }), v.object({ account: v.literal("self") })),
         grants: v.array(v.object({ resourceType: v.string(), instance: v.string(), permission: v.string(), immutableId: v.optional(v.string()) })),
       },
-      handler: async (ctx, { connection: named, holder, grants }) => {
-        const found = await resolve(ctx, Option.fromUndefinedOr(named));
+      handler: async (ctx, args) => {
+        const { holder, grants } = args;
+        const found = await resolve(ctx, Option.fromUndefinedOr(args.connection));
         if (Result.isFailure(found)) return found.failure;
         const { caller, connection } = found.success;
         if (caller.kind !== "person" || caller.role !== "owner") return refused("Only an owner of this organization may grant compute.");
-        if (grants.some(({ immutableId }) => Option.isSome(Option.fromUndefinedOr(immutableId))))
+        if (grants.some((grant) => Option.isSome(Option.fromUndefinedOr(grant.immutableId))))
           return refused(`${system} compute grants accept resource names only.`);
         if ("repository" in holder && !/^[0-9]{1,20}$/.test(holder.repository)) return refused("A repository is named by its GitHub repository id.");
         const granted = "repository" in holder ? `repository:${holder.repository}` : caller.holder;
@@ -138,27 +140,27 @@ export const computeFunctions = (input: {
     /** Starts a worker from `spec`, the compute provider's worker spec, passed to the connector, which checks it, unchanged. */
     run: action({
       args: { ...identity, spec: v.any() },
-      handler: async (ctx, { connection, spec }) => await run(ctx, Option.fromUndefinedOr(connection), { spec }),
+      handler: async (ctx, args) => await run(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }),
     }),
     /** A worker: its state, exit code and output, before and after its machine is gone. */
     get: action({
       args: { ...identity, id: v.string() },
-      handler: async (ctx, { connection, id }) => await get(ctx, Option.fromUndefinedOr(connection), { id }),
+      handler: async (ctx, args) => await get(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }),
     }),
     /** Removes a worker at once. */
     remove: action({
       args: { ...identity, id: v.string() },
-      handler: async (ctx, { connection, id }) => await remove(ctx, Option.fromUndefinedOr(connection), { id }),
+      handler: async (ctx, args) => await remove(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }),
     }),
     /** Makes a filesystem, which workers granted `mount` on it may mount. */
     createFilesystem: action({
       args: { ...identity, spec: v.any() },
-      handler: async (ctx, { connection, spec }) => await createFilesystem(ctx, Option.fromUndefinedOr(connection), { spec }),
+      handler: async (ctx, args) => await createFilesystem(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }),
     }),
     /** Removes a filesystem. */
     removeFilesystem: action({
       args: { ...identity, id: v.string() },
-      handler: async (ctx, { connection, id }) => await removeFilesystem(ctx, Option.fromUndefinedOr(connection), { id }),
+      handler: async (ctx, args) => await removeFilesystem(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }),
     }),
     /** The path `workerReport` is routed at in the app's `http.ts`. */
     workerReportPath: workerReportPath(system),

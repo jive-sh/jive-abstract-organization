@@ -151,7 +151,7 @@ const SMALLEST_ASSERTION_BYTES = 37 + 32;
 export const refuseAnotherSitesAssertion = async ({ rpId, signedBytes }: { readonly rpId: string; readonly signedBytes: ArrayBuffer }): Promise<void> => {
   const site = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rpId)));
   const named = new Uint8Array(signedBytes).subarray(0, site.length);
-  if (signedBytes.byteLength < SMALLEST_ASSERTION_BYTES || site.some((byte, index) => named[index] !== byte)) {
+  if (signedBytes.byteLength < SMALLEST_ASSERTION_BYTES || site.some((byte, index) => !Option.contains(Option.fromUndefinedOr(named[index]), byte))) {
     refuseInput(`signedBytes must be a WebAuthn assertion for ${rpId}.`);
   }
 };

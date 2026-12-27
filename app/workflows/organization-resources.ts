@@ -54,11 +54,13 @@ export class OrganizationResources {
   ) {}
 
   private async findBinding(ctx: Reads, { workflow, resource }: OfWorkflow): Promise<Option.Option<DocumentByName<ResourceDataModel, "resourceBindings">>> {
-    const row = await ctx.db
-      .query("resourceBindings")
-      .withIndex("by_workflow_resource", (q) => q.eq("workflow", workflow).eq("resource", resource))
-      .unique();
-    return Option.map(Option.fromNullOr(row), (binding) => ({ ...binding, instance: canonicalBindingId(binding, binding.instance) }));
+    const maybeRow = Option.fromNullOr(
+      await ctx.db
+        .query("resourceBindings")
+        .withIndex("by_workflow_resource", (q) => q.eq("workflow", workflow).eq("resource", resource))
+        .unique(),
+    );
+    return Option.map(maybeRow, (binding) => ({ ...binding, instance: canonicalBindingId(binding, binding.instance) }));
   }
 
   private async computeAvailable(
@@ -70,10 +72,10 @@ export class OrganizationResources {
     const maybeInstallation = Option.fromNullOr(await ctx.db.query("computePreparation").unique());
     const isInstalled = Option.exists(
       maybeInstallation,
-      ({ mount, workerScopedPool }) =>
-        connection.startsWith(`${mount}:`) &&
+      (prepared) =>
+        connection.startsWith(`${prepared.mount}:`) &&
         Option.getOrElse(
-          Option.map(Option.fromUndefinedOr(workerScopedPool), (pool) => (type === "worker" ? instance === pool : instance.startsWith(`${pool}/`))),
+          Option.map(Option.fromUndefinedOr(prepared.workerScopedPool), (pool) => (type === "worker" ? instance === pool : instance.startsWith(`${pool}/`))),
           () => true,
         ),
     );
@@ -87,10 +89,10 @@ export class OrganizationResources {
   private async resolve(ctx: Reads, input: OfWorkflow, declared: ResourceDeclaration): Promise<Result.Result<BoundResource, string>> {
     const maybeBinding = await this.findBinding(ctx, input);
     if (Option.isNone(maybeBinding)) return Result.fail("the organization bound it to nothing");
-    const { connection, provider, type, instance, immutableId } = maybeBinding.value;
+    const { connection, provider, type, instance } = maybeBinding.value;
     if (!isSameType(maybeBinding.value, declared))
       return Result.fail(`it is bound as a ${inWords(maybeBinding.value)}, and the workflow now declares a ${inWords(declared)}`);
-    const maybeImmutableId = Option.fromUndefinedOr(immutableId);
+    const maybeImmutableId = Option.fromUndefinedOr(maybeBinding.value.immutableId);
     const bound = { connection, provider, type, instance, ...Record.getSomes({ immutableId: maybeImmutableId }) };
     if (provider === "compute") {
       const maySupportPin = Option.exists(this.inventory.findAddress(connection), ({ connector }) => connector.identity.system === "digitalocean");
@@ -265,7 +267,7 @@ export class OrganizationResources {
         if (Option.isSome(maybePin) && system !== "digitalocean")
           throw refusal("ResourcePinInvalid", "The installed connector does not support the filesystem mount pin.");
         // The connector combines matching grants. A second grant must authorize the same share.
-        if (Option.exists(Option.fromUndefinedOr(pins.get(instance)), (other) => !Equal.equals(other, maybePin))) {
+        if (Option.exists(Option.fromUndefinedOr(pins.get(instance)), (maybeOther) => !Equal.equals(maybeOther, maybePin))) {
           throw refusal("ResourcePinConflict", `Mount bindings for ${instance} on ${connection} must agree on the immutable share ID.`);
         }
         pins.set(instance, maybePin);
@@ -349,9 +351,15 @@ export class OrganizationResources {
   async moveBindings(ctx: Writes, { from, to }: { readonly from: string; readonly to: string }): Promise<number> {
     const bindings = (await ctx.db.query("resourceBindings").collect()).filter(({ connection }) => connection === from);
     for (const binding of bindings) {
-      const { _id, workflow, resource, instance, provider, immutableId } = binding;
+      const { _id, workflow, resource, instance, provider } = binding;
       if (Option.exists(this.declarations.findResource(workflow, resource), (declared) => isSameType(declared, binding))) {
-        await this.bind(ctx, { workflow, resource, connection: to, instance, ...Record.getSomes({ immutableId: Option.fromUndefinedOr(immutableId) }) });
+        await this.bind(ctx, {
+          workflow,
+          resource,
+          connection: to,
+          instance,
+          ...Record.getSomes({ immutableId: Option.fromUndefinedOr(binding.immutableId) }),
+        });
         continue;
       }
       await ctx.db.patch(_id, { connection: to });

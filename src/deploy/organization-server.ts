@@ -29,7 +29,7 @@ export class ConvexOrganizationServer implements IOrganizationServer {
     const answer = yield* pipe(
       Effect.tryPromise({
         try: async () => {
-          const origin = Option.match(Option.fromUndefinedOr(process.env.JIVE_ORGANIZATION_HTTP_URL), {
+          const origin = Option.match(Option.fromUndefinedOr(process.env["JIVE_ORGANIZATION_HTTP_URL"]), {
             onNone: () => organizationHttpBase(input.url),
             onSome: namedHttpBase,
           });

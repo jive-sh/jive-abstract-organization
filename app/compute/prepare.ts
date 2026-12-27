@@ -76,7 +76,7 @@ export const prepareCompute = (
       }
       const maybeState = Option.fromNullOr(await ctx.db.query("computePreparation").unique());
       if (Option.exists(maybeState, (state) => state.organization !== organization || state.mount !== mount)) throw new Error("Compute installation changed");
-      if (args.activate === true) {
+      if (Option.contains(Option.fromUndefinedOr(args.activate), true)) {
         const { _id } = Option.getOrThrowWith(
           Option.filter(maybeState, (state) => hasPool(state, input)),
           () => new Error("Prepare compute before activation"),

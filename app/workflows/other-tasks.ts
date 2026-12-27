@@ -49,7 +49,7 @@ export const otherTasks = ({ installed, declarations, checkedFields }: Installat
     const maybeTasks = Option.flatMap(maybeGraph, ({ steps }) =>
       Option.flatMap(
         Array.findFirst(steps, (one) => one.id === step),
-        ({ access }) => Option.flatMap(Option.fromUndefinedOr(access), ({ tasks }) => Option.fromUndefinedOr(tasks)),
+        (declared) => Option.flatMap(Option.fromUndefinedOr(declared.access), (access) => Option.fromUndefinedOr(access.tasks)),
       ),
     );
     return { workflow, step, task, ...Option.getOrElse(maybeTasks, () => ({ read: [], write: [] })) };

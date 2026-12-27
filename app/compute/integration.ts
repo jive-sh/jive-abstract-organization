@@ -78,14 +78,25 @@ export const computeLauncherFunctions = (input: ComputeInstallation) => {
         await requireActiveCompute(ctx.db, scope);
         return await resources.requirementsFor(ctx, workflow);
       },
-      firstAvailableModel: async (ctx, workflow, names, bound) => Option.getOrNull(await models.findAvailableModel(ctx, workflow, names, bound)),
+      firstAvailableModel: (ctx, workflow, names, bound) => models.findAvailableModel(ctx, workflow, names, bound).then(Option.getOrNull),
       modelChoiceAvailable: async (ctx, workflow, group, bound) => Option.isSome(await models.selectModel(ctx, workflow, group, bound, Option.none())),
-      workerCapability: async (...asked) => Option.getOrNull(await findWorkerCapability(...asked)),
+      workerCapability: (...asked) => findWorkerCapability(...asked).then(Option.getOrNull),
     },
     readSpendingLimit,
-    organizationIssuer: () => Option.getOrUndefined(ownIssuerOfServer()),
-    signingKey: () => Option.getOrUndefined(findSigningKey()),
-    signWorkerToken: ({ signingKey, ...token }) => signWorkerToken({ ...token, maybeSigningKey: Option.fromUndefinedOr(signingKey) }),
+    organizationIssuer: () => {
+      const maybeIssuer = ownIssuerOfServer();
+      if (Option.isNone(maybeIssuer)) return;
+      return maybeIssuer.value;
+    },
+    signingKey: () => {
+      const maybeSigningKey = findSigningKey();
+      if (Option.isNone(maybeSigningKey)) return;
+      return maybeSigningKey.value;
+    },
+    signWorkerToken: (asked) => {
+      const { signingKey: _signingKey, ...token } = asked;
+      return signWorkerToken({ ...token, maybeSigningKey: Option.fromUndefinedOr(asked.signingKey) });
+    },
   });
   return { ...platform, prepare: prepareCompute({ ...scope, components, module }) };
 };

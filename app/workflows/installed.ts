@@ -2,7 +2,7 @@ import type { ComputeLauncherInput } from "@jive-sh/workflow-platform";
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js";
 import type { GenericDataModel, GenericQueryCtx } from "convex/server";
 import { ConvexError } from "convex/values";
-import { Option, Predicate, Record } from "effect";
+import { Option, Predicate, Record, Schema } from "effect";
 import { installedByName } from "./install";
 
 /** A workflow's definition, whatever fields its tasks have and whatever its steps' code needs. */
@@ -42,6 +42,9 @@ export const installedWorkflowsOf = (input: {
   return { list, byName, installed };
 };
 
+/** What is said of a workflow that isn't registered yet. */
+export const NOT_REGISTERED = Schema.encodeSync(Schema.Struct({ registered: Schema.OptionFromNullOr(Schema.Never) }))({ registered: Option.none() });
+
 /**
  * Every installed workflow, in install order: whether it has agent steps and code steps (which its agent and CPU budgets
  * limit), and, once registered, its version, its tasks queued on lines and in steps, its tasks at each end state and its
@@ -60,17 +63,20 @@ export const readInstalledOverview = async (ctx: Pick<GenericQueryCtx<GenericDat
       name,
       usesAgents: graph.steps.some((step) => step.kind === "agent"),
       usesCode: graph.steps.some((step) => step.kind === "code"),
-      registered: Option.getOrNull(
-        Option.map(Option.all({ registered: maybeRegistered, counts: maybeCounts }), ({ registered, counts }) => ({
-          version: registered.version,
-          ...Record.getSomes({ package: Option.fromUndefinedOr(registered.package) }),
-          queued: counts.lines.filter((line) => queuedLines.has(line.line)).reduce((sum, line) => sum + line.tasks, 0),
-          inSteps: counts.steps.reduce((sum, step) => sum + step.tasks, 0),
-          ends: counts.ends,
-          budgets: counts.budgets,
-          ...Record.getSomes({ runLimit: Option.fromUndefinedOr(counts.runLimit) }),
-        })),
-      ),
+      ...Option.match(Option.all({ registered: maybeRegistered, counts: maybeCounts }), {
+        onNone: () => NOT_REGISTERED,
+        onSome: ({ registered, counts }) => ({
+          registered: {
+            version: registered.version,
+            ...Record.getSomes({ package: Option.fromUndefinedOr(registered.package) }),
+            queued: counts.lines.filter((line) => queuedLines.has(line.line)).reduce((sum, line) => sum + line.tasks, 0),
+            inSteps: counts.steps.reduce((sum, step) => sum + step.tasks, 0),
+            ends: counts.ends,
+            budgets: counts.budgets,
+            ...Record.getSomes({ runLimit: Option.fromUndefinedOr(counts.runLimit) }),
+          },
+        }),
+      }),
     });
   }
   return rows;

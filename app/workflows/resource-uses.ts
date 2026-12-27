@@ -53,7 +53,7 @@ export class StepRunUses implements ResourceUseRecords {
       // A run that chose among models used only the one it chose.
       const isAlternative = Option.exists(findGroup(graph, step), ({ choices }) => choices.some((choice) => choice.resource === resource));
       const runs = (await this.recentRuns(ctx, component, workflow, step.id)).filter(
-        ({ modelChoice }) => !isAlternative || Option.exists(Option.fromUndefinedOr(modelChoice), (choice) => choice.resource === resource),
+        (run) => !isAlternative || Option.exists(Option.fromUndefinedOr(run.modelChoice), (choice) => choice.resource === resource),
       );
       uses.push(...Array.fromOption(Array.head(Array.getSomes(runs.map((run) => useOf(step.id, run))))));
     }

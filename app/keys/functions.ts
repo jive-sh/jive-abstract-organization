@@ -313,12 +313,13 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
         challenge: v.optional(v.union(v.string(), v.bytes())),
       },
       returns: publicPasskeyValidator,
-      handler: async (ctx, { rpId, origin, challenge }): Promise<PublicPasskey> => {
+      handler: async (ctx, args): Promise<PublicPasskey> => {
+        const { rpId } = args;
         await requireKeyPerson(ctx, { organization, ownerOnly: true });
         refuseInvalidRpId(rpId);
-        const maybeOrigin = Option.fromUndefinedOr(origin);
+        const maybeOrigin = Option.fromUndefinedOr(args.origin);
         if (Option.isSome(maybeOrigin)) refuseInvalidOrigin(maybeOrigin.value, rpId);
-        const maybeChallenge = Option.fromUndefinedOr(challenge);
+        const maybeChallenge = Option.fromUndefinedOr(args.challenge);
         if (Option.isSome(maybeChallenge)) refuseInvalidChallenge(maybeChallenge.value);
 
         const state = decodeKeyState(await ctx.runQuery(internal.keyState, { rpId }));
@@ -439,12 +440,12 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
     _keyState: internalQuery({
       args: keyStateArgs,
       returns: keyStateValidator,
-      handler: async (ctx, { rpId }) =>
+      handler: async (ctx, args) =>
         encodeKeyState({
           passkeyKey: Option.map(await findPasskeyKey(ctx.db, organization), ({ publicKeySpki }) => ({ publicKeySpki })),
           sshKey: Option.map(await findSshKey(ctx.db, organization), ({ publicKey }) => ({ publicKey })),
           passkey: Option.map(
-            await Option.match(Option.fromUndefinedOr(rpId), {
+            await Option.match(Option.fromUndefinedOr(args.rpId), {
               onNone: () => Promise.resolve(Option.none()),
               onSome: (site) => findPasskeyOfSite(ctx.db, organization, site),
             }),
@@ -467,7 +468,8 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
     _storePasskeyCredential: internalMutation({
       args: storePasskeyCredentialArgs,
       returns: publicPasskeyValidator,
-      handler: async (ctx, { rpId, credentialId, origin }): Promise<PublicPasskey> => {
+      handler: async (ctx, args): Promise<PublicPasskey> => {
+        const { rpId, credentialId } = args;
         const maybeExisting = await findPasskeyOfSite(ctx.db, organization, rpId);
         if (Option.isSome(maybeExisting)) return publishedPasskey(maybeExisting.value);
         const maybeRootKey = await findPasskeyKey(ctx.db, organization);
@@ -478,7 +480,7 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
           rpId,
           credentialId,
           publicKeySpki,
-          ...Option.match(Option.fromUndefinedOr(origin), { onNone: () => ({}), onSome: (named) => ({ origin: named }) }),
+          ...Option.match(Option.fromUndefinedOr(args.origin), { onNone: () => ({}), onSome: (named) => ({ origin: named }) }),
           createdAt: Date.now(),
         });
         return { credentialId, publicKeySpki, rpId };
@@ -487,13 +489,14 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
 
     _passkeyForSigning: internalQuery({
       args: passkeyForSigningArgs,
-      handler: async (ctx, { rpId, credentialId, computeWorker }): Promise<PasskeySigningMaterial> => {
-        const maybeComputeWorker = Option.fromUndefinedOr(computeWorker);
+      handler: async (ctx, args): Promise<PasskeySigningMaterial> => {
+        const { rpId } = args;
+        const maybeComputeWorker = Option.fromUndefinedOr(args.computeWorker);
         if (Option.isSome(maybeComputeWorker)) {
           const { device, workflows } = maybeComputeWorker.value;
           if (!(await isLiveComputeLaunch(ctx.db, organization, device, workflows))) return { status: "workerRefused" };
         }
-        const maybePasskey = await Option.match(Option.fromUndefinedOr(credentialId), {
+        const maybePasskey = await Option.match(Option.fromUndefinedOr(args.credentialId), {
           onNone: () => findPasskeyOfSite(ctx.db, organization, rpId),
           onSome: (named) => findPasskeyOfCredential(ctx.db, organization, named),
         });

@@ -13,7 +13,7 @@ import {
   type QueryBuilder,
 } from "convex/server";
 import { compareValues, ConvexError, v, type ObjectType } from "convex/values";
-import { Array, Option, Record } from "effect";
+import { Array, Option, Record, Schema, Struct } from "effect";
 import {
   budgetsValidator,
   entryStepOfEvent,
@@ -49,6 +49,9 @@ const internalQuery: QueryBuilder<WorkflowModel, "internal"> = internalQueryGene
 const internalMutation: MutationBuilder<WorkflowModel, "internal"> = internalMutationGeneric;
 const internalAction: ActionBuilder<WorkflowModel, "internal"> = internalActionGeneric;
 
+/** What is sent for a workflow that isn't registered yet. */
+const NO_BUDGETS = Schema.encodeSync(Schema.Struct({ budgets: Schema.OptionFromNullOr(Schema.Never) }))({ budgets: Option.none() });
+
 /** Convex sends null for a function that returns nothing. */
 const answerNull = (): void => {};
 
@@ -68,18 +71,18 @@ const registerOne = makeFunctionReference<"mutation", ObjectType<typeof register
 const subWorkflowsNotInstalled = (workflows: ReadonlyArray<OrganizationWorkflow>): ReadonlyArray<string> => {
   const names = new Set(workflows.map((workflow) => workflow.name));
   return workflows.flatMap(({ name, graph }) =>
-    graph.steps.flatMap(({ id, workflow }) =>
+    graph.steps.flatMap((step) =>
       Array.fromOption(
         Option.map(
-          Option.filter(Option.fromUndefinedOr(workflow), (sub) => !names.has(sub.name)),
-          (sub) => `step ${id} of ${name} runs ${sub.name}`,
+          Option.filter(Option.fromUndefinedOr(step.workflow), (sub) => !names.has(sub.name)),
+          (sub) => `step ${step.id} of ${name} runs ${sub.name}`,
         ),
       ),
     ),
   );
 };
 const hasTimer = (graph: WorkflowGraph): boolean => graph.events.some(({ kind }) => kind === "timer");
-const runsSubWorkflows = (graph: WorkflowGraph): boolean => graph.steps.some(({ workflow }) => Option.isSome(Option.fromUndefinedOr(workflow)));
+const runsSubWorkflows = (graph: WorkflowGraph): boolean => graph.steps.some((step) => Option.isSome(Option.fromUndefinedOr(step.workflow)));
 
 /**
  * The Convex functions of an organization's workflows, each routed to the component of the workflow it names. The app
@@ -230,9 +233,10 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
     bindResource: internalMutation({
       args: { ...resourceBindingValidator.fields, provider: v.optional(v.string()), type: v.optional(v.string()) },
       returns: v.null(),
-      handler: async (ctx, { provider, type, ...args }) => {
-        const maybeProvider = Option.fromUndefinedOr(provider);
-        const maybeType = Option.fromUndefinedOr(type);
+      handler: async (ctx, args) => {
+        const { provider: _provider, type: _type, ...binding } = args;
+        const maybeProvider = Option.fromUndefinedOr(args.provider);
+        const maybeType = Option.fromUndefinedOr(args.type);
         if (Option.isSome(maybeProvider) || Option.isSome(maybeType)) {
           const isDeclared = Option.exists(
             declarations.findResource(installed(args.workflow).definition.name, args.resource),
@@ -240,7 +244,7 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
           );
           if (!isDeclared) throw new Error("Named resource does not match the workflow declaration");
         }
-        await resources.bind(ctx, args);
+        await resources.bind(ctx, binding);
         return answerNull();
       },
     }),
@@ -376,7 +380,7 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
         const namesOf = (id: string): ReadonlyArray<string> =>
           Option.getOrElse(
             Option.map(
-              Option.filter(declarations.findStep(workflow, id), ({ modelGroup }) => Option.isNone(Option.fromUndefinedOr(modelGroup))),
+              Option.filter(declarations.findStep(workflow, id), (step) => Option.isNone(Option.fromUndefinedOr(step.modelGroup))),
               (step) => generativeResourceNames(graph, step),
             ),
             () => [],
@@ -448,7 +452,7 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
           definition: { name },
         } of list) {
           const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow: name }));
-          rows.push({ workflow: name, budgets: Option.getOrNull(Option.map(maybeRegistered, ({ budgets }) => budgets)) });
+          rows.push({ workflow: name, ...Option.match(maybeRegistered, { onNone: () => NO_BUDGETS, onSome: ({ budgets }) => ({ budgets }) }) });
         }
         return rows;
       },
@@ -474,7 +478,7 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
      * unbound resource is passed over rather than refused, so the others' tasks are still taken. While the organization's
      * spending limit holds, no agent step is given out, so only code steps are taken; a step already running goes on.
      */
-    take: internalMutation({ args: takeArguments, handler: async (ctx, args) => Option.getOrNull(await take(ctx, args)) }),
+    take: internalMutation({ args: takeArguments, handler: (ctx, args) => take(ctx, args).then(Option.getOrNull) }),
     complete: internalMutation({
       args: {
         workflow: v.string(),
@@ -490,17 +494,20 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
         others: v.optional(v.array(otherWriteValidator)),
       },
       returns: v.null(),
-      handler: async (ctx, { others, fields, listed, ...own }) => {
+      handler: async (ctx, args) => {
+        const own = Struct.omit(args, ["fields", "listed", "others"]);
         const { workflow } = own;
         const skippedOthers = await write(
           ctx,
           own,
-          Option.getOrElse(Option.fromUndefinedOr(others), () => []),
+          Option.getOrElse(Option.fromUndefinedOr(args.others), () => []),
         );
         return ctx.runMutation(installed(workflow).component.worker.complete, {
           ...own,
-          ...Record.getSomes({ fields: Option.map(Option.fromUndefinedOr<unknown>(fields), (given) => checkedFields(workflow, given)) }),
-          ...Record.getSomes({ listed: Option.map(Option.fromUndefinedOr(listed), (items) => items.map((item: unknown) => checkedFields(workflow, item))) }),
+          ...Record.getSomes({ fields: Option.map(Option.fromUndefinedOr<unknown>(args.fields), (given) => checkedFields(workflow, given)) }),
+          ...Record.getSomes({
+            listed: Option.map(Option.fromUndefinedOr(args.listed), (items) => items.map((item: unknown) => checkedFields(workflow, item))),
+          }),
           ...(skippedOthers.length > 0 ? { skippedOthers } : {}),
         });
       },
@@ -576,7 +583,7 @@ export const workflowFunctions = (input: WorkflowInstallation) => {
           // The sweep schedules a hook again for an entry it thinks lost (`sweepSubWorkflowTasks`). Read in this
           // transaction, the record says whether the first one made the task after all, or the parent has left the step.
           const maybeRecorded = Option.fromNullOr(await ctx.runQuery(parent.tasks.subWorkflowTaskOf, { flow, entryIndex }));
-          if (!Option.exists(maybeRecorded, ({ task }) => Option.isNone(Option.fromUndefinedOr(task)))) continue;
+          if (!Option.exists(maybeRecorded, (recorded) => Option.isNone(Option.fromUndefinedOr(recorded.task)))) continue;
           const task = await ctx.runMutation(child.tasks.create, {
             workflow,
             fields: checkedFields(workflow, fields),

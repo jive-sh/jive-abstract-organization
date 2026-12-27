@@ -83,6 +83,9 @@ const oldestFirst = Order.mapInput(Order.Number, ({ _creationTime }: { readonly 
 const isNotRegistered = Schema.is(Schema.Struct({ data: Schema.Struct({ tag: Schema.Literal("WorkflowNotRegistered") }) }));
 const Registered = Schema.Struct({ graph: Schema.Unknown });
 
+/** What is stored of a comment that begins a conversation. */
+const NO_CONVERSATION = Schema.encodeSync(Schema.Struct({ conversation: Schema.OptionFromNullOr(Schema.Never) }))({ conversation: Option.none() });
+
 /** Convex sends null for a function that returns nothing. */
 const answerNull = (): void => {};
 
@@ -96,7 +99,8 @@ const rootOf = async (ctx: Reader, conversation: GenericId<"workflowComments">):
 };
 
 /** A comment as both callers read it, with its reactions in the order they were put on. */
-const viewOf = async ({ db }: Reader, { _id, author, text, createdAt, editedAt }: Comment) => {
+const viewOf = async ({ db }: Reader, comment: Comment) => {
+  const { _id, author, text, createdAt } = comment;
   const reactions = await db
     .query("workflowCommentReactions")
     .withIndex("by_comment_emoji", (q) => q.eq("comment", _id))
@@ -106,7 +110,7 @@ const viewOf = async ({ db }: Reader, { _id, author, text, createdAt, editedAt }
     author,
     text,
     createdAt,
-    ...Record.getSomes({ editedAt: Option.fromUndefinedOr(editedAt) }),
+    ...Record.getSomes({ editedAt: Option.fromUndefinedOr(comment.editedAt) }),
     reactions: Array.sort(reactions, oldestFirst).map(({ emoji, by }) => ({ emoji, by })),
   };
 };
@@ -187,11 +191,13 @@ export const workflowCommentFunctions = ({ organization, workflows, maybeAnswere
    * request is a few rows.
    */
   const findProposedGraph = async ({ db }: Reader, { workflow, ref }: { readonly workflow: string; readonly ref: string }): Promise<Option.Option<unknown>> => {
-    const proposal = await db
-      .query("workflowProposals")
-      .filter((q) => q.and(q.eq(q.field("workflow"), workflow), q.eq(q.field("ref"), ref)))
-      .first();
-    return Option.map(Option.fromNullOr(proposal), ({ graph }) => graph);
+    const maybeProposal = Option.fromNullOr(
+      await db
+        .query("workflowProposals")
+        .filter((q) => q.and(q.eq(q.field("workflow"), workflow), q.eq(q.field("ref"), ref)))
+        .first(),
+    );
+    return Option.map(maybeProposal, ({ graph }) => graph);
   };
   /** The graph of the version a comment is on, for the agent to read the element, or none where there is none any more. */
   const findGraph = (ctx: Pick<GenericQueryCtx<CommentModel>, "db" | "runQuery">, { workflow, version }: Pick<Comment, "workflow" | "version">) =>
@@ -203,16 +209,21 @@ export const workflowCommentFunctions = ({ organization, workflows, maybeAnswere
       args: { workflow: v.string(), version: workflowVersionValidator },
       handler: async (ctx, { workflow, version }) => {
         await person(ctx);
-        const ref = Option.getOrUndefined(findProposalRef(version));
         const rows = await ctx.db
           .query("workflowComments")
-          .withIndex("by_place", (q) => q.eq("workflow", workflow).eq("version.kind", version.kind).eq("version.ref", ref))
+          .withIndex("by_place", (q) => {
+            const ofKind = q.eq("workflow", workflow).eq("version.kind", version.kind);
+            // Only a proposal has a ref: the installed version is all there is of its kind.
+            return Option.match(findProposalRef(version), { onNone: () => ofKind, onSome: (ref) => ofKind.eq("version.ref", ref) });
+          })
           .collect();
         const views = await Promise.all(Array.sort(rows, oldestFirst).map(async (row) => ({ row, comment: await viewOf(ctx, row) })));
         const roots = views.filter(({ row }) => Option.isNone(Option.fromNullOr(row.conversation)));
         const conversationOf = (conversation: GenericId<"workflowComments">) => ({
           conversation,
-          comments: views.filter(({ row }) => row._id === conversation || row.conversation === conversation).map(({ comment }) => comment),
+          comments: views
+            .filter(({ row }) => row._id === conversation || Option.contains(Option.fromNullOr(row.conversation), conversation))
+            .map(({ comment }) => comment),
         });
         return Array.dedupe(roots.map(({ row }) => row.element)).map((element) => ({
           element,
@@ -233,13 +244,14 @@ export const workflowCommentFunctions = ({ organization, workflows, maybeAnswere
         conversation: v.optional(v.id("workflowComments")),
         text: v.string(),
       },
-      handler: async (ctx, { workflow, version, element, conversation, text }) => {
+      handler: async (ctx, args) => {
+        const { workflow, version, element, text } = args;
         const account = await person(ctx);
         refuseWorkflowName(workflow);
         refuseVersion(version);
         refuseElementKey(element);
         refuseCommentText(text);
-        const maybeConversation = Option.fromUndefinedOr(conversation);
+        const maybeConversation = Option.fromUndefinedOr(args.conversation);
         if (Option.isSome(maybeConversation)) {
           const root = await rootOf(ctx, maybeConversation.value);
           if (root.workflow !== workflow || !isSameVersion(root.version, version) || root.element !== element)
@@ -249,7 +261,7 @@ export const workflowCommentFunctions = ({ organization, workflows, maybeAnswere
           workflow,
           version,
           element,
-          conversation: Option.getOrNull(maybeConversation),
+          ...Option.match(maybeConversation, { onNone: () => NO_CONVERSATION, onSome: (conversation) => ({ conversation }) }),
           author: { kind: "person", account },
           text,
           createdAt: Date.now(),
@@ -333,12 +345,13 @@ export const workflowCommentFunctions = ({ organization, workflows, maybeAnswere
         refuseReplyKey(key);
         refuseCommentText(text);
         const { workflow, version, element } = await rootOf(ctx, conversation);
-        const earlier = await ctx.db
-          .query("workflowComments")
-          .withIndex("by_conversation_key", (q) => q.eq("conversation", conversation).eq("key", key))
-          .first();
-        const maybeEarlier = Option.map(Option.fromNullOr(earlier), ({ _id }) => _id);
-        if (Option.isSome(maybeEarlier)) return { comment: maybeEarlier.value, created: false };
+        const maybeEarlier = Option.fromNullOr(
+          await ctx.db
+            .query("workflowComments")
+            .withIndex("by_conversation_key", (q) => q.eq("conversation", conversation).eq("key", key))
+            .first(),
+        );
+        if (Option.isSome(maybeEarlier)) return { comment: maybeEarlier.value._id, created: false };
         const author = { kind: "agent" as const, agent, workflow: ownWorkflow, run };
         const comment = await ctx.db.insert("workflowComments", { workflow, version, element, conversation, author, text, createdAt: Date.now(), key });
         return { comment, created: true };
