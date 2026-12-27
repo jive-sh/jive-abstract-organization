@@ -221,7 +221,8 @@ export const passkeyConnectorFunctions = (input: {
     signPasskey: internalAction({
       args: { key: v.string(), rpId: v.string(), credentialId: v.optional(v.string()), signedBytes: v.bytes() },
       returns: v.object({ credentialId: v.string(), signature: v.bytes() }),
-      handler: async (ctx, { key, rpId, credentialId, signedBytes }): Promise<{ credentialId: string; signature: ArrayBuffer }> => {
+      handler: async (ctx, args): Promise<{ credentialId: string; signature: ArrayBuffer }> => {
+        const { key, rpId, signedBytes } = args;
         const maybeMount = Schema.decodeUnknownSync(MaybeMount)(await ctx.runQuery(signerMount, { keyHash: await hashOf(key) }));
         const maybeConnector = Option.flatMap(maybeMount, (mount) => Array.findFirst(input.installed, (one) => one.mount === mount));
         if (Option.isNone(maybeConnector)) throw passkeySiteRefused("No installed connector has that passkey signer.");
@@ -234,7 +235,7 @@ export const passkeyConnectorFunctions = (input: {
           module: keysModule,
           rpId,
           signedBytes,
-          maybeCredentialId: Option.fromUndefinedOr(credentialId),
+          maybeCredentialId: Option.fromUndefinedOr(args.credentialId),
         });
         return { credentialId: signed.credentialId, signature: signed.signature };
       },

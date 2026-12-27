@@ -76,7 +76,7 @@ export const DEPENDENCY_DEFAULTS: Pick<DependencyInput, "trackedLockAdd" | "mayb
  */
 export const dependencyFunctions = (input: DependencyInput) => {
   const { organization, module, checkWriteAccess, maybeSourceHead, maybeResolveBunLock } = input;
-  const tracksLock = () => input.trackedLockAdd || process.env["JIVE_TRACKED_LOCK_ADD"] === "enabled";
+  const tracksLock = () => input.trackedLockAdd || Option.contains(Option.fromUndefinedOr(process.env["JIVE_TRACKED_LOCK_ADD"]), "enabled");
   const record = makeFunctionReference<"mutation", Addition>(`${module}:recordAddition`);
   const clearLockRun = makeFunctionReference<"mutation", { runId: string }>(`${module}:clearLockRun`);
   const variable = (name: string, otherwise: string) => Option.getOrElse(Option.fromUndefinedOr(process.env[name]), () => otherwise);
@@ -238,7 +238,10 @@ export const dependencyFunctions = (input: DependencyInput) => {
     }),
     readLockRun: internalQuery({
       args: { runId: v.string() },
-      handler: async (ctx, { runId }) => Option.getOrNull(Option.flatMap(await findRun(ctx, runId), ({ result }) => Option.fromUndefinedOr(result))),
+      handler: async (ctx, { runId }) => {
+        const maybeAnswer = Option.flatMap(await findRun(ctx, runId), (run) => Option.fromUndefinedOr(run.result));
+        return Option.isNone(maybeAnswer) ? answerNull() : maybeAnswer.value;
+      },
     }),
     clearLockRun: internalMutation({
       args: { runId: v.string() },

@@ -47,7 +47,7 @@ export const taskFinder = (input: Pick<WorkerAccessInput, "workflows" | "require
     const offers = Option.getOrElse(Option.fromUndefinedOr(args.modelOffers), () => []);
     refuseMoreThan("the list of model offers", offers.length, 200);
     const versions = Option.getOrElse(Option.fromUndefinedOr(args.packageVersions), () => ({}));
-    const mayOffer = who.issuedBy === "organization" && args.modelGroups === true;
+    const mayOffer = who.issuedBy === "organization" && Option.contains(Option.fromUndefinedOr(args.modelGroups), true);
     const admitted = new Set<string>();
     const reports: Array<ModelReport> = [];
     for (const workflow of new Set(args.steps.map((step) => step.workflow))) {
@@ -92,8 +92,8 @@ export const taskFinder = (input: Pick<WorkerAccessInput, "workflows" | "require
         worker: who.device,
         steps: args.steps.filter(({ workflow }) => admitted.has(workflow)),
         leaseMs: args.leaseMs,
-        ...(args.modelPriority === true ? { modelPriority: true } : {}),
-        ...(args.modelGroups === true ? { modelGroups: true } : {}),
+        ...(Option.contains(Option.fromUndefinedOr(args.modelPriority), true) ? { modelPriority: true } : {}),
+        ...(Option.contains(Option.fromUndefinedOr(args.modelGroups), true) ? { modelGroups: true } : {}),
         ...(reports.length > 0 ? { modelReports: reports } : {}),
         ...(isManaged ? { managed: true } : {}),
       }),

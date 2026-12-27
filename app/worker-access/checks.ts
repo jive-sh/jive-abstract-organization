@@ -45,7 +45,7 @@ export const workerChecks = ({ organization }: { readonly organization: string }
       const isAnothers = (maybeOwner: Option.Option<string>) => Option.exists(maybeOwner, (owner) => owner !== organization);
       const maybeLaunch = Option.filter(
         await findLiveLaunch(ctx.db, who.device, who.workflows),
-        ({ receipt }) => !isAnothers(Option.map(Option.fromUndefinedOr(receipt), (one) => one.organization)),
+        (launch) => !isAnothers(Option.map(Option.fromUndefinedOr(launch.receipt), (receipt) => receipt.organization)),
       );
       if (Option.isNone(maybeLaunch)) throw new ConvexError({ tag: "WorkerRefused", message: REFUSED });
     }
@@ -54,12 +54,14 @@ export const workerChecks = ({ organization }: { readonly organization: string }
 
   /** The run's row when this device took it, or a refusal: a run without a row is refused too. */
   const ownRun = async (ctx: WorkerCtx, who: Worker, run: string): Promise<WorkerRun> => {
-    const row = await ctx.db
-      .query("workerRuns")
-      .withIndex("by_run", (q) => q.eq("run", run))
-      .unique();
+    const maybeRow = Option.fromNullOr(
+      await ctx.db
+        .query("workerRuns")
+        .withIndex("by_run", (q) => q.eq("run", run))
+        .unique(),
+    );
     const taken = Option.getOrThrowWith(
-      Option.filter(Option.fromNullOr(row), ({ device }) => device === who.device),
+      Option.filter(maybeRow, ({ device }) => device === who.device),
       () => new ConvexError({ tag: "RunNotYours", message: "that run isn't this device's" }),
     );
     refuseWorkflow(who, taken.workflow);

@@ -127,8 +127,8 @@ export const onFunction = (input: {
   ): Promise<Bound> => {
     const { id } = repository;
     const name = `${repository.owner}/${repository.name}`;
-    const bound = findBound(request, state, catalog, { kind: "repository", id, name });
-    if (Option.isSome(bound) || Option.isNone(input.maybeRepositoryAccounts)) return bound;
+    const maybeBound = findBound(request, state, catalog, { kind: "repository", id, name });
+    if (Option.isSome(maybeBound) || Option.isNone(input.maybeRepositoryAccounts)) return maybeBound;
     const providing = catalog.active.filter((one) => provides(one, request));
     const pinned: Array<ActiveConnection> = [];
     for (const mount of Array.dedupe(providing.map(({ connector }) => connector.mount))) {
@@ -143,8 +143,8 @@ export const onFunction = (input: {
   /** The connection a workflow is bound to for the command line, or the only one its declared resources of this type are bound to. */
   const findWorkflowConnection = (request: OnRequest, state: CliState, catalog: Catalog, workflow: string): Bound => {
     const scope = { kind: "workflow" as const, id: workflow, name: workflow };
-    const bound = findBound(request, state, catalog, scope);
-    if (Option.isSome(bound)) return bound;
+    const maybeBound = findBound(request, state, catalog, scope);
+    if (Option.isSome(maybeBound)) return maybeBound;
     const connections = Array.dedupe(
       state.workflowResourceBindings
         .filter((row) => row.workflow === workflow && row.provider === request.provider && row.type === request.resource)
@@ -250,8 +250,15 @@ export const onFunction = (input: {
         args: v.optional(v.any()),
       },
       returns: onResultValidator,
-      handler: async (ctx, { connector, workflow, args, ...asked }): Promise<OnResult> =>
-        await dispatchOn(ctx, { ...asked, maybeConnector: Option.fromUndefinedOr(connector), maybeWorkflow: Option.fromUndefinedOr(workflow), args }),
+      handler: async (ctx, asked): Promise<OnResult> =>
+        await dispatchOn(ctx, {
+          provider: asked.provider,
+          resource: asked.resource,
+          action: asked.action,
+          maybeConnector: Option.fromUndefinedOr(asked.connector),
+          maybeWorkflow: Option.fromUndefinedOr(asked.workflow),
+          args: asked.args,
+        }),
     }),
   };
 };

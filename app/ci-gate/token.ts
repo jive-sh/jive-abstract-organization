@@ -60,12 +60,12 @@ const findSigner = async (
     header: Schema.decodeUnknownOption(Header)(jsonOf(encodedHeader)),
     claims: Option.filter(
       Schema.decodeUnknownOption(Claims)(jsonOf(encodedClaims)),
-      ({ aud, exp, iat, nbf }) =>
-        aud === organizationAudience(organization) &&
-        exp > seconds &&
-        iat <= seconds &&
+      (named) =>
+        named.aud === organizationAudience(organization) &&
+        named.exp > seconds &&
+        named.iat <= seconds &&
         Option.getOrElse(
-          Option.map(Option.fromUndefinedOr(nbf), (from) => from <= seconds),
+          Option.map(Option.fromUndefinedOr(named.nbf), (from) => from <= seconds),
           () => true,
         ),
     ),

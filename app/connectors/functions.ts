@@ -36,6 +36,7 @@ const internalAction: ActionBuilder<GenericDataModel, "internal"> = internalActi
 const internalQuery: QueryBuilder<GenericDataModel, "internal"> = internalQueryGeneric;
 
 const refused = (reason: string) => ({ status: "refused" as const, reason });
+const encodeIdToken = Schema.encodeSync(Schema.Struct({ idToken: Schema.OptionFromNullOr(Schema.String) }));
 
 /** What an organization's app may say of its connectors beside their list. `CONNECTOR_DEFAULTS` is what one says that says nothing. */
 export interface ConnectorSettings {
@@ -161,7 +162,7 @@ export const connectorFunctions = (
       connection: componentConnection,
       caller: callerArgument(who.caller, organization),
       grant: args.grant,
-      job: { repository: job.repository, environment: job.environment, step: "deploy", idToken: Option.getOrNull(args.maybeIdToken) },
+      job: { repository: job.repository, environment: job.environment, step: "deploy", ...encodeIdToken({ idToken: args.maybeIdToken }) },
     });
   };
 
@@ -217,7 +218,7 @@ export const connectorFunctions = (
         const result = await ctx.runAction(connectionFunction<"action">(mount, "disconnect"), {
           connection: componentConnection,
           organization,
-          ...(args.forgetUnreadable === true ? { forgetUnreadable: true } : {}),
+          ...(Option.contains(Option.fromUndefinedOr(args.forgetUnreadable), true) ? { forgetUnreadable: true } : {}),
         });
         if (!isDisconnected(result)) return refused("Could not disconnect that account.");
         await cli.forgetConnection(ctx, connectionId);
@@ -402,7 +403,7 @@ export const connectorFunctions = (
         grant: v.object({ resourceType: v.string(), instance: v.string(), permission: v.string() }),
         idToken: v.optional(v.string()),
       },
-      handler: async (ctx, { idToken, ...asked }) => await issue(ctx, { ...asked, maybeIdToken: Option.fromUndefinedOr(idToken) }),
+      handler: async (ctx, args) => await issue(ctx, { connection: args.connection, grant: args.grant, maybeIdToken: Option.fromUndefinedOr(args.idToken) }),
     }),
   };
 

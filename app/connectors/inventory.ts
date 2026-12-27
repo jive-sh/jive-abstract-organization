@@ -107,6 +107,8 @@ const publicWindow = ({ window, ...given }: typeof CapacityWindow.Type) =>
   });
 /** What a connector's `capacity` says of one model that this server acts on. */
 const ModelCapacity = Schema.Struct({ available: Schema.Boolean });
+/** What is sent for a connector that doesn't say its allowance. */
+export const NO_WINDOWS = Schema.encodeSync(Schema.Struct({ windows: Schema.OptionFromNullOr(Schema.Never) }))({ windows: Option.none() });
 const decodeWindows = Schema.decodeUnknownOption(Schema.Array(CapacityWindow));
 
 /**
@@ -230,7 +232,7 @@ export class ConnectorInventory {
       icon: identity.system,
       connector: identity.name,
       available,
-      windows: Option.getOrNull(Option.map(decodeWindows(answer["windows"]), Array.map(publicWindow))),
+      ...Option.match(decodeWindows(answer["windows"]), { onNone: () => NO_WINDOWS, onSome: (windows) => ({ windows: windows.map(publicWindow) }) }),
       ...Record.getSomes({ plan: Option.liftPredicate(Predicate.isString)(answer["plan"]) }),
     }));
   }

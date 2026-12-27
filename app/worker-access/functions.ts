@@ -104,7 +104,10 @@ export const workerFunctions = (input: WorkerAccessInput) => {
     /** Takes the oldest task this worker may run, under its device's own name: the `worker` argument of the platform's call is not taken. */
     take: mutation({
       args: takeArguments,
-      handler: async (ctx, args) => Option.getOrNull(await findTask(ctx, await worker(ctx, "work"), args)),
+      handler: async (ctx, args) => {
+        const maybeTaken = await findTask(ctx, await worker(ctx, "work"), args);
+        return Option.isNone(maybeTaken) ? answerNull() : maybeTaken.value;
+      },
     }),
     complete: mutation({
       args: {
@@ -125,13 +128,13 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         refuseOtherWorkflow(run, args.workflow);
         const files = Option.getOrElse(Option.fromUndefinedOr(args.files), () => []);
         const others: ReadonlyArray<unknown> = Option.getOrElse(Option.fromUndefinedOr(args.others), () => []);
-        refuseOver("the task's fields", args.fields, MAX_FIELDS_BYTES);
-        refuseOver("the note", args.note, MAX_NOTE_BYTES);
-        refuseOver("the measurements", args.measurements, MAX_FIELDS_BYTES);
+        refuseOver("the task's fields", Option.fromUndefinedOr<unknown>(args.fields), MAX_FIELDS_BYTES);
+        refuseOver("the note", Option.fromUndefinedOr<unknown>(args.note), MAX_NOTE_BYTES);
+        refuseOver("the measurements", Option.fromUndefinedOr<unknown>(args.measurements), MAX_FIELDS_BYTES);
         refuseMoreThan("the file list", files.length, MAX_FILES);
         refuseMoreThan("the other writes", others.length, MAX_OTHERS);
-        refuseOver("the items listed", args.listed, MAX_FIELDS_BYTES);
-        refuseOver("the other writes", others, MAX_FIELDS_BYTES);
+        refuseOver("the items listed", Option.fromUndefinedOr<unknown>(args.listed), MAX_FIELDS_BYTES);
+        refuseOver("the other writes", Option.some(others), MAX_FIELDS_BYTES);
         for (const other of others) {
           const { workflow } = Option.getOrThrowWith(Schema.decodeUnknownOption(OtherWrite)(other), () =>
             refusal("WorkerRefused", "another task's write names its workflow"),
@@ -155,9 +158,9 @@ export const workerFunctions = (input: WorkerAccessInput) => {
       args: { workflow: v.string(), run: v.string(), error: v.string(), measurements: v.optional(v.any()), outside: v.optional(outsideFailureValidator) },
       handler: async (ctx, args) => {
         await workerOfRun(ctx, args);
-        refuseOver("the error", args.error, MAX_ERROR_BYTES);
-        refuseOver("the outside failure", args.outside, MAX_ERROR_BYTES);
-        refuseOver("the measurements", args.measurements, MAX_FIELDS_BYTES);
+        refuseOver("the error", Option.some(args.error), MAX_ERROR_BYTES);
+        refuseOver("the outside failure", Option.fromUndefinedOr<unknown>(args.outside), MAX_ERROR_BYTES);
+        refuseOver("the measurements", Option.fromUndefinedOr<unknown>(args.measurements), MAX_FIELDS_BYTES);
         await ctx.runMutation(workflows.fail, args);
         return answerNull();
       },
@@ -176,7 +179,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
       handler: async (ctx, args) => {
         const who = await workerOfRun(ctx, args);
         refuseWorkflow(who, args.in);
-        refuseOver("the filter", args.where, MAX_FILTER_BYTES);
+        refuseOver("the filter", Option.fromUndefinedOr<unknown>(args.where), MAX_FILTER_BYTES);
         if (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 500) throw refusal("WorkerRefused", "a limit is from 1 to 500");
         return ctx.runQuery(workflows.findTasks, args);
       },
@@ -200,7 +203,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
       handler: async (ctx, args): Promise<unknown> => {
         const { workflow, step } = await ctx.runQuery(references.runAllowed, { run: args.run });
         if (Option.isNone(workflows.maybeCallResource)) return { status: "refused", reason: "this organization gives its workers no resource calls" };
-        refuseOver("the call's arguments", args.args, MAX_FIELDS_BYTES);
+        refuseOver("the call's arguments", Option.fromUndefinedOr<unknown>(args.args), MAX_FIELDS_BYTES);
         return ctx.runAction(workflows.maybeCallResource.value, {
           run: args.run,
           workflow,
@@ -238,9 +241,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
           return true;
         };
         const maybeFile = await findFile(ctx, args.ref);
-        return Option.getOrNull(
-          Option.isSome(maybeFile) && (await isReadable(maybeFile.value)) ? Option.some({ contentType: "application/octet-stream" }) : Option.none(),
-        );
+        return Option.isSome(maybeFile) && (await isReadable(maybeFile.value)) ? { contentType: "application/octet-stream" } : answerNull();
       },
     }),
     recordFile: internalMutation({
@@ -256,7 +257,8 @@ export const workerFunctions = (input: WorkerAccessInput) => {
     /** Adds one feedback item as a task, once: the same item and text again answers the task it already is, other content is refused. */
     recordFeedback: internalMutation({
       args: { item: v.string(), contentHash: v.string(), ref: v.string(), size: v.number(), earlierRef: v.optional(v.string()) },
-      handler: async (ctx, { item, contentHash, ref, size, earlierRef }) => {
+      handler: async (ctx, args) => {
+        const { item, contentHash, ref, size } = args;
         const who = await worker(ctx, "intake");
         const { device, deviceName } = who;
         const { workflow, textFile, earlierTriesFile, fieldsOf } = Option.getOrThrowWith(maybeFeedback, () =>
@@ -279,7 +281,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
           .withIndex("by_device_added", (q) => q.eq("device", device).gt("addedAt", Date.now() - 60 * 60_000))
           .collect();
         refuseMoreThan("this hour's feedback", hour.length + 1, MAX_FEEDBACK_PER_HOUR);
-        const maybeEarlier = Option.map(Option.fromUndefinedOr(earlierRef), (earlier) => ({ name: earlierTriesFile, ref: storageIdOf(ctx, earlier) }));
+        const maybeEarlier = Option.map(Option.fromUndefinedOr(args.earlierRef), (earlier) => ({ name: earlierTriesFile, ref: storageIdOf(ctx, earlier) }));
         const files = [{ name: textFile, ref: storageIdOf(ctx, ref) }, ...Option.toArray(maybeEarlier)];
         const task = Schema.decodeUnknownSync(Schema.String)(
           await ctx.runMutation(workflows.createTask, {

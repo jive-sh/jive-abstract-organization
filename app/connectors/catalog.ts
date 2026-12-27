@@ -3,7 +3,7 @@ import { Array, Option, Record, Schema } from "effect";
 import { nameConnections, type CliState, type NamedConnection } from "./cli-state";
 import { providerSchemaValidator, type ConnectorProviderSchema } from "./cli-tables";
 import { findComponentFunction } from "./component-function";
-import { connectDeclarationValidator, declarationOf } from "./connect-declaration";
+import { connectDeclarationValidator, declarationOf, NO_SIGN_IN } from "./connect-declaration";
 import { Offers, ProvidedTypes, ResourceType } from "./connection-answers";
 import type { InstalledConnector, InventoryReader } from "./inventory";
 
@@ -111,8 +111,21 @@ const ProviderSchemas = Schema.mutable(
   ),
 );
 
+const encodeExpiry = Schema.encodeSync(Schema.Struct({ expiresAt: Schema.OptionFromNullOr(Schema.Number) }));
 /** What is sent for a part of a resource type that its connector doesn't describe. */
-const UNDESCRIBED = Option.getOrNull(Option.none());
+const UNDESCRIBED = Schema.encodeSync(
+  Schema.Struct({
+    spec: Schema.OptionFromNullOr(Schema.Never),
+    resource: Schema.OptionFromNullOr(Schema.Never),
+    changes: Schema.OptionFromNullOr(Schema.Never),
+    parent: Schema.OptionFromNullOr(Schema.Never),
+  }),
+)({
+  spec: Option.none(),
+  resource: Option.none(),
+  changes: Option.none(),
+  parent: Option.none(),
+});
 const undescribed = (name: string): ConnectorProviderSchema["resourceTypes"][number] => ({
   name,
   module: "",
@@ -120,10 +133,7 @@ const undescribed = (name: string): ConnectorProviderSchema["resourceTypes"][num
   description: "",
   permissions: [],
   requires: { create: "", get: "", list: "", update: "", remove: "" },
-  spec: UNDESCRIBED,
-  resource: UNDESCRIBED,
-  changes: UNDESCRIBED,
-  parent: UNDESCRIBED,
+  ...UNDESCRIBED,
   operations: [],
 });
 /** The providers of a connector that doesn't say its schema: only which types it has. */
@@ -213,7 +223,7 @@ export const readCatalog = async (
         mount,
         connectionId: named.connectionId,
         account,
-        expiresAt: Option.getOrNull(expiresAt),
+        ...encodeExpiry({ expiresAt }),
         enabled: [...Option.getOrElse(resources, () => [])],
       };
     });
@@ -221,7 +231,7 @@ export const readCatalog = async (
       connector: system,
       mount,
       name,
-      connect: Option.getOrNull(declarationOf(connector)),
+      ...Option.match(declarationOf(connector), { onNone: () => NO_SIGN_IN, onSome: (connect) => ({ connect }) }),
       schemaAvailable: Option.isSome(maybeProviders),
       providers: Option.getOrElse(maybeProviders, () => namesOnly(types)),
       offers: Option.getOrElse(maybeOffers, () => []),

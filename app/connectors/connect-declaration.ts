@@ -1,5 +1,5 @@
 import { v, type Infer } from "convex/values";
-import { Option, Record } from "effect";
+import { Option, Record, Schema } from "effect";
 import type { InstalledConnector } from "./inventory";
 import { declaredSignInOf } from "./reach";
 
@@ -23,6 +23,9 @@ export const declarationOf = (connector: InstalledConnector): Option.Option<Conn
     })),
     steps: steps.map(({ kind }) => ({ kind })),
   }));
+
+/** What is sent for a connector that offers no sign-in. */
+export const NO_SIGN_IN = Schema.encodeSync(Schema.Struct({ connect: Schema.OptionFromNullOr(Schema.Never) }))({ connect: Option.none() });
 
 /** Whether a person entered exactly what the sign-in asks for. */
 export const validInputs = (declaration: ConnectDeclaration, values: Readonly<Record<string, string>>): boolean =>

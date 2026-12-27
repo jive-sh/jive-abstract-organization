@@ -140,8 +140,10 @@ export const connectionMoveFunctions = (input: {
               from: { mount: source.mount, system: old.identity.system, offered: offered.map(({ provider, type }) => ({ provider, resourceType: type })) },
               to: { mount: connector.mount, system: connector.identity.system },
               covers: source.covers.map(({ provider, resourceType }) => ({ provider, resourceType })),
-              done: recorded.flatMap(({ from, to, status }) =>
-                from.startsWith(prefix) && status !== "refused" ? Array.fromOption(Option.fromNullOr(to)).map((moved) => ({ from, to: moved })) : [],
+              done: recorded.flatMap((move) =>
+                move.from.startsWith(prefix) && move.status !== "refused"
+                  ? Array.fromOption(Option.fromNullOr(move.to)).map((to) => ({ from: move.from, to }))
+                  : [],
               ),
             });
           }
@@ -161,7 +163,8 @@ export const connectionMoveFunctions = (input: {
               .withIndex("by_from", (q) => q.eq("from", move.from))
               .unique(),
           );
-          const maybeNew = Option.filter(Option.fromNullOr(move.to), (to) => !Option.exists(maybeExisting, (existing) => existing.to === to));
+          const maybeMovedTo = Option.flatMap(maybeExisting, (existing) => Option.fromNullOr(existing.to));
+          const maybeNew = Option.filter(Option.fromNullOr(move.to), (to) => !Option.contains(maybeMovedTo, to));
           if (Option.isSome(maybeNew) && Option.isSome(input.maybeRepositoryAccounts))
             await input.maybeRepositoryAccounts.value.movePins(ctx, { from: move.from, to: maybeNew.value });
           const row = { ...move, at: Date.now() };
@@ -174,14 +177,7 @@ export const connectionMoveFunctions = (input: {
     connectionMoves: internalQuery({
       args: {},
       returns: v.array(connectionMoveValidator),
-      handler: async (ctx) =>
-        (await ctx.db.query("connectionMoves").collect()).map(({ from, to, status, lacks, reason }) => ({
-          from,
-          to,
-          status,
-          lacks,
-          ...Record.getSomes({ reason: Option.fromUndefinedOr(reason) }),
-        })),
+      handler: async (ctx) => (await ctx.db.query("connectionMoves").collect()).map(({ _id, _creationTime, at: _at, ...move }) => move),
     }),
     /** Imports one moved connection into the connector replacing its old one, as this app, and answers what it answered. */
     importMovedConnection: internalAction({

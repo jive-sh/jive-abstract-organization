@@ -69,12 +69,12 @@ export const readStoredCliState = async (db: GenericDatabaseReader<CliModel>, or
   return {
     aliases: aliases.map(({ connector, mount, alias, connectionId }) => ({ connector, mount, alias, connectionId })),
     defaults: defaults.map(({ provider, connectionId }) => ({ provider, connectionId })),
-    bindings: bindings.map(({ scopeKind, scopeId, provider, resource, connectionId }) => ({
-      scopeKind,
-      scopeId,
-      provider,
-      maybeResource: Option.fromUndefinedOr(resource),
-      connectionId,
+    bindings: bindings.map((row) => ({
+      scopeKind: row.scopeKind,
+      scopeId: row.scopeId,
+      provider: row.provider,
+      maybeResource: Option.fromUndefinedOr(row.resource),
+      connectionId: row.connectionId,
     })),
     workflowResourceBindings: workflowResourceBindings.map(({ workflow, provider, type, connection }) => ({ workflow, provider, type, connection })),
   };

@@ -41,6 +41,8 @@ type Action = Pick<GenericActionCtx<GenericDataModel>, "runMutation">;
 /** The component's id of the account a repository uses, or null while it uses none that is connected. */
 const accountInUse = v.union(v.string(), v.null());
 
+const encodeAccount = Schema.encodeSync(Schema.Struct({ connectionId: Schema.OptionFromNullOr(Schema.String) }));
+
 /** Convex sends null for a function that returns nothing. */
 const answerNull = (): void => {};
 
@@ -145,7 +147,10 @@ export const repositoryAccountFunctions = (input: {
     ensure: internalMutation({
       args: { ...repository.fields, mount: v.string() },
       returns: accountInUse,
-      handler: async (ctx, { mount, ...repo }) => Option.getOrNull(await findAccountInUse(ctx, mount, repo)),
+      handler: async (ctx, { mount, ...repo }) => {
+        const maybeAccount = await findAccountInUse(ctx, mount, repo);
+        return Option.isNone(maybeAccount) ? answerNull() : maybeAccount.value;
+      },
     }),
     /** Gives the repository of a deploy job an account of each connector that has only one. */
     observe: internalMutation({
@@ -197,7 +202,7 @@ export const repositoryAccountFunctions = (input: {
       await Promise.all(
         (await repositories(ctx)).map(async (repo) => ({
           ...repo,
-          connectionId: Option.getOrNull(Option.map(await findPin(ctx, mount, repo.id), ({ connection }) => `${mount}:${connection}`)),
+          ...encodeAccount({ connectionId: Option.map(await findPin(ctx, mount, repo.id), ({ connection }) => `${mount}:${connection}`) }),
         })),
       ),
     /** The component's id of the account a repository uses, for a server action. */

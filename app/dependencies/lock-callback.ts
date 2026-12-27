@@ -15,6 +15,6 @@ export const lockCallback = (module: string) => {
     const maybeAsked = Option.all({ identity: maybeIdentity, result: findLockAnswer(args) });
     if (Option.isNone(maybeAsked)) return;
     const { identity, result } = maybeAsked.value;
-    return await ctx.runMutation(accept, { claims: Record.filter({ ...identity }, Predicate.isString), result });
+    return await ctx.runMutation(accept, { claims: Record.getSomes(Record.map(identity, Option.liftPredicate(Predicate.isString))), result });
   };
 };

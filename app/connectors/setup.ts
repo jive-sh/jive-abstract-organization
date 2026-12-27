@@ -303,13 +303,13 @@ interface SetupEntry {
   }>;
 }
 
-const readEntry = ({ name, provider, resourceType, id, connector, dependsOn, setup }: DeploySetupResourceInput): SetupEntry => ({
-  identity: { name, provider, resourceType, id },
-  maybeConnector: Option.fromUndefinedOr(connector),
-  dependsOn: Option.getOrElse(Option.fromUndefinedOr(dependsOn), () => []),
-  maybeSetup: Option.map(Option.fromUndefinedOr(setup), ({ resources, args }) => ({
-    resources: Option.getOrElse(Option.fromUndefinedOr(resources), () => ({})),
-    args: Option.getOrElse(Option.fromUndefinedOr(args), () => ({})),
+const readEntry = (resource: DeploySetupResourceInput): SetupEntry => ({
+  identity: { name: resource.name, provider: resource.provider, resourceType: resource.resourceType, id: resource.id },
+  maybeConnector: Option.fromUndefinedOr(resource.connector),
+  dependsOn: Option.getOrElse(Option.fromUndefinedOr(resource.dependsOn), () => []),
+  maybeSetup: Option.map(Option.fromUndefinedOr(resource.setup), (setup) => ({
+    resources: Option.getOrElse(Option.fromUndefinedOr(setup.resources), () => ({})),
+    args: Option.getOrElse(Option.fromUndefinedOr(setup.args), () => ({})),
   })),
 });
 

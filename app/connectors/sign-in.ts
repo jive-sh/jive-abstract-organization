@@ -5,7 +5,7 @@ import { Array, Option, Record, Result, Schema } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { callerOfCall } from "./caller";
 import { componentFunction, findComponentFunction } from "./component-function";
-import { connectDeclarationValidator, declarationOf, validInputs, type ConnectDeclaration } from "./connect-declaration";
+import { connectDeclarationValidator, declarationOf, NO_SIGN_IN, validInputs, type ConnectDeclaration } from "./connect-declaration";
 import { Offers, ProvidedTypes, Refused, ResourceType } from "./connection-answers";
 import { DevicePoll, DeviceStart, DeviceStarted, deviceStepOf, deviceStepValidator } from "./device-sign-in";
 import type { InstalledConnector } from "./inventory";
@@ -171,7 +171,7 @@ export const signInFunctions = (input: {
       system: identity.system,
       name: identity.name,
       connectHosts: Option.isSome(maybeConnect) ? ["app"] : [],
-      connect: Option.getOrNull(maybeConnect),
+      ...Option.match(maybeConnect, { onNone: () => NO_SIGN_IN, onSome: (connect) => ({ connect }) }),
       resourceTypes: [...new Set(types.filter(({ provider }) => provider === kind).map(({ type }) => type))].sort(),
       offers,
       connections: accounts.map((account) => linkedConnectorOf(mount, account)),

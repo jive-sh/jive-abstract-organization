@@ -197,9 +197,9 @@ export const connectFunctions = (input: {
       present: findComponentFunction<"query">(components, { mount, module: "deviceSignIn", name: "present" }),
     });
     if (Option.isNone(maybeFound)) return Result.fail(UNAVAILABLE);
-    const first = firstStep(maybeFound.value.declaration);
-    if (Option.contains(first, "oauth-pkce")) return Result.fail(AWAITS_REDIRECT);
-    return Option.contains(first, "device-code") ? Result.succeed(maybeFound.value) : Result.fail(NEEDS_CREDENTIAL);
+    const maybeFirst = firstStep(maybeFound.value.declaration);
+    if (Option.contains(maybeFirst, "oauth-pkce")) return Result.fail(AWAITS_REDIRECT);
+    return Option.contains(maybeFirst, "device-code") ? Result.succeed(maybeFound.value) : Result.fail(NEEDS_CREDENTIAL);
   };
 
   /** Starts a sign-in by device code, and keeps whose it is and the name its connection gets until it ends. */

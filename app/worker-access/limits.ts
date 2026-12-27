@@ -33,8 +33,9 @@ const tooLarge = (what: string): never => {
 /** A value's size as JSON. What JSON has no text for is empty. */
 const bytesOf = (value: unknown): number => new TextEncoder().encode(Option.getOrElse(Option.fromUndefinedOr(JSON.stringify(value)), () => "")).byteLength;
 
-export const refuseOver = (what: string, value: unknown, limit: number): void => {
-  if (bytesOf(value) > limit) tooLarge(what);
+/** Refuses a part of a call that is larger than its limit. One that wasn't sent never is. */
+export const refuseOver = (what: string, maybeValue: Option.Option<unknown>, limit: number): void => {
+  if (Option.exists(maybeValue, (value) => bytesOf(value) > limit)) tooLarge(what);
 };
 
 export const refuseMoreThan = (what: string, count: number, limit: number): void => {

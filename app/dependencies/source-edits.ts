@@ -175,7 +175,7 @@ const SPECIFIER = /^(?:type\s+)?(?:(?:[A-Za-z_$][\w$]*|"[^"]*")\s+as\s+(?<rename
 /** What a pattern's named group matched in `text`, or none where the pattern or the group didn't. */
 const findGroup = (pattern: RegExp, text: string, group: string): Option.Option<string> =>
   Option.flatMap(
-    Option.flatMap(Option.fromNullOr(pattern.exec(text)), ({ groups }) => Option.fromUndefinedOr(groups)),
+    Option.flatMap(Option.fromNullOr(pattern.exec(text)), (matched) => Option.fromUndefinedOr(matched.groups)),
     (groups) => Option.fromUndefinedOr(groups[group]),
   );
 

@@ -111,7 +111,12 @@ export const connectRecords = (input: {
 
       _readPendingConnect: internalQuery({
         args: requestFields,
-        handler: async (ctx, args) => Option.getOrNull(Option.map(await findRequest(ctx, args), ({ alias, owner }) => ({ alias, owner }))),
+        handler: async (ctx, args) => {
+          const maybeRequest = await findRequest(ctx, args);
+          if (Option.isNone(maybeRequest)) return answerNull();
+          const { alias, owner } = maybeRequest.value;
+          return { alias, owner };
+        },
       }),
 
       _clearPendingConnect: internalMutation({

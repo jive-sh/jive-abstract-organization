@@ -14,8 +14,8 @@ export interface SourceSnapshot {
 
 const COMMIT = /^[0-9a-f]{40}$/;
 /** What git wrote in an entry's pax header. nanotar merges its keys into the attributes, whose type leaves them out. */
-const findComment = ({ attrs }: ParsedTarFileItem): Option.Option<string> =>
-  Option.flatMap(Option.fromUndefinedOr(attrs), (attributes: object) =>
+const findComment = (entry: ParsedTarFileItem): Option.Option<string> =>
+  Option.flatMap(Option.fromUndefinedOr(entry.attrs), (attributes: object) =>
     Predicate.hasProperty(attributes, "comment") ? Option.liftPredicate(Predicate.isString)(attributes.comment) : Option.none(),
   );
 
@@ -38,10 +38,10 @@ export const readSourceArchive = ({
     const entries = yield* readEntries(archive);
     const maybeCommit = Option.filter(Array.head(Array.getSomes(entries.map(findComment))), (comment) => COMMIT.test(comment));
     const commit = yield* Result.fromOption(maybeCommit, () => "the repository's archive doesn't say which commit it is");
-    if (new Set(entries.map(({ name }) => name.split("/")[0])).size !== 1) return yield* Result.fail("the repository's archive isn't one folder");
+    if (new Set(entries.flatMap(({ name }) => name.split("/", 1))).size !== 1) return yield* Result.fail("the repository's archive isn't one folder");
     const files = entries
-      .filter(({ type }) => type === "file")
-      .map(({ name, data }) => ({ path: name.split("/").slice(1).join("/"), maybeData: Option.fromUndefinedOr(data) }));
+      .filter((entry) => Option.contains(Option.fromUndefinedOr(entry.type), "file"))
+      .map((entry) => ({ path: entry.name.split("/").slice(1).join("/"), maybeData: Option.fromUndefinedOr(entry.data) }));
     const textOf = (maybeData: Option.Option<Uint8Array>): string =>
       Option.getOrElse(
         Option.map(maybeData, (data) => new TextDecoder().decode(data)),

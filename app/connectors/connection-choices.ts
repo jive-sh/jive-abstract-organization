@@ -1,6 +1,6 @@
 import { mutationGeneric, type MutationBuilder } from "convex/server";
 import { v } from "convex/values";
-import { Array, Option, Record, Result } from "effect";
+import { Array, Equal, Option, Record, Result } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { readCatalog, type ActiveConnection } from "./catalog";
 import { ownerOf } from "./cli-caller";
@@ -98,10 +98,11 @@ export const connectionChoiceFunctions = (input: {
     setBinding: mutation({
       args: { ...scope, connection: v.string() },
       returns: v.union(v.object({ status: v.literal("bound"), ...scope, ref: v.string(), connectionId: v.string() }), refusal),
-      handler: async (ctx, { scopeKind, scopeId, provider, connection, resource }) => {
+      handler: async (ctx, args) => {
+        const { scopeKind, scopeId, provider, connection } = args;
         const owner = await ownerOf(ctx, caller);
         if (Result.isFailure(owner)) return owner.failure;
-        const maybeResource = Option.fromUndefinedOr(resource);
+        const maybeResource = Option.fromUndefinedOr(args.resource);
         if (scopeId.trim().length === 0 || scopeId.length > 200) return refused("Expected a valid repository or workflow identifier.");
         if (!isValidProviderName(provider)) return INVALID_PROVIDER;
         if (Option.exists(maybeResource, (name) => !isValidResourceName(name))) return refused("Expected a valid resource name.");
@@ -115,7 +116,7 @@ export const connectionChoiceFunctions = (input: {
             q.eq("organization", organization).eq("scopeKind", scopeKind).eq("scopeId", scopeId).eq("provider", provider),
           )
           .collect();
-        const maybeExisting = Array.findFirst(rows, (row) => row.resource === resource);
+        const maybeExisting = Array.findFirst(rows, (row) => Equal.equals(Option.fromUndefinedOr(row.resource), maybeResource));
         const updatedAt = Date.now();
         if (Option.isSome(maybeExisting)) await ctx.db.patch(maybeExisting.value._id, { connectionId, updatedAt });
         else await ctx.db.insert("connectorRepositoryBindings", { organization, ...bound, connectionId, updatedAt });
@@ -127,16 +128,18 @@ export const connectionChoiceFunctions = (input: {
     removeBinding: mutation({
       args: scope,
       returns: v.union(v.object({ status: v.literal("removed") }), refusal),
-      handler: async (ctx, { scopeKind, scopeId, provider, resource }) => {
+      handler: async (ctx, args) => {
+        const { scopeKind, scopeId, provider } = args;
         const owner = await ownerOf(ctx, caller);
         if (Result.isFailure(owner)) return owner.failure;
+        const maybeResource = Option.fromUndefinedOr(args.resource);
         const rows = await ctx.db
           .query("connectorRepositoryBindings")
           .withIndex("by_org_scope_provider", (q) =>
             q.eq("organization", organization).eq("scopeKind", scopeKind).eq("scopeId", scopeId).eq("provider", provider),
           )
           .collect();
-        const maybeExisting = Array.findFirst(rows, (row) => row.resource === resource);
+        const maybeExisting = Array.findFirst(rows, (row) => Equal.equals(Option.fromUndefinedOr(row.resource), maybeResource));
         if (Option.isSome(maybeExisting)) await ctx.db.delete(maybeExisting.value._id);
         return { status: "removed" as const };
       },
