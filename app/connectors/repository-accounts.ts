@@ -15,6 +15,7 @@ import { v, type Infer } from "convex/values";
 import { Array, Option, Result, Schema } from "effect";
 import { pipelineIdentitiesOf, type PipelineJob } from "../ci-gate/claims";
 import { sourceRepositoryOf } from "../dependencies/source-repository";
+import { TEAM_AUTH_DEFAULTS, authorizePersonCapability, type TeamAuthSettings, type teamTables } from "../teams/index";
 import { callerOfCall } from "./caller";
 import { findComponentFunction, type ComponentFunction } from "./component-function";
 import { AttachedConnections } from "./connection-answers";
@@ -29,7 +30,7 @@ export const repositoryAccountTables = {
     .index("by_mount_and_connection", ["mount", "connection"]),
 };
 
-export type AccountModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof repositoryAccountTables, true>>;
+export type AccountModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof repositoryAccountTables & typeof teamTables, true>>;
 const mutation: MutationBuilder<AccountModel, "public"> = mutationGeneric;
 const internalMutation: MutationBuilder<AccountModel, "internal"> = internalMutationGeneric;
 
@@ -84,15 +85,18 @@ const repositories = async (ctx: Reader): Promise<ReadonlyArray<Repository>> => 
  * stays on the first account it had until an owner gives it another. Only the organization's deploy, its CI jobs and its
  * owners change that.
  */
-export const repositoryAccountFunctions = (input: {
-  readonly organization: string;
-  readonly installed: ReadonlyArray<InstalledConnector>;
-  readonly components: Readonly<Record<string, object>>;
-  /** The file of `src/convex` that exports `ensure`, `observe` and `reconcile`. */
-  readonly module: string;
-  /** The connectors that take a second account once every repository is on the first. */
-  readonly additionalAccountMounts: ReadonlyArray<string>;
-}) => {
+export const repositoryAccountFunctions = (
+  input: {
+    readonly organization: string;
+    readonly installed: ReadonlyArray<InstalledConnector>;
+    readonly components: Readonly<Record<string, object>>;
+    /** The file of `src/convex` that exports `ensure`, `observe` and `reconcile`. */
+    readonly module: string;
+    /** The connectors that take a second account once every repository is on the first. */
+    readonly additionalAccountMounts: ReadonlyArray<string>;
+  },
+  teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS,
+) => {
   const { organization, components, module, additionalAccountMounts } = input;
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
 
@@ -185,7 +189,15 @@ export const repositoryAccountFunctions = (input: {
       returns: v.boolean(),
       handler: async (ctx, { mount, repositoryId, connectionId }) => {
         const who = await callerOfCall(ctx, { organization, pipelineIdentities });
-        if (who.status !== "allowed" || who.caller.kind !== "person" || who.caller.role !== "owner") return false;
+        if (who.status !== "allowed" || who.caller.kind !== "person") return false;
+        const canManage = await authorizePersonCapability(ctx, {
+          organization,
+          person: who.caller,
+          teams,
+          capability: "connectors:manage",
+          ownerOnlyFallback: true,
+        });
+        if (!canManage) return false;
         const isKnown = Option.exists(findSource(), ({ id }) => id === repositoryId) || Option.isSome(await findRepository(ctx, repositoryId));
         if (!isKnown) return false;
         const maybeConnection = Array.findFirst(await attached(ctx, mount), (connection) => `${mount}:${connection}` === connectionId);

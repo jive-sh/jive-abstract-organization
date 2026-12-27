@@ -2,6 +2,7 @@ import { mutationGeneric, type MutationBuilder } from "convex/server";
 import { v } from "convex/values";
 import { Array, Equal, Option, Record, Result } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
+import type { TeamAuthSettings } from "../teams/index";
 import { readCatalog, type ActiveConnection } from "./catalog";
 import { ownerOf } from "./cli-caller";
 import { findNamed, readStoredCliState, type CliModel } from "./cli-state";
@@ -21,13 +22,15 @@ const refused = (reason: string) => ({ status: "refused" as const, reason });
 const INVALID_PROVIDER = refused("Expected a valid resource provider name.");
 
 /** Which connection an owner chooses: for a provider, for the whole organization, one repository or one workflow. */
-export const connectionChoiceFunctions = (input: {
-  readonly organization: string;
-  readonly installed: ReadonlyArray<InstalledConnector>;
-  readonly components: Readonly<Record<string, object>>;
-}) => {
-  const { organization } = input;
-  const caller = { organization, pipelineIdentities: pipelineIdentitiesOf(input.installed) };
+export const connectionChoiceFunctions = (
+  input: TeamAuthSettings & {
+    readonly organization: string;
+    readonly installed: ReadonlyArray<InstalledConnector>;
+    readonly components: Readonly<Record<string, object>>;
+  },
+) => {
+  const { organization, maybeTeams, teamsModule } = input;
+  const caller = { organization, pipelineIdentities: pipelineIdentitiesOf(input.installed), maybeTeams, teamsModule };
 
   /** The connection an owner names, if it is attached and provides the provider, and the resource where they name one. */
   const findChosen = async (

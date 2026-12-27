@@ -7,6 +7,7 @@ import { ciArguments, ciOperation } from "../ci-gate/http";
 import { callerArgument, callerOfCall } from "../connectors/caller";
 import { componentFunction, findComponentFunction } from "../connectors/component-function";
 import type { InstalledConnector } from "../connectors/inventory";
+import { TEAM_AUTH_DEFAULTS, authorizePersonCapability, isMissingGrantRefusal, teamHoldersForConnector, type TeamAuthSettings } from "../teams/index";
 import { workerReportPath } from "./worker-report";
 
 const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric;
@@ -53,15 +54,18 @@ interface Resolved {
   readonly connection: string;
 }
 
-export const computeFunctions = (input: {
-  readonly organization: string;
-  /** The connectors the organization installs: a job may call only from one of its git host connectors' pipelines. */
-  readonly installed: ReadonlyArray<InstalledConnector>;
-  /** The name the compute connector is mounted under (`computeDigitalOcean`) and the system it connects to (`digitalocean`). */
-  readonly mount: string;
-  readonly system: string;
-  readonly components: Readonly<Record<string, object>>;
-}) => {
+export const computeFunctions = (
+  input: {
+    readonly organization: string;
+    /** The connectors the organization installs: a job may call only from one of its git host connectors' pipelines. */
+    readonly installed: ReadonlyArray<InstalledConnector>;
+    /** The name the compute connector is mounted under (`computeDigitalOcean`) and the system it connects to (`digitalocean`). */
+    readonly mount: string;
+    readonly system: string;
+    readonly components: Readonly<Record<string, object>>;
+  },
+  teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS,
+) => {
   const { organization, mount, system, components } = input;
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
   if (Option.isNone(findComponentFunction<"query">(components, { mount, module: "connection", name: "forOrganization" }))) {
@@ -88,15 +92,34 @@ export const computeFunctions = (input: {
   };
 
   const identity = { connection: v.optional(v.string()) };
-  /** One of the connector's functions, run on the connection the call names, or the only one, as the caller's holder. */
+  /** One of the connector's functions, run on the connection the call names, or the only one, trying matching team holders first when teams are wired. */
   const asCaller =
     (module: "workers" | "filesystems", name: "create" | "get" | "remove") =>
     async (ctx: Context, maybeConnection: Option.Option<string>, own: Readonly<Record<string, unknown>>): Promise<unknown> => {
       const found = await resolve(ctx, maybeConnection);
       if (Result.isFailure(found)) return found.failure;
-      return await ctx.runAction(componentFunction<"action">(components, { mount, module, name }), {
-        connection: found.success.connection,
-        caller: callerArgument(found.success.caller, organization),
+      const { caller, connection } = found.success;
+      const reference = componentFunction<"action">(components, { mount, module, name });
+      if (caller.kind === "person" && Option.isSome(teams.maybeTeams)) {
+        const teamHolders = await teamHoldersForConnector(ctx, {
+          organization,
+          person: caller,
+          teams,
+          connectorMount: mount,
+          maybeModule: Option.some(module),
+        });
+        for (const holder of teamHolders) {
+          const answer: unknown = await ctx.runAction(reference, {
+            connection,
+            caller: { holder, organization },
+            ...own,
+          });
+          if (!isMissingGrantRefusal(answer, holder)) return answer;
+        }
+      }
+      return await ctx.runAction(reference, {
+        connection,
+        caller: callerArgument(caller, organization),
         ...own,
       });
     };
@@ -123,7 +146,15 @@ export const computeFunctions = (input: {
         const found = await resolve(ctx, Option.fromUndefinedOr(args.connection));
         if (Result.isFailure(found)) return found.failure;
         const { caller, connection } = found.success;
-        if (caller.kind !== "person" || caller.role !== "owner") return refused("Only an owner of this organization may grant compute.");
+        if (caller.kind !== "person") return refused("Only an owner of this organization may grant compute.");
+        const canGrant = await authorizePersonCapability(ctx, {
+          organization,
+          person: caller,
+          teams,
+          capability: "compute:grant",
+          ownerOnlyFallback: true,
+        });
+        if (!canGrant) return refused("Only an owner of this organization may grant compute.");
         if (grants.some((grant) => Option.isSome(Option.fromUndefinedOr(grant.immutableId))))
           return refused(`${system} compute grants accept resource names only.`);
         if ("repository" in holder && !/^[0-9]{1,20}$/.test(holder.repository)) return refused("A repository is named by its GitHub repository id.");

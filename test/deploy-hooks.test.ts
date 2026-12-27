@@ -540,6 +540,40 @@ describe("the Convex CLI deploy", () => {
     expect(ranNames(publicExports.calls).includes("keys:initialize")).toBe(false);
     expect(ranNames(publicExports.calls).includes("connectors:configurePasskeySigners")).toBe(false);
   });
+
+  test("runs teams:syncResourceGrants after connectors:configurePasskeySigners only when exported as an internal Action", async () => {
+    const internalInit = { identifier: "keys.js:initialize", functionType: "Action", visibility: { kind: "internal" } };
+    const internalConfigure = {
+      identifier: "connectors.js:configurePasskeySigners",
+      functionType: "Action",
+      visibility: { kind: "internal" },
+    };
+    const internalSyncTeams = {
+      identifier: "teams.js:syncResourceGrants",
+      functionType: "Action",
+      visibility: { kind: "internal" },
+    };
+    const withTeams = await cliRun({
+      ...CLI_RUN,
+      functionSpec: JSON.stringify({ functions: [internalSyncTeams, internalConfigure, internalInit] }),
+    });
+    expect(Exit.isSuccess(withTeams.exit)).toBe(true);
+    expect(ranNames(withTeams.calls)).toEqual([
+      "connectors:serverEnvironment",
+      "keys:initialize",
+      "connectors:configurePasskeySigners",
+      "teams:syncResourceGrants",
+      "workflows:bindResource",
+      "workflows:register",
+    ]);
+
+    const withPublicTeams = await cliRun({
+      ...CLI_RUN,
+      functionSpec: JSON.stringify({ functions: [{ ...internalSyncTeams, visibility: { kind: "public" } }] }),
+    });
+    expect(Exit.isSuccess(withPublicTeams.exit)).toBe(true);
+    expect(ranNames(withPublicTeams.calls).includes("teams:syncResourceGrants")).toBe(false);
+  });
 });
 
 describe("organization manifest", () => {

@@ -29,6 +29,7 @@ import {
   type WorkflowGraph,
 } from "@jive-sh/workflow-platform";
 import { provisionResource } from "../compute/provision";
+import { TEAM_AUTH_DEFAULTS, type TeamAuthCtx, type TeamAuthSettings } from "../teams/index";
 import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflows";
 import { workflowsPaused } from "./admission";
 import { findGroup } from "./declarations";
@@ -104,15 +105,15 @@ const runsSubWorkflows = (graph: WorkflowGraph): boolean => graph.steps.some((st
  * name and its connector list (`installed.ts`, the one `installConnectors` mounts): a resource is bound to one of those
  * connectors' connections, read from them when the binding is checked.
  */
-export const workflowFunctions = (input: WorkflowInstallation) => {
+export const workflowFunctions = (input: WorkflowInstallation, teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS) => {
   const installation = workflowInstallation(input);
   const { organization, components, list, installed, inventory, declarations, resources, models, checkedFields } = installation;
   const { refuseReading, write } = otherTasks(installation);
   const take = taskTaker(installation);
   const readResourceOfRun = runResourceReader(installation);
   const callResource = runResourceCaller(installation);
-  const member = (ctx: { readonly auth: Auth }) => requireWorkflowPerson(ctx, { organization, ownerOnly: false });
-  const owner = (ctx: { readonly auth: Auth }) => requireWorkflowPerson(ctx, { organization, ownerOnly: true });
+  const member = (ctx: TeamAuthCtx & { readonly auth: Auth }) => requireWorkflowPerson(ctx, { organization, ownerOnly: false }, teams);
+  const owner = (ctx: TeamAuthCtx & { readonly auth: Auth }) => requireWorkflowPerson(ctx, { organization, ownerOnly: true }, teams);
   /** A task's fields with some of them changed, as Convex stores them. */
   const changedFields = (workflow: string, { fields }: { readonly fields: unknown }, changes: unknown) =>
     checkedFields(workflow, Object.assign({}, fields, changes));

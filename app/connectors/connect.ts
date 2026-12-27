@@ -2,6 +2,7 @@ import { actionGeneric, type ActionBuilder, type GenericActionCtx, type GenericD
 import { v, type Infer } from "convex/values";
 import { Array, Option, Result, Schema } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
+import type { TeamAuthSettings } from "../teams/index";
 import { requestedResourceValidator } from "./catalog";
 import { ownerOf } from "./cli-caller";
 import { readCliState } from "./cli-state";
@@ -86,19 +87,21 @@ const firstStep = ({ steps }: ConnectDeclaration) => Option.map(Array.head(steps
  * `connect <connector>`: signs an owner in to a connector, by a credential they give or a device code they approve, and
  * names the new connection. A connector the organization doesn't install is added first. Members and CI jobs are refused.
  */
-export const connectFunctions = (input: {
-  readonly organization: string;
-  readonly installed: ReadonlyArray<InstalledConnector>;
-  readonly components: Readonly<Record<string, object>>;
-  /** The Convex module that exports the connector functions, whose `_cliState` this reads. */
-  readonly module: string;
-  readonly dependenciesModule: string;
-  readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
-  readonly maybeInstallConnector: Option.Option<InstallConnector>;
-  readonly records: ConnectRecords;
-}) => {
-  const { organization, components, module, records, dependenciesModule, maybeRepositoryAccounts, maybeInstallConnector } = input;
-  const caller = { organization, pipelineIdentities: pipelineIdentitiesOf(input.installed) };
+export const connectFunctions = (
+  input: TeamAuthSettings & {
+    readonly organization: string;
+    readonly installed: ReadonlyArray<InstalledConnector>;
+    readonly components: Readonly<Record<string, object>>;
+    /** The Convex module that exports the connector functions, whose `_cliState` this reads. */
+    readonly module: string;
+    readonly dependenciesModule: string;
+    readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
+    readonly maybeInstallConnector: Option.Option<InstallConnector>;
+    readonly records: ConnectRecords;
+  },
+) => {
+  const { organization, components, module, records, dependenciesModule, maybeRepositoryAccounts, maybeInstallConnector, maybeTeams, teamsModule } = input;
+  const caller = { organization, pipelineIdentities: pipelineIdentitiesOf(input.installed), maybeTeams, teamsModule };
 
   const read = (mount: string, name: "types" | "forOrganization") => componentFunction<"query">(components, { mount, module: "connection", name });
   const reconcile = async (ctx: Context, mount: string, starting: boolean) => {

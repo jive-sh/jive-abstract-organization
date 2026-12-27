@@ -1,0 +1,57 @@
+import { Array, Option, Schema } from "effect";
+
+/**
+ * Pure structural validation of an exported `organizationDefinition` const (`createOrganization(...)`), shared by
+ * `app/teams/declaration.ts` (Convex runtime) and `src/deploy/audit-organization.ts` (`jive-organization cicd audit`).
+ */
+
+export const ADMIN_TEAM = "admin" as const;
+export const TEAM_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+export const ValidatableOrganizationDefinitionSchema = Schema.Struct({
+  _tag: Schema.Literal("OrganizationDefinition"),
+  name: Schema.String,
+  connectors: Schema.Array(Schema.Struct({ mount: Schema.String })),
+  teams: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      capabilities: Schema.Array(Schema.String),
+      resourceGrants: Schema.Array(Schema.Struct({ connectorMount: Schema.String })),
+    }),
+  ),
+  teamNames: Schema.Array(Schema.String),
+});
+
+export type ValidatableOrganizationDefinition = typeof ValidatableOrganizationDefinitionSchema.Type;
+
+export const isOrganizationDefinitionShape = Schema.is(ValidatableOrganizationDefinitionSchema);
+
+/** Validates a loaded `organizationDefinition` export during `jive-organization cicd audit`. */
+export const validateOrganizationDefinition = (value: unknown, maybeExpectedName: Option.Option<string> = Option.none()): ReadonlyArray<string> => {
+  const problems: Array<string> = [];
+  if (!isOrganizationDefinitionShape(value)) {
+    return ["Expected `organizationDefinition` to be created with `createOrganization(...)`."];
+  }
+  if (Option.isSome(maybeExpectedName) && value.name !== maybeExpectedName.value) {
+    problems.push(`Organization definition names ${JSON.stringify(value.name)}, but package.json names ${JSON.stringify(maybeExpectedName.value)}.`);
+  }
+  if (!value.teamNames.includes(ADMIN_TEAM)) {
+    problems.push(`Organization definition must include the default ${JSON.stringify(ADMIN_TEAM)} team.`);
+  }
+  const maybeAdmin = Array.findFirst(value.teams, (team) => team.name === ADMIN_TEAM);
+  if (!Option.exists(maybeAdmin, (admin) => admin.capabilities.includes("*"))) {
+    problems.push(`The ${JSON.stringify(ADMIN_TEAM)} team must hold full administrative capability ("*").`);
+  }
+  const mounts = new Set(value.connectors.map((c) => c.mount));
+  for (const team of value.teams) {
+    if (!TEAM_NAME_PATTERN.test(team.name)) {
+      problems.push(`Team ${JSON.stringify(team.name)} has an invalid name.`);
+    }
+    for (const grant of team.resourceGrants) {
+      if (mounts.size > 0 && !mounts.has(grant.connectorMount)) {
+        problems.push(`Team ${JSON.stringify(team.name)} references uninstalled connector mount ${JSON.stringify(grant.connectorMount)}.`);
+      }
+    }
+  }
+  return problems;
+};

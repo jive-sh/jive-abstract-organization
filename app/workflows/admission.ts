@@ -1,4 +1,4 @@
-import { type DataModelFromSchemaDefinition, defineTable, type GenericMutationCtx, type GenericQueryCtx, type SchemaDefinition } from "convex/server";
+import { type DataModelFromSchemaDefinition, defineTable, type GenericDatabaseReader, type GenericMutationCtx, type SchemaDefinition } from "convex/server";
 import { v } from "convex/values";
 import { Option } from "effect";
 
@@ -7,7 +7,10 @@ export const workflowAdmissionTables = {
 };
 
 export type AdmissionModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof workflowAdmissionTables, true>>;
-type Reads = Pick<GenericQueryCtx<AdmissionModel>, "db">;
+/** Only `query` of the database, so a server with more tables than this one gives its own. */
+interface Reads {
+  readonly db: Pick<GenericDatabaseReader<AdmissionModel>, "query">;
+}
 type Writes = Pick<GenericMutationCtx<AdmissionModel>, "db">;
 const findRow = async (ctx: Reads) => Option.fromNullOr(await ctx.db.query("workflowAdmission").unique());
 

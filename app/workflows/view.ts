@@ -5,7 +5,6 @@ import {
   queryGeneric,
   type Auth,
   type FunctionReturnType,
-  type GenericDataModel,
   type MutationBuilder,
   type QueryBuilder,
 } from "convex/server";
@@ -14,17 +13,18 @@ import { budgetsValidator, generativeResourceNames, placeRefValidator, SpendingL
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js";
 import { Option, Predicate, Record } from "effect";
 import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflows";
+import { TEAM_AUTH_DEFAULTS, type TeamAuthCtx, type TeamAuthSettings, type TeamModel } from "../teams/index";
 import { workflowsPaused, writeWorkflowPause, type AdmissionModel } from "./admission";
 import { installedWorkflowsOf, readInstalledOverview, type OrganizationWorkflow } from "./installed";
 import { requireWorkflowPerson } from "./person";
 import { readSpendingLimit, setSpendingLimit, type SpendingModel } from "./spending-limit";
 
-const query: QueryBuilder<GenericDataModel, "public"> = queryGeneric;
-const mutation: MutationBuilder<GenericDataModel, "public"> = mutationGeneric;
-const admissionQuery: QueryBuilder<AdmissionModel, "public"> = queryGeneric;
-const admissionMutation: MutationBuilder<AdmissionModel, "public"> = mutationGeneric;
-const spendingQuery: QueryBuilder<SpendingModel, "public"> = queryGeneric;
-const spendingMutation: MutationBuilder<SpendingModel, "public"> = mutationGeneric;
+const query: QueryBuilder<TeamModel, "public"> = queryGeneric;
+const mutation: MutationBuilder<TeamModel, "public"> = mutationGeneric;
+const admissionQuery: QueryBuilder<AdmissionModel & TeamModel, "public"> = queryGeneric;
+const admissionMutation: MutationBuilder<AdmissionModel & TeamModel, "public"> = mutationGeneric;
+const spendingQuery: QueryBuilder<SpendingModel & TeamModel, "public"> = queryGeneric;
+const spendingMutation: MutationBuilder<SpendingModel & TeamModel, "public"> = mutationGeneric;
 
 /** A run as the component lists it, of a step or of a task. */
 type Run =
@@ -61,16 +61,19 @@ const answerNull = (): void => {};
  * `workflows` and `components` are the ones `workflowFunctions` is given: the organization's workflow definitions
  * (`installedWorkflows.ts`), and the app's components, each found under its workflow's name.
  */
-export const workflowViewFunctions = (input: {
-  readonly organization: string;
-  readonly workflows: ReadonlyArray<OrganizationWorkflow>;
-  readonly components: Readonly<Record<string, object>>;
-}) => {
+export const workflowViewFunctions = (
+  input: {
+    readonly organization: string;
+    readonly workflows: ReadonlyArray<OrganizationWorkflow>;
+    readonly components: Readonly<Record<string, object>>;
+  },
+  teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS,
+) => {
   const { organization } = input;
   const { list, installed } = installedWorkflowsOf(input);
   const componentOf = (name: string): ComponentApi => installed(name).component;
-  const member = (ctx: { readonly auth: Auth }) => requireWorkflowPerson(ctx, { organization, ownerOnly: false });
-  const owner = (ctx: { readonly auth: Auth }) => requireWorkflowPerson(ctx, { organization, ownerOnly: true });
+  const member = (ctx: TeamAuthCtx & { readonly auth: Auth }) => requireWorkflowPerson(ctx, { organization, ownerOnly: false }, teams);
+  const owner = (ctx: TeamAuthCtx & { readonly auth: Auth }) => requireWorkflowPerson(ctx, { organization, ownerOnly: true }, teams);
 
   return {
     workflowPause: admissionQuery({

@@ -1,7 +1,8 @@
 import { componentsGeneric } from "convex/server";
-import { workflowFunctions } from "jive-abstract-organization/app/index.js";
+import { teamAuth, workflowFunctions } from "jive-abstract-organization/app/index.js";
 import { connectors, organization, workflowNames } from "./installed";
 import { workflows } from "./installedWorkflows";
+import { organizationDefinition } from "./organizationDefinition";
 
 /**
  * The functions over the organization's workflows: registering them, giving out their work, binding their resources to
@@ -53,12 +54,15 @@ export const {
   sweepSubWorkflowTasks,
   resourceOfRun,
   callResource,
-} = workflowFunctions({
-  workflowNames,
-  workflows,
-  components: componentsGeneric(),
-  connectors: { organization, installed: connectors },
-  // The models a workflow's own workers bring, by its name, and where machines launched for a workflow are recorded: none yet.
-  workerModelResources: {},
-  otherUses: [],
-});
+} = workflowFunctions(
+  {
+    workflowNames,
+    workflows,
+    components: componentsGeneric(),
+    connectors: { organization, installed: connectors },
+    // The models a workflow's own workers bring, by its name, and where machines launched for a workflow are recorded: none yet.
+    workerModelResources: {},
+    otherUses: [],
+  },
+  teamAuth(organizationDefinition.policy),
+);

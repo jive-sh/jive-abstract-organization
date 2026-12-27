@@ -1,8 +1,9 @@
 import { componentsGeneric } from "convex/server";
 import { Option } from "effect";
-import { DEPENDENCY_DEFAULTS, dependencyFunctions } from "jive-abstract-organization/app/index.js";
+import { DEPENDENCY_DEFAULTS, dependencyFunctions, teamAuth } from "jive-abstract-organization/app/index.js";
 import manifest from "../../package.json";
 import { connectors, organization } from "./installed";
+import { organizationDefinition } from "./organizationDefinition";
 
 /**
  * Add connector and Add workflow: an owner names a package of Jive's public index, and this server commits it to this
@@ -11,6 +12,7 @@ import { connectors, organization } from "./installed";
  */
 export const { add, additions, recordAddition, bindLockRun, readLockRun, clearLockRun, acceptLockResult } = dependencyFunctions({
   ...DEPENDENCY_DEFAULTS,
+  ...teamAuth(organizationDefinition.policy),
   organization,
   connectors,
   components: componentsGeneric(),

@@ -14,6 +14,7 @@ import {
 import { v } from "convex/values";
 import { Array, Option, Record, Result } from "effect";
 import { callerOf } from "../callers";
+import { TEAM_AUTH_DEFAULTS, authorizePersonCapability, type TeamAuthCtx, type TeamAuthSettings, type TeamModel } from "../teams/index";
 import { dependencyCommitter, refused, type CommitSettings, type Outcome } from "./commit";
 import { gitHosts, type DependencyContext, type GitHostInput } from "./git-host";
 import { findKind, type DependencyKind, type PublishedPackage } from "./kinds";
@@ -22,7 +23,7 @@ import { HttpPackageCatalog, JIVE_PACKAGE_INDEX_URL, NPM_REGISTRY_URL, type Pack
 import { sourceRepositoryOf, type SourceRepository } from "./source-repository";
 import { additionValidator, lockResultValidator, lockRunValidator, type Addition, type DependencyModel } from "./tables";
 
-const query: QueryBuilder<DependencyModel, "public"> = queryGeneric;
+const query: QueryBuilder<DependencyModel & TeamModel, "public"> = queryGeneric;
 const action: ActionBuilder<DependencyModel, "public"> = actionGeneric;
 const internalQuery: QueryBuilder<DependencyModel, "internal"> = internalQueryGeneric;
 const internalMutation: MutationBuilder<DependencyModel, "internal"> = internalMutationGeneric;
@@ -42,7 +43,7 @@ const answer = v.union(
 );
 type Answer = typeof answer.type;
 
-export interface DependencyInput extends GitHostInput, Pick<CommitSettings, "maybeSourceHead" | "maybeResolveBunLock"> {
+export interface DependencyInput extends GitHostInput, Pick<CommitSettings, "maybeSourceHead" | "maybeResolveBunLock">, TeamAuthSettings {
   /** What the running server was built with (its own `package.json`'s `dependencies`), which tells a deployed addition from one still deploying. */
   readonly dependencies: Readonly<Record<string, string>>;
   /** The app module these functions are exported from (`dependencies`), for the internal records. */
@@ -61,11 +62,15 @@ export interface DependencyInput extends GitHostInput, Pick<CommitSettings, "may
  * `checkWriteAccess` and `maybeSourceHead`: without them more accounts may write, and less is checked of the branch, so
  * an organization always says which it means.
  */
-export const DEPENDENCY_DEFAULTS: Pick<DependencyInput, "trackedLockAdd" | "maybeInstallBlocked" | "maybeCatalog" | "maybeResolveBunLock"> = {
+export const DEPENDENCY_DEFAULTS: Pick<
+  DependencyInput,
+  "trackedLockAdd" | "maybeInstallBlocked" | "maybeCatalog" | "maybeResolveBunLock" | "maybeTeams" | "teamsModule"
+> = {
   trackedLockAdd: false,
   maybeInstallBlocked: Option.none(),
   maybeCatalog: Option.none(),
   maybeResolveBunLock: Option.none(),
+  ...TEAM_AUTH_DEFAULTS,
 };
 
 /**
@@ -102,7 +107,18 @@ export const dependencyFunctions = (input: DependencyInput) => {
     });
     return who.status === "allowed" && who.caller.kind === "person" ? Option.some(who.caller) : Option.none();
   };
-  const findOwner = async (ctx: { readonly auth: Auth }) => Option.filter(await findPerson(ctx), ({ role }) => role === "owner");
+  const findManager = async (ctx: TeamAuthCtx & { readonly auth: Auth }) => {
+    const maybePerson = await findPerson(ctx);
+    if (Option.isNone(maybePerson)) return Option.none();
+    const canManage = await authorizePersonCapability(ctx, {
+      organization,
+      person: maybePerson.value,
+      teams: input,
+      capability: "dependencies:manage",
+      ownerOnlyFallback: true,
+    });
+    return canManage ? maybePerson : Option.none();
+  };
   const needsWriter = (repository: SourceRepository) => ({
     status: "needsGitHost" as const,
     reason: `Needs a git-host account that can write to ${repository.id}`,
@@ -136,7 +152,7 @@ export const dependencyFunctions = (input: DependencyInput) => {
       args: { package: v.string() },
       returns: answer,
       handler: async (ctx, { package: name }): Promise<Answer> => {
-        const maybeOwner = await findOwner(ctx);
+        const maybeOwner = await findManager(ctx);
         if (Option.isNone(maybeOwner)) return refused("Only an owner of the organization adds a connector or a workflow.");
         const maybeKind = findKind(name);
         if (Option.isNone(maybeKind)) return refused(`${name} is neither a connector nor a workflow package`);
@@ -178,7 +194,7 @@ export const dependencyFunctions = (input: DependencyInput) => {
       args: {},
       handler: async (ctx) => {
         const unavailable = (reason: string) => ({ available: false, reason });
-        if (Option.isNone(await findOwner(ctx))) return unavailable("Owners only");
+        if (Option.isNone(await findManager(ctx))) return unavailable("Owners only");
         const source = sourceRepositoryOf(process.env);
         if (Result.isFailure(source)) return unavailable("The organization’s deployment repository is unavailable.");
         if ((await writersOf(ctx, source.success)).length !== 1) return unavailable(needsWriter(source.success).reason);
@@ -217,7 +233,16 @@ export const dependencyFunctions = (input: DependencyInput) => {
     additions: query({
       args: {},
       handler: async (ctx) => {
-        if (Option.isNone(await findPerson(ctx))) return { status: "refused" as const, reason: "Only a member of the organization reads its additions." };
+        const maybePerson = await findPerson(ctx);
+        if (Option.isNone(maybePerson)) return { status: "refused" as const, reason: "Only a member of the organization reads its additions." };
+        const canRead = await authorizePersonCapability(ctx, {
+          organization,
+          person: maybePerson.value,
+          teams: input,
+          capability: "dependencies:read",
+          ownerOnlyFallback: false,
+        });
+        if (!canRead) return { status: "refused" as const, reason: "Only a member of the organization reads its additions." };
         const rows = await ctx.db.query("dependencyAdditions").order("desc").take(50);
         return {
           status: "read" as const,

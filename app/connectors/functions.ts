@@ -16,6 +16,7 @@ import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { ciArguments, ciOperation, ciPipelineOperation } from "../ci-gate/http";
 import { COMPUTE_PROVIDER, workerReportPath } from "../compute/worker-report";
 import { DEFAULT_KEYS_MODULE } from "../keys/index";
+import { TEAM_AUTH_DEFAULTS, authorizePersonCapability, isMissingGrantRefusal, teamHoldersForConnector, type TeamAuthSettings } from "../teams/index";
 import { callerArgument, callerOfCall } from "./caller";
 import { cliFunctions } from "./cli";
 import { DEFAULT_CONNECTORS_MODULE, DEFAULT_DEPENDENCIES_MODULE } from "./cli-tables";
@@ -39,7 +40,7 @@ const refused = (reason: string) => ({ status: "refused" as const, reason });
 const encodeIdToken = Schema.encodeSync(Schema.Struct({ idToken: Schema.OptionFromNullOr(Schema.String) }));
 
 /** What an organization's app may say of its connectors beside their list. `CONNECTOR_DEFAULTS` is what one says that says nothing. */
-export interface ConnectorSettings {
+export interface ConnectorSettings extends TeamAuthSettings {
   /** The account of each connector that each repository uses, for an organization that keeps several (`repositoryAccountFunctions`). */
   readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
   /** Why this organization takes no new connector, for the app to show. */
@@ -70,6 +71,7 @@ export const CONNECTOR_DEFAULTS: ConnectorSettings = {
   module: DEFAULT_CONNECTORS_MODULE,
   dependenciesModule: DEFAULT_DEPENDENCIES_MODULE,
   maybeInstallConnector: Option.none(),
+  ...TEAM_AUTH_DEFAULTS,
 };
 
 /** What a connector's `connection.connect` answers when it took the credential. */
@@ -136,6 +138,23 @@ export const connectorFunctions = (
       args: args.args,
     });
     if (target.status === "refused") return target;
+    if (who.caller.kind === "person" && Option.isSome(input.maybeTeams)) {
+      const teamHolders = await teamHoldersForConnector(ctx, {
+        organization,
+        person: who.caller,
+        teams: input,
+        connectorMount: target.address.connector.mount,
+        maybeModule: Option.some(args.module),
+      });
+      for (const holder of teamHolders) {
+        const answer: unknown = await ctx.runAction(target.reference, {
+          ...target.args,
+          connection: target.address.componentConnection,
+          caller: { holder, organization },
+        });
+        if (!isMissingGrantRefusal(answer, holder)) return answer;
+      }
+    }
     return await ctx.runAction(target.reference, {
       ...target.args,
       connection: target.address.componentConnection,
@@ -201,7 +220,15 @@ export const connectorFunctions = (
       handler: async (ctx, args) => {
         const who = await callerOfCall(ctx, { organization, pipelineIdentities });
         if (who.status !== "allowed") return refused(who.reason);
-        if (who.caller.kind !== "person" || who.caller.role !== "owner") return refused("Only an owner can disconnect an account.");
+        if (who.caller.kind !== "person") return refused("Only an owner can disconnect an account.");
+        const canManage = await authorizePersonCapability(ctx, {
+          organization,
+          person: who.caller,
+          teams: input,
+          capability: "connectors:manage",
+          ownerOnlyFallback: true,
+        });
+        if (!canManage) return refused("Only an owner can disconnect an account.");
         const maybeNamed = Option.filter(
           Option.orElse(Option.fromUndefinedOr(args.connection), () => Option.fromUndefinedOr(args.connectionId)),
           (name) => name.trim() !== "",
@@ -262,7 +289,15 @@ export const connectorFunctions = (
       handler: async (ctx, args): Promise<unknown> => {
         const who = await callerOfCall(ctx, { organization, pipelineIdentities });
         if (who.status !== "allowed") return refused(who.reason);
-        if (who.caller.kind !== "person" || who.caller.role !== "owner") return refused("Only an owner of this organization may grant.");
+        if (who.caller.kind !== "person") return refused("Only an owner of this organization may grant.");
+        const canGrant = await authorizePersonCapability(ctx, {
+          organization,
+          person: who.caller,
+          teams: input,
+          capability: "connectors:grant",
+          ownerOnlyFallback: true,
+        });
+        if (!canGrant) return refused("Only an owner of this organization may grant.");
         if ("repository" in args.holder && !REPOSITORY_ID.test(args.holder.repository)) return refused("A repository is named by its GitHub repository id.");
         if ("ciRepository" in args.holder && !REPOSITORY_ID.test(args.holder.ciRepository))
           return refused("A repository is named by its GitHub repository id.");

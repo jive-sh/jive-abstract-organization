@@ -3,6 +3,7 @@ import { v, type Infer } from "convex/values";
 import { accountStatus, setupStepState } from "jive-abstract-connector";
 import { Array, Option, Record, Result, Schema } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
+import { authorizePersonCapability, type TeamAuthCtx, type TeamAuthSettings, type TeamModel } from "../teams/index";
 import { callerOfCall } from "./caller";
 import { componentFunction, findComponentFunction } from "./component-function";
 import { connectDeclarationValidator, declarationOf, NO_SIGN_IN, validInputs, type ConnectDeclaration } from "./connect-declaration";
@@ -24,7 +25,7 @@ import type { RepositoryAccounts } from "./repository-accounts";
  */
 
 const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric;
-const query: QueryBuilder<GenericDataModel, "public"> = queryGeneric;
+const query: QueryBuilder<TeamModel, "public"> = queryGeneric;
 
 const requestedResource = v.object({ provider: v.string(), resourceType: v.string() });
 const offer = v.object({
@@ -120,25 +121,35 @@ interface DeviceConnector {
   readonly declaration: ConnectDeclaration;
 }
 
-export const signInFunctions = (input: {
-  readonly organization: string;
-  readonly installed: ReadonlyArray<InstalledConnector>;
-  readonly components: Readonly<Record<string, object>>;
-  readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
-  /** Why this organization takes no new connector, for the app to show. */
-  readonly maybeInstallBlocked: Option.Option<string>;
-}) => {
+export const signInFunctions = (
+  input: TeamAuthSettings & {
+    readonly organization: string;
+    readonly installed: ReadonlyArray<InstalledConnector>;
+    readonly components: Readonly<Record<string, object>>;
+    readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
+    /** Why this organization takes no new connector, for the app to show. */
+    readonly maybeInstallBlocked: Option.Option<string>;
+  },
+) => {
   const { organization, components, maybeRepositoryAccounts } = input;
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
   const connection = (mount: string, name: "types" | "forOrganization" | "offers" | "request") =>
     componentFunction<"query">(components, { mount, module: "connection", name });
   const findInstalled = (mount: string) => Array.findFirst(input.installed, (one) => one.mount === mount);
 
-  /** The account of the owner signing in, as their access token names it; anyone else is refused. */
-  const ownerOf = async (ctx: { readonly auth: Auth }): Promise<Result.Result<string, SignInRefused>> => {
+  /** The account of the authorized connector manager signing in, as their access token names it; anyone else is refused. */
+  const ownerOf = async (ctx: TeamAuthCtx & { readonly auth: Auth }): Promise<Result.Result<string, SignInRefused>> => {
     const who = await callerOfCall(ctx, { organization, pipelineIdentities });
     if (who.status !== "allowed") return Result.fail(refused(who.reason));
-    if (who.caller.kind !== "person" || who.caller.role !== "owner") return Result.fail(NOT_AN_OWNER);
+    if (who.caller.kind !== "person") return Result.fail(NOT_AN_OWNER);
+    const allowed = await authorizePersonCapability(ctx, {
+      organization,
+      person: who.caller,
+      teams: input,
+      capability: "connectors:manage",
+      ownerOnlyFallback: true,
+    });
+    if (!allowed) return Result.fail(NOT_AN_OWNER);
     return Result.succeed(who.caller.account);
   };
   /** The connector the person named, if it signs in here by a device code. */
@@ -148,14 +159,22 @@ export const signInFunctions = (input: {
     if (Option.isNone(maybeStart) || Option.isNone(maybeFound)) return Result.fail(UNAVAILABLE);
     return signsInHere(maybeFound.value.declaration) ? Result.succeed(maybeFound.value) : Result.fail(AWAITS_REDIRECT);
   };
-  const refuseAnyoneButMembers = async (ctx: { readonly auth: Auth }) => {
+  const refuseAnyoneButMembers = async (ctx: TeamAuthCtx & { readonly auth: Auth }) => {
     const who = await callerOfCall(ctx, { organization, pipelineIdentities });
     if (who.status !== "allowed" || who.caller.kind !== "person") throw new Error("Only a member of this organization may read its connectors.");
+    const canRead = await authorizePersonCapability(ctx, {
+      organization,
+      person: who.caller,
+      teams: input,
+      capability: "connectors:read",
+      ownerOnlyFallback: false,
+    });
+    if (!canRead) throw new Error("Only a member of this organization may read its connectors.");
     return who.caller;
   };
 
   /** One installed connector as the app lists it, and the providers it implements. */
-  const describeConnector = async (ctx: GenericQueryCtx<GenericDataModel>, connector: InstalledConnector) => {
+  const describeConnector = async (ctx: GenericQueryCtx<TeamModel>, connector: InstalledConnector) => {
     const { mount, identity } = connector;
     const types = Schema.decodeUnknownSync(ProvidedTypes)(await ctx.runQuery(connection(mount, "types"), {}));
     const accounts = Schema.decodeUnknownSync(Schema.Array(AttachedAccount))(await ctx.runQuery(connection(mount, "forOrganization"), { organization }));
@@ -194,7 +213,14 @@ export const signInFunctions = (input: {
             categories.set(kind, category);
           }
         }
-        return { canConnect: caller.role === "owner", ...Record.getSomes({ installBlocked: input.maybeInstallBlocked }), categories: [...categories.values()] };
+        const canConnect = await authorizePersonCapability(ctx, {
+          organization,
+          person: caller,
+          teams: input,
+          capability: "connectors:manage",
+          ownerOnlyFallback: true,
+        });
+        return { canConnect, ...Record.getSomes({ installBlocked: input.maybeInstallBlocked }), categories: [...categories.values()] };
       },
     }),
     /** The connector's warning for a new credential before its sign-in starts. */

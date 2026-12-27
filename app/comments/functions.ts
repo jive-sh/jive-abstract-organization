@@ -14,6 +14,7 @@ import {
 import { ConvexError, v, type GenericId } from "convex/values";
 import { Array, Equal, Option, Order, Record, Schema } from "effect";
 import { callerOf } from "../callers";
+import { TEAM_AUTH_DEFAULTS, authorizePersonCapability, type TeamAuthCtx, type TeamAuthSettings, type TeamModel } from "../teams/index";
 import type { proposalTables } from "../workflows/proposals";
 import { workerChecks, type WorkerModel, type WorkerRun } from "../worker-access/checks";
 import { servicesOfStep } from "../worker-access/registered";
@@ -59,8 +60,8 @@ export interface WorkflowCommentsInput {
 
 type CommentTables = DataModelFromSchemaDefinition<SchemaDefinition<typeof commentTables, true>>;
 type ProposalTables = DataModelFromSchemaDefinition<SchemaDefinition<typeof proposalTables, true>>;
-/** The comments, what the workers' checks read, and the proposals, whose table an organization's schema may leave out. */
-type CommentModel = CommentTables & WorkerModel & ProposalTables;
+/** The comments, what the workers' checks read, team memberships, and the proposals, whose table an organization's schema may leave out. */
+type CommentModel = CommentTables & WorkerModel & ProposalTables & TeamModel;
 type Comment = DocumentByName<CommentModel, "workflowComments">;
 interface Reader {
   readonly db: GenericDatabaseReader<CommentModel>;
@@ -139,11 +140,14 @@ const setReaction = async (
  * conversation and post, react and edit as named agents, with a worker's token for a run their device took. Each row is
  * written only by the person or agent it names.
  */
-export const workflowCommentFunctions = ({ organization, workflows, maybeAnsweredBy, linkOf }: WorkflowCommentsInput) => {
+export const workflowCommentFunctions = (
+  { organization, workflows, maybeAnsweredBy, linkOf }: WorkflowCommentsInput,
+  teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS,
+) => {
   const { worker, ownRun } = workerChecks({ organization });
 
-  const person = async ({ auth }: { readonly auth: Auth }): Promise<string> => {
-    const answer = callerOf(Option.fromNullOr(await auth.getUserIdentity()), {
+  const person = async (ctx: TeamAuthCtx & { readonly auth: Auth }): Promise<string> => {
+    const answer = callerOf(Option.fromNullOr(await ctx.auth.getUserIdentity()), {
       organization,
       maybeGithubOwnerId: Option.none(),
       now: Date.now(),
@@ -151,6 +155,16 @@ export const workflowCommentFunctions = ({ organization, workflows, maybeAnswere
     });
     if (answer.status !== "allowed" || answer.caller.kind !== "person") {
       throw refusal("CommentAccessRefused", "Only a member of this organization may read or write its workflow comments.");
+    }
+    const allowed = await authorizePersonCapability(ctx, {
+      organization,
+      person: answer.caller,
+      teams,
+      capability: "workflows:comment",
+      ownerOnlyFallback: false,
+    });
+    if (!allowed) {
+      throw refusal("CommentAccessRefused", "Only an authorized member of this organization may read or write its workflow comments.");
     }
     return answer.caller.account;
   };

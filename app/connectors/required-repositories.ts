@@ -3,6 +3,7 @@ import { v } from "convex/values";
 import { Array, Option, Predicate, Result, Schema } from "effect";
 import { DEFAULT_BRANCH_REF, pipelineIdentitiesOf } from "../ci-gate/claims";
 import { ORGANIZATION_REQUIRED_RESOURCES } from "../required-resources";
+import { TEAM_AUTH_DEFAULTS, authorizePersonCapability, type TeamAuthSettings } from "../teams/index";
 import { callerOfCall } from "./caller";
 import { componentFunction, findComponentFunction } from "./component-function";
 import { ProvidedTypes, Refused } from "./connection-answers";
@@ -52,11 +53,14 @@ interface AuthorizedConnection {
 }
 
 /** Reads repository choices and verifies an individual choice through the same organization connection. */
-export const requiredRepositoryFunctions = (input: {
-  readonly organization: string;
-  readonly installed: ReadonlyArray<InstalledConnector>;
-  readonly components: Readonly<Record<string, object>>;
-}) => {
+export const requiredRepositoryFunctions = (
+  input: {
+    readonly organization: string;
+    readonly installed: ReadonlyArray<InstalledConnector>;
+    readonly components: Readonly<Record<string, object>>;
+  },
+  teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS,
+) => {
   const { organization, components } = input;
   const inventory = new ConnectorInventory(input);
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
@@ -64,7 +68,17 @@ export const requiredRepositoryFunctions = (input: {
   /** The organization's account the choice is read through, for an owner alone. */
   const connectionOf = async (ctx: Context, args: ChoiceInput): Promise<Result.Result<AuthorizedConnection, Refusal>> => {
     const who = await callerOfCall(ctx, { organization, pipelineIdentities });
-    if (who.status !== "allowed" || who.caller.kind !== "person" || who.caller.role !== "owner") {
+    if (who.status !== "allowed" || who.caller.kind !== "person") {
+      return Result.fail(refused("Only an owner of this organization may choose a repository."));
+    }
+    const canManage = await authorizePersonCapability(ctx, {
+      organization,
+      person: who.caller,
+      teams,
+      capability: "connectors:manage",
+      ownerOnlyFallback: true,
+    });
+    if (!canManage) {
       return Result.fail(refused("Only an owner of this organization may choose a repository."));
     }
     const CANNOT_PROVIDE = refused("That connection cannot provide the required repository.");

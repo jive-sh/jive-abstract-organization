@@ -6,6 +6,7 @@ import { FetchHttpClient, HttpClient } from "effect/http";
 import { convexUrl } from "@jive-sh/server-client";
 import { runLibraryHook } from "jive-abstract-library";
 import { ChildProcessSpawner } from "effect/process";
+import { auditOrganizationDefinition } from "../deploy/audit-organization";
 import { ConvexCliDeployer, ConvexDeployer } from "../deploy/convex-deployer";
 import { DeploymentProvisioner, JiveCliDeploymentProvisioner } from "../deploy/deployment-provisioner";
 import { deploy, deployPlan } from "../deploy/hooks";
@@ -102,12 +103,16 @@ const program = Effect.gen(function* () {
     }
     case "build":
       return yield* Effect.logInfo("Nothing to build: deploy pushes the Convex app's source");
-    case "audit":
+    case "audit": {
       // The shared audit of every Jive package: the type check, the tests, the lint and the format check.
-      return yield* pipe(
+      yield* pipe(
         runLibraryHook("audit"),
         Effect.mapError((failure) => new Error(failure)),
       );
+      const config = yield* organization;
+      yield* auditOrganizationDefinition({ spawner, root, env: base, maybeExpectedName: Option.some(config.name) });
+      return;
+    }
     case "upload-artifacts":
       return yield* Effect.logInfo("Nothing to upload: an organization has no build artifacts");
     case "deploy-plan": {

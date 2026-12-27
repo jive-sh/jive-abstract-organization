@@ -382,6 +382,7 @@ export class ConvexCliDeployer implements IConvexDeployer {
       if (exportsInternal({ identifier: "keys.js:initialize", functionType: "Action" })) yield* convex(["run", "keys:initialize", "{}"]);
       if (exportsInternal({ identifier: "connectors.js:configurePasskeySigners", functionType: "Action" }))
         yield* convex(["run", "connectors:configurePasskeySigners", "{}"]);
+      if (exportsInternal({ identifier: "teams.js:syncResourceGrants", functionType: "Action" })) yield* convex(["run", "teams:syncResourceGrants", "{}"]);
       if (setup.setupResources.length > 0) {
         if (!exportsInternal({ identifier: "connectors.js:runDeploySetup", functionType: "Action" })) {
           return yield* Effect.fail(new Error("Export connectors:runDeploySetup as an internal Action before declaring manifest resource setup."));

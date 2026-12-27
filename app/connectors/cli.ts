@@ -2,6 +2,7 @@ import { internalQueryGeneric, queryGeneric, type GenericActionCtx, type Generic
 import { v, type Infer } from "convex/values";
 import { Array, Option, Record, Schema } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
+import { authorizePersonCapability, type TeamAuthCtx, type TeamAuthSettings } from "../teams/index";
 import { discoveredConnectorValidator, providerDefaultValidator, readCatalog, type ActiveConnection } from "./catalog";
 import { cliCallerOf, type CliCaller } from "./cli-caller";
 import { CliState, findNamed, readCliState, readStoredCliState, type CliModel } from "./cli-state";
@@ -41,20 +42,32 @@ export const discoverResultValidator = v.union(
 export type DiscoverResult = Infer<typeof discoverResultValidator>;
 
 /** The functions `jive org <org> connect|disconnect|on` calls, and the ones a CI job reaches by their routes. */
-export const cliFunctions = (input: {
-  readonly organization: string;
-  readonly installed: ReadonlyArray<InstalledConnector>;
-  readonly components: Readonly<Record<string, object>>;
-  /** The Convex module that exports these functions, for references to its internal ones. */
-  readonly module: string;
-  readonly dependenciesModule: string;
-  readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
-  readonly maybeInstallConnector: Option.Option<InstallConnector>;
-}) => {
+export const cliFunctions = (
+  input: TeamAuthSettings & {
+    readonly organization: string;
+    readonly installed: ReadonlyArray<InstalledConnector>;
+    readonly components: Readonly<Record<string, object>>;
+    /** The Convex module that exports these functions, for references to its internal ones. */
+    readonly module: string;
+    readonly dependenciesModule: string;
+    readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
+    readonly maybeInstallConnector: Option.Option<InstallConnector>;
+  },
+) => {
   const { organization, module } = input;
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
 
-  const discoverFor = async (ctx: InventoryReader, caller: CliCaller, state: CliState): Promise<DiscoverResult> => {
+  const discoverFor = async (ctx: InventoryReader & TeamAuthCtx, caller: CliCaller, state: CliState): Promise<DiscoverResult> => {
+    if (caller.kind === "person") {
+      const canRead = await authorizePersonCapability(ctx, {
+        organization,
+        person: caller,
+        teams: input,
+        capability: "connectors:read",
+        ownerOnlyFallback: false,
+      });
+      if (!canRead) return { status: "refused", reason: "Only a member of this organization may read its connectors." };
+    }
     const { connectors, active, defaults } = await readCatalog(ctx, input, state);
     /** A CI job is told only what its own repository is bound to. */
     const mayRead = ({ scopeKind, scopeId }: CliState["bindings"][number]): boolean => {
@@ -62,10 +75,19 @@ export const cliFunctions = (input: {
       const { id, owner, name } = caller.job.repository;
       return scopeKind === "repository" && (scopeId === id || scopeId.toLowerCase() === `${owner}/${name}`.toLowerCase());
     };
+    const canManage =
+      caller.kind === "person" &&
+      (await authorizePersonCapability(ctx, {
+        organization,
+        person: caller,
+        teams: input,
+        capability: "connectors:manage",
+        ownerOnlyFallback: true,
+      }));
     return {
       status: "discovered",
       organization,
-      canManage: caller.kind === "person" && caller.role === "owner",
+      canManage,
       connectors,
       defaults,
       bindings: state.bindings.filter(mayRead).flatMap(({ scopeKind, scopeId, provider, maybeResource, connectionId }) =>

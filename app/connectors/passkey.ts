@@ -17,6 +17,7 @@ import { ConvexError, v, type Infer } from "convex/values";
 import { Array, Option, Schema } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { signOrganizationPasskey, type keyTables } from "../keys/index";
+import { authorizePersonCapability, type TeamAuthSettings } from "../teams/index";
 import { callerOfCall } from "./caller";
 import { componentFunction } from "./component-function";
 import { Refused } from "./connection-answers";
@@ -129,15 +130,17 @@ const hashOf = async (key: string): Promise<string> => base64Url(new Uint8Array(
 
 const passkeySiteRefused = (message: string) => new ConvexError({ tag: "PasskeySiteRefused", message });
 
-export const passkeyConnectorFunctions = (input: {
-  readonly organization: string;
-  readonly installed: ReadonlyArray<InstalledConnector>;
-  readonly components: Readonly<Record<string, object>>;
-  /** The Convex module exporting the organization's keys. */
-  readonly keysModule: string;
-  /** The Convex module exporting these functions. */
-  readonly module: string;
-}) => {
+export const passkeyConnectorFunctions = (
+  input: TeamAuthSettings & {
+    readonly organization: string;
+    readonly installed: ReadonlyArray<InstalledConnector>;
+    readonly components: Readonly<Record<string, object>>;
+    /** The Convex module exporting the organization's keys. */
+    readonly keysModule: string;
+    /** The Convex module exporting these functions. */
+    readonly module: string;
+  },
+) => {
   const { organization, components, keysModule } = input;
   const storeSigners = makeFunctionReference<"mutation", DefaultFunctionArgs, ConfigurePasskeySignersResult>(`${input.module}:_storePasskeySigners`);
   const signerMount = makeFunctionReference<"query", { keyHash: string }, unknown>(`${input.module}:_passkeySignerMount`);
@@ -251,7 +254,17 @@ export const passkeyConnectorFunctions = (input: {
       handler: async (ctx, { connectionId, step }): Promise<CompleteSetupStepResult> => {
         const who = await callerOfCall(ctx, { organization, pipelineIdentities });
         if (who.status !== "allowed") return refused(who.reason);
-        if (who.caller.kind !== "person" || who.caller.role !== "owner") {
+        if (who.caller.kind !== "person") {
+          return refused("Only an owner of this organization may complete an account's setup.");
+        }
+        const canManage = await authorizePersonCapability(ctx, {
+          organization,
+          person: who.caller,
+          teams: input,
+          capability: "connectors:manage",
+          ownerOnlyFallback: true,
+        });
+        if (!canManage) {
           return refused("Only an owner of this organization may complete an account's setup.");
         }
         const maybeAddress = inventory.findAddress(connectionId);

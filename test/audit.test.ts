@@ -139,3 +139,38 @@ test("the template extends this package's tsconfig and depends on what the audit
   expect(manifest.jive.library.copy).toContain("tsconfig.package.json");
   expect(Schema.is(Schema.Struct({ "jive-abstract-library": Schema.String }))(manifest.dependencies)).toBe(true);
 });
+
+test("audit validates exported organizationDefinition and rejects mismatched organization names or missing exports", async () => {
+  const wrongName = mkdtempSync(join(scratch, "orgdef-wrong-name-"));
+  cpSync(created, wrongName, { recursive: true, verbatimSymlinks: true });
+  await Bun.write(
+    join(wrongName, "src/convex/organizationDefinition.ts"),
+    [
+      `import { createOrganization, ORGANIZATION_DEFAULTS } from "jive-abstract-organization/app/index.js";`,
+      ``,
+      `export const organizationDefinition = createOrganization({`,
+      `  ...ORGANIZATION_DEFAULTS,`,
+      `  name: "wrong-org-name",`,
+      `});`,
+      ``,
+    ].join("\n"),
+  );
+  await run(["git", "add", "--all"], wrongName);
+  const wrongResult = await audit(wrongName);
+  expect(wrongResult.exitCode).not.toBe(0);
+  expect(wrongResult.output).toContain("wrong-org-name");
+
+  const missingExport = mkdtempSync(join(scratch, "orgdef-missing-"));
+  await Bun.write(
+    join(missingExport, "package.json"),
+    JSON.stringify({ name: NAMES.name, type: "module", jive: { organization: { name: NAMES.organization } } }),
+  );
+  await Bun.write(join(missingExport, "tsconfig.json"), JSON.stringify({ extends: "jive-abstract-organization/tsconfig.package.json" }));
+  await Bun.write(join(missingExport, "src/convex/organizationDefinition.ts"), `export const somethingElse = 1;\n`);
+  await install(missingExport);
+  expect(await run(["git", "init", "--quiet", "."], missingExport)).toEqual({ exitCode: 0, output: "" });
+  expect((await run(["git", "add", "--all"], missingExport)).exitCode).toBe(0);
+  const missingResult = await audit(missingExport);
+  expect(missingResult.exitCode).not.toBe(0);
+  expect(missingResult.output).toContain("must export `organizationDefinition`");
+});

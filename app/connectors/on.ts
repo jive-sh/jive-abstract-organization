@@ -2,6 +2,7 @@ import { actionGeneric, type ActionBuilder, type GenericActionCtx, type GenericD
 import { v, type Infer } from "convex/values";
 import { Array, Option, Order, pipe, Record, Result, Schema } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
+import { isMissingGrantRefusal, teamHoldersForConnector, type TeamAuthSettings } from "../teams/index";
 import { readCatalog, type ActiveConnection, type Catalog } from "./catalog";
 import { cliCallerOf, type CliCaller } from "./cli-caller";
 import { findNamed, readCliState, type CliState } from "./cli-state";
@@ -66,14 +67,16 @@ const refused = (reason: string) => ({ status: "refused" as const, reason });
  * names, else the one the organization bound the caller's repository or workflow to, else the provider's default. The
  * connector is told who calls (`account:<account>`, `repository:<id>` or `ci-job:<id>`) and checks that holder's grants.
  */
-export const onFunction = (input: {
-  readonly organization: string;
-  readonly installed: ReadonlyArray<InstalledConnector>;
-  readonly components: Readonly<Record<string, object>>;
-  /** The Convex module that exports the connector functions, whose `_cliState` this reads. */
-  readonly module: string;
-  readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
-}) => {
+export const onFunction = (
+  input: TeamAuthSettings & {
+    readonly organization: string;
+    readonly installed: ReadonlyArray<InstalledConnector>;
+    readonly components: Readonly<Record<string, object>>;
+    /** The Convex module that exports the connector functions, whose `_cliState` this reads. */
+    readonly module: string;
+    readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
+  },
+) => {
   const { organization, components } = input;
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
 
@@ -227,11 +230,32 @@ export const onFunction = (input: {
       args: request.args,
     });
     if (target.status === "refused") return refusedOn(target.reason);
-    const result: unknown = await ctx.runAction(target.reference, {
-      ...target.args,
-      connection: componentConnection,
-      caller: { holder: who.caller.holder, organization },
-    });
+    const runTarget = async (holder: string): Promise<unknown> =>
+      await ctx.runAction(target.reference, {
+        ...target.args,
+        connection: componentConnection,
+        caller: { holder, organization },
+      });
+    let result: unknown = Option.none();
+    let answered = false;
+    if (who.caller.kind === "person" && Option.isSome(input.maybeTeams)) {
+      const teamHolders = await teamHoldersForConnector(ctx, {
+        organization,
+        person: who.caller,
+        teams: input,
+        connectorMount: connector.mount,
+        maybeModule: Option.some(module),
+      });
+      for (const holder of teamHolders) {
+        const candidate = await runTarget(holder);
+        if (!isMissingGrantRefusal(candidate, holder)) {
+          result = candidate;
+          answered = true;
+          break;
+        }
+      }
+    }
+    if (!answered) result = await runTarget(who.caller.holder);
     return Option.match(Schema.decodeUnknownOption(Refused)(result), {
       onNone: () => ({ status: "answered" as const, connection, result }),
       onSome: ({ reason }) => refusedOn(reason),

@@ -5,10 +5,11 @@ import {
   keyTables,
   resourceTables,
   spendingLimitTables,
+  teamTables,
   workflowAdmissionTables,
 } from "jive-abstract-organization/app/index.js";
 
-/** What each resource its workflows declare is bound to, CLI v2 connector aliases/defaults/bindings, their dependencies, organization keys, and the organization's spending limit. */
+/** What each resource its workflows declare is bound to, CLI v2 connector aliases/defaults/bindings, their dependencies, organization keys, team memberships, and the organization's spending limit. */
 export default defineSchema({
   ...resourceTables,
   ...connectorCliTables,
@@ -16,4 +17,5 @@ export default defineSchema({
   ...spendingLimitTables,
   ...workflowAdmissionTables,
   ...keyTables,
+  ...teamTables,
 });

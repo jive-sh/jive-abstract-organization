@@ -11,6 +11,7 @@ import {
 import { ConvexError, v } from "convex/values";
 import { Option } from "effect";
 import { graphValidator, problemsOf } from "@jive-sh/workflow-platform";
+import { TEAM_AUTH_DEFAULTS, type TeamAuthSettings, type teamTables } from "../teams/index";
 import { requireWorkflowPerson } from "./person";
 
 /**
@@ -37,7 +38,7 @@ export const proposalTables = {
   }).index("by_workflow_ref", ["workflow", "ref"]),
 };
 
-type ProposalModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof proposalTables, true>>;
+type ProposalModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof proposalTables & typeof teamTables, true>>;
 type Reads = Pick<GenericQueryCtx<ProposalModel>, "db">;
 const query: QueryBuilder<ProposalModel, "public"> = queryGeneric;
 const internalMutation: MutationBuilder<ProposalModel, "internal"> = internalMutationGeneric;
@@ -59,8 +60,9 @@ const answerNull = (): void => {};
 const proposalSummary = v.object({ workflow: v.string(), ref: v.string(), title: v.string(), source: v.string(), updatedAt: v.number() });
 
 /** The member reads and the internal writes over `workflowProposals`; the app exports them from its `proposals` module. */
-export const proposalFunctions = (input: { readonly organization: string }) => {
-  const member = (ctx: Parameters<typeof requireWorkflowPerson>[0]) => requireWorkflowPerson(ctx, { organization: input.organization, ownerOnly: false });
+export const proposalFunctions = (input: { readonly organization: string }, teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS) => {
+  const member = (ctx: Parameters<typeof requireWorkflowPerson>[0]) =>
+    requireWorkflowPerson(ctx, { organization: input.organization, ownerOnly: false }, teams);
   return {
     /** A workflow's proposals, newest first, without their graphs. */
     list: query({

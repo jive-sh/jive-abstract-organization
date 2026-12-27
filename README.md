@@ -80,17 +80,26 @@ server, built from this abstract and deployed from the organization's repository
     package an owner adds to the organization's own repository (below).
   - `workflowCommentFunctions({ organization, workflows, maybeAnsweredBy, linkOf })`: comments on the elements of a
     workflow's diagram, which members add and a workflow answers (Workflow comments, below).
-  - `keyFunctions({ organization })`: the organization's passkey (P-256) and SSH
+  - `keyFunctions({ organization }, teams?)`: the organization's passkey (P-256) and SSH
     (Ed25519) key storage and signing APIs, plus `signOrganizationPasskey` and `signOrganizationSsh` for this server's
     own actions (Organization keys, below). The app exports them from its `keys`
     module, whose internal `initialize` runs idempotently on deploy.
+  - Declarative organization IaC & teams (`createOrganization`, `ORGANIZATION_DEFAULTS`, `connector`,
+    `resourceProvider`, `resourceGroup`, `defineTeam`, `TEAM_DEFAULTS`, `orgPermissions`, `teamAuth`, `teamFunctions`):
+    declare connectors, resource consts/groups, workflows, and teams as IaC (`src/convex/organizationDefinition.ts`),
+    with a built-in default `admin` team (`ADMIN_TEAM`). User-to-team assignments (`0..N` teams per user) live as
+    database records in `organizationTeamMemberships` (`teamTables`), managed through `src/convex/teams.ts`
+    (`listTeams`, `listMemberships`, `myTeams`, `setMemberTeams`, `removeMember`, `syncResourceGrants`,
+    `_accountTeams`). `jive-organization cicd audit` validates `organizationDefinition`, and
+    `jive-organization cicd deploy` runs `teams:syncResourceGrants` idempotently after push.
 - For `schema.ts`: `resourceTables` (what each declared resource is bound to), `connectorCliTables` (CLI v2
   `<connector>.<id>` aliases, per-provider defaults, generic repository/workflow bindings, and pending connect aliases),
   `workerTables`, `computeLauncherTables` (the platform's launch records), `proposalTables` (proposed versions),
   `commentTables` (workflow comments and their reactions), `spendingLimitTables` (the organization's spending limit,
-  0.15.0), `workflowAdmissionTables` (the organization's workflow pause, 0.18.0), and `keyTables` (sealed organization
+  0.15.0), `workflowAdmissionTables` (the organization's workflow pause, 0.18.0), `keyTables` (sealed organization
   P-256 passkey root key, per-`rpId` passkey credentials, which connector each signing key belongs to, and sealed
-  Ed25519 SSH key).
+  Ed25519 SSH key), and `teamTables` (`organizationTeamMemberships`, per-user `0..N` team assignments inside the
+  organization's Convex database).
 
 `bun test ./test` checks these over fakes in memory, and sub-workflows and workflow comments over the workflow
 platform's real component under `convex-test`; `bun run test:integration` runs three fixtures on local Convex

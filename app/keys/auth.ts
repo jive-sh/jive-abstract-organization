@@ -3,17 +3,26 @@ import { ConvexError } from "convex/values";
 import { Option, Record } from "effect";
 import { callerOf, type Caller } from "../callers";
 import { findLiveLaunch, type LaunchReader } from "../compute/launcher-tables";
+import {
+  TEAM_AUTH_DEFAULTS,
+  authorizePersonCapability,
+  hasPasskeyPermission,
+  resolvePersonTeams,
+  type OrgCapability,
+  type TeamAuthCtx,
+  type TeamAuthSettings,
+} from "../teams/index";
 import { workerOf, type Worker } from "../worker-access/claims";
 import { ownIssuerOfServer } from "../worker-access/organization-tokens";
 
 /**
  * Authorization for organization passkey and SSH key APIs. Reuses the organization's existing `callerOf` and
- * `workerOf` JWT verification (from `organizationAuthConfig`) with zero new auth schemes:
+ * `workerOf` JWT verification (from `organizationAuthConfig`) with zero new auth schemes, and enforces IaC team
+ * permissions when `teams` is supplied:
  * - Signed-in people (`organizations:accessToken`, `jive-organization-access:<org>`):
- *   - `owner`: may create passkeys, list/look up passkeys, sign passkey assertions, read the SSH public key, and sign
- *     with the SSH key.
- *   - `member`: may read public key metadata (`listPasskeys`, `lookupPasskey`, `sshPublicKey`), never create passkeys
- *     or sign with either key.
+ *   - Without `teams` (legacy): `owner` may create/list/sign passkeys and read/sign SSH; `member` may read metadata.
+ *   - With `teams`: authorized via org Convex team memberships (`keys:read`, `keys:manage`, `keys:signPasskey`,
+ *     `keys:signSsh`, or per-`rpId` `orgPermissions.keys.passkey(rpId, "read" | "sign")`).
  * - Automated workers (`jive-organization:<org>` or `jive-organization-worker:<org>`, purpose `work`):
  *   - Never allowed to create passkeys, list all passkeys, read the SSH key, or sign SSH.
  *   - Allowed to call `lookupPasskey` and `signPasskeyAssertion` ONLY for an `rpId` explicitly granted to one of the
@@ -22,7 +31,7 @@ import { ownIssuerOfServer } from "../worker-access/organization-tokens";
  * - Unauthenticated callers, wrong-org tokens, CI jobs and `intake` workers are refused on every public API.
  */
 
-export type AuthCtx = { readonly auth: Auth };
+export type AuthCtx = TeamAuthCtx & { readonly auth: Auth };
 
 export type KeyPersonCaller = Extract<Caller, { readonly kind: "person" }>;
 
@@ -41,25 +50,44 @@ const personOrRefusal = (maybeIdentity: Parameters<typeof callerOf>[0], organiza
   callerOf(maybeIdentity, { organization, maybeGithubOwnerId: Option.none(), now: Date.now(), pipelineIdentities: [] });
 
 /**
- * Requires a signed-in person of `organization` via `callerOf`. Refuses unauthenticated callers, wrong-org tokens,
- * CI jobs, workers, and (when `ownerOnly` is true) non-owner members.
+ * Requires a signed-in person of `organization` via `callerOf`, authorized via `teams` when provided (or `ownerOnly`
+ * fallback for legacy organizations without `teams`).
  */
-export const requireKeyPerson = async (ctx: AuthCtx, input: { readonly organization: string; readonly ownerOnly: boolean }): Promise<KeyPersonCaller> => {
+export const requireKeyPerson = async (
+  ctx: AuthCtx,
+  input: {
+    readonly organization: string;
+    readonly ownerOnly: boolean;
+    readonly capability: OrgCapability;
+  },
+  teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS,
+): Promise<KeyPersonCaller> => {
   const answer = personOrRefusal(Option.fromNullOr(await ctx.auth.getUserIdentity()), input.organization);
   if (answer.status !== "allowed" || answer.caller.kind !== "person") {
     return refuseAccess(
       input.ownerOnly ? "Only an owner of this organization may use this key operation." : "Only a member of this organization may read its keys.",
     );
   }
-  if (input.ownerOnly && answer.caller.role !== "owner") {
-    return refuseAccess("Only an owner of this organization may use this key operation.");
+  const allowed = await authorizePersonCapability(ctx, {
+    organization: input.organization,
+    person: answer.caller,
+    teams,
+    capability: input.capability,
+    ownerOnlyFallback: input.ownerOnly,
+  });
+  if (!allowed) {
+    return refuseAccess(
+      input.ownerOnly
+        ? "Only an authorized member of this organization may use this key operation."
+        : "Only an authorized member of this organization may read its keys.",
+    );
   }
   return answer.caller;
 };
 
 /**
- * Requires either a signed-in person of `organization` (owner only when `allowMember` is false, owner or member when
- * true) via `callerOf`, or a `work` worker authorized for `rpId` via `workerPasskeyRpIds` and `workerOf`.
+ * Requires either a signed-in person of `organization` via `callerOf` (checked against `teams` when supplied, including
+ * per-`rpId` passkey permissions, or `allowMember` fallback), or a `work` worker authorized for `rpId`.
  */
 export const requirePasskeyCaller = async (
   ctx: AuthCtx,
@@ -69,12 +97,29 @@ export const requirePasskeyCaller = async (
     readonly allowMember: boolean;
     readonly workerPasskeyRpIds: WorkerPasskeyRpIds;
   },
+  teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS,
 ): Promise<PasskeyCaller> => {
   const maybeIdentity = Option.fromNullOr(await ctx.auth.getUserIdentity());
   const answer = personOrRefusal(maybeIdentity, input.organization);
   if (answer.status === "allowed") {
     if (answer.caller.kind !== "person") return refuseAccess("This caller may not use organization passkeys.");
-    if (!input.allowMember && answer.caller.role !== "owner") {
+    if (Option.isSome(teams.maybeTeams)) {
+      const policy = teams.maybeTeams.value;
+      const effectiveTeams = await resolvePersonTeams(ctx, {
+        organization: input.organization,
+        person: answer.caller,
+        policy,
+        teamsModule: teams.teamsModule,
+      });
+      const action = input.allowMember ? "read" : "sign";
+      if (!hasPasskeyPermission(policy, effectiveTeams, input.rpId, action)) {
+        return refuseAccess(
+          input.allowMember
+            ? "You do not belong to a team permitted to read this passkey."
+            : "You do not belong to a team permitted to sign with this passkey.",
+        );
+      }
+    } else if (!input.allowMember && answer.caller.role !== "owner") {
       return refuseAccess("Only an owner of this organization may sign with its passkeys.");
     }
     return { kind: "person", caller: answer.caller };
