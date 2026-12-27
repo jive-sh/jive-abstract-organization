@@ -1,35 +1,12 @@
 {
+  "extends": "./tsconfig.package.json",
   "compilerOptions": {
-    "target": "ESNext",
-    "lib": [
-      "ES2024",
-      "DOM"
-    ],
-    "module": "ESNext",
-    "moduleResolution": "Bundler",
-    "strict": true,
-    "noEmit": true,
-    "skipLibCheck": true,
-    "isolatedModules": true,
-    "allowJs": true,
-    "types": [
-      "bun"
-    ],
     "paths": {
-      "jive-abstract-organization": [
-        "./src/index.ts"
-      ],
-      "jive-abstract-organization/*": [
-        "./*"
-      ]
+      "jive-abstract-organization": ["./src/index.ts"],
+      "jive-abstract-organization/*": ["./*"]
     }
   },
-  "include": [
-    "src/**/*.ts"
-  ],
-  "exclude": [
-    "dist",
-    "node_modules",
-    "src/template"
-  ]
+  "include": ["src", "app", "test", "integration", "integration-worker", "integration-connectors"],
+  // The template is a package of its own. test/audit.test.ts audits an organization made from it.
+  "exclude": ["dist", "node_modules", "src/template"]
 }

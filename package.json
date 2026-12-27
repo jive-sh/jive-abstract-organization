@@ -38,11 +38,11 @@
   "scripts": {
     "jive:cicd:get-config": "jive-abstraction cicd get-config",
     "jive:cicd:build": "jive-abstraction cicd build",
-    "jive:cicd:audit": "tsc --noEmit -p tsconfig.check.json && bun test ./test && bun run test:integration",
+    "jive:cicd:audit": "jive-library cicd audit",
     "jive:cicd:deploy:plan": "jive-abstraction cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-abstraction cicd upload-artifacts",
     "jive:cicd:deploy": "jive-abstraction cicd deploy",
-    "typecheck": "tsc --noEmit -p tsconfig.check.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "bun test ./test",
     "test:integration": "bun test ./integration ./integration-worker ./integration-connectors"
   },

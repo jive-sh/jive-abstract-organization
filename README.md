@@ -96,9 +96,11 @@ server, built from this abstract and deployed from the organization's repository
 platform's real component under `convex-test`; `bun run test:integration` runs three fixtures on local Convex
 backends: two workflows' tasks (`integration`), workers' tokens (`integration-worker`), and two real connectors,
 `jive-connector-github` and `jive-connector-digitalocean`, with the CI gate, a connector that signs with the
-organization's passkey and the real deployer (`integration-connectors`, ports 3274 and 3275). The pipeline's audit
-runs both on every push, so a failing fixture stops a release. `integration-connectors` gives Convex's queries and
-mutations ten seconds instead of one, so a busy machine doesn't fail it: it doesn't show that they fit in one second.
+organization's passkey and the real deployer (`integration-connectors`, ports 3274 and 3275). This package's own audit is
+[jive-abstract-library's](https://github.com/jive-sh/jive-abstract-library#which-tests-the-audit-runs): `bun run jive:cicd:audit` runs
+every test here, and a pipeline those a change can affect, then the type check, the lint and the format check.
+`integration-connectors` gives Convex's queries and mutations ten seconds instead of one, so a busy machine doesn't fail it: it doesn't
+show that they fit in one second.
 
 ## Organization keys (passkeys and SSH)
 
