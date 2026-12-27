@@ -26,7 +26,7 @@ beforeAll(() => {
 });
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
-const PATH = Option.getOrThrow(Option.fromUndefinedOr(process.env.PATH));
+const PATH = Option.getOrThrow(Option.fromUndefinedOr(process.env["PATH"]));
 
 const runHook = async (input: { readonly hook: string; readonly cwd: string; readonly env: Readonly<Record<string, string>> }) => {
   const child = Bun.spawn([process.execPath, resolve(import.meta.dir, "../src/entrypoints/jive-organization.ts"), "cicd", input.hook], {

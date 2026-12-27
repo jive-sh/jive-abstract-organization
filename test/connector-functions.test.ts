@@ -23,6 +23,7 @@ import { connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import { connectorAppEnv, installConnectors, type ConnectorEnvManifest } from "../app/connectors/install";
 import type { InstalledConnector } from "../app/connectors/inventory";
+import { NULL } from "./callers";
 import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./github-pipeline";
 
 /**
@@ -32,7 +33,6 @@ import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./gi
  */
 const ORGANIZATION = "jive-sh";
 const OWNER = "1001";
-const NULL = Option.getOrNull(Option.none());
 const job = {
   issuer: GITHUB_ACTIONS_ISSUER,
   subject: "repo:jive-sh/site:environment:Production",
@@ -397,15 +397,21 @@ describe("installing the organization's connectors", () => {
     });
     const exported = Schema.decodeUnknownSync(ExportedApp)(Reflect.apply(convexApp.export, convexApp, []));
     expect(exported.envVars.map(([name]) => name).sort()).toEqual(["CONNECTION_KEY", "CUSTOM_OBSERVABILITY_DSN", "GITHUB_API_URL"]);
-    const byName = new Map(exported.childComponents.map((child) => [child.name, Object.fromEntries(child.env)]));
-    expect(byName.get("gitHostGithub")).toEqual({
-      REQUIRE_ACCOUNT_ACTIVATION: { type: "value", value: "true" },
-      GITHUB_API_URL: { type: "envVar", name: "GITHUB_API_URL" },
-      CONNECTION_KEY: { type: "envVar", name: "CONNECTION_KEY" },
+    const children = exported.childComponents.map((child) => ({ name: child.name, env: Object.fromEntries(child.env) }));
+    expect(children).toContainEqual({
+      name: "gitHostGithub",
+      env: {
+        REQUIRE_ACCOUNT_ACTIVATION: { type: "value", value: "true" },
+        GITHUB_API_URL: { type: "envVar", name: "GITHUB_API_URL" },
+        CONNECTION_KEY: { type: "envVar", name: "CONNECTION_KEY" },
+      },
     });
-    expect(byName.get("observabilityCustom")).toEqual({
-      CUSTOM_OBSERVABILITY_DSN: { type: "envVar", name: "CUSTOM_OBSERVABILITY_DSN" },
-      CONNECTION_KEY: { type: "envVar", name: "CONNECTION_KEY" },
+    expect(children).toContainEqual({
+      name: "observabilityCustom",
+      env: {
+        CUSTOM_OBSERVABILITY_DSN: { type: "envVar", name: "CUSTOM_OBSERVABILITY_DSN" },
+        CONNECTION_KEY: { type: "envVar", name: "CONNECTION_KEY" },
+      },
     });
   });
 

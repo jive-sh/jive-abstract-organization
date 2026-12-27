@@ -74,7 +74,11 @@ test.each([...WORKER_PURPOSES])(
       workflows: workflows[purpose],
     });
     const published = Option.getOrThrow(Array.head(workerJwksOf(Option.some(key)).keys));
-    expect(JSON.parse(Buffer.from(header, "base64url").toString())).toEqual({ alg: "ES256", typ: "JWT", kid: published["kid"] });
+    expect(JSON.parse(Buffer.from(header, "base64url").toString())).toEqual({
+      alg: "ES256",
+      typ: "JWT",
+      kid: Option.getOrThrow(Option.fromUndefinedOr(published["kid"])),
+    });
     const publicKey = await crypto.subtle.importKey("jwk", published, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
     expect(
       await crypto.subtle.verify(

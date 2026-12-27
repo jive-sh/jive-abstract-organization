@@ -217,8 +217,8 @@ export const start = async (server: Server) => {
           oldestTakeable: mutationGeneric(answering(() => Option.getOrElse(Record.get(server.waiting, name), () => NULL))),
           take: mutationGeneric(
             recording("take", ({ steps }) => {
-              const [first] = Schema.decodeUnknownSync(Steps)(steps);
-              return { run: "new", task: { id: "t1" }, ...server.gives({ ...first }) };
+              const maybeFirst = Array.head(Schema.decodeUnknownSync(Steps)(steps));
+              return { run: "new", task: { id: "t1" }, ...server.gives(Option.getOrElse(maybeFirst, () => ({}))) };
             }),
           ),
           complete: mutationGeneric(recording("complete", () => NULL)),

@@ -95,8 +95,8 @@ test("three workers that ask at once for three waiting tasks use the two models 
   const change = (name: string, args: object): Promise<unknown> => app.mutation(makeFunctionReference<"mutation">(`workflows:${name}`), { workflow, ...args });
   const read = (name: string, args: object): Promise<unknown> => app.query(makeFunctionReference<"query">(`workflows:${name}`), { workflow, ...args });
   await app.action(makeFunctionReference<"action">("workflows:register"), {});
-  for (const [index, resource] of ["primary", "backup"].entries())
-    await change("bindResource", { resource, connection: "generator:installed", instance: instances[index] });
+  for (const [resource, instance] of Array.zip(["primary", "backup"], instances))
+    await change("bindResource", { resource, connection: "generator:installed", instance });
   const tasks: Array<unknown> = [];
   for (const _ of [1, 2, 3]) tasks.push(await change("createTask", { fields: {} }));
   const take = (worker: string): Promise<unknown> =>

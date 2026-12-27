@@ -158,9 +158,8 @@ describe("registering the workflows", () => {
   test("gives each component its graph, its package and the pause, with the hooks", async () => {
     const { change, asked, app } = await start(SERVER);
     for (const workflow of ["review", "tally"]) expect(await change("registerOne", { workflow, hooks: HOOKS })).toEqual(NULL);
-    const { package: source } = review;
     expect(asked("register")).toEqual([
-      { graph: graphOf(SERVER), hooks: HOOKS, paused: false, package: Option.getOrThrow(source) },
+      { graph: graphOf(SERVER), hooks: HOOKS, paused: false, package: Option.getOrThrow(review.package) },
       { graph: tally.graph, hooks: HOOKS, paused: false },
     ]);
     await app.run(({ db }) => db.insert("workflowAdmission", { paused: true }));
@@ -464,11 +463,12 @@ describe("a timer's turn", () => {
 
   test("starts once every resource is bound", async () => {
     expect(await turn(SERVER)).toEqual([{ name: "startTimerTurn", args: tick }]);
-    const [refusal] = await turn({ ...SERVER, bindings: Object.values(BOUND).filter(({ resource }) => resource !== "code") });
-    expect(refusal).toEqual({
-      name: "refuseTimerTurn",
-      args: { ...tick, reason: "review starts nothing: resource code of review is unbound (the organization bound it to nothing)" },
-    });
+    expect(await turn({ ...SERVER, bindings: Object.values(BOUND).filter(({ resource }) => resource !== "code") })).toEqual([
+      {
+        name: "refuseTimerTurn",
+        args: { ...tick, reason: "review starts nothing: resource code of review is unbound (the organization bound it to nothing)" },
+      },
+    ]);
   });
 
   test("that begins with an agent waits while the spending limit holds", async () => {

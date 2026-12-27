@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { getFunctionName, makeFunctionReference } from "convex/server";
 import { Option } from "effect";
 import { ConnectorInventory, type InstalledConnector, type InventoryReader } from "../app/connectors/inventory";
+import { NULL } from "./callers";
 import { PLAIN } from "./github-pipeline";
 
 /** What the organization reads of its connectors, over connectors whose answers are made here and whose calls are recorded. */
@@ -10,7 +11,6 @@ const HOLDER = "workflow:editing";
 const identity = { system: "digitalocean", name: "DigitalOcean", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } };
 const COMPUTE: InstalledConnector = { ...PLAIN, mount: "compute", identity };
 const MODELS: InstalledConnector = { ...PLAIN, mount: "models", identity: { ...identity, system: "anthropic", name: "Claude" }, modelGroups: true };
-const NULL = Option.getOrNull(Option.none());
 
 const WORKER_TYPE = { provider: "compute", type: "worker", permissions: ["run"] };
 const ACCOUNT = { connection: "c1", account: { id: "team-1", name: "Team" }, resources: [{ provider: "compute", resourceType: "worker" }] };
@@ -68,7 +68,7 @@ describe("a model's capacity", () => {
         ],
       },
     });
-    expect(await inventory.findModelCapacity(ctx, generator, HOLDER, "opus")).toEqual(
+    expect<unknown>(await inventory.findModelCapacity(ctx, generator, HOLDER, "opus")).toEqual(
       Option.some({
         icon: "anthropic",
         connector: "Claude",
@@ -92,9 +92,9 @@ describe("a model's capacity", () => {
 
   test("of a classifier is asked of the connector's classifiers", async () => {
     const { inventory, ctx, calls } = inventoryOf([MODELS], ANSWERS);
-    expect(await inventory.findModelCapacity(ctx, { ...generator, provider: "classifier", type: "classifier", instance: "jev" }, HOLDER, "jev")).toEqual(
-      Option.some({ icon: "anthropic", connector: "Claude", available: true, windows: NULL }),
-    );
+    expect<unknown>(
+      await inventory.findModelCapacity(ctx, { ...generator, provider: "classifier", type: "classifier", instance: "jev" }, HOLDER, "jev"),
+    ).toEqual(Option.some({ icon: "anthropic", connector: "Claude", available: true, windows: NULL }));
     expect(calls.map(({ name }) => name)).toEqual(["models/classifiers:capacity"]);
   });
 

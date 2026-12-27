@@ -7,6 +7,7 @@ import { connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import type { InstalledConnector } from "../app/connectors/inventory";
 import type { DeploySetupReport, DeploySetupResourceInput } from "../app/connectors/setup";
+import { NULL } from "./callers";
 import { PLAIN } from "./github-pipeline";
 
 /**
@@ -248,14 +249,12 @@ const withContract = (contract: object, module = "targets") => ({
   connectors: [{ ...VENDOR, module, maybeSetup: Option.some({ ...TARGET_SETUP, args: {}, ...contract }) }],
 });
 const ONE = { name: "one", provider: "custom-service", resourceType: "target", id: "one" };
-const NULL = Option.getOrNull(Option.none());
 
 describe("what a connector is asked", () => {
   test("only the deployment's admin can run it", async () => {
     const { connectors } = await start(SERVER);
-    const flags = new Map(Object.entries(connectors.runDeploySetup));
-    expect(flags.get("isInternal")).toBe(true);
-    expect(flags.get("isPublic")).not.toBe(true);
+    expect(connectors.runDeploySetup).toHaveProperty("isInternal", true);
+    expect(connectors.runDeploySetup).not.toHaveProperty("isPublic", true);
     expect(Object.keys(connectors.ci).filter((path) => path.toLowerCase().includes("setup"))).toEqual([]);
   });
 
@@ -322,7 +321,7 @@ describe("what a connector is asked", () => {
     const setupHolders = calls.filter(({ mount }) => mount === "packageRegistryNpm").map(holderOf);
     expect(new Set(lookupHolders).size).toBe(1);
     expect(new Set(setupHolders).size).toBe(1);
-    expect(lookupHolders[0]).not.toBe(setupHolders[0]);
+    expect(new Set([...lookupHolders, ...setupHolders]).size).toBe(2);
     expect(activeGrants.size).toBe(0);
   });
 
@@ -536,7 +535,8 @@ describe("what is never run", () => {
 
   test("a setup the app's components don't have", async () => {
     // Convex's own components answer every name, so only an app that lists its components' functions can tell.
-    const { connection } = Option.getOrThrow(Option.fromUndefinedOr(componentsGeneric()["customVendor"]));
+    const vendor = Option.getOrThrow(Option.fromUndefinedOr(componentsGeneric()["customVendor"]));
+    const connection = Option.getOrThrow(Option.fromUndefinedOr(vendor["connection"]));
     const { setUp, calls } = await start({ ...SERVER, connectors: [VENDOR], components: { customVendor: { connection, targets: {} } } });
     expect(outcomes(await setUp(target("one")))).toEqual(["refused: Connector acme-cloud does not expose targets:setup for custom-service.target."]);
     expect(calls).toEqual([]);
@@ -845,7 +845,8 @@ describe("resolving a linked resource's immutable id", () => {
   });
 
   test("fails closed before granting when linked schema declares requires.get but components omit get", async () => {
-    const { connection } = Option.getOrThrow(Option.fromUndefinedOr(componentsGeneric()["github"]));
+    const github = Option.getOrThrow(Option.fromUndefinedOr(componentsGeneric()["github"]));
+    const connection = Option.getOrThrow(Option.fromUndefinedOr(github["connection"]));
     const npmComponent = Option.getOrThrow(Option.fromUndefinedOr(componentsGeneric()["packageRegistryNpm"]));
     const { setUp, calls } = await start({
       ...SERVER,
@@ -1013,9 +1014,8 @@ describe("removing a resource as the organization", () => {
 
   test("only the deployment's admin can run it", async () => {
     const { connectors } = await start(SERVER);
-    const flags = new Map(Object.entries(connectors.removeResource));
-    expect(flags.get("isInternal")).toBe(true);
-    expect(flags.get("isPublic")).not.toBe(true);
+    expect(connectors.removeResource).toHaveProperty("isInternal", true);
+    expect(connectors.removeResource).not.toHaveProperty("isPublic", true);
   });
 
   test.each([{ connection: "packageRegistryNpm:npm-1" }, { connection: "npm.default" }])(

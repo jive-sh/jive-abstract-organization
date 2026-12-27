@@ -7,6 +7,7 @@ import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci
 import { connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import type { InstalledConnector } from "../app/connectors/inventory";
+import { NULL } from "./callers";
 import { GITHUB_ACTIONS_ISSUER, older, PLAIN, WITH_GITHUB } from "./github-pipeline";
 
 /**
@@ -31,7 +32,6 @@ const job = {
   environment: "Production",
   iat: Math.floor(Date.now() / 1000),
 };
-const NULL = Option.getOrNull(Option.none());
 
 const device = { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] } as const;
 const region = {
@@ -467,6 +467,6 @@ describe("an owner's sign-in", () => {
 
   test("all three are public, for the app's token", () => {
     const { functions } = start(SERVER);
-    for (const one of [functions.groups, functions.startSignIn, functions.pollSignIn]) expect(new Map(Object.entries(one)).get("isPublic")).toBe(true);
+    for (const one of [functions.groups, functions.startSignIn, functions.pollSignIn]) expect(one).toHaveProperty("isPublic", true);
   });
 });

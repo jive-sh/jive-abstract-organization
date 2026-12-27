@@ -11,6 +11,7 @@ import {
   WORKER_SIGNING_KEY_VARIABLE,
   workerJwksOf,
 } from "../app/worker-access/organization-tokens";
+import { headersOf } from "./callers";
 
 /** The tokens an organization's own server signs, and the key it publishes for them. */
 const Claims = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
@@ -26,8 +27,8 @@ const verified = async (token: string, signingKey: string) => {
     new TextEncoder().encode(`${header}.${payload}`),
   );
   if (!isSigned) throw new Error("the published key doesn't verify the token");
-  const [read, claims] = [header, payload].map((part) => Schema.decodeUnknownSync(Claims)(Buffer.from(part, "base64url").toString()));
-  return { header: read, claims, published };
+  const read = (part: string) => Schema.decodeUnknownSync(Claims)(Buffer.from(part, "base64url").toString());
+  return { header: read(header), claims: read(payload), published };
 };
 
 const now = 1_800_000_000_000;
@@ -36,7 +37,7 @@ const claims = { issuer: "https://org.convex.site", organization: "org", worker:
 test("a compute worker's token is an ES256 JWT for its one workflow, until its deadline, that the published key verifies", async () => {
   const signingKey = await newWorkerSigningKey();
   const { header, claims: signed, published } = await verified(await signWorkerToken({ ...claims, maybeSigningKey: Option.some(signingKey) }), signingKey);
-  expect(header).toEqual({ alg: "ES256", typ: "JWT", kid: published["kid"] });
+  expect(header).toEqual({ alg: "ES256", typ: "JWT", kid: Option.getOrThrow(Option.fromUndefinedOr(published["kid"])) });
   expect(signed).toEqual({
     iss: "https://org.convex.site",
     aud: "jive-organization-worker:org",
@@ -93,7 +94,7 @@ describe("the server's key", () => {
     const signingKey = await newWorkerSigningKey();
     process.env[WORKER_SIGNING_KEY_VARIABLE] = signingKey;
     const served = await app.fetch(ORGANIZATION_WORKER_JWKS_PATH, {});
-    expect([served.status, served.headers.get("content-type"), served.headers.get("cache-control")]).toEqual([200, "application/json", "public, max-age=300"]);
+    expect([served.status, ...headersOf(served, "content-type", "cache-control")]).toEqual([200, "application/json", "public, max-age=300"]);
     expect(await served.json()).toEqual(workerJwksOf(Option.some(signingKey)));
   });
 });

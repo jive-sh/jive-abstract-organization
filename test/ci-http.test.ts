@@ -37,18 +37,15 @@ const tokenOf = (claims: object, header: object = HEADER) => signedWith(own.priv
 
 const ECHO = "/ci/echo";
 const ANY = "/ci/any";
-const answers = new Map<string, unknown>([
-  ["null", NULL],
-  ["nothing", Option.getOrUndefined(Option.none())],
-]);
 /** An organization's server with one operation deploy jobs may call and one every job may, both of which answer what they are asked. */
 const start = (change: (usual: CiHttpInput) => CiHttpInput = (usual) => usual) => {
   const calls: Array<object> = [];
   const http = httpRouter();
   const checks = { name: ciArguments.string, note: ciArguments.optionalString, value: ciArguments.any, extra: ciArguments.optional };
-  const answer = async (ctx: { readonly auth: { readonly getUserIdentity: () => Promise<unknown> } }, args: { readonly name: string }) => {
+  const answer = async (ctx: { readonly auth: { readonly getUserIdentity: () => Promise<unknown> } }, args: { readonly name: string }): Promise<unknown> => {
     calls.push({ args, identity: await ctx.auth.getUserIdentity() });
-    return answers.has(args.name) ? answers.get(args.name) : { name: args.name };
+    if (args.name === "nothing") return;
+    return args.name === "null" ? NULL : { name: args.name };
   };
   installCiHttp(
     http,
@@ -82,7 +79,7 @@ beforeEach(() => {
   published = () => Response.json({ keys: [PUBLIC] });
   globalThis.fetch = Object.assign(
     (url: string | URL | Request, init: RequestInit = {}) => {
-      read = [...read, `${String(url)}, redirect: ${init.redirect}`];
+      read = [...read, `${String(url)}, redirect: ${Option.getOrElse(Option.fromUndefinedOr(init.redirect), () => "follow")}`];
       return Promise.resolve(published());
     },
     { preconnect: realFetch.preconnect },
@@ -178,7 +175,7 @@ describe("a job's token", () => {
     {
       name: "its claims were changed after",
       token: async () => {
-        const [header, , signature] = (await tokenOf(BUILD)).split(".");
+        const [header = "", , signature = ""] = (await tokenOf(BUILD)).split(".");
         return [header, encoded(JSON.stringify(DEPLOY)), signature].join(".");
       },
     },
@@ -249,7 +246,7 @@ describe("a route", () => {
       operations: {
         [ECHO]: (_ctx, args) => {
           seen.push(args);
-          return Promise.resolve(answers.get(Object.hasOwn(args, "wrong") ? "nothing" : "null"));
+          return Object.hasOwn(args, "wrong") ? Promise.resolve() : Promise.resolve(NULL);
         },
       },
     }));
@@ -335,7 +332,7 @@ describe("asking who calls", () => {
 
 describe("a prepared lockfile", () => {
   const PREPARING = claimsOf({ ...buildJob, event_name: "workflow_dispatch" });
-  const preparing = (answer: unknown) => {
+  const preparing = (answer: () => unknown) => {
     const seen: Array<unknown> = [];
     return {
       seen,
@@ -343,14 +340,14 @@ describe("a prepared lockfile", () => {
         ...usual,
         maybeLockPreparation: Option.some((_ctx, args) => {
           seen.push(args);
-          return Promise.resolve(answer);
+          return Promise.resolve(answer());
         }),
       })),
     };
   };
 
   test("is returned by a dispatched run on main, which needs no environment, and by no other", async () => {
-    const { seen, post } = preparing({ status: "accepted" });
+    const { seen, post } = preparing(() => ({ status: "accepted" }));
     expect(await post(PREPARATION_CALLBACK, `Bearer ${await tokenOf(PREPARING)}`, `{"lock":1}`)).toEqual({
       status: 200,
       body: { status: "accepted" },
@@ -364,7 +361,7 @@ describe("a prepared lockfile", () => {
 
   test("is refused where the callback takes none of it, and has no route in an organization that prepares none", async () => {
     const token = `Bearer ${await tokenOf(PREPARING)}`;
-    expect(await preparing(answers.get("nothing")).post(PREPARATION_CALLBACK, token, "{}")).toEqual(refused(400, "Invalid arguments."));
+    expect(await preparing(() => {}).post(PREPARATION_CALLBACK, token, "{}")).toEqual(refused(400, "Invalid arguments."));
     expect((await start().post(PREPARATION_CALLBACK, token, "{}")).status).toBe(404);
   });
 });

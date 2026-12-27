@@ -505,8 +505,7 @@ test("what is kept of a sign-in is read and written by the server's own actions 
     functions._readPendingConnect,
     functions._clearPendingConnect,
   ]) {
-    const flags = new Map(Object.entries(stored));
-    expect(flags.get("isInternal")).toBe(true);
-    expect(flags.get("isPublic")).not.toBe(true);
+    expect(stored).toHaveProperty("isInternal", true);
+    expect(stored).not.toHaveProperty("isPublic", true);
   }
 });

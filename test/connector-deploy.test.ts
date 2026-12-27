@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { makeFunctionReference } from "convex/server";
 import { Option } from "effect";
 import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims";
+import type { InstalledConnector } from "../app/connectors/inventory";
 import type { RepositoryAccounts } from "../app/connectors/repository-accounts";
 import { buildJob, deployJob, GITHUB_OWNER_ID, NULL, ORGANIZATION } from "./callers";
 import { alias, DATADOG, JIRA, MAPLE, NO_ROWS, refusal, SERVER, start, tokenOf, type Server } from "./connector-server";
@@ -94,8 +95,13 @@ describe("the address a compute connector reports to", () => {
     expect(await asDeploy(one, "serverEnvironment")).toEqual([]);
   });
 
+  const two: Server = { ...one, connectors: { ...one.connectors, observabilityMaple: { ...maple, types: compute } } };
+  test("stays the old connector's while another takes its place", async () => {
+    const replacing: InstalledConnector = { ...MAPLE, movesFrom: [{ mount: JIRA.mount, covers: [{ provider: "compute", resourceType: "worker" }] }] };
+    expect(await asDeploy({ ...two, installed: [replacing, JIRA] }, "serverEnvironment")).toEqual(await asDeploy(one, "serverEnvironment"));
+  });
+
   test("is never shared by two compute connectors", async () => {
-    const two: Server = { ...one, connectors: { ...one.connectors, observabilityMaple: { ...maple, types: compute } } };
     await expect(asDeploy(two, "serverEnvironment")).rejects.toThrow("the organization installs 2 compute connectors; WORKER_REPORT_URL names one route");
   });
 });
@@ -104,9 +110,8 @@ test("a connector's sign-in attempts are listed for the deployment's admin, this
   const { app, calls, functions } = await start({ ...SERVER, settings: { ...SERVER.settings, signInDiagnosticMounts: ["observabilityMaple"] } });
   expect(await app.query(makeFunctionReference<"query">("connectors:signInDiagnostics"), {})).toEqual([{ mount: "observabilityMaple", rows: ["one attempt"] }]);
   expect(calls).toEqual([{ mount: "observabilityMaple", name: "diagnostics", args: { organization: ORGANIZATION } }]);
-  const flags = new Map(Object.entries(functions.signInDiagnostics));
-  expect(flags.get("isInternal")).toBe(true);
-  expect(flags.get("isPublic")).not.toBe(true);
+  expect(functions.signInDiagnostics).toHaveProperty("isInternal", true);
+  expect(functions.signInDiagnostics).not.toHaveProperty("isPublic", true);
 });
 
 describe("the route that makes a deploy job a credential", () => {

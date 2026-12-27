@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
 import { convexTest } from "convex-test";
-import { Schema } from "effect";
+import { Array, Option, Schema } from "effect";
 import { githubIdentity } from "jive-connector-github";
 import { gitHost } from "jive-resource-provider-git-host";
 import { requiredRepositoryFunctions } from "../app/connectors/required-repositories";
@@ -109,7 +109,7 @@ describe("repository choices on the organization's server", () => {
       { ...issued, grants: [{ resourceType: "repository", instance: "*", permission: "read" }] },
       { ...issued, grants: [] },
     ]);
-    const [holder] = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ holder: Schema.String })))(server.grants).map((grant) => grant.holder);
+    const { holder } = Option.getOrThrow(Array.head(Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ holder: Schema.String })))(server.grants)));
     expect(server.calls).toEqual([{ name: "list", args: { connection: "own", caller: { organization, holder }, parent: { organization: "octo" } } }]);
   });
 

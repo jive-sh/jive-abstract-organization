@@ -7,6 +7,7 @@ import { Option, Record, Schema } from "effect";
 import { commentTables, workflowCommentFunctions, type WorkflowVersion } from "../app/comments";
 import { workerTables, WORKER_ISSUER } from "../app/worker-access";
 import { proposalTables } from "../app/workflows/proposals";
+import { NULL } from "./callers";
 import endToEndSchema from "./comments/convex/schema";
 import { reviewing } from "./comments/definitions";
 import { platformModules, platformSchema } from "./platform-component";
@@ -17,7 +18,6 @@ import { workflowReferences } from "./workflow-references";
  * workflow functions that are made here and record what they are asked. The last test goes through the platform's real component.
  */
 const ORGANIZATION = "acme";
-const NULL = Option.getOrNull(Option.none());
 const author = { issuer: WORKER_ISSUER, subject: "account-author", organization: ORGANIZATION, role: "member" };
 const reader = { ...author, subject: "account-reader", role: "owner" };
 const worker = {

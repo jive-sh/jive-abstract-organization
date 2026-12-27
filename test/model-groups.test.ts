@@ -133,7 +133,7 @@ const start = async (isLocal: boolean) => {
       const isAllowed = capacity.has(connection) && caller.organization === organization && caller.holder === "workflow:editing";
       if (!isAllowed || (connection === "three" ? id !== JUDGE.model || model !== id : model !== "opus" || id !== "account")) return NULL;
       return {
-        available: capacity.get(connection),
+        available: Option.contains(Option.fromUndefinedOr(capacity.get(connection)), true),
         secret: "never return me",
         ...(connection === "one" ? { plan: "Claude Max" } : {}),
         windows: windowsOf.get(connection),
@@ -255,7 +255,7 @@ test("what a member sees and what a run takes agree on the next model, on accoun
   expect(await f.call(run, "backup", { model: "opus" })).toBe("opus");
   f.capacity.delete("two");
   expect(await f.call(run, "backup", { model: "opus" })).toEqual(refused);
-  expect((await f.groups()).writing.choices[1]).not.toHaveProperty("connector");
+  expect(Option.getOrThrow(Array.get((await f.groups()).writing.choices, 1))).not.toHaveProperty("connector");
   await f.bind("backup", "one");
   expect(await f.call(run, "backup", { model: "opus" })).toEqual(refused);
   expect(f.calls).toEqual(["two"]);
@@ -463,7 +463,11 @@ test("until the new version is registered, only the old one's worker goes on wit
   await f.app.mutation(f.component.workflows.register, { graph: old.graph, package: previous });
   await f.create();
   await f.create();
-  const begun = takenOf(await f.app.mutation(f.component.worker.take, { worker: "existing", leaseMs: 60_000, steps: [{ workflow, step: "write" }] }));
+  const begun = takenOf(
+    Option.getOrThrow(
+      Option.fromNullOr(await f.app.mutation(f.component.worker.take, { worker: "existing", leaseMs: 60_000, steps: [{ workflow, step: "write" }] })),
+    ),
+  );
   await f.app.mutation(f.component.worker.complete, { workflow, run: begun.run, endState: "done" });
   const legacy = (step: string) => f.take({ ...offer(step, previous.version), modelGroups: false });
   expect(await legacy("write")).toEqual(NULL);

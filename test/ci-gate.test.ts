@@ -3,6 +3,7 @@ import { Option, Struct } from "effect";
 import { organizationAuthConfig, organizationAuthConfigWithKeys, publishedKeys, JIVE_JWKS_URL } from "../app/auth-config";
 import { callerOf } from "../app/callers";
 import { JOB_TOKEN_MAX_AGE_MS, pipelineCiJobOf, pipelineIdentitiesOf, pipelineJobOf, type GateExpectation } from "../app/ci-gate/claims";
+import { NULL } from "./callers";
 import { GITHUB_ACTIONS_ISSUER, GITHUB_ACTIONS_JWKS_URL, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./github-pipeline";
 
 /**
@@ -227,7 +228,7 @@ describe("the issuers and claim names come from the organization's installed git
   });
 
   test.each([
-    { given: "none of it", pipelineIdentity: Option.getOrNull(Option.none()) },
+    { given: "none of it", pipelineIdentity: NULL },
     { given: "an address alone", pipelineIdentity: GITHUB_ACTIONS_ISSUER },
     { given: "no claims", pipelineIdentity: addresses },
     { given: "no issuer", pipelineIdentity: Struct.omit(GITHUB_PIPELINE, ["issuer"]) },

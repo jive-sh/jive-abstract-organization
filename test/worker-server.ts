@@ -4,6 +4,7 @@ import { defineSchema, httpRouter, internalActionGeneric, internalMutationGeneri
 import { convexTest } from "convex-test";
 import { Array, Option } from "effect";
 import { WORKER_ACCESS_DEFAULTS, WORKER_ISSUER, workerFunctions, workerHttp, workerTables, type WorkerAccessInput } from "../app/worker-access";
+import { NULL } from "./callers";
 import { workflowReferences } from "./workflow-references";
 
 /**
@@ -11,7 +12,6 @@ import { workflowReferences } from "./workflow-references";
  * functions that are made here, which answer what a test says and record what they are asked.
  */
 const ORGANIZATION = "acme";
-export const NULL = Option.getOrNull(Option.none());
 const OWN_ISSUER = "https://acme.convex.site";
 
 /** Has the server sign tokens as `OWN_ISSUER` while a file's tests run. */

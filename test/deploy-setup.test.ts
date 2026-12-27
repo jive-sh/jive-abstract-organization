@@ -13,6 +13,7 @@ import {
   NamedResource,
   resolveBindings,
 } from "../src/deploy/named-resources";
+import { ranNames } from "./cli-calls";
 
 const ORGANIZATION = "jive-sh";
 
@@ -401,16 +402,18 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
           const spawner = ChildProcessSpawner.make((command) =>
             Effect.gen(function* () {
               if (command._tag !== "StandardCommand") throw new Error("expected StandardCommand");
-              calls.push({ args: command.args.map(String) });
+              const args = command.args.map(String);
+              const [first = "", second = ""] = args;
+              calls.push({ args });
               let answer = "";
-              if (command.args[0] === "env" && command.args[1] === "list") {
+              if (first === "env" && second === "list") {
                 answer = "CONNECTION_KEY\nWORKER_SIGNING_KEY\n";
               }
-              if (command.args[1] === "connectors:serverEnvironment") answer = "[]";
-              if (command.args[0] === "function-spec") {
+              if (second === "connectors:serverEnvironment") answer = "[]";
+              if (first === "function-spec") {
                 answer = input.functionSpec;
               }
-              if (command.args[1] === "connectors:runDeploySetup") {
+              if (second === "connectors:runDeploySetup") {
                 answer = input.setupReply;
               }
               return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]));
@@ -460,8 +463,8 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
       functionSpec: exportsOf("internal"),
     });
     expect(Exit.isSuccess(exit)).toBe(true);
-    expect(calls.some(({ args }) => args[1] === "connectors:runDeploySetup")).toBe(false);
-    expect(calls.filter(({ args }) => args[0] === "run").map(({ args }) => args[1])).toEqual(["connectors:serverEnvironment", "workflows:register"]);
+    expect(ranNames(calls).includes("connectors:runDeploySetup")).toBe(false);
+    expect(ranNames(calls)).toEqual(["connectors:serverEnvironment", "workflows:register"]);
   });
 
   test("invokes connectors:runDeploySetup after keys:initialize and configurePasskeySigners and before workflows:register", async () => {
@@ -481,7 +484,7 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
       }),
     });
     expect(Exit.isSuccess(exit)).toBe(true);
-    const runOrder = calls.filter(({ args }) => args[0] === "run").map(({ args }) => args[1]);
+    const runOrder = ranNames(calls);
     expect(runOrder).toEqual([
       "connectors:serverEnvironment",
       "keys:initialize",
@@ -491,7 +494,7 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
     ]);
     expect(
       calls
-        .filter(({ args }) => args[1] === "connectors:runDeploySetup")
+        .filter(({ args }) => args.slice(1, 2).includes("connectors:runDeploySetup"))
         .flatMap(({ args }) => args.slice(2))
         .join(),
     ).toBe(JSON.stringify({ resources: sent }));
@@ -544,7 +547,7 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
       expect(msg).toContain("jive-pkg");
       expect(msg).toContain("No active connection provides package-registry.package");
     }
-    expect(calls.some(({ args }) => args[1] === "workflows:register")).toBe(false);
+    expect(ranNames(calls).includes("workflows:register")).toBe(false);
   });
 
   test("fails closed when connectors:runDeploySetup is not exported as an internal Action", async () => {

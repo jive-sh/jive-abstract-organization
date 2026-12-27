@@ -1,16 +1,16 @@
 import { expect, test } from "bun:test";
+import { resolve } from "node:path";
 import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
-import { Option, Schema } from "effect";
+import { Schema } from "effect";
+import { NULL } from "../test/callers";
 import { localBackend } from "./local-backend";
 
 /**
  * An organization's workflows on a real Convex backend: `installWorkflows` installs each listed workflow's component in
- * `convex.config.ts`, and `workflowFunctions` makes the internal functions over them. The pipeline's audit runs it, with
- * `bun run test:integration`.
+ * `convex.config.ts`, and `workflowFunctions` makes the internal functions over them.
  */
-const NULL = Option.getOrNull(Option.none());
-const { url, asAdmin } = localBackend({ name: "workflows", directory: import.meta.dir, port: 3260, prepare: () => Promise.resolve() });
+const { url, asAdmin } = localBackend({ name: "workflows", app: resolve(import.meta.dir, "convex"), port: 3260, prepare: () => Promise.resolve() });
 const Taken = Schema.Struct({ workflow: Schema.String, run: Schema.String, task: Schema.Struct({ id: Schema.String }) });
 
 test("nobody without the deployment's key calls any function over the organization's workflows", async () => {

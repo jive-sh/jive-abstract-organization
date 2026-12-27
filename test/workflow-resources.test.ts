@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Array, Option, Record, Schema } from "effect";
+import { NO_WINDOWS } from "../app/connectors/inventory";
 import { permittedOffers, type ModelReport } from "../app/workflows/model-offers";
 import { NULL, ORGANIZATION } from "./callers";
 import { BOUND, OPUS, RESOURCES, review, SERVER, start, type Server } from "./workflow-server";
@@ -125,7 +126,7 @@ describe("a binding", () => {
   test("says how the machines last ended, where one did after the step last worked", async () => {
     const recent = [{ run: "r", status: "ended", endedAt: 7, endState: "done" }];
     const useOf = async (...launches: ReadonlyArray<object>) => Option.map(await stateOf({ ...SERVER, recent, launches }, "machines"), ({ use }) => use);
-    const worked = Option.some({ status: "worked", at: 7, step: "write", endState: "done" });
+    const maybeWorked = Option.some({ status: "worked", at: 7, step: "write", endState: "done" });
     const ended = (more: object) => ({ state: "ended", endedAt: 8, result: "failed", ...more });
     for (const other of [
       ended({ endedAt: 5 }),
@@ -135,7 +136,7 @@ describe("a binding", () => {
       ended({ resource: "data" }),
       ended({ workflow: "tally", holder: "workflow:tally" }),
     ])
-      expect(await useOf(other)).toEqual(worked);
+      expect(await useOf(other)).toEqual(maybeWorked);
     expect(await useOf(ended({ result: "not started: the connection was refused", exitCode: NULL }))).toEqual(
       Option.some({ status: "failed", at: 8, by: "machine", name: "pool/w1", reason: "not started: the connection was refused" }),
     );
@@ -558,6 +559,7 @@ test("a member sees one allowance for the models on one account, and which of th
 });
 
 describe("the models a worker offers", () => {
+  const NO_PERCENT = Schema.encodeSync(Schema.Struct({ remainingPercent: Schema.OptionFromNullOr(Schema.Never) }))({ remainingPercent: Option.none() });
   const graph = { ...review.graph, modelGroups: { ...WRITER } };
   const offer = { workflow: "review", resource: "opus", model: "big", connector: "Codex", available: true };
   const full = {
@@ -566,12 +568,12 @@ describe("the models a worker offers", () => {
     windows: [
       { window: "Weekly", remainingPercent: 0 },
       { window: "Daily", remainingPercent: 100 },
-      { window: "Unknown", remainingPercent: NULL },
+      { window: "Unknown", ...NO_PERCENT },
     ],
   };
 
   test("are taken where the workflow names them and its workers may provide them", () => {
-    const small = { ...offer, resource: "spare", model: "small", windows: NULL };
+    const small = { ...offer, resource: "spare", model: "small", ...NO_WINDOWS };
     expect(permittedOffers(graph, ["opus", "spare"], [full, small])).toEqual([full, small]);
   });
 

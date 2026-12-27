@@ -114,7 +114,10 @@ test("worker bootstrap guards the target, preserves keys, and recognizes a compl
             port: 0,
             async fetch(request) {
               const query = Schema.decodeUnknownSync(Schema.Struct({ path: Schema.String }))(await request.json());
-              if (request.headers.get("Authorization") !== `Convex ${adminKey}` || query.path !== "_system/frontend/components:list") {
+              if (
+                !Option.contains(Option.fromNullOr(request.headers.get("Authorization")), `Convex ${adminKey}`) ||
+                query.path !== "_system/frontend/components:list"
+              ) {
                 return new Response("", { status: 403 });
               }
               const { component } = decodeState(await Bun.file(state).text());
@@ -184,7 +187,7 @@ else process.exit(5)
           organization: name,
           target:
             hosting === "managed" ? { hosting, url, deployKey: Redacted.make(key) } : { hosting, url: backend.url.origin, adminKey: Redacted.make(adminKey) },
-          base: { PATH: `${fixture}:${Option.getOrThrow(Option.fromUndefinedOr(process.env.PATH))}`, HOME: fixture },
+          base: { PATH: `${fixture}:${Option.getOrThrow(Option.fromUndefinedOr(process.env["PATH"]))}`, HOME: fixture },
         });
       yield* writeState({ ...initial, url: "https://other.convex.cloud" });
       expect(String(yield* Effect.flip(bootstrap(organization, "managed")))).toMatch(/different Convex deployment/);

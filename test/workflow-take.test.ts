@@ -78,7 +78,7 @@ describe("the task a worker is given", () => {
 
   test("comes with what its step's resources are bound to, and no other's", async () => {
     const { workflow: _workflow, resource: _resource, ...code } = BOUND.code;
-    expect((await take({ ...SERVER, lists: ["code"] }, [WRITE])).answer).toMatchObject({ resources: { code } });
+    expect((await take({ ...SERVER, lists: ["code"] }, [WRITE])).answer).toHaveProperty("resources", { code });
     expect((await take(BOTH, [COUNT])).answer).toEqual({ ...COUNT, run: "new", task: { id: "t1" } });
   });
 

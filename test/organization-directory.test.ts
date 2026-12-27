@@ -15,7 +15,7 @@ const server = Bun.serve({
     const url = new URL(request.url);
     if (url.pathname === "/oidc") {
       audiences.push(...url.searchParams.getAll("audience"));
-      expect(request.headers.get("authorization")).toBe("Bearer request-secret");
+      expect(Option.fromNullOr(request.headers.get("authorization"))).toEqual(Option.some("Bearer request-secret"));
       return Response.json({ value: "job-secret" });
     }
     requests.push({ ...decodeRequest(await request.json()), maybeAuthorization: Option.fromNullOr(request.headers.get("authorization")) });
@@ -83,6 +83,6 @@ test("the job's ID token is asked for the audience the caller names", async () =
       Effect.provide(FetchHttpClient.layer),
     ),
   );
-  expect(audiences.at(-1)).toBe("jive-organization:acme");
+  expect(audiences.slice(-1)).toEqual(["jive-organization:acme"]);
   expect(String(token)).not.toContain("job-secret");
 });

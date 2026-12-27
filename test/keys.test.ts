@@ -265,12 +265,12 @@ describe("key initialization and sealing", () => {
   });
 
   test("sealing uses explicit context bindings so ciphertext cannot cross organizations or key purposes", async () => {
-    const key = Option.some(makeConnectionKey(1));
-    const sealed = await sealOrganizationKey(key, "secret-pkcs8", passkeyKeyBinding("acme"));
-    expect(await openOrganizationKey(key, sealed, passkeyKeyBinding("acme"))).toBe("secret-pkcs8");
-    expect(await tagOf(openOrganizationKey(key, sealed, passkeyKeyBinding("other")))).toBe("KeyUnusable");
-    expect(await tagOf(openOrganizationKey(key, sealed, sshKeyBinding("acme")))).toBe("KeyUnusable");
-    expect(await tagOf(openOrganizationKey(key, sealed, JSON.stringify(["acme", "npm"])))).toBe("KeyUnusable");
+    const maybeKey = Option.some(makeConnectionKey(1));
+    const sealed = await sealOrganizationKey(maybeKey, "secret-pkcs8", passkeyKeyBinding("acme"));
+    expect(await openOrganizationKey(maybeKey, sealed, passkeyKeyBinding("acme"))).toBe("secret-pkcs8");
+    expect(await tagOf(openOrganizationKey(maybeKey, sealed, passkeyKeyBinding("other")))).toBe("KeyUnusable");
+    expect(await tagOf(openOrganizationKey(maybeKey, sealed, sshKeyBinding("acme")))).toBe("KeyUnusable");
+    expect(await tagOf(openOrganizationKey(maybeKey, sealed, JSON.stringify(["acme", "npm"])))).toBe("KeyUnusable");
     expect(await tagOf(openOrganizationKey(Option.some(makeConnectionKey(2)), sealed, passkeyKeyBinding("acme")))).toBe("KeyUnusable");
     expect(await tagOf(openOrganizationKey(Option.none(), sealed, passkeyKeyBinding("acme")))).toBe("KeyUnusable");
   });

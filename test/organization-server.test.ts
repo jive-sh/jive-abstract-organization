@@ -18,7 +18,7 @@ let answer = () => Response.json({ status: "allowed", kind: "job", holder: "repo
 const organization = serve("organization", () => answer());
 const elsewhere = serve("elsewhere", () => Response.json({ status: "allowed", kind: "job", holder: "repository:1" }));
 afterAll(async () => {
-  delete process.env.JIVE_ORGANIZATION_HTTP_URL;
+  delete process.env["JIVE_ORGANIZATION_HTTP_URL"];
   await Promise.all([organization.stop(true), elsewhere.stop(true)]);
 });
 afterEach(() => {
@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 const jobHolder = async () => {
-  process.env.JIVE_ORGANIZATION_HTTP_URL = organization.url.origin;
+  process.env["JIVE_ORGANIZATION_HTTP_URL"] = organization.url.origin;
   return await Effect.runPromise(
     Effect.result(Effect.gen(() => new ConvexOrganizationServer().jobHolder({ url: "https://org.convex.cloud", idToken: Redacted.make(TOKEN) }))),
   );

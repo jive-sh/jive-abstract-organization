@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { makeFunctionReference } from "convex/server";
 import { Option, Schema } from "effect";
+import { headersOf } from "./callers";
 import { intake, launchOf, compute, machine, run, SERVER, signAsServer, start, type Server } from "./worker-server";
 
 /** The routes a worker keeps and reads files by, and adds feedback by. */
@@ -24,19 +25,15 @@ describe("a file of a run", () => {
   test("is kept for the run's task, and read by it from then on", async () => {
     const { machine: worker, rowsOf } = await start(SERVER);
     const kept = await worker.fetch(keep, post("the draft"));
-    expect([kept.headers.get("cache-control"), kept.headers.get("content-type")]).toEqual(["no-store", "application/json"]);
+    expect(headersOf(kept, "cache-control", "content-type")).toEqual(["no-store", "application/json"]);
     const { name, ref } = Schema.decodeUnknownSync(Schema.Struct({ name: Schema.String, ref: Schema.String }))((await read(kept)).body, {
       onExcessProperty: "error",
     });
     expect(name).toBe("draft.json");
     expect(await rowsOf("workerFiles")).toEqual([{ ref, name: "draft.json", size: 9, workflow: "review", task: "t1", device: "d1" }]);
     const got = await worker.fetch(`/worker/files?run=r1&ref=${ref}`, {});
-    expect([got.status, await got.text(), got.headers.get("cache-control"), got.headers.get("content-type")]).toEqual([
-      200,
-      "the draft",
-      "no-store",
-      "application/octet-stream",
-    ]);
+    expect([got.status, await got.text()]).toEqual([200, "the draft"]);
+    expect(headersOf(got, "cache-control", "content-type")).toEqual(["no-store", "application/octet-stream"]);
   });
 
   test.each([
@@ -107,8 +104,7 @@ describe("a file of a run", () => {
     const { machine: worker, keepFile, app } = await start(SERVER);
     const ref = await keepFile({ workflow: "review", task: "t1" });
     await app.run(async ({ storage, db }) => {
-      const file = await db.query("workerFiles").first();
-      if (file) await storage.delete(file.ref);
+      for (const file of await db.query("workerFiles").collect()) await storage.delete(file.ref);
     });
     expect(await read(await worker.fetch(`/worker/files?run=r1&ref=${ref}`, {}))).toEqual(refused(404, "no such file"));
   });
@@ -162,8 +158,7 @@ describe("a feedback item", () => {
   test("becomes one task, with its text in a file", async () => {
     const { adder, rowsOf, findAsked, storedFiles } = await adding(SERVER);
     expect(await read(await adder.fetch(...add(ITEM)))).toEqual({ status: 200, body: { task: "made", added: true } });
-    const [file] = await rowsOf("workerFiles");
-    expect(file).toMatchObject({ name: "item.md", size: 11, workflow: "review", task: "made", device: "d1" });
+    expect(await rowsOf("workerFiles")).toMatchObject([{ name: "item.md", size: 11, workflow: "review", task: "made", device: "d1" }]);
     expect(findAsked("createTask")).toEqual(
       Option.some({
         workflow: "review",

@@ -9,7 +9,6 @@ const call =
     findBoundArguments({ binding: { provider, type, connection: "c:1", instance }, permissions, module, operation, args, ...more });
 type Taken = Pick<BoundCall, "maybeModel" | "maybeModelInstance">;
 const NONE: Taken = { maybeModel: Option.none(), maybeModelInstance: Option.none() };
-const refused = Option.none();
 
 describe("a call on a bound repository", () => {
   const repository = call("git-host", "repository", "acme/app", ["read", "write-source", "administer"], "repositories");
@@ -32,27 +31,27 @@ describe("a call on a bound repository", () => {
     { name: "is no operation of a repository", operation: "paint", args: {} },
     { name: "is a word of the language", operation: "constructor", args: {} },
   ])("is refused when it $name", ({ operation, args }) => {
-    expect(repository(operation, args)).toEqual(refused);
+    expect(repository(operation, args)).toEqual(Option.none());
   });
 
   test("is refused without the permission the operation needs", () => {
     const reader = call("git-host", "repository", "acme/app", ["read"], "repositories");
     expect(Option.isSome(reader("get"))).toBe(true);
-    expect(reader("update", { changes: { description: "New." } })).toEqual(refused);
-    expect(call("git-host", "repository", "acme/app", ["root"], "repositories")("get")).toEqual(refused);
+    expect(reader("update", { changes: { description: "New." } })).toEqual(Option.none());
+    expect(call("git-host", "repository", "acme/app", ["root"], "repositories")("get")).toEqual(Option.none());
   });
 
   test.each([{ instance: "*" }, { instance: "" }, { instance: "acme" }])(
     'is refused when it is bound to "$instance", which is no one repository',
     ({ instance }) => {
-      expect(call("git-host", "repository", instance, ["read"], "repositories")("get")).toEqual(refused);
+      expect(call("git-host", "repository", instance, ["read"], "repositories")("get")).toEqual(Option.none());
     },
   );
 
   test("is refused in another module, and of a provider or type nobody knows", () => {
-    expect(call("git-host", "repository", "acme/app", ["read"], "organizations")("get")).toEqual(refused);
-    expect(call("git-host", "wiki", "acme/app", ["read"], "wikis")("get")).toEqual(refused);
-    expect(call("gone", "repository", "acme/app", ["read"], "repositories")("get")).toEqual(refused);
+    expect(call("git-host", "repository", "acme/app", ["read"], "organizations")("get")).toEqual(Option.none());
+    expect(call("git-host", "wiki", "acme/app", ["read"], "wikis")("get")).toEqual(Option.none());
+    expect(call("gone", "repository", "acme/app", ["read"], "repositories")("get")).toEqual(Option.none());
   });
 });
 
@@ -60,7 +59,7 @@ test("a call creates the very filesystem it is bound to", () => {
   const filesystem = call("compute", "filesystem", "pool/data", ["administer"], "filesystems");
   const spec = { pool: "pool", name: "data", sizeGib: 1, region: "nyc3" };
   expect(filesystem("create", { spec })).toEqual(Option.some({ spec }));
-  for (const other of [{ ...spec, name: "other" }, { ...spec, pool: "other" }, {}]) expect(filesystem("create", { spec: other })).toEqual(refused);
+  for (const other of [{ ...spec, name: "other" }, { ...spec, pool: "other" }, {}]) expect(filesystem("create", { spec: other })).toEqual(Option.none());
 });
 
 describe("a call to generate", () => {
@@ -73,8 +72,8 @@ describe("a call to generate", () => {
   });
 
   test("is refused with another model or account, or for anything but generating", () => {
-    for (const args of [{ model: "haiku" }, {}, { model: "opus", id: "one" }]) expect(generation("generate", args, taken)).toEqual(refused);
-    expect(generation("generate", { model: "opus" }, { ...taken, maybeModelInstance: Option.some("two") })).toEqual(refused);
+    for (const args of [{ model: "haiku" }, {}, { model: "opus", id: "one" }]) expect(generation("generate", args, taken)).toEqual(Option.none());
+    expect(generation("generate", { model: "opus" }, { ...taken, maybeModelInstance: Option.some("two") })).toEqual(Option.none());
     expect(
       call(
         "agentic",
@@ -83,11 +82,11 @@ describe("a call to generate", () => {
         ["generate"],
         "inference",
       )("generate", { model: "opus" }, { ...taken, maybeModelInstance: Option.some("*") }),
-    ).toEqual(refused);
-    expect(generation("capacity", { model: "opus" }, taken)).toEqual(refused);
-    expect(call("agentic", "generative-inference", "one", ["generate"], "models")("generate", { model: "opus" }, taken)).toEqual(refused);
-    expect(call("agentic", "generative-inference", "one", [], "inference")("generate", { model: "opus" }, taken)).toEqual(refused);
-    expect(call("agentic", "embedding", "one", ["generate"], "inference")("generate", { model: "opus" }, taken)).toEqual(refused);
+    ).toEqual(Option.none());
+    expect(generation("capacity", { model: "opus" }, taken)).toEqual(Option.none());
+    expect(call("agentic", "generative-inference", "one", ["generate"], "models")("generate", { model: "opus" }, taken)).toEqual(Option.none());
+    expect(call("agentic", "generative-inference", "one", [], "inference")("generate", { model: "opus" }, taken)).toEqual(Option.none());
+    expect(call("agentic", "embedding", "one", ["generate"], "inference")("generate", { model: "opus" }, taken)).toEqual(Option.none());
   });
 });
 
@@ -98,10 +97,10 @@ describe("a call to classify", () => {
   test("is by the classifier the run took, which the call never names", () => {
     const taken = { maybeModel: Option.some("jev"), maybeModelInstance: Option.none() };
     expect(classification("jev")("classify", data, taken)).toEqual(Option.some({ ...data, id: "jev" }));
-    expect(classification("jev")("classify", { ...data, id: "jev" }, taken)).toEqual(refused);
-    expect(classification("other")("classify", data, taken)).toEqual(refused);
-    expect(classification("jev")("get", {}, taken)).toEqual(refused);
-    expect(classification("jev")("classify", { ...data, more: 1 })).toEqual(refused);
+    expect(classification("jev")("classify", { ...data, id: "jev" }, taken)).toEqual(Option.none());
+    expect(classification("other")("classify", data, taken)).toEqual(Option.none());
+    expect(classification("jev")("get", {}, taken)).toEqual(Option.none());
+    expect(classification("jev")("classify", { ...data, more: 1 })).toEqual(Option.none());
   });
 });
 
@@ -118,11 +117,11 @@ describe("a call on a bound bucket", () => {
   });
 
   test("is refused where the step may only read, only write, or names more than the operation takes", () => {
-    expect(bucket("read")("putObject", written)).toEqual(refused);
-    expect(bucket("read")("removeObject", removed)).toEqual(refused);
-    expect(bucket("write")("getObject", { key: "report.json" })).toEqual(refused);
+    expect(bucket("read")("putObject", written)).toEqual(Option.none());
+    expect(bucket("read")("removeObject", removed)).toEqual(Option.none());
+    expect(bucket("write")("getObject", { key: "report.json" })).toEqual(Option.none());
     for (const more of [{ id: BUCKET }, { id: "account-1/default/other" }, { bucket: "other" }, { connection: "c:2" }])
-      expect(bucket("read", "write")("putObject", { ...written, ...more })).toEqual(refused);
+      expect(bucket("read", "write")("putObject", { ...written, ...more })).toEqual(Option.none());
   });
 
   test("makes, changes and removes the bucket itself by the permission to write, never by read alone", () => {
@@ -134,7 +133,7 @@ describe("a call on a bound bucket", () => {
     ];
     for (const { operation, args, sent } of calls) {
       expect(bucket("write")(operation, args)).toEqual(Option.some(sent));
-      expect(bucket("read")(operation, args)).toEqual(refused);
+      expect(bucket("read")(operation, args)).toEqual(Option.none());
     }
   });
 });
@@ -146,7 +145,7 @@ test("a call on a service that takes data only never names an id", () => {
   ] as const;
   expect(
     Array.map(services, ([provider, type, instance, module]) => call(provider, type, instance, ["read", "write"], module)("get", { id: instance })),
-  ).toEqual([refused, refused]);
+  ).toEqual([Option.none(), Option.none()]);
 });
 
 test("a repository is kept by the one spelling its host answers to, and anything else as it was typed", () => {

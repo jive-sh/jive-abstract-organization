@@ -9,6 +9,7 @@ import {
   type DeploySetup,
   type DeploymentTarget,
   type IConvexDeployer,
+  runAsAdmin,
 } from "../src/deploy/convex-deployer";
 import { DeploymentProvisioner, type IDeploymentProvisioner, ProvisionFailed } from "../src/deploy/deployment-provisioner";
 import { GitHubActionsIdTokens, type IGitHubActionsIdTokens } from "../src/deploy/github-actions-id-token";
@@ -16,6 +17,7 @@ import { deploy, deployPlan } from "../src/deploy/hooks";
 import { decodeOrganizationManifest } from "../src/deploy/manifest";
 import { type IOrganizationDirectory, NoConvexServer, OrganizationDirectory } from "../src/deploy/organization-directory";
 import { GateRefused, type IOrganizationServer, OrganizationServer } from "../src/deploy/organization-server";
+import { callsOf, ranNames } from "./cli-calls";
 
 // One deploy here starts a process for each call of the Convex CLI, and a busy machine starts them slowly.
 setDefaultTimeout(60_000);
@@ -239,9 +241,10 @@ const cliRun = async (input: CliRun) => {
         const spawner = ChildProcessSpawner.make((command) =>
           Effect.gen(function* () {
             if (command._tag !== "StandardCommand") throw new Error("expected one Convex command");
-            const given = command.options.stdin;
-            const stdin = Stream.isStream(given) ? yield* pipe(given, Stream.decodeText(), Stream.mkString) : "";
+            const maybeGiven = Option.filter(Option.fromUndefinedOr(command.options.stdin), (given) => Stream.isStream(given));
+            const stdin = Option.isSome(maybeGiven) ? yield* pipe(maybeGiven.value, Stream.decodeText(), Stream.mkString) : "";
             const args = command.args.map(String);
+            const [first = "", second = ""] = args;
             calls.push({ args, stdin });
             if (failsThisRun(args)) {
               return yield* realSpawner.spawn(
@@ -252,10 +255,10 @@ const cliRun = async (input: CliRun) => {
               );
             }
             let answer = "";
-            if (command.args[0] === "env" && command.args[1] === "list") answer = input.names;
-            if (command.args[1] === "connectors:serverEnvironment") answer = input.serverEnvironment;
-            if (command.args[0] === "function-spec") answer = input.functionSpec;
-            if (command.args[0] === "data" && Option.getOrElse(input.answersOnlyTable, () => command.args[1]) === command.args[1]) answer = input.componentData;
+            if (first === "env" && second === "list") answer = input.names;
+            if (second === "connectors:serverEnvironment") answer = input.serverEnvironment;
+            if (first === "function-spec") answer = input.functionSpec;
+            if (first === "data" && Option.getOrElse(input.answersOnlyTable, () => second) === second) answer = input.componentData;
             return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]));
           }),
         );
@@ -310,7 +313,7 @@ describe("the Convex CLI deploy", () => {
         );
         const { calls, exit } = await cliRun({ ...CLI_RUN, names: "CONNECTION_KEY", setup: { ...CLI_RUN.setup, connect } });
         expect(Exit.isSuccess(exit)).toBe(success);
-        expect(calls.some(({ args }) => args[1] === "workflows:register")).toBe(success);
+        expect(ranNames(calls).includes("workflows:register")).toBe(success);
         expect(JSON.stringify(calls)).not.toContain(credential);
         if (Exit.isFailure(exit)) {
           expect(String(exit.cause)).toContain("packageRegistryNpm");
@@ -323,7 +326,7 @@ describe("the Convex CLI deploy", () => {
         const request = new Request(...args);
         expect(request.url).toBe("https://configured.convex.cloud/api/action");
         expect(request.redirect).toBe("error");
-        expect(request.headers.get("authorization")).toBe("Convex test-only");
+        expect(Option.fromNullOr(request.headers.get("authorization"))).toEqual(Option.some("Convex test-only"));
         expect(await request.json()).toMatchObject({
           path: "connectors:connectFromVariable",
           args: [{ mount: "packageRegistryNpm", reach: ["*"], value: credential }],
@@ -395,7 +398,7 @@ describe("the Convex CLI deploy", () => {
         );
         const { calls, exit } = await cliRun({ ...CLI_RUN, functionSpec: "" });
         expect(Exit.isSuccess(exit)).toBe(canRegister);
-        expect(calls.some(({ args }) => args[1] === "workflows:register")).toBe(canRegister);
+        expect(ranNames(calls).includes("workflows:register")).toBe(canRegister);
       }
     } finally {
       globalThis.fetch = fetch;
@@ -468,7 +471,7 @@ describe("the Convex CLI deploy", () => {
     expect(failure).toContain(diagnostic);
     expect(failure).not.toContain("synthetic-env-stdout");
     expect(failure).not.toContain("synthetic-env-stderr");
-    expect(calls.some(({ args }) => args[0] === "deploy")).toBe(false);
+    expect(callsOf(calls, "deploy")).toEqual([]);
     if (operation === "set") {
       const key = calls
         .slice(-1)
@@ -509,7 +512,7 @@ describe("the Convex CLI deploy", () => {
       functionSpec: JSON.stringify({ functions: [internalConfigure, internalInit] }),
     });
     expect(Exit.isSuccess(withBoth.exit)).toBe(true);
-    expect(withBoth.calls.filter(({ args }) => args[0] === "run").map(({ args }) => args[1])).toEqual([
+    expect(ranNames(withBoth.calls)).toEqual([
       "connectors:serverEnvironment",
       "keys:initialize",
       "connectors:configurePasskeySigners",
@@ -522,12 +525,7 @@ describe("the Convex CLI deploy", () => {
       functionSpec: JSON.stringify({ functions: [internalInit] }),
     });
     expect(Exit.isSuccess(withInitOnly.exit)).toBe(true);
-    expect(withInitOnly.calls.filter(({ args }) => args[0] === "run").map(({ args }) => args[1])).toEqual([
-      "connectors:serverEnvironment",
-      "keys:initialize",
-      "workflows:bindResource",
-      "workflows:register",
-    ]);
+    expect(ranNames(withInitOnly.calls)).toEqual(["connectors:serverEnvironment", "keys:initialize", "workflows:bindResource", "workflows:register"]);
 
     const publicExports = await cliRun({
       ...CLI_RUN,
@@ -539,8 +537,8 @@ describe("the Convex CLI deploy", () => {
       }),
     });
     expect(Exit.isSuccess(publicExports.exit)).toBe(true);
-    expect(publicExports.calls.some(({ args }) => args[1] === "keys:initialize")).toBe(false);
-    expect(publicExports.calls.some(({ args }) => args[1] === "connectors:configurePasskeySigners")).toBe(false);
+    expect(ranNames(publicExports.calls).includes("keys:initialize")).toBe(false);
+    expect(ranNames(publicExports.calls).includes("connectors:configurePasskeySigners")).toBe(false);
   });
 });
 
@@ -586,9 +584,28 @@ const computeRun: CliRun = {
   functionSpec: specOf(LAUNCHER),
   setup: { ...CLI_RUN.setup, maybeSource: Option.some({ name: "acme-gh/app", id: "42" }), namedResources: [inputs] },
 };
-const runs = (calls: ReadonlyArray<{ readonly args: ReadonlyArray<string> }>) => calls.filter(({ args }) => args[0] === "run").map(({ args }) => args.slice(1));
-const ranNames = (calls: ReadonlyArray<{ readonly args: ReadonlyArray<string> }>) => runs(calls).flatMap((args) => args.slice(0, 1));
 const ACTIVATION = ["computeLauncher:prepare", JSON.stringify({ organization: "acme", activate: true })];
+
+test("the deployment's admin asks the app for its own function, and a component for the component's", async () => {
+  const asked: Array<unknown> = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async (request) => {
+      asked.push(await request.json());
+      return Response.json({ status: "success", value: "answered" });
+    },
+  });
+  try {
+    const call = { name: "connection:sealedOf", args: { connection: "c1" } };
+    const input = { url: server.url.origin, key: Redacted.make("test-only") };
+    for (const maybeComponent of [Option.none(), Option.some("gitHostGithub")]) expect(await runAsAdmin(input, { ...call, maybeComponent })).toBe("answered");
+    const body = { path: call.name, format: "convex_encoded_json", args: call.args };
+    expect(asked).toEqual([body, { ...body, componentPath: "gitHostGithub" }]);
+  } finally {
+    await server.stop(true);
+  }
+});
 
 test("deploy migrates before grants, binds without creating the proof share and activates only after registration", async () => {
   const result = await cliRun(computeRun);
@@ -600,7 +617,7 @@ test("deploy migrates before grants, binds without creating the proof share and 
     "workflows:register",
     "computeLauncher:prepare",
   ]);
-  expect(runs(result.calls).at(-1)).toEqual(ACTIVATION);
+  expect(callsOf(result.calls, "run").slice(-1)).toEqual([ACTIVATION]);
   const declared: CliRun = { ...computeRun, setup: { ...computeRun.setup, namedResources: [{ ...createdInputs, connection: "otherCompute:owned" }] } };
   const explicit = await cliRun(declared);
   expect(Exit.isSuccess(explicit.exit)).toBe(true);
@@ -612,7 +629,7 @@ test("deploy migrates before grants, binds without creating the proof share and 
     "workflows:register",
     "computeLauncher:prepare",
   ]);
-  expect(runs(explicit.calls)).toContainEqual([
+  expect(callsOf(explicit.calls, "run")).toContainEqual([
     "workflows:provisionResource",
     JSON.stringify({
       organization: "acme",
@@ -738,7 +755,7 @@ test("the deploy records its own repository, and refuses one that isn't its GitH
     expect(String(Exit.isFailure(foreign.exit) ? Cause.squash(foreign.exit.cause) : "deployed")).toContain(
       "The source repository does not belong to the deploy's GitHub owner.",
     );
-    expect(foreign.calls.some(({ args }) => args[0] === "deploy")).toBe(false);
+    expect(callsOf(foreign.calls, "deploy")).toEqual([]);
   }
 });
 
@@ -760,13 +777,13 @@ test("a failed deploy switches compute starts back on unless it failed while app
     expect(Exit.isFailure(failed.exit)).toBe(true);
     const names = ranNames(failed.calls);
     expect(names.slice(names.indexOf(refused))).toEqual([refused, "computeLauncher:prepare"]);
-    expect(runs(failed.calls).at(-1)).toEqual(ACTIVATION);
+    expect(callsOf(failed.calls, "run").slice(-1)).toEqual([ACTIVATION]);
   }
   // A failed bind may still have committed, so with two or more bindings any failure among them may leave a mix.
   for (const nth of [1, 2]) {
     const failed = await cliRun(input(two, ({ words, call }) => words === "run workflows:bindResource" && call === nth));
-    expect(runs(failed.calls)).not.toContainEqual(ACTIVATION);
-    expect(ranNames(failed.calls).at(-1)).toBe("workflows:bindResource");
+    expect(callsOf(failed.calls, "run")).not.toContainEqual(ACTIVATION);
+    expect(ranNames(failed.calls).slice(-1)).toEqual(["workflows:bindResource"]);
     expect(String(Exit.isFailure(failed.exit) ? Cause.squash(failed.exit.cause) : "deployed")).toContain(
       "Compute launches stay off because this deploy failed while applying its resource bindings",
     );
@@ -774,7 +791,7 @@ test("a failed deploy switches compute starts back on unless it failed while app
   // A hold that never committed is not lifted: nothing switches starts on after a failed migration.
   const holdFailed = await cliRun(input(one, failing("run computeLauncher:prepare")));
   expect(Exit.isFailure(holdFailed.exit)).toBe(true);
-  expect(runs(holdFailed.calls).filter(([name]) => name === "computeLauncher:prepare")).toEqual([
+  expect(callsOf(holdFailed.calls, "run").filter((args) => args.slice(0, 1).includes("computeLauncher:prepare"))).toEqual([
     [
       "computeLauncher:prepare",
       JSON.stringify({ organization: "acme", provision: [{ connection: "computeDigitalOcean:owned", instance: "jive-compute-test/inputs" }] }),

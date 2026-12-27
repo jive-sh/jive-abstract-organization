@@ -7,13 +7,13 @@ import { computeLauncherFunctions } from "../app/compute/integration";
 import type { InstalledConnector } from "../app/connectors/inventory";
 import { workflowFunctions } from "../app/workflows/functions";
 import { resourceTables } from "../app/workflows/resources";
+import { NULL } from "./callers";
 import { PLAIN } from "./github-pipeline";
 
 /** What a deploy does with the organization's compute before it starts any machine: it moves old grants, and makes a declared filesystem. */
 const ORGANIZATION = "org";
 const POOL = "jive-compute-test";
 const INSTANCE = `${POOL}/data`;
-const NULL = Option.getOrNull(Option.none());
 const SOURCE = { ORGANIZATION_SOURCE_REPOSITORY: "org/repo", ORGANIZATION_SOURCE_REPOSITORY_ID: "42", ORGANIZATION_GITHUB_OWNER_ID: "9" };
 beforeEach(() => {
   Object.assign(process.env, SOURCE);
@@ -228,9 +228,9 @@ describe("preparing compute", () => {
   test("takes any pool where the organization keeps to none, and forgets the pool it kept to", async () => {
     const server = await start({ ...COMPUTE, maybePool: Option.none(), prepared: [{ workerScopedPool: POOL, active: true }] });
     await server.prepare({ provision: [{ connection: `${COMPUTE.mount}:owned`, instance: "other/data" }] });
-    const [state] = await server.rows("computePreparation");
-    expect(state).toMatchObject({ active: false });
-    expect(state).not.toHaveProperty("workerScopedPool");
+    const states = await server.rows("computePreparation");
+    expect(states).toMatchObject([{ active: false }]);
+    for (const state of states) expect(state).not.toHaveProperty("workerScopedPool");
   });
 
   test.each([{ mount: "otherCompute" }, { organization: "other-org" }])("refuses an installation that changed: %p", async (row) => {

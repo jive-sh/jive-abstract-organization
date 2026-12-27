@@ -286,5 +286,5 @@ describe("an each step", () => {
 test("an organization with a sub-workflow step whose workflow it doesn't install registers none, and is told which", async () => {
   const { act, app, component } = await start();
   await expect(act("orphans:register")).rejects.toThrow("step hand of delegateToMissing runs notInstalled, which this organization does not install");
-  expect(await app.query(component("delegateToMissing").workflows.get, { workflow: "delegateToMissing" })).toEqual(NULL);
+  expect(Option.fromNullOr(await app.query(component("delegateToMissing").workflows.get, { workflow: "delegateToMissing" }))).toEqual(Option.none());
 });

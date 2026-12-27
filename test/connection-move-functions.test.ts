@@ -5,6 +5,7 @@ import { Option } from "effect";
 import { connectionMoveTables } from "../app/connectors/connection-moves";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import type { InstalledConnector } from "../app/connectors/inventory";
+import { NULL } from "./callers";
 import { PLAIN } from "./github-pipeline";
 
 /** What the organization records of its moved connections, and what it tells the deploy to move, as the deploy calls it. */
@@ -17,7 +18,6 @@ const NEW: InstalledConnector = {
   identity: { ...identity, system: "github" },
   movesFrom: [{ mount: "gitHostGithub", covers: [REPOSITORY] }],
 };
-const NULL = Option.getOrNull(Option.none());
 
 const start = () => {
   const pins: Array<{ readonly from: string; readonly to: string }> = [];

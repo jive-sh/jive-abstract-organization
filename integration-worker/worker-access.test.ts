@@ -4,17 +4,17 @@ import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
 import { Array, Option, Schema, Struct } from "effect";
 import { localBackend } from "../integration/local-backend";
+import { NULL } from "../test/callers";
 import { makeKeys, signedWith } from "./keys";
 
 /**
  * What a worker's token opens, on a real Convex backend. The tokens are made here with a key pair of this run's own, so
- * nothing but this test can make one the backend trusts. The pipeline's audit runs it, with `bun run test:integration`.
+ * nothing but this test can make one the backend trusts.
  */
-const NULL = Option.getOrNull(Option.none());
 const keys = await makeKeys();
 const { url, site, asAdmin } = localBackend({
   name: "worker",
-  directory: import.meta.dir,
+  app: resolve(import.meta.dir, "convex"),
   port: 3262,
   prepare: async () => {
     await Bun.write(resolve(import.meta.dir, "convex/keys.ts"), keys.module);
@@ -37,7 +37,6 @@ const claims = (change: object = {}) => ({
 });
 const tokenOf = async (change: object = {}) => Option.some(await signedWith(keys.own, claims(change)));
 type MaybeToken = Option.Option<string>;
-const NONE: MaybeToken = Option.none();
 
 type Kind = "query" | "mutation" | "action";
 interface Call {
@@ -76,7 +75,7 @@ const reached = async (name: string) =>
 
 describe("nothing opens", () => {
   test.each([
-    { name: "no token", token: () => Promise.resolve(NONE) },
+    { name: "no token", token: () => Promise.resolve(Option.none()) },
     { name: "another organization's audience", token: () => tokenOf({ aud: "jive-organization:other" }) },
     { name: "another issuer", token: () => tokenOf({ iss: "https://evil.test" }) },
     { name: "a token that has ended", token: () => tokenOf({ iat: now() - 1200, exp: now() - 600 }) },
@@ -113,11 +112,12 @@ describe("a run", () => {
 
   test("belongs to the device that took it: another device, with its own valid token, is refused", async () => {
     const run = await takeRun("device-a");
-    const other = await tokenOf({ device: "device-b" });
-    for (const call of CALLS.filter(({ args }) => "run" in args)) await expect(ask(other, { ...call, args: { ...call.args, run } })).rejects.toThrow(NOT_ITS);
-    const own = await tokenOf({ device: "device-a" });
-    expect(await change(own, "heartbeat", { ...flow, run, leaseMs: 60_000 })).toEqual(NULL);
-    expect(await change(own, "complete", { ...flow, run, endState: "done" })).toEqual(NULL);
+    const maybeOther = await tokenOf({ device: "device-b" });
+    for (const call of CALLS.filter(({ args }) => "run" in args))
+      await expect(ask(maybeOther, { ...call, args: { ...call.args, run } })).rejects.toThrow(NOT_ITS);
+    const maybeOwn = await tokenOf({ device: "device-a" });
+    expect(await change(maybeOwn, "heartbeat", { ...flow, run, leaseMs: 60_000 })).toEqual(NULL);
+    expect(await change(maybeOwn, "complete", { ...flow, run, endState: "done" })).toEqual(NULL);
   });
 
   test("that nobody took through these functions is refused, even by a valid token", async () => {
@@ -131,17 +131,17 @@ describe("a run", () => {
     expect(await call(tokenOf({ device: "device-resource" }))).toEqual({ status: "found", asked: { ...flow, step: "reader", ...args } });
     await expect(call(tokenOf({ device: "device-other" }))).rejects.toThrow(NOT_ITS);
     await expect(call(tokenOf({ device: "device-resource", purpose: "intake" }))).rejects.toThrow();
-    await expect(call(Promise.resolve(NONE))).rejects.toThrow();
+    await expect(call(Promise.resolve(Option.none()))).rejects.toThrow();
   });
 
   test("is of the workflow that is named, and the other workflows a call names are the token's", async () => {
     const run = await takeRun("device-c");
-    const own = await tokenOf({ device: "device-c" });
+    const maybeOwn = await tokenOf({ device: "device-c" });
     const done = { ...flow, run, endState: "done" };
     for (const wrong of [{ workflow: "secretFlow" }, { others: [{ workflow: "secretFlow", task: "t", note: "n" }] }, { others: [{ task: "t", note: "n" }] }])
-      await expect(change(own, "complete", { ...done, ...wrong })).rejects.toThrow();
-    await expect(ask(own, { name: "findTasks", kind: "query", args: { ...flow, run, in: "secretFlow", limit: 1 } })).rejects.toThrow();
-    expect(await ask(own, { name: "budgets", kind: "query", args: {} })).toEqual([{ ...flow, budgets: { agents: 1, cpu: 1 } }]);
+      await expect(change(maybeOwn, "complete", { ...done, ...wrong })).rejects.toThrow();
+    await expect(ask(maybeOwn, { name: "findTasks", kind: "query", args: { ...flow, run, in: "secretFlow", limit: 1 } })).rejects.toThrow();
+    expect(await ask(maybeOwn, { name: "budgets", kind: "query", args: {} })).toEqual([{ ...flow, budgets: { agents: 1, cpu: 1 } }]);
   });
 });
 
@@ -164,31 +164,31 @@ describe("a file", () => {
 
   test("is read only through a run of its task, by its device, and no answer carries an address", async () => {
     const run = await takeRun("device-d");
-    const own = await tokenOf({ device: "device-d" });
-    const { ref, name } = await store(own, run, "draft.json", "the draft");
+    const maybeOwn = await tokenOf({ device: "device-d" });
+    const { ref, name } = await store(maybeOwn, run, "draft.json", "the draft");
     expect(name).toBe("draft.json");
     const read = (maybeToken: MaybeToken, through: string) => send(maybeToken, `/worker/files?run=${through}&ref=${ref}`);
-    expect(await (await read(own, run)).text()).toBe("the draft");
-    const [ofAnother, another] = [await tokenOf({ device: "device-e" }), await takeRun("device-e", "lonely")];
+    expect(await (await read(maybeOwn, run)).text()).toBe("the draft");
+    const [maybeAnothers, another] = [await tokenOf({ device: "device-e" }), await takeRun("device-e", "lonely")];
     for (const { who, through, maybeToken } of [
-      { who: "no token", through: run, maybeToken: NONE },
-      { who: "another device", through: run, maybeToken: ofAnother },
-      { who: "another device's own run", through: another, maybeToken: ofAnother },
+      { who: "no token", through: run, maybeToken: Option.none() },
+      { who: "another device", through: run, maybeToken: maybeAnothers },
+      { who: "another device's own run", through: another, maybeToken: maybeAnothers },
       { who: "the intake purpose", through: run, maybeToken: await tokenOf({ device: "device-d", purpose: "intake" }) },
       { who: "another organization", through: run, maybeToken: await tokenOf({ device: "device-d", aud: "jive-organization:other" }) },
-      { who: "an unknown run", through: "r-unknown", maybeToken: own },
+      { who: "an unknown run", through: "r-unknown", maybeToken: maybeOwn },
     ])
       expect({ who, status: (await read(maybeToken, through)).status }).toEqual({ who, status: 403 });
     // A run of a step whose access lists the workflow may read other tasks' files; one of a step that lists none may not.
-    expect((await read(own, await takeRun("device-d"))).status).toBe(200);
-    expect((await read(own, await takeRun("device-d", "lonely"))).status).toBe(403);
+    expect((await read(maybeOwn, await takeRun("device-d"))).status).toBe(200);
+    expect((await read(maybeOwn, await takeRun("device-d", "lonely"))).status).toBe(403);
   });
 
   test("is reported only by a run of the task it was stored for", async () => {
     const [run, other] = [await takeRun("device-f"), await takeRun("device-f")];
-    const own = await tokenOf({ device: "device-f" });
-    const { ref } = await store(own, other, "a", "x");
-    const report = (by: string) => change(own, "complete", { ...flow, run: by, endState: "done", files: [{ name: "a", ref }] });
+    const maybeOwn = await tokenOf({ device: "device-f" });
+    const { ref } = await store(maybeOwn, other, "a", "x");
+    const report = (by: string) => change(maybeOwn, "complete", { ...flow, run: by, endState: "done", files: [{ name: "a", ref }] });
     await expect(report(run)).rejects.toThrow("wasn't stored for its task");
     expect(await report(other)).toEqual(NULL);
   });
@@ -226,7 +226,7 @@ describe("a feedback item", () => {
     const good = { item: "2026-11-30T10-00-00-x", text: "x" };
     for (const wrong of [{ purpose: "work" }, { purpose: "reader" }, { aud: "jive-organization:other" }, { workflows: ["otherFlow"] }])
       expect((await add(good, wrong)).status).toBe(403);
-    expect((await addAs(NONE, good)).status).toBe(403);
+    expect((await addAs(Option.none(), good)).status).toBe(403);
     expect((await add({ ...good, item: "../../x" })).status).toBe(403);
     for (const body of [{ text: "x" }, { item: good.item }, "not an object"]) expect((await add(body)).status).toBe(400);
     expect((await add({ ...good, text: "x".repeat(150_000) })).status).toBe(413);
@@ -234,8 +234,8 @@ describe("a feedback item", () => {
 });
 
 test("the functions a token can't reach stay internal", async () => {
-  const own = await tokenOf();
+  const maybeOwn = await tokenOf();
   for (const name of ["runAllowed", "fileAllowed", "recordFile", "recordFeedback", "forgetFile"]) {
-    for (const kind of ["mutation", "query"] as const) await expect(ask(own, { name, kind, args: {} })).rejects.toThrow("Could not find public function");
+    for (const kind of ["mutation", "query"] as const) await expect(ask(maybeOwn, { name, kind, args: {} })).rejects.toThrow("Could not find public function");
   }
 });

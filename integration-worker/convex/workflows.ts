@@ -91,7 +91,11 @@ export const workflow = internalQuery({
 });
 export const task = internalQuery({
   args: { workflow: v.string(), task: v.string() },
-  handler: async (ctx, args) => Option.getOrNull(Array.findFirst(await ctx.db.query("tasks").collect(), ({ _id }) => _id === args.task)),
+  handler: (ctx, args) =>
+    ctx.db
+      .query("tasks")
+      .filter((q) => q.eq(q.field("_id"), args.task))
+      .unique(),
 });
 /** Answers what it was asked, so the test sees which run's workflow and step the worker function named. */
 export const callResource = internalActionGeneric({

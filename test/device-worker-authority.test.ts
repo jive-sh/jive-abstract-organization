@@ -152,7 +152,11 @@ describe("asking the server for a token", () => {
     const response = await app
       .withIdentity({ ...identity })
       .fetch("/worker/token", { method: "POST", headers: { authorization }, body: JSON.stringify({ purpose, signedAt: now, signature, ...body }) });
-    return { status: response.status, cache: response.headers.get("cache-control"), body: await response.json() };
+    return {
+      status: response.status,
+      cache: Option.getOrElse(Option.fromNullOr(response.headers.get("cache-control")), () => ""),
+      body: await response.json(),
+    };
   };
   const REFUSED = { status: 403, cache: "no-store", body: { error: "Worker grant is unavailable." } };
 

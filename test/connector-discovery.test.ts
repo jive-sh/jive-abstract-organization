@@ -347,9 +347,9 @@ test.each([...STRANGERS])("$name is told nothing", async ({ maybeIdentity }) => 
 });
 
 test("the stored state is read by the server's own actions alone", async () => {
-  const flags = new Map(Object.entries((await start(SERVER)).functions._cliState));
-  expect(flags.get("isInternal")).toBe(true);
-  expect(flags.get("isPublic")).not.toBe(true);
+  const state = (await start(SERVER)).functions._cliState;
+  expect(state).toHaveProperty("isInternal", true);
+  expect(state).not.toHaveProperty("isPublic", true);
 });
 
 describe("the connector a sign-in names", () => {

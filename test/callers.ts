@@ -1,11 +1,15 @@
-import { Option, Struct } from "effect";
+import { Option, Schema, Struct } from "effect";
 import { JOB_TOKEN_MAX_AGE_MS } from "../app/ci-gate/claims";
 import { GITHUB_ACTIONS_ISSUER } from "./github-pipeline";
 
 /** Who may call an organization's server, and everyone who may not, each as the identity Convex verified. */
 export const ORGANIZATION = "jive-sh";
 export const GITHUB_OWNER_ID = "1001";
-export const NULL = Option.getOrNull(Option.none());
+/** What Convex and JSON send for nothing. */
+export const NULL = Schema.decodeSync(Schema.fromJsonString(Schema.Unknown))("null");
+/** What an answer's headers say, each empty where the answer has none of that name. */
+export const headersOf = (response: Response, ...names: ReadonlyArray<string>) =>
+  names.map((name) => Option.getOrElse(Option.fromNullOr(response.headers.get(name)), () => ""));
 
 export const owner = { issuer: "https://api.jive.sh", subject: "account-owner", organization: ORGANIZATION, role: "owner" };
 export const otherOwner = { ...owner, subject: "account-owner-2" };

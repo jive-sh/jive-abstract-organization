@@ -1,23 +1,25 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { BunServices } from "@effect/platform-bun";
 import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
 import { Array as Arr, Effect, Option, pipe, Predicate, Record as Rec, Redacted, Schema, Struct } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 import { sealCredential } from "jive-abstract-connector";
-import { adminClient, ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS } from "../src/deploy/convex-deployer";
+import { ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS, runAsAdmin } from "../src/deploy/convex-deployer";
+import { NULL } from "../test/callers";
 
 /**
  * An organization's connectors and its CI gate on a real Convex backend, local and anonymous, on ports of its own
  * (3274 and 3275): two real connector components (GitHub's and DigitalOcean's) installed with `installConnectors`,
  * pushed by the real deployer, with GitHub and Jive replaced by key pairs this run makes, so nothing but this test can
  * sign a token the backend trusts, and GitHub's API replaced by a server on this machine that records every call.
- * The pipeline's audit runs it, with `bun run test:integration`.
  */
 setDefaultTimeout(240_000);
-const directory = import.meta.dir;
+/** The Convex functions of the app this pushes, named here so that the audit knows which files this test depends on. */
+const app = resolve(import.meta.dir, "convex");
+const directory = dirname(app);
 const home = resolve(directory, "../.home");
 const url = "http://127.0.0.1:3274";
 const site = "http://127.0.0.1:3275";
@@ -32,7 +34,6 @@ const convexCli = resolve(directory, "../node_modules/.bin/convex");
 const ORGANIZATION = "fixture";
 const OWNER_ID = "1001";
 const GITHUB_ACCESS_TOKEN = "gho_fixtureSecretAccessToken0123456789";
-const NULL = Option.getOrNull(Option.none());
 let maybeBackend: Option.Option<ReturnType<typeof Bun.spawn>> = Option.none();
 let adminKey = "";
 
@@ -227,7 +228,7 @@ const cli = async (args: ReadonlyArray<string>, maybeStdin: Option.Option<string
 };
 /** Runs any function as the backend's admin, a component's internal ones included, over HTTP: a CLI process per call takes longer than the call. */
 const runAdmin = (fn: string, args: Record<string, unknown>, maybeComponent: Option.Option<string> = Option.none()): Promise<unknown> =>
-  adminClient({ url, key: Redacted.make(adminKey) }).function(fn, Option.getOrUndefined(maybeComponent), args);
+  runAsAdmin({ url, key: Redacted.make(adminKey) }, { maybeComponent, name: fn, args });
 
 const deploy = () =>
   Effect.runPromise(
@@ -787,8 +788,8 @@ describe("compute", () => {
       const foreign = "computeDigitalOcean:other";
       const spec = { pool: "jive-compute-test", name: "cache", sizeGib: 100, region: "nyc3" };
       const id = "jive-compute-test/cache";
-      const person = Option.some(await personToken());
-      const job = Option.some(await jobToken());
+      const maybePerson = Option.some(await personToken());
+      const maybeJob = Option.some(await jobToken());
       for (const [name, route] of [
         ["Filesystem", "filesystem"],
         ["Volume", "volume"],
@@ -800,10 +801,10 @@ describe("compute", () => {
           const args = { ...data, connection: foreign };
           const path = `/ci/compute/${operation}-${route}`;
           const refusal = { status: "refused", reason: "That isn't one of the organization's digitalocean connections." };
-          expect(await action(person, `compute:${operation}${name}`, args)).toEqual(refusal);
-          expect(await ci(job, path, args)).toMatchObject({ status: 200, body: refusal });
+          expect(await action(maybePerson, `compute:${operation}${name}`, args)).toEqual(refusal);
+          expect(await ci(maybeJob, path, args)).toMatchObject({ status: 200, body: refusal });
           expect((await ci(Option.none(), path, args)).status).toBe(401);
-          expect((await ci(job, path, { ...args, caller: { holder: "account:owner" } })).status).toBe(400);
+          expect((await ci(maybeJob, path, { ...args, caller: { holder: "account:owner" } })).status).toBe(400);
         }
       }
     });
@@ -996,12 +997,12 @@ describe("the app's access token", () => {
     const githubConnections = (await organizationConnections()).filter(({ system }) => system === "github").map(({ connection }) => connection);
     expect(githubConnections.length).toBeGreaterThan(0);
     expect(githubConnector.connections.map(({ connectionId }) => connectionId).sort()).toEqual(githubConnections.sort());
-    const firstStep = pipe(
+    const maybeFirstStep = pipe(
       githubConnector.connect,
       Option.flatMap((connect) => Arr.head(connect.steps)),
       Option.map(({ kind }) => kind),
     );
-    expect(firstStep).toEqual(Option.some("device-code"));
+    expect(maybeFirstStep).toEqual(Option.some("device-code"));
     const computeCategory = Option.getOrThrow(Arr.findFirst(asOwner.categories, (category) => category.kind === "compute"));
     const digitalOcean = Option.getOrThrow(Arr.head(computeCategory.connectors));
     expect(digitalOcean).toMatchObject({ mount: "computeDigitalOcean", connect: Option.none(), connectHosts: [] });

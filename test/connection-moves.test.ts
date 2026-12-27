@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Effect, Option } from "effect";
 import { type DeploymentAccess, moveConnections } from "../src/deploy/connection-moves";
+import { NULL } from "./callers";
 
 type Call = Parameters<DeploymentAccess["call"]>[0];
 const onTheApp = (name: string, args: Call["args"]): Call => ({ maybeComponent: Option.none(), name, args });
@@ -84,7 +85,7 @@ test("a fresh import goes through the app's internal functions and never calls t
         fromSystem: "github",
         sealed: "sealed-value",
         keyVersion: 1,
-        expiresAt: Option.getOrNull(Option.none()),
+        expiresAt: NULL,
         refreshable: false,
         account: { id: "1", name: "example" },
         reach: ["*"],
@@ -113,7 +114,7 @@ const connection = (id: string, change: object) => ({
   system: "github",
   account: { id: "1", name: "example" },
   reach: ["*"],
-  expiresAt: Option.getOrNull(Option.none()),
+  expiresAt: NULL,
   refreshable: false,
   ...change,
 });

@@ -486,7 +486,7 @@ describe("the account that commits", () => {
 });
 
 describe("the deployed branch's head, read apart from the connector", () => {
-  const headed = (head: (repository: Option.Option<Repository>) => Option.Option<string>) => {
+  const headed = (head: (maybeRepository: Option.Option<Repository>) => Option.Option<string>) => {
     const repositories: Array<Repository> = [];
     const started = start({
       ...SERVER,
@@ -613,8 +613,8 @@ describe("a repository that tracks bun.lock", () => {
 
   test("reads the package's jive block as the same whatever order npm gives its keys in", async () => {
     const maybeJive = Option.some({ connector: { environment: ["REQUIRE_ACCOUNT_ACTIVATION"], component: "taskBoardJira", identity: "jiraIdentity" } });
-    const reordered = Option.some({ connector: { identity: "jiraIdentity", component: "taskBoardJira", environment: ["REQUIRE_ACCOUNT_ACTIVATION"] } });
-    const { add } = resolving(async (answer) => ({ ...answer, jiveSha256: await sha256(canonicalJson(reordered)) }), {
+    const maybeReordered = Option.some({ connector: { identity: "jiraIdentity", component: "taskBoardJira", environment: ["REQUIRE_ACCOUNT_ACTIVATION"] } });
+    const { add } = resolving(async (answer) => ({ ...answer, jiveSha256: await sha256(canonicalJson(maybeReordered)) }), {
       ...cataloged({ ...jira, maybeJive }),
       files: TRACKING.files,
     });

@@ -360,10 +360,10 @@ describe("a proposed version of a workflow", () => {
   test("is put by the deployment, and replaced under the same ref", async () => {
     const server = start();
     expect(await asDeployment(server).set("proposals:put", proposal)).toEqual(NULL);
-    const [first] = await server.app.run(({ db }) => db.query("workflowProposals").collect());
+    const first = Option.getOrThrow(Array.head(await server.app.run(({ db }) => db.query("workflowProposals").collect())));
     await asDeployment(server).set("proposals:put", { ...proposal, title: "Skip some items" });
     const rows = await server.app.run(({ db }) => db.query("workflowProposals").collect());
-    expect(rows).toMatchObject([{ title: "Skip some items", createdAt: Option.getOrThrow(Option.fromUndefinedOr(first)).createdAt }]);
+    expect(rows).toMatchObject([{ title: "Skip some items", createdAt: first.createdAt }]);
     expect(await server.member.read("proposals:get", { workflow: "review", ref: "pull/12" })).toEqual({
       ...proposal,
       title: "Skip some items",
@@ -416,9 +416,8 @@ describe("a proposed version of a workflow", () => {
   test("is written by the deployment's own key alone", () => {
     const { put, remove } = proposalFunctions({ organization: ORGANIZATION });
     for (const written of [put, remove]) {
-      const flags = new Map(Object.entries(written));
-      expect(flags.get("isInternal")).toBe(true);
-      expect(flags.get("isPublic")).not.toBe(true);
+      expect(written).toHaveProperty("isInternal", true);
+      expect(written).not.toHaveProperty("isPublic", true);
     }
   });
 });

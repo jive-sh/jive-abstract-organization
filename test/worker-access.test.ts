@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { getFunctionName } from "convex/server";
 import { Option, Schema } from "effect";
 import { WORKER_ACCESS_DEFAULTS } from "../app/worker-access";
-import { compute, intake, launchOf, machine, managed, NULL, SERVER, signAsServer, start, TAKEN, type Server } from "./worker-server";
+import { NULL } from "./callers";
+import { compute, intake, launchOf, machine, managed, SERVER, signAsServer, start, TAKEN, type Server } from "./worker-server";
 
 /** What a worker may ask of its organization's server, by the token it calls with and the runs its machine took. */
 signAsServer();

@@ -1,19 +1,21 @@
 import { afterAll, beforeAll, setDefaultTimeout } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { Array, Option, Redacted, Schema } from "effect";
-import { adminClient } from "../src/deploy/convex-deployer";
+import { runAsAdmin } from "../src/deploy/convex-deployer";
 
 const READY = "Convex functions ready";
 const Config = Schema.Struct({ adminKey: Schema.String });
 
 /**
- * A real Convex backend for one file's tests, local and anonymous, on ports of its own, with the app of `directory`
- * pushed to it. `asAdmin` runs any function of the app, internal ones included, with the deployment's key.
+ * A real Convex backend for one file's tests, local and anonymous, on ports of its own, with `app` pushed to it, the
+ * folder of its Convex functions. A test names that folder itself, so that the audit knows which files it depends on.
+ * `asAdmin` runs any function of the app, internal ones included, with the deployment's key.
  */
-export const localBackend = (input: { readonly name: string; readonly directory: string; readonly port: number; readonly prepare: () => Promise<void> }) => {
+export const localBackend = (input: { readonly name: string; readonly app: string; readonly port: number; readonly prepare: () => Promise<void> }) => {
   setDefaultTimeout(180_000);
-  const { name, directory, port, prepare } = input;
+  const { name, app, port, prepare } = input;
+  const directory = dirname(app);
   const home = resolve(directory, "../.home");
   const url = `http://127.0.0.1:${port}`;
   const running: Array<ReturnType<typeof Bun.spawn>> = [];
@@ -72,6 +74,6 @@ export const localBackend = (input: { readonly name: string; readonly directory:
   });
 
   const asAdmin = (fn: string, args: Readonly<Record<string, unknown>> = {}): Promise<unknown> =>
-    adminClient({ url, key: Option.getOrThrow(Array.head(keys)) }).function(fn, Option.getOrUndefined(Option.none()), args);
+    runAsAdmin({ url, key: Option.getOrThrow(Array.head(keys)) }, { maybeComponent: Option.none(), name: fn, args });
   return { url, site: `http://127.0.0.1:${port + 1}`, asAdmin };
 };
