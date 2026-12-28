@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Array, Option, Record, Schema } from "effect";
+import { permittedOffers, type ModelReport } from "@jive-sh/workflow-platform";
 import { NO_WINDOWS } from "../app/connectors/inventory";
-import { permittedOffers, type ModelReport } from "../app/workflows/model-offers";
 import { NULL, ORGANIZATION } from "./callers";
 import { BOUND, OPUS, RESOURCES, review, SERVER, start, type Server } from "./workflow-server";
 

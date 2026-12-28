@@ -1,8 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Array, Option } from "effect";
-import { WORKER_PURPOSES, workerOf } from "../app/worker-access/claims";
-import { managedWorkerIssuer, type ManagedWorkerAuthorization } from "../app/worker-access/managed-issuer";
-import { newWorkerSigningKey, workerJwksOf } from "../app/worker-access/organization-tokens";
+import { WORKER_PURPOSES, managedWorkerIssuer, newWorkerSigningKey, workerJwksOf, workerOf, type ManagedWorkerAuthorization } from "@jive-sh/workflow-platform";
 
 /** The tokens an organization's server gives its owner's own machines, on the word of an authority made here. */
 const now = 1_800_000_000_000;

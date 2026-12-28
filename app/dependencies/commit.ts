@@ -1,6 +1,6 @@
 import { makeFunctionReference } from "convex/server";
 import { Array, Option, Predicate, Record, Result } from "effect";
-import { sha256 } from "../worker-access/sha256";
+import { sha256 } from "./sha256";
 import type { DependencyContext, SourceAccess } from "./git-host";
 import type { DependencyKind, PublishedPackage } from "./kinds";
 import { canonicalJson, findLockAnswer, isLockDispatch, type LockAnswer, type LockDispatch } from "./lock-preparation";

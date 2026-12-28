@@ -4,7 +4,7 @@ import { convexTest } from "convex-test";
 import { componentsGeneric, internalQueryGeneric, makeFunctionReference } from "convex/server";
 import { v } from "convex/values";
 import { Option, Schema } from "effect";
-import { WORKER_ACCESS_DEFAULTS, workerFunctions, WORKER_ISSUER, type WorkerAccessInput } from "../app/worker-access";
+import { WORKER_ACCESS_DEFAULTS, workerFunctions, WORKER_ISSUER, type WorkerAccessInput } from "@jive-sh/workflow-platform";
 import { workflowFunctions } from "../app/workflows/functions";
 import schema from "./comments/convex/schema";
 import { commentAnswering, reviewing } from "./comments/definitions";

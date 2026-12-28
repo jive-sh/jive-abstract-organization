@@ -2,9 +2,7 @@ import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bu
 import { defineSchema, httpRouter } from "convex/server";
 import { convexTest } from "convex-test";
 import { Array, Option, Schema, Struct } from "effect";
-import { WORKER_ISSUER, type WorkerPurpose } from "../app/worker-access/claims";
-import { deviceWorkerAuthority, managedWorkerTokenHttp } from "../app/worker-access/device-authority";
-import { newWorkerSigningKey } from "../app/worker-access/organization-tokens";
+import { WORKER_ISSUER, deviceWorkerAuthority, managedWorkerTokenHttp, newWorkerSigningKey, type WorkerPurpose } from "@jive-sh/workflow-platform";
 
 /** A machine that asks for a worker's token of its own, with an owner's access token from Jive's server and its own signature. */
 const now = 1_800_000_000_000;

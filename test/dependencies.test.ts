@@ -5,7 +5,7 @@ import { CONVEX_CONFIG_FILE, INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE, type Publ
 import { canonicalJson, PREPARATION_WORKFLOW, type LockAnswer, type LockDispatch } from "../app/dependencies/lock-preparation";
 import { withDependency } from "../app/dependencies/source-edits";
 import { SOURCE_REPOSITORY_ID_VARIABLE } from "../app/dependencies/source-repository";
-import { sha256 } from "../app/worker-access/sha256";
+import { sha256 } from "../app/dependencies/sha256";
 import { JOBS, member, ORGANIZATION, owner, STRANGERS } from "./callers";
 import { publishedConnector, TEMPLATE_FILES } from "./connector-versions";
 import {

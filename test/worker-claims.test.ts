@@ -2,7 +2,7 @@ import { WITH_GITHUB } from "./github-pipeline";
 import { describe, expect, test } from "bun:test";
 import { Option, Struct } from "effect";
 import { organizationAuthConfigWithKeys, publishedKeys } from "../app/auth-config";
-import { organizationAudience, workerOf, WORKER_ISSUER, type WorkerPurpose } from "../app/worker-access/index";
+import { organizationAudience, workerOf, WORKER_ISSUER, type WorkerPurpose } from "@jive-sh/workflow-platform";
 
 /** What a worker's token may claim, without a backend: the rest is `integration-worker`, which runs one. */
 const REFUSED = "This worker's token doesn't allow this.";

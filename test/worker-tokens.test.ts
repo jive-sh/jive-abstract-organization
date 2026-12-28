@@ -10,7 +10,7 @@ import {
   signWorkerToken,
   WORKER_SIGNING_KEY_VARIABLE,
   workerJwksOf,
-} from "../app/worker-access/organization-tokens";
+} from "@jive-sh/workflow-platform";
 import { headersOf } from "./callers";
 
 /** The tokens an organization's own server signs, and the key it publishes for them. */

@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { installWorkflows, workflowInstallation } from "@jive-sh/workflow-platform";
 import { componentsGeneric } from "convex/server";
 import { Option, Predicate, Record, Schema } from "effect";
+import { ConnectorInventory } from "../app/connectors/inventory";
 import { workflowFunctions } from "../app/workflows/functions";
-import { installWorkflows } from "../app/workflows/install";
-import { workflowInstallation } from "../app/workflows/installation";
+import { ORGANIZATION_BOUND_CALL_PROVIDERS } from "../app/workflows/resource-call";
 import { JOBS, member, NULL, ORGANIZATION, owner, STRANGERS } from "./callers";
 import { BOUND, functionsOf, graphOf, refused, RESOURCES, review, SERVER, start, tally, type Server } from "./workflow-server";
 
@@ -147,7 +148,16 @@ describe("an organization's list of workflows", () => {
     const fail = (): never => {
       throw new Error("read");
     };
-    const { resources } = workflowInstallation(input);
+    const { resources } = workflowInstallation({
+      organization: ORGANIZATION,
+      workflowNames: input.workflowNames,
+      workflows: input.workflows,
+      components: input.components,
+      workerModelResources: input.workerModelResources,
+      otherUses: input.otherUses,
+      inventory: new ConnectorInventory({ ...input.connectors, components: input.components }),
+      boundCalls: ORGANIZATION_BOUND_CALL_PROVIDERS,
+    });
     expect(await resources.findUnboundReason({ db: { query: fail }, runQuery: fail }, "tally")).toEqual(Option.none());
   });
 });
@@ -169,7 +179,7 @@ describe("registering the workflows", () => {
 
   test("gives a component the review settings of its workflow, where it has them", async () => {
     const settings = { step: "write", revision: "again", approval: "accepted", rejection: "declined", failure: "failed" };
-    const { change, asked } = await start({ ...SERVER, define: (usual) => ({ ...usual, review: settings }) });
+    const { change, asked } = await start({ ...SERVER, define: (usual) => ({ ...usual, maybeReview: Option.some(settings) }) });
     await change("registerOne", { workflow: "review", hooks: HOOKS });
     expect(asked("register")).toEqual([expect.objectContaining({ review: settings })]);
   });
@@ -185,6 +195,20 @@ describe("registering the workflows", () => {
     });
     await change("registerOne", { workflow: "review", hooks: HOOKS });
     expect(asked("register")).toEqual([{ graph: graphOf(SERVER), hooks: HOOKS, paused: false }]);
+  });
+
+  test("registers every remaining workflow when one workflow's registration is refused, then fails naming the refusal (#9)", async () => {
+    const { act, asked } = await start({
+      ...SERVER,
+      registerRefuses: { review: { tag: "SkillRefinementInProgress", message: "wait for active run" } },
+    });
+    await expect(act("register")).rejects.toMatchObject(
+      refused(
+        "WorkflowRegistrationRefused",
+        "1 of 2 workflows kept their old registration, and every other one registered: review (SkillRefinementInProgress: wait for active run)",
+      ),
+    );
+    expect(asked("register")).toEqual([expect.objectContaining({ graph: graphOf(SERVER) }), expect.objectContaining({ graph: tally.graph })]);
   });
 });
 

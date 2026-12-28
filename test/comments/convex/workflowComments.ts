@@ -1,5 +1,5 @@
 import { Option } from "effect";
-import { workflowCommentFunctions, type WorkflowCommentsInput } from "../../../app/comments/functions";
+import { workflowCommentFunctions, type WorkflowCommentsInput } from "../../../app/comments/index";
 import { workflowReferences } from "../../workflow-references";
 
 export const linkOf: WorkflowCommentsInput["linkOf"] = ({ organization, workflow, version, element, comment }) =>

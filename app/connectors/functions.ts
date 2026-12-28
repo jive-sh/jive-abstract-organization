@@ -14,7 +14,7 @@ import { Array, Option, Predicate, Record, Schema } from "effect";
 import { sealCredential } from "jive-abstract-connector";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { ciArguments, ciOperation, ciPipelineOperation } from "../ci-gate/http";
-import { COMPUTE_PROVIDER, workerReportPath } from "../compute/worker-report";
+import { COMPUTE_PROVIDER, workerReportPath } from "@jive-sh/workflow-platform";
 import { DEFAULT_KEYS_MODULE } from "../keys/index";
 import {
   TEAM_AUTH_DEFAULTS,

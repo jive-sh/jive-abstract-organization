@@ -1,9 +1,8 @@
-import type { OutsideFailure } from "@jive-sh/workflow-platform";
+import { WORKER_ISSUER, type OutsideFailure } from "@jive-sh/workflow-platform";
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { makeFunctionReference } from "convex/server";
 import { convexTest } from "convex-test";
 import { Schema } from "effect";
-import { WORKER_ISSUER } from "../app/worker-access/claims";
 import schema from "./comments/convex/schema";
 import { platformModules, platformSchema } from "./platform-component";
 

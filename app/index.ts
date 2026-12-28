@@ -35,9 +35,56 @@ export { CI_CALLER_PATH, namedHttpBase, organizationHttpBase } from "./ci-gate/h
 export { CI_HTTP_DEFAULTS, ciPipelineOperation, installCiHttp, type CiHttpInput } from "./ci-gate/http";
 export { computeFunctions } from "./compute/functions";
 export { computeLauncherFunctions } from "./compute/integration";
-export { computeLauncherTables } from "@jive-sh/workflow-platform";
-export { machineLaunchUses, workflowHolder } from "./compute/launcher-tables";
-export { COMPUTE_PROVIDER, workerReportPath } from "./compute/worker-report";
+export {
+  COMPUTE_PROVIDER,
+  MANAGED_ISSUER_DEFAULTS,
+  ORGANIZATION_WORKER_JWKS_PATH,
+  WORKER_ACCESS_DEFAULTS,
+  WORKER_ISSUER,
+  WORKER_SIGNING_KEY_VARIABLE,
+  computeDevice,
+  computeLauncherTables,
+  encodedTaskFields,
+  installWorkflows,
+  machineLaunchUses,
+  managedWorkerIssuer,
+  managedWorkerTokenHttp,
+  newWorkerSigningKey,
+  organizationAccessAudience,
+  organizationAudience,
+  organizationWorkerAudience,
+  organizationWorkerJwks,
+  proposalTables,
+  readSpendingLimit,
+  recordSpendingReading,
+  resourceTables,
+  resourceUseValidator,
+  signWorkerToken,
+  spendingLimitTables,
+  workerFunctions,
+  workerHttp,
+  workerJwksOf,
+  workerOf,
+  workerReportPath,
+  workerTables,
+  workflowAdmissionTables,
+  workflowHolder,
+  type ChangeThatStays,
+  type FeedbackRetraction,
+  type FeedbackSettings,
+  type InstalledWorkflow,
+  type ManagedWorkerAuthority,
+  type ManagedWorkerAuthorization,
+  type OrganizationWorkflow,
+  type ResourceUse,
+  type ResourceUseRecords,
+  type RetractionSettings,
+  type Worker,
+  type WorkerAccessInput,
+  type WorkerHttpReferences,
+  type WorkerPurpose,
+  type WorkflowReferences,
+} from "@jive-sh/workflow-platform";
 export {
   DEPENDENCY_DEFAULTS,
   dependencyFunctions,
@@ -115,46 +162,9 @@ export {
 } from "./connectors/passkey";
 export { connectorAppEnv, installConnectors, type ConnectorAppEnv, type ConnectorEnvManifest, type ConnectorMount } from "./connectors/install";
 export { ConnectorInventory, connectionValidator, type Connection, type InstalledConnector } from "./connectors/inventory";
-export { encodedTaskFields } from "./workflows/task-fields";
-export { workflowFunctions } from "./workflows/functions";
-export { type InstalledWorkflow, type OrganizationWorkflow } from "./workflows/installed";
-export { installWorkflows } from "./workflows/install";
-export { readSpendingLimit, recordSpendingReading, spendingLimitTables } from "./workflows/spending-limit";
-export { workflowAdmissionTables } from "./workflows/admission";
-export { type ResourceUseRecords } from "./workflows/resource-uses";
-export { resourceTables, resourceUseValidator, type ResourceUse } from "./workflows/resources";
-export {
-  WORKER_ACCESS_DEFAULTS,
-  WORKER_ISSUER,
-  organizationAccessAudience,
-  organizationAudience,
-  workerOf,
-  workerTables,
-  workerFunctions,
-  workerHttp,
-  type FeedbackSettings,
-  type Worker,
-  type WorkerAccessInput,
-  type WorkerHttpReferences,
-  type WorkerPurpose,
-  type WorkflowReferences,
-} from "./worker-access/index";
-export {
-  computeDevice,
-  newWorkerSigningKey,
-  ORGANIZATION_WORKER_JWKS_PATH,
-  organizationWorkerAudience,
-  organizationWorkerJwks,
-  signWorkerToken,
-  WORKER_SIGNING_KEY_VARIABLE,
-  workerJwksOf,
-} from "./worker-access/organization-tokens";
-export { MANAGED_ISSUER_DEFAULTS, managedWorkerIssuer, type ManagedWorkerAuthority, type ManagedWorkerAuthorization } from "./worker-access/managed-issuer";
-export { managedWorkerTokenHttp } from "./worker-access/device-authority";
+export { proposalFunctions, workflowFunctions, workflowViewFunctions } from "./workflows/functions";
 export { repositoryAccountFunctions, repositoryAccountTables } from "./connectors/repository-accounts";
 export { ORGANIZATION_REQUIRED_RESOURCES, type OrganizationRequiredResource } from "./required-resources";
-export { proposalFunctions, proposalTables } from "./workflows/proposals";
-export { workflowViewFunctions } from "./workflows/view";
 export {
   commentedPublicKey,
   DEFAULT_KEYS_MODULE,

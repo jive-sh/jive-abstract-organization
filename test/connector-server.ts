@@ -16,7 +16,7 @@ import { CI_HTTP_DEFAULTS, installCiHttp } from "../app/ci-gate/http";
 import { connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import type { InstalledConnector } from "../app/connectors/inventory";
-import { resourceTables } from "../app/workflows/resources";
+import { resourceTables } from "@jive-sh/workflow-platform";
 import { ORGANIZATION, NULL, owner, member, buildJob } from "./callers";
 import { PLAIN } from "./github-pipeline";
 

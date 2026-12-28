@@ -1,7 +1,7 @@
 import { Option, Predicate, Record } from "effect";
 import { isOrganizationDefinitionShape, TEAM_NAME_PATTERN, validateOrganizationDefinition } from "../../src/shared/organization-definition";
 import type { InstalledConnector } from "../connectors/inventory";
-import type { OrganizationWorkflow } from "../workflows/installed";
+import type { OrganizationWorkflow } from "@jive-sh/workflow-platform";
 import {
   ADMIN_TEAM,
   isOrgCapability,

@@ -1,12 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { computeLauncherTables } from "@jive-sh/workflow-platform";
+import { WORKER_ISSUER, commentTables, computeLauncherTables, proposalTables, workerTables, type WorkflowVersion } from "@jive-sh/workflow-platform";
 import { defineSchema, internalMutationGeneric, internalQueryGeneric, makeFunctionReference, type GenericSchema } from "convex/server";
 import { ConvexError, type GenericId } from "convex/values";
 import { convexTest } from "convex-test";
 import { Option, Record, Schema } from "effect";
-import { commentTables, workflowCommentFunctions, type WorkflowVersion } from "../app/comments";
-import { workerTables, WORKER_ISSUER } from "../app/worker-access";
-import { proposalTables } from "../app/workflows/proposals";
+import { workflowCommentFunctions } from "../app/comments/index";
 import { NULL } from "./callers";
 import endToEndSchema from "./comments/convex/schema";
 import { reviewing } from "./comments/definitions";

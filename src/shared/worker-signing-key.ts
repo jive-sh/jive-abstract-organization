@@ -1,7 +1,7 @@
 import { Schema } from "effect";
 
 /**
- * The key an organization's server signs its compute workers' tokens with (`app/worker-access/organization-tokens.ts`):
+ * The key an organization's server signs its compute workers' tokens with (`@jive-sh/workflow-platform`):
  * the server's environment variable that holds it, and how the deploy makes one. Here, beside the deploy code, since
  * both the deploy and the app use it.
  */

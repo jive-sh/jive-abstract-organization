@@ -1,33 +1,41 @@
 import { describe, expect, test } from "bun:test";
-import { AgentRunner, TaskSchema, Workflow } from "@jive-sh/workflow-platform";
+import {
+  AgentRunner,
+  TaskSchema,
+  Workflow,
+  proposalTables,
+  recordSpendingReading,
+  spendingLimitTables,
+  spendingReadArgs,
+  workflowAdmissionTables,
+} from "@jive-sh/workflow-platform";
 import { componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
 import { convexTest } from "convex-test";
 import { Array, Option, Record, Schema } from "effect";
-import { workflowAdmissionTables } from "../app/workflows/admission";
-import { proposalFunctions, proposalTables } from "../app/workflows/proposals";
-import { recordSpendingReading, spendingLimitTables, spendingReadArgs } from "../app/workflows/spending-limit";
-import { workflowViewFunctions } from "../app/workflows/view";
+import { proposalFunctions, workflowViewFunctions } from "../app/workflows/functions";
 import { JOBS, member, NULL, ORGANIZATION, owner, STRANGERS } from "./callers";
 
 /** What a member sees of the organization's workflows, and what an owner sets, over components that record what they are asked. */
 const define = (name: string) =>
   Workflow.make({
+    ...Workflow.WORKFLOW_DEFAULTS,
     name,
     task: TaskSchema.make({ fields: Schema.Struct({ name: Schema.String }) }),
     endStates: ["done"],
     budgets: { agents: 0, cpu: 1 },
-    events: { arrive: { kind: "task" } },
+    events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
     steps: (step) => ({
       work: step.code({
+        ...Workflow.STEP_DEFAULTS,
         endStates: ["done"],
         run: function* () {
-          return { endState: "done" as const };
+          return Workflow.outcome("done");
         },
       }),
     }),
     lines: [
-      { from: { event: "arrive" }, to: { step: "work" } },
-      { from: { step: "work", endState: "done" }, to: { end: "done" } },
+      { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "work" } },
+      { ...Workflow.LINE_DEFAULTS, from: { step: "work", endState: "done" }, to: { end: "done" } },
     ],
   });
 const review = define("review");

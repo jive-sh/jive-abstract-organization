@@ -1,4 +1,4 @@
-import type { ActivityModelBinding, BoundResource } from "@jive-sh/workflow-platform";
+import { MODEL_BINDING_DEFAULTS, type ActivityModelBinding, type BoundResource } from "@jive-sh/workflow-platform";
 import { v, type Infer } from "convex/values";
 import { Array, Option, Predicate, Record, Schema } from "effect";
 import type { ConnectorIdentity } from "jive-abstract-connector";
@@ -229,11 +229,12 @@ export class ConnectorInventory {
     });
     if (!Predicate.isObject(answer)) return Option.none();
     return Option.map(Schema.decodeUnknownOption(ModelCapacity)(answer), ({ available }) => ({
+      ...MODEL_BINDING_DEFAULTS,
       icon: identity.system,
       connector: identity.name,
       available,
-      ...Option.match(decodeWindows(answer["windows"]), { onNone: () => NO_WINDOWS, onSome: (windows) => ({ windows: windows.map(publicWindow) }) }),
-      ...Record.getSomes({ plan: Option.liftPredicate(Predicate.isString)(answer["plan"]) }),
+      maybeWindows: Option.map(decodeWindows(answer["windows"]), (windows) => windows.map(publicWindow)),
+      maybePlan: Option.liftPredicate(Predicate.isString)(answer["plan"]),
     }));
   }
 

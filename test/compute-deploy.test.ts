@@ -1,12 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { computeLauncherTables } from "@jive-sh/workflow-platform";
+import { computeLauncherTables, resourceTables } from "@jive-sh/workflow-platform";
 import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
 import { convexTest } from "convex-test";
 import { Array, Option, Record } from "effect";
 import { computeLauncherFunctions } from "../app/compute/integration";
 import type { InstalledConnector } from "../app/connectors/inventory";
 import { workflowFunctions } from "../app/workflows/functions";
-import { resourceTables } from "../app/workflows/resources";
 import { NULL } from "./callers";
 import { PLAIN } from "./github-pipeline";
 
@@ -71,7 +70,7 @@ const start = async (compute: Compute) => {
     mount,
     module: "computeLauncher",
     workerModule: "workers",
-    ...Record.getSomes({ workerScopedPool: compute.maybePool }),
+    maybeWorkerScopedPool: compute.maybePool,
   });
   const workflows = workflowFunctions({ ...input, workflowNames: [], workerModelResources: {}, otherUses: [] });
   const app = convexTest(defineSchema({ ...computeLauncherTables, ...resourceTables }), {

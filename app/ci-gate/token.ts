@@ -1,6 +1,6 @@
+import { organizationAudience } from "@jive-sh/workflow-platform";
 import type { UserIdentity } from "convex/server";
 import { Array, Option, Schema } from "effect";
-import { organizationAudience } from "../worker-access/claims";
 import type { PipelineIdentity } from "./claims";
 
 const BEARER = /^Bearer ([\w-]+)\.([\w-]+)\.([\w-]+)$/i;

@@ -1,5 +1,5 @@
 import { httpRouter } from "convex/server";
-import { workerHttp } from "../../app/worker-access/index";
+import { workerHttp } from "../../app/index";
 import { access, references } from "./workers";
 
 const routes = workerHttp(access, references);

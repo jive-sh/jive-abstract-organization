@@ -1,37 +1,36 @@
 import { expect, test } from "bun:test";
-import { AgentRunner, TaskSchema, Workflow } from "@jive-sh/workflow-platform";
+import { AgentRunner, TaskSchema, Workflow, resourceTables, spendingLimitTables, workflowAdmissionTables } from "@jive-sh/workflow-platform";
 import { componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
 import { v } from "convex/values";
 import { convexTest } from "convex-test";
 import { Array, Option, Schema } from "effect";
-import { workflowAdmissionTables } from "../app/workflows/admission";
 import { workflowFunctions } from "../app/workflows/functions";
-import { resourceTables } from "../app/workflows/resources";
-import { spendingLimitTables } from "../app/workflows/spending-limit";
 import { NULL } from "./callers";
 import { PLAIN } from "./github-pipeline";
 import { platformModules, platformSchema } from "./platform-component";
 
 const model = { provider: "agentic", type: "generative-inference", permissions: ["generate"] };
 const authored = Workflow.make({
+  ...Workflow.WORKFLOW_DEFAULTS,
   name: "thinking",
   task: TaskSchema.make({ fields: Schema.Struct({}) }),
   budgets: { agents: 3, cpu: 0 },
   endStates: ["done"],
-  events: { arrive: { kind: "task" } },
+  events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
   resources: { primary: model, backup: model },
   steps: (step) => ({
     think: step.code({
+      ...Workflow.STEP_DEFAULTS,
       endStates: ["done"],
-      access: { services: [AgentRunner.AgentRunner], resources: ["primary", "backup"] },
+      access: { ...Workflow.NO_ACCESS, services: [AgentRunner.AgentRunner], resources: ["primary", "backup"] },
       run: function* () {
-        return { endState: "done" as const };
+        return Workflow.outcome("done");
       },
     }),
   }),
   lines: [
-    { from: { event: "arrive" }, to: { step: "think" } },
-    { from: { step: "think", endState: "done" }, to: { end: "done" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "think" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "think", endState: "done" }, to: { end: "done" } },
   ],
 });
 /** An agent's step without a group of models, as a graph registered before there were groups. Platform 4 asks a newly made one for its group. */

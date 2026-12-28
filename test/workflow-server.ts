@@ -1,14 +1,21 @@
-import { AgentRunner, computeLauncherTables, TaskSchema, Workflow, type WorkflowGraph } from "@jive-sh/workflow-platform";
+import {
+  AgentRunner,
+  TaskSchema,
+  Workflow,
+  computeLauncherTables,
+  machineLaunchUses,
+  resourceTables,
+  spendingLimitTables,
+  workflowAdmissionTables,
+  type OrganizationWorkflow,
+  type WorkflowGraph,
+} from "@jive-sh/workflow-platform";
 import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
 import { convexTest } from "convex-test";
+import { ConvexError } from "convex/values";
 import { Array, Option, Record, Schema } from "effect";
-import { machineLaunchUses } from "../app/compute/launcher-tables";
 import type { InstalledConnector } from "../app/connectors/inventory";
-import { workflowAdmissionTables } from "../app/workflows/admission";
 import { workflowFunctions } from "../app/workflows/functions";
-import type { OrganizationWorkflow } from "../app/workflows/installed";
-import { resourceTables } from "../app/workflows/resources";
-import { spendingLimitTables } from "../app/workflows/spending-limit";
 import { NULL, ORGANIZATION, owner } from "./callers";
 import { PLAIN } from "./github-pipeline";
 
@@ -17,35 +24,38 @@ import { PLAIN } from "./github-pipeline";
  * every call that would change something at one of them is recorded. `review` depends on resources; `tally` on none.
  */
 const step = {
+  ...Workflow.STEP_DEFAULTS,
   endStates: ["done"],
   run: function* () {
-    return { endState: "done" as const };
+    return Workflow.outcome("done");
   },
 } as const;
 export const review = Workflow.make({
+  ...Workflow.WORKFLOW_DEFAULTS,
   name: "review",
-  package: { name: "review-workflow", version: "1.0.0" },
+  maybePackage: Option.some({ name: "review-workflow", version: "1.0.0" }),
   task: TaskSchema.make({ fields: Schema.Struct({}) }),
   endStates: ["done"],
   budgets: { agents: 1, cpu: 1 },
-  events: { arrive: { kind: "task" } },
+  events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
   steps: (steps) => ({ write: steps.code(step), check: steps.code(step) }),
   lines: [
-    { from: { event: "arrive" }, to: { step: "write" } },
-    { from: { step: "write", endState: "done" }, to: { step: "check" } },
-    { from: { step: "check", endState: "done" }, to: { end: "done" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "write" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "write", endState: "done" }, to: { step: "check" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "check", endState: "done" }, to: { end: "done" } },
   ],
 });
 export const tally = Workflow.make({
+  ...Workflow.WORKFLOW_DEFAULTS,
   name: "tally",
   task: TaskSchema.make({ fields: Schema.Struct({ name: Schema.String }) }),
   endStates: ["done"],
   budgets: { agents: 0, cpu: 1 },
-  events: { arrive: { kind: "task" } },
+  events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
   steps: (steps) => ({ count: steps.code(step) }),
   lines: [
-    { from: { event: "arrive" }, to: { step: "count" } },
-    { from: { step: "count", endState: "done" }, to: { end: "done" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "count" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "count", endState: "done" }, to: { end: "done" } },
   ],
 });
 
@@ -111,6 +121,8 @@ export interface Server {
   readonly recorded: Readonly<Record<string, object>>;
   /** The model a component says it gave a run, of the one it was asked to. */
   readonly gives: (asked: Readonly<Record<string, unknown>>) => object;
+  /** Workflows whose `workflows.register` mutation throws a refusal, by workflow name. */
+  readonly registerRefuses: Readonly<Record<string, { readonly tag: string; readonly message: string }>>;
 }
 export const SERVER: Server = {
   resources: RESOURCES,
@@ -141,6 +153,7 @@ export const SERVER: Server = {
   writes: NULL,
   recorded: {},
   gives: (asked) => asked,
+  registerRefuses: {},
 };
 
 export interface Call {
@@ -237,7 +250,13 @@ export const start = async (server: Server) => {
       [`./${name}/workflows.ts`]: () =>
         Promise.resolve({
           get: queryGeneric(answering(registered)),
-          register: mutationGeneric(recording("register", () => NULL)),
+          register: mutationGeneric(
+            recording("register", () => {
+              const maybeRefusal = Record.get(server.registerRefuses, name);
+              if (Option.isSome(maybeRefusal)) throw new ConvexError(maybeRefusal.value);
+              return NULL;
+            }),
+          ),
           remove: mutationGeneric(recording("remove", () => NULL)),
           setBudgets: mutationGeneric(recording("setBudgets", () => NULL)),
           counts: queryGeneric(

@@ -18,7 +18,7 @@ import * as appIndex from "../app/index";
 import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims";
 import { CI_HTTP_DEFAULTS, installCiHttp } from "../app/ci-gate/http";
 import { computeFunctions } from "../app/compute/functions";
-import { workerReportPath } from "../app/compute/worker-report";
+import { workerReportPath } from "@jive-sh/workflow-platform";
 import { connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import { connectorAppEnv, installConnectors, type ConnectorEnvManifest } from "../app/connectors/install";

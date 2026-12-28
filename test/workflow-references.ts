@@ -1,6 +1,6 @@
+import type { WorkflowReferences } from "@jive-sh/workflow-platform";
 import { makeFunctionReference } from "convex/server";
 import { Option } from "effect";
-import type { WorkflowReferences } from "../app/worker-access";
 
 const mutation = (name: string) => makeFunctionReference<"mutation">(`workflows:${name}`);
 const query = (name: string) => makeFunctionReference<"query">(`workflows:${name}`);
@@ -17,4 +17,5 @@ export const workflowReferences: WorkflowReferences = {
   workflow: query("workflow"),
   task: query("task"),
   maybeCallResource: Option.some(makeFunctionReference<"action">("workflows:callResource")),
+  maybeWithdrawTask: Option.none(),
 };

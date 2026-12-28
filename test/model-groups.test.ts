@@ -1,17 +1,23 @@
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
-import { AgentRunner, TaskSchema, Workflow } from "@jive-sh/workflow-platform";
+import {
+  AgentRunner,
+  TaskSchema,
+  WORKER_ACCESS_DEFAULTS,
+  WORKER_ISSUER,
+  Workflow,
+  resourceTables,
+  spendingLimitTables,
+  workerFunctions,
+  workerTables,
+  workflowAdmissionTables,
+  type WorkerModelResources,
+} from "@jive-sh/workflow-platform";
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js";
 import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
 import { v } from "convex/values";
 import { convexTest } from "convex-test";
 import { Array, Option, Schema } from "effect";
-import { WORKER_ACCESS_DEFAULTS, workerFunctions, WORKER_ISSUER, workerTables } from "../app/worker-access";
-import { workflowAdmissionTables } from "../app/workflows/admission";
-import { workflowFunctions } from "../app/workflows/functions";
-import type { WorkerModelResources } from "../app/workflows/model-offers";
-import { resourceTables } from "../app/workflows/resources";
-import { spendingLimitTables } from "../app/workflows/spending-limit";
-import { workflowViewFunctions } from "../app/workflows/view";
+import { workflowFunctions, workflowViewFunctions } from "../app/workflows/functions";
 import { NULL } from "./callers";
 import { PLAIN } from "./github-pipeline";
 import { platformModules, platformSchema } from "./platform-component";
@@ -29,15 +35,17 @@ const BACKUP = { resource: "backup", model: "opus" } as const;
 const JUDGE = { resource: "judge", model: "jev-latest" } as const;
 const task = TaskSchema.make({ fields: Schema.Struct({}) });
 const body = {
+  ...Workflow.STEP_DEFAULTS,
   endStates: ["done"],
   run: function* () {
-    return { endState: "done" as const };
+    return Workflow.outcome("done");
   },
 } as const;
 const definition = (isLocal: boolean) =>
   Workflow.make({
+    ...Workflow.WORKFLOW_DEFAULTS,
     name: workflow,
-    package: source,
+    maybePackage: Option.some(source),
     task,
     endStates: ["done"],
     budgets: { agents: 3, cpu: 1 },
@@ -47,19 +55,31 @@ const definition = (isLocal: boolean) =>
       checking: { kind: "decision", choices: [JUDGE] },
       rewriting: { kind: "agent", choices: [PRIMARY, BACKUP] },
     },
-    events: { arrive: { kind: "task" }, check: { kind: "request" }, tick: { kind: "timer", everyMs: 300_000 } },
+    events: {
+      arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" },
+      check: { ...Workflow.EVENT_DEFAULTS, kind: "request" },
+      tick: { ...Workflow.EVENT_DEFAULTS, kind: "timer", everyMs: 300_000 },
+    },
     steps: (step) => ({
-      write: step.agent({ ...body, modelGroup: "writing", access: { services: [AgentRunner.AgentRunner], resources: isLocal ? ["judge"] : [] } }),
-      check: step.code({ ...body, modelGroup: "checking", activity: { kind: "decision", title: "Check", description: "Check the text" } }),
+      write: step.agent({
+        ...body,
+        modelGroup: "writing",
+        access: { ...Workflow.NO_ACCESS, services: [AgentRunner.AgentRunner], resources: isLocal ? ["judge"] : [] },
+      }),
+      check: step.decision({
+        ...body,
+        modelGroup: "checking",
+        activity: { ...Workflow.ACTIVITY_DEFAULTS, title: "Check", description: "Check the text" },
+      }),
       timer: step.code(body),
     }),
     lines: [
-      { from: { event: "arrive" }, to: { step: "write" } },
-      { from: { step: "write", endState: "done" }, to: { end: "done" } },
-      { from: { event: "check" }, to: { step: "check" } },
-      { from: { step: "check", endState: "done" }, to: { end: "done" } },
-      { from: { event: "tick" }, to: { step: "timer" } },
-      { from: { step: "timer", endState: "done" }, to: { end: "done" } },
+      { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "write" } },
+      { ...Workflow.LINE_DEFAULTS, from: { step: "write", endState: "done" }, to: { end: "done" } },
+      { ...Workflow.LINE_DEFAULTS, from: { event: "check" }, to: { step: "check" } },
+      { ...Workflow.LINE_DEFAULTS, from: { step: "check", endState: "done" }, to: { end: "done" } },
+      { ...Workflow.LINE_DEFAULTS, from: { event: "tick" }, to: { step: "timer" } },
+      { ...Workflow.LINE_DEFAULTS, from: { step: "timer", endState: "done" }, to: { end: "done" } },
     ],
   });
 const identity = { issuer: WORKER_ISSUER, subject: "owner", device: "device", deviceName: "machine", organization, purpose: "work", workflows: [workflow] };
@@ -447,17 +467,18 @@ test("until the new version is registered, only the old one's worker goes on wit
   const f = await start(true);
   const previous = { ...source, version: "1.0.0" };
   const old = Workflow.make({
+    ...Workflow.WORKFLOW_DEFAULTS,
     name: workflow,
-    package: previous,
+    maybePackage: Option.some(previous),
     task,
     endStates: ["done"],
     budgets: { agents: 3, cpu: 1 },
-    events: { arrive: { kind: "task" } },
+    events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
     steps: (step) => ({ write: step.code(body), check: step.code(body) }),
     lines: [
-      { from: { event: "arrive" }, to: { step: "write" } },
-      { from: { step: "write", endState: "done" }, to: { step: "check" } },
-      { from: { step: "check", endState: "done" }, to: { end: "done" } },
+      { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "write" } },
+      { ...Workflow.LINE_DEFAULTS, from: { step: "write", endState: "done" }, to: { step: "check" } },
+      { ...Workflow.LINE_DEFAULTS, from: { step: "check", endState: "done" }, to: { end: "done" } },
     ],
   });
   await f.app.mutation(f.component.workflows.register, { graph: old.graph, package: previous });

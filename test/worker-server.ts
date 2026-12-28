@@ -1,9 +1,16 @@
 import { afterAll, beforeAll } from "bun:test";
-import { computeLauncherTables } from "@jive-sh/workflow-platform";
+import {
+  WORKER_ACCESS_DEFAULTS,
+  WORKER_ISSUER,
+  computeLauncherTables,
+  workerFunctions,
+  workerHttp,
+  workerTables,
+  type WorkerAccessInput,
+} from "@jive-sh/workflow-platform";
 import { defineSchema, httpRouter, internalActionGeneric, internalMutationGeneric, internalQueryGeneric, makeFunctionReference } from "convex/server";
 import { convexTest } from "convex-test";
 import { Array, Option } from "effect";
-import { WORKER_ACCESS_DEFAULTS, WORKER_ISSUER, workerFunctions, workerHttp, workerTables, type WorkerAccessInput } from "../app/worker-access";
 import { NULL } from "./callers";
 import { workflowReferences } from "./workflow-references";
 
@@ -71,6 +78,12 @@ export interface Server {
   readonly settings: Settings;
   /** Whether the organization lets its workers call its resources. */
   readonly callsResources: boolean;
+  /** Whether the organization wires `maybeWithdrawTask` for feedback retraction. */
+  readonly withdrawsFeedback: boolean;
+  /** What `workflows:task` answers for feedback retraction. */
+  readonly taskRead: unknown;
+  /** What `workflows:withdrawTask` answers. */
+  readonly withdrawAnswer: unknown;
   /** What the workflows' `callResource` answers. */
   readonly resourceAnswer: unknown;
   /** What the internal `take` answers. */
@@ -93,9 +106,18 @@ export const SERVER: Server = {
     ...WORKER_ACCESS_DEFAULTS,
     maybeWorkerScopedPool: Option.some("pool"),
     requirePackageVersionFor: [],
-    maybeFeedback: Option.some({ workflow: "review", textFile: "item.md", earlierTriesFile: "earlier-tries.md", fieldsOf: (fields) => fields }),
+    maybeFeedback: Option.some({
+      workflow: "review",
+      textFile: "item.md",
+      earlierTriesFile: "earlier-tries.md",
+      fieldsOf: (fields) => fields,
+      maybeRetraction: Option.none(),
+    }),
   },
   callsResources: true,
+  withdrawsFeedback: false,
+  taskRead: { fields: {}, places: [], stepRuns: [] },
+  withdrawAnswer: { outcome: "withdrawn" },
   resourceAnswer: { status: "found" },
   taken: TAKEN,
   registered: {
@@ -122,7 +144,11 @@ export const start = async (server: Server) => {
     ...server.settings,
     organization: ORGANIZATION,
     module: "workers",
-    workflows: { ...workflowReferences, maybeCallResource: Option.filter(workflowReferences.maybeCallResource, () => server.callsResources) },
+    workflows: {
+      ...workflowReferences,
+      maybeCallResource: Option.filter(workflowReferences.maybeCallResource, () => server.callsResources),
+      maybeWithdrawTask: Option.filter(Option.some(makeFunctionReference<"mutation">("workflows:withdrawTask")), () => server.withdrawsFeedback),
+    },
   };
   const functions = workerFunctions(access);
   const routes = workerHttp(access, functions.references);
@@ -130,6 +156,7 @@ export const start = async (server: Server) => {
   router.route({ path: "/worker/files", method: "POST", handler: routes.storeFile });
   router.route({ path: "/worker/files", method: "GET", handler: routes.readFile });
   router.route({ path: "/worker/feedback", method: "POST", handler: routes.addFeedback });
+  router.route({ path: "/worker/feedback/retract", method: "POST", handler: routes.retractFeedback });
   const app = convexTest(defineSchema({ ...workerTables, ...computeLauncherTables }), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
     "./convex/http.ts": () => Promise.resolve({ default: router }),
@@ -150,6 +177,8 @@ export const start = async (server: Server) => {
           ]),
         ),
         workflow: internalQueryGeneric(answering("workflow", server.registered)),
+        task: internalQueryGeneric(answering("task", server.taskRead)),
+        withdrawTask: internalMutationGeneric(answering("withdrawTask", server.withdrawAnswer)),
         callResource: internalActionGeneric(answering("callResource", server.resourceAnswer)),
       }),
   });

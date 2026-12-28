@@ -9,7 +9,7 @@ import {
 } from "convex/server";
 import { Array, Option, pipe, Schema } from "effect";
 import type { teamTables } from "../teams/index";
-import type { resourceTables } from "../workflows/resources";
+import type { resourceTables } from "@jive-sh/workflow-platform";
 import { parseConnectionSpecifier, type connectorCliTables } from "./cli-tables";
 import type { InstalledConnector } from "./inventory";
 

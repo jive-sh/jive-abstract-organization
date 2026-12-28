@@ -1,6 +1,6 @@
+import { WORKER_ISSUER } from "@jive-sh/workflow-platform";
 import { Option } from "effect";
 import { jobHolder, pipelineJobOf, type GateExpectation, type PipelineJob } from "./ci-gate/claims";
-import { WORKER_ISSUER } from "./worker-access/claims";
 
 /**
  * WHO IS CALLING the organization's connectors, from the identity Convex verified (`organizationAuthConfig`), and the
@@ -10,7 +10,12 @@ import { WORKER_ISSUER } from "./worker-access/claims";
  */
 export type Caller =
   | { readonly kind: "job"; readonly holder: string; readonly job: PipelineJob }
-  | { readonly kind: "person"; readonly holder: string; readonly account: string; readonly role: "owner" | "member" };
+  | {
+      readonly kind: "person";
+      readonly holder: string;
+      readonly account: string;
+      readonly role: "owner" | "member";
+    };
 
 export type CallerAnswer = { readonly status: "allowed"; readonly caller: Caller } | { readonly status: "refused"; readonly reason: string };
 
@@ -29,7 +34,10 @@ const personOf = (identity: Readonly<Record<string, unknown>>, organization: str
   // A worker's token (under the workers' own audience) names a device and a purpose; it is never a person's, whatever else it claims.
   if (["purpose", "device"].some((claim) => Option.isSome(Option.fromUndefinedOr(identity[claim])))) return { status: "refused", reason: NOT_ALLOWED };
   if (role !== "owner" && role !== "member") return { status: "refused", reason: NOT_ALLOWED };
-  return { status: "allowed", caller: { kind: "person", holder: `account:${account}`, account, role } };
+  return {
+    status: "allowed",
+    caller: { kind: "person", holder: `account:${account}`, account, role },
+  };
 };
 
 /**
@@ -41,8 +49,17 @@ export const callerOf = (
   maybeIdentity: Option.Option<Readonly<Record<string, unknown>>>,
   expected: GateExpectation & { readonly organization: string },
 ): CallerAnswer => {
-  if (Option.isNone(maybeIdentity)) return { status: "refused", reason: "the call carries no token for this organization" };
+  if (Option.isNone(maybeIdentity))
+    return {
+      status: "refused",
+      reason: "the call carries no token for this organization",
+    };
   if (maybeIdentity.value["issuer"] === WORKER_ISSUER) return personOf(maybeIdentity.value, expected.organization);
   const gate = pipelineJobOf(maybeIdentity, expected);
-  return gate.status === "refused" ? gate : { status: "allowed", caller: { kind: "job", holder: jobHolder(gate.job), job: gate.job } };
+  return gate.status === "refused"
+    ? gate
+    : {
+        status: "allowed",
+        caller: { kind: "job", holder: jobHolder(gate.job), job: gate.job },
+      };
 };

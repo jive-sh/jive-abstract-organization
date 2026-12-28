@@ -50,36 +50,42 @@ server, built from this abstract and deployed from the organization's repository
 - For the app's function modules:
   - `connectorFunctions({ ...CONNECTOR_DEFAULTS, organization, installed, components })`, the functions over the connectors (below).
     What an organization says of its own (`ConnectorSettings`, `signInOf` for one) follows the defaults.
-  - `computeFunctions({ organization, mount, system, components })`: `allow`, `run`, `get`, `remove`, `createFilesystem` and
-    `removeFilesystem` over the organization's compute connector. Existing apps can also export `createVolume` and
-    `removeVolume` as aliases. The HTTP action `workerReport` is routed by `http.ts` at
+  - `computeFunctions({ organization, installed, mount, system, components }, teams?)`: delegates to `@jive-sh/workflow-platform`'s
+    `computeFunctions` with this organization's CI gate and optional team policy, exposing `allow`, `run`, `get`, `remove`,
+    `createFilesystem` and `removeFilesystem` over the organization's compute connector. Existing apps can also export
+    `createVolume` and `removeVolume` as aliases. The HTTP action `workerReport` is routed by `http.ts` at
     `workerReportPath` (`/connectors/compute/digitalocean/worker-report` for DigitalOcean).
-  - `workflowFunctions({ workflowNames, workflows, components, connectors, workerModelResources, otherUses })`: the internal functions over
+  - `workflowFunctions({ workflowNames, workflows, components, connectors, workerModelResources, otherUses }, teams?)`: delegates
+    to `@jive-sh/workflow-platform`'s `workflowFunctions` wired with this organization's `ConnectorInventory`,
+    `resourceFunctionOf` call guard, provider registry, and person/team authorization: the internal functions over
     the workflows (registering, budgets, tasks, binding resources, giving out work, and handing a task to the workflow a
     sub-workflow step names; Sub-workflows, below), and `requirements`, what a member reads of each workflow's resources.
     `workflowNames` is the list `installWorkflows` is given (`installed.ts`), and `workflows` holds the definitions
     (`installedWorkflows.ts`, which only the modules that run workflows import). Definitions naming other workflows than
     `workflowNames` are refused (`WorkflowListsDiffer`), so the components and the functions over them never disagree.
-    The app exports them from its `workflows` module, whose `register` the deploy runs. Registration stores the source package
+    The app exports them from its `workflows` module, whose `register` the deploy runs. Each workflow registers in its own
+    transaction: when one workflow's registration is refused, the remaining workflows still register and `register` then fails
+    with `WorkflowRegistrationRefused` naming every refusal. Registration stores the source package
     from the workflow definition, when present, and `workflowView:list` returns the recorded package. `otherUses` adds records of uses of
     the resources beside the workflows' own step runs: `[machineLaunchUses]` with the compute launcher, or `[]`. `workerModelResources` names
     the models each workflow's own workers bring (Managed workers, below): `{}` where every model is a connector's.
-    To migrate one review, set `review` on that definition in `installedWorkflows.ts`. Supply the step ID and its four
+    To migrate one review, set `maybeReview: Option.some(...)` on that definition in `installedWorkflows.ts`. Supply the step ID and its four
     BPMN outcome names (`revision`, `approval`, `rejection`, `failure`). Registration passes the settings only to that
-    workflow. Remove the property and register again to return existing tasks to ordinary graph routing.
-  - `workflowViewFunctions({ organization, workflows, components })`: what a member sees of the workflows (Workflow
-    views, below). The app exports them from its `workflowView` module.
-  - `proposalFunctions({ organization })`: proposed versions of its workflows (Proposals, below). The app exports them
-    from its `proposals` module.
-  - `computeLauncherFunctions({ organization, module, mount, workerModule, workflows, connectors, components })`:
-    the workflow platform integration (Compute, below), with `organizationWorkerJwks`, the HTTP action `http.ts` routes at
-    `ORGANIZATION_WORKER_JWKS_PATH`.
-  - `workerFunctions` and `workerHttp`, the restricted interface the organization's workers use (below).
+    workflow. Set `maybeReview: Option.none()` and register again to return existing tasks to ordinary graph routing.
+  - `workflowViewFunctions({ organization, workflows, components }, teams?)`: delegates to `@jive-sh/workflow-platform`'s
+    `workflowViewFunctions` with this organization's person/team authorization (Workflow views, below). The app exports them from its `workflowView` module.
+  - `proposalFunctions({ organization }, teams?)`: delegates to `@jive-sh/workflow-platform`'s `proposalFunctions` with this
+    organization's person/team authorization (Proposals, below). The app exports them from its `proposals` module.
+  - `computeLauncherFunctions({ organization, module, mount, workerModule, maybeWorkerScopedPool, workflows, connectors, components })`:
+    delegates to `@jive-sh/workflow-platform`'s `computeHostLauncherFunctions` wired with this organization's
+    `ConnectorInventory` and provider registry (Compute, below), alongside `organizationWorkerJwks` re-exported from
+    `@jive-sh/workflow-platform`, which `http.ts` routes at `ORGANIZATION_WORKER_JWKS_PATH`.
+  - `workerFunctions` and `workerHttp`, re-exported from `@jive-sh/workflow-platform`, the restricted interface the organization's workers use (below).
   - `dependencyFunctions({ ...DEPENDENCY_DEFAULTS, organization, connectors, components, dependencies, module,
     maybeRepositoryAccounts, checkWriteAccess, maybeSourceHead })`: Add connector and Add workflow, which commit a
     package an owner adds to the organization's own repository (below).
-  - `workflowCommentFunctions({ organization, workflows, maybeAnsweredBy, linkOf })`: comments on the elements of a
-    workflow's diagram, which members add and a workflow answers (Workflow comments, below).
+  - `workflowCommentFunctions({ organization, workflows, maybeAnsweredBy, linkOf }, teams?)`: delegates to
+    `@jive-sh/workflow-platform`'s `workflowCommentFunctions` with this organization's person/team authorization (Workflow comments, below).
   - `keyFunctions({ organization }, teams?)`: the organization's passkey (P-256) and SSH
     (Ed25519) key storage and signing APIs, plus `signOrganizationPasskey` and `signOrganizationSsh` for this server's
     own actions (Organization keys, below). The app exports them from its `keys`
@@ -444,7 +450,7 @@ A member of the organization reads its workflows directly from its server, with 
 them (`jive-organization-access:<organization>`, through the app's organization client). `workflowViewFunctions`
 provides the queries and controls in the template’s `workflowView` module. To add activity diagrams to an existing
 organization, export `activityRuntime` alongside `workflow` in that module and install
-`@jive-sh/workflow-platform@^4.3.0`. Pass the graph from `workflow` to `activityOfGraph`. Use the result and the separate measurements
+`@jive-sh/workflow-platform@^5.6.0`. Pass the graph from `workflow` to `activityOfGraph`. Use the result and the separate measurements
 from `activityRuntime` with `mountActivity`.
 
 | Function | What it answers |
@@ -489,7 +495,7 @@ selected instance as the connector operation's `id`.
 
 ### Model groups (0.31.0)
 
-Use `@jive-sh/workflow-platform@^4.3.0` in the organization and its worker. Include `ES2024` in the TypeScript
+Use `@jive-sh/workflow-platform@^5.6.0` in the organization and its worker. Include `ES2024` in the TypeScript
 `lib` settings for the organization and its Convex functions so `Map.groupBy` is available. Keep `...resourceTables` in the
 organization schema and export the new internal `modelGroups` query from `workflowFunctions` in
 `src/convex/workflows.ts`. The public member query remains `workflowView:activityRuntime`. Existing workflows
@@ -696,7 +702,7 @@ The functions:
 - mutation `commentEdit({ run, comment, text })` replaces the text of a comment posted by an agent of the run's own
   workflow, and sets `editedAt`. Any other comment is refused.
 
-The limits are in `app/worker-access/limits.ts`, counted in Unicode code points: text up to 8000, emoji up to 16, an
+The limits live in `@jive-sh/workflow-platform`, counted in Unicode code points: text up to 8000, emoji up to 16, an
 agent's name up to 64 (`^[a-z][a-z0-9-]*$`), and a reply's key up to 200. Input outside them is refused with
 `CommentRefused`.
 
@@ -745,7 +751,7 @@ A workflow declares the image, command, CPU, memory, network, timeout and filesy
 The organization chooses the provider account, worker pool and shared filesystems.
 The workflow platform starts and removes workers through those bindings.
 
-Use `@jive-sh/workflow-platform@^4.3.0` with a connector that implements the bound worker actions below.
+Use `@jive-sh/workflow-platform@^5.6.0` with a connector that implements the bound worker actions below.
 The DigitalOcean 0.2.0 filesystem API alone cannot launch these workers. Keep the existing `computeDigitalOcean` mount.
 
 ### Bind compute resources
@@ -813,7 +819,7 @@ import { workflows } from "./installedWorkflows"
 
 export const { prepare, wake, launch, worker, claim, settle, launched } = computeLauncherFunctions({
   organization, module: "computeLauncher", mount: "computeDigitalOcean", workerModule: "workers",
-  workflows, components: componentsGeneric(), connectors: { organization, installed: connectors },
+  maybeWorkerScopedPool: Option.none(), workflows, components: componentsGeneric(), connectors: { organization, installed: connectors },
 })
 ```
 
@@ -876,10 +882,10 @@ its code still gets no machine. When the hold itself fails, nothing is activated
 scheduler. Repeated activation keeps one scheduled wake. The platform keeps checking live workers for
 completion and removal even when queues are empty. A legacy token can still heartbeat and finish the
 run that device already took. It cannot take another one. For a scoped connector, pass its trusted pool name
-to `computeLauncherFunctions` as `workerScopedPool` and to `workerFunctions` as `maybeWorkerScopedPool`, an `Option`. Keep the same value in the
+to `computeLauncherFunctions` and `workerFunctions` as `maybeWorkerScopedPool`, an `Option`. Keep the same value in the
 connector's `WORKER_SCOPED_POOL` setting. For the isolated test pool, set
 `env: { ...existingEnv, WORKER_SCOPED_POOL: "jive-compute-test" }` on the `computeDigitalOcean` component and
-pass `workerScopedPool: "jive-compute-test"` and `maybeWorkerScopedPool: Option.some("jive-compute-test")`. Use only that pool and filesystem IDs beginning
+pass `maybeWorkerScopedPool: Option.some("jive-compute-test")` to both. Use only that pool and filesystem IDs beginning
 with `jive-compute-test/`. Confirm exactly one organization-visible connection to the selected team and
 match its ID to the manifest. Workers outside that pool must finish under their original configuration.
 Scoped cleanup excludes untagged orphans without a matching worker record.
@@ -948,7 +954,10 @@ and completion, failure, heartbeats, task reads and file reads require that bind
 optional `outside` (`@jive-sh/workflow-platform` 2.5.0, an outside service failed it), so its task keeps its queue
 place, waits for the service's `retryAt` and counts no try. Files travel through
 authenticated HTTP routes, never public storage URLs. Feedback deduplicates by device and item id, refuses changed text
-and rate-limits each device. Tokens last ten minutes; issuing them and managing their keys belong to Jive's server.
+and rate-limits each device; organizations that also wire `maybeRetraction` (in `FeedbackSettings`), `maybeWithdrawTask`
+(in `WorkflowReferences`), and `POST /worker/feedback/retract` (`workerHttp(...).retractFeedback`) let the delivering
+device retract a feedback item it added, while organizations setting either to `Option.none()` refuse retraction with
+HTTP 404. Tokens last ten minutes; issuing them and managing their keys belong to Jive's server.
 The worker functions of the workflow comments (above) let a worker in by the same token and run checks (`workerChecks`),
 and only for runs of the workflow that answers comments.
 

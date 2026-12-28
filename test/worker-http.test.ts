@@ -266,3 +266,40 @@ describe("a feedback item", () => {
     },
   );
 });
+
+describe("retracting feedback (#22)", () => {
+  const retract = (item: string): [string, RequestInit] => ["/worker/feedback/retract", { method: "POST", body: JSON.stringify({ item }) }];
+  const withRetraction: Server = {
+    ...SERVER,
+    withdrawsFeedback: true,
+    feedbackItems: [{ device: "d1", item: "2026-12-26-oops", task: "t0" }],
+    settings: {
+      ...SERVER.settings,
+      maybeFeedback: Option.map(SERVER.settings.maybeFeedback, (feedback) => ({
+        ...feedback,
+        maybeRetraction: Option.some({ endState: "retracted", keepWhenEndedAs: ["installed"], changesThatStay: {} }),
+      })),
+    },
+  };
+
+  test("answers 404 when retraction is not configured (Option.none())", async () => {
+    const { as, calls } = await start(SERVER);
+    expect(await read(await as(Option.some(intake)).fetch(...retract("2026-12-26-oops")))).toEqual(refused(404, "this organization doesn't retract feedback"));
+    expect(calls).toEqual([]);
+  });
+
+  test("withdraws only the delivering device's item under an intake token for the feedback workflow", async () => {
+    const { as, findAsked } = await start(withRetraction);
+    expect(await read(await as(Option.some(intake)).fetch(...retract("2026-12-26-oops")))).toEqual({
+      status: 200,
+      body: { outcome: "retracted", task: "t0", changesThatStay: [] },
+    });
+    expect(findAsked("withdrawTask")).toMatchObject(Option.some({ workflow: "review", task: "t0", endState: "retracted" }));
+    expect(await read(await as(Option.some({ ...intake, device: "d2" })).fetch(...retract("2026-12-26-oops")))).toEqual({
+      status: 404,
+      body: { outcome: "notFound" },
+    });
+    expect(await read(await as(Option.some(machine)).fetch(...retract("2026-12-26-oops")))).toEqual(REFUSED);
+    expect(await read(await as(Option.some({ ...intake, workflows: ["tally"] })).fetch(...retract("2026-12-26-oops")))).toEqual(REFUSED);
+  });
+});

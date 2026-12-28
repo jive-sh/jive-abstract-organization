@@ -4,7 +4,7 @@ import { componentsGeneric, makeFunctionReference } from "convex/server";
 import { convexTest } from "convex-test";
 import { Array, Option, Order, Schema } from "effect";
 import { componentFunction } from "../app/connectors/component-function";
-import { WORKER_ISSUER } from "../app/worker-access/claims";
+import { WORKER_ISSUER } from "@jive-sh/workflow-platform";
 import { NULL } from "./callers";
 import { platformModules, platformSchema } from "./platform-component";
 import schema from "./sub-workflows/convex/schema";

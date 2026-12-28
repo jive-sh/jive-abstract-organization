@@ -1,20 +1,29 @@
-import { WORKER_ACCESS_DEFAULTS, workerFunctions, workerTables } from "../app/worker-access";
-import { workflowReferences } from "./workflow-references";
-import { newWorkerSigningKey } from "../app/worker-access/organization-tokens";
+import {
+  AgentRunner,
+  TaskSchema,
+  WORKER_ACCESS_DEFAULTS,
+  Workflow,
+  computeLauncherTables,
+  findLiveLaunch,
+  machineLaunchUses,
+  newWorkerSigningKey,
+  resourceTables,
+  spendingLimitTables,
+  workerFunctions,
+  workerTables,
+  workflowAdmissionTables,
+  type WorkflowGraph,
+} from "@jive-sh/workflow-platform";
 import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js";
 import { expect, test } from "bun:test";
-import { AgentRunner, computeLauncherTables, TaskSchema, Workflow, type WorkflowGraph } from "@jive-sh/workflow-platform";
 import { convexTest } from "convex-test";
 import { actionGeneric, componentsGeneric, createFunctionHandle, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
 import { v, type Infer } from "convex/values";
 import { Array, Effect, Exit, Option, Record, Schema } from "effect";
 import { computeLauncherFunctions } from "../app/compute/integration";
 import { componentFunction } from "../app/connectors/component-function";
-import { findLiveLaunch, machineLaunchUses } from "../app/compute/launcher-tables";
 import { workflowFunctions } from "../app/workflows/functions";
-import { spendingLimitTables } from "../app/workflows/spending-limit";
-import { workflowAdmissionTables } from "../app/workflows/admission";
-import { resourceTables } from "../app/workflows/resources";
+import { workflowReferences } from "./workflow-references";
 import { decodeOrganizationManifest } from "../src/deploy/manifest";
 import { BoundResource, type ManifestResources, resolveBindings } from "../src/deploy/named-resources";
 import { NULL } from "./callers";
@@ -115,27 +124,33 @@ test("pinned manifest bindings identify existing shares", async () => {
 });
 
 const workflow = Workflow.make({
+  ...Workflow.WORKFLOW_DEFAULTS,
   name: "build",
   budgets: { agents: 1, cpu: 1 },
   task: TaskSchema.make({ fields: Schema.Struct({ item: Schema.String }) }),
   endStates: ["done"],
-  events: { arrive: { kind: "task" }, previous: { kind: "request" } },
+  events: {
+    arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" },
+    previous: { ...Workflow.EVENT_DEFAULTS, kind: "request" },
+  },
   resources: {
     machines: { provider: "compute", type: "worker", permissions: ["run"] },
     data: { provider: "compute", type: "filesystem", permissions: ["mount"] },
   },
   steps: (step) => ({
     prior: step.code({
-      access: { resources: ["machines"] },
+      ...Workflow.STEP_DEFAULTS,
+      access: { ...Workflow.NO_ACCESS, resources: ["machines"] },
       endStates: ["done"],
       run: function* () {
-        return { endState: "done" as const };
+        return Workflow.outcome("done");
       },
     }),
     compile: step.code({
+      ...Workflow.STEP_DEFAULTS,
       endStates: ["done"],
-      access: { resources: ["machines", "data"] },
-      machine: {
+      access: { ...Workflow.NO_ACCESS, resources: ["machines", "data"] },
+      maybeMachine: Option.some({
         module: "build/workflows",
         most: 1,
         image: "fixture",
@@ -145,17 +160,17 @@ const workflow = Workflow.make({
         network: { kind: "none" },
         timeoutSeconds: 600,
         filesystems: [{ filesystem: "data", path: "/data", readOnly: true }],
-      },
+      }),
       run: function* () {
-        return { endState: "done" as const };
+        return Workflow.outcome("done");
       },
     }),
   }),
   lines: [
-    { from: { event: "previous" }, to: { step: "prior" } },
-    { from: { step: "prior", endState: "done" }, to: { end: "done" } },
-    { from: { event: "arrive" }, to: { step: "compile" } },
-    { from: { step: "compile", endState: "done" }, to: { end: "done" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "previous" }, to: { step: "prior" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "prior", endState: "done" }, to: { end: "done" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "compile" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "compile", endState: "done" }, to: { end: "done" } },
   ],
 });
 const components: Record<string, object> = componentsGeneric();
@@ -166,7 +181,7 @@ const workers = {
 const installation = {
   organization,
   mount,
-  workerScopedPool: "jive-compute-test",
+  maybeWorkerScopedPool: Option.some("jive-compute-test"),
   module: "computeLauncher",
   workerModule: "workers",
   components,
@@ -224,7 +239,7 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
     ...WORKER_ACCESS_DEFAULTS,
     organization,
     module: "workers",
-    maybeWorkerScopedPool: Option.some(input.workerScopedPool),
+    maybeWorkerScopedPool: input.maybeWorkerScopedPool,
     requirePackageVersionFor: [],
     workflows: workflowReferences,
   });
@@ -434,7 +449,7 @@ test("machines start only for the installation that was prepared and activated",
     app.run(async ({ db }) => {
       for (const { _id } of await db.query("computePreparation").withIndex("by_creation_time").take(256)) await db.patch(_id, fields);
     });
-  const right = { organization, mount, active: true, workerScopedPool: installation.workerScopedPool };
+  const right = { organization, mount, active: true, workerScopedPool: Option.getOrThrow(installation.maybeWorkerScopedPool) };
   for (const wrong of [{ active: false }, { workerScopedPool: "other" }, { mount: "otherCompute" }, { organization: "foreign" }]) {
     await change({ ...right, ...wrong });
     await expect(claim()).rejects.toThrow("Compute deployment is not active");

@@ -1,8 +1,8 @@
+import { findLiveLaunch, ownIssuerOfServer, workerOf, type LaunchReader, type Worker } from "@jive-sh/workflow-platform";
 import type { Auth } from "convex/server";
 import { ConvexError } from "convex/values";
 import { Option, Record } from "effect";
 import { callerOf, type Caller } from "../callers";
-import { findLiveLaunch, type LaunchReader } from "../compute/launcher-tables";
 import {
   TEAM_AUTH_DEFAULTS,
   authorizePersonCapability,
@@ -12,8 +12,6 @@ import {
   type TeamAuthCtx,
   type TeamAuthSettings,
 } from "../teams/index";
-import { workerOf, type Worker } from "../worker-access/claims";
-import { ownIssuerOfServer } from "../worker-access/organization-tokens";
 
 /**
  * Authorization for organization passkey and SSH key APIs. Reuses the organization's existing `callerOf` and

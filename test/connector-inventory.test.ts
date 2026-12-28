@@ -73,8 +73,9 @@ describe("a model's capacity", () => {
         icon: "anthropic",
         connector: "Claude",
         available: true,
-        plan: "Max",
-        windows: [
+        maybeAccount: Option.none(),
+        maybePlan: Option.some("Max"),
+        maybeWindows: Option.some([
           { window: "Weekly", remainingPercent: 65, resetsAt: 1_900_000_000_000 },
           { window: "Daily", remainingPercent: 0 },
           { window: "Hourly", remainingPercent: 100 },
@@ -82,7 +83,7 @@ describe("a model's capacity", () => {
           { window: "Too little", remainingPercent: NULL },
           { window: "In words", remainingPercent: NULL },
           { window: "Unsaid", remainingPercent: NULL },
-        ],
+        ]),
       }),
     );
     expect(calls).toEqual([
@@ -94,7 +95,16 @@ describe("a model's capacity", () => {
     const { inventory, ctx, calls } = inventoryOf([MODELS], ANSWERS);
     expect<unknown>(
       await inventory.findModelCapacity(ctx, { ...generator, provider: "classifier", type: "classifier", instance: "jev" }, HOLDER, "jev"),
-    ).toEqual(Option.some({ icon: "anthropic", connector: "Claude", available: true, windows: NULL }));
+    ).toEqual(
+      Option.some({
+        icon: "anthropic",
+        connector: "Claude",
+        available: true,
+        maybeAccount: Option.none(),
+        maybePlan: Option.none(),
+        maybeWindows: Option.none(),
+      }),
+    );
     expect(calls.map(({ name }) => name)).toEqual(["models/classifiers:capacity"]);
   });
 

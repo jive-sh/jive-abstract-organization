@@ -32,6 +32,8 @@ import {
   RESOURCE_METADATA_DEFAULTS,
   TEAM_DEFAULTS,
   WORKER_ISSUER,
+  commentTables,
+  computeFunctions,
   connector,
   connectorCliTables,
   connectorFunctions,
@@ -40,15 +42,24 @@ import {
   keyFunctions,
   keyTables,
   orgPermissions,
+  proposalFunctions,
+  proposalTables,
   resourceGroup,
   resourceProvider,
+  resourceTables,
+  spendingLimitTables,
   teamAuth,
   teamFunctions,
   teamHolder,
   teamTables,
   validateOrganizationDefinition,
+  workflowAdmissionTables,
+  workflowCommentFunctions,
+  workflowFunctions,
+  workflowViewFunctions,
 } from "../app/index";
 import { componentFunction } from "../app/connectors/component-function";
+import { workflowReferences } from "./workflow-references";
 
 const ORGANIZATION = "acme";
 
@@ -163,6 +174,38 @@ const connectorsApi = connectorFunctions({
   installed: [github],
   components: componentsGeneric(),
 });
+const workflowsApi = workflowFunctions(
+  {
+    workflowNames: [],
+    workflows: [],
+    components: componentsGeneric(),
+    connectors: { organization: ORGANIZATION, installed: [github] },
+    workerModelResources: {},
+    otherUses: [],
+  },
+  teamAuth(orgDef.policy),
+);
+const workflowViewApi = workflowViewFunctions({ organization: ORGANIZATION, workflows: [], components: componentsGeneric() }, teamAuth(orgDef.policy));
+const proposalsApi = proposalFunctions({ organization: ORGANIZATION }, teamAuth(orgDef.policy));
+const commentsApi = workflowCommentFunctions(
+  {
+    organization: ORGANIZATION,
+    workflows: workflowReferences,
+    maybeAnsweredBy: Option.none(),
+    linkOf: ({ workflow }) => `https://jive.sh/${workflow}`,
+  },
+  teamAuth(orgDef.policy),
+);
+const computeApi = computeFunctions(
+  {
+    organization: ORGANIZATION,
+    installed: [github, doCompute],
+    mount: "computeDigitalOcean",
+    system: "digitalocean",
+    components: componentsGeneric(),
+  },
+  teamAuth(orgDef.policy),
+);
 
 const fns = {
   teams: {
@@ -184,6 +227,23 @@ const fns = {
     discover: queryOf("connectors:discover", connectorsApi.discover),
     call: actionOf("connectors:call", connectorsApi.call),
     on: actionOf("connectors:on", connectorsApi.on),
+  },
+  workflows: {
+    list: queryOf("workflows:list", workflowsApi.list),
+    unbind: mutationOf("workflows:unbind", workflowsApi.unbind),
+  },
+  workflowView: {
+    list: queryOf("workflowView:list", workflowViewApi.list),
+    setWorkflowPause: mutationOf("workflowView:setWorkflowPause", workflowViewApi.setWorkflowPause),
+  },
+  proposals: {
+    list: queryOf("proposals:list", proposalsApi.list),
+  },
+  comments: {
+    list: queryOf("workflowComments:list", commentsApi.list),
+  },
+  compute: {
+    allow: actionOf("compute:allow", computeApi.allow),
   },
 };
 
@@ -382,13 +442,27 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
   }
 
   function makeTestServer() {
-    const schema = defineSchema({ ...keyTables, ...teamTables, ...connectorCliTables });
+    const schema = defineSchema({
+      ...keyTables,
+      ...teamTables,
+      ...connectorCliTables,
+      ...resourceTables,
+      ...spendingLimitTables,
+      ...workflowAdmissionTables,
+      ...proposalTables,
+      ...commentTables,
+    });
     const t = convexTest(schema, {
       "./convex/_generated/api.ts": async () => ({}),
       "./convex/schema.ts": async () => ({ default: schema }),
       "./convex/teams.ts": async () => teamsApi,
       "./convex/keys.ts": async () => keysApi,
       "./convex/connectors.ts": async () => connectorsApi,
+      "./convex/workflows.ts": async () => workflowsApi,
+      "./convex/workflowView.ts": async () => workflowViewApi,
+      "./convex/proposals.ts": async () => proposalsApi,
+      "./convex/workflowComments.ts": async () => commentsApi,
+      "./convex/compute.ts": async () => computeApi,
     });
     t.registerComponent("github", githubSchema, fakeGitHubModules());
     t.registerComponent("computeDigitalOcean", githubSchema, fakeGitHubModules());
@@ -542,5 +616,49 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
     // Bob removes Alice from all teams -> Alice immediately loses access!
     await bob.mutation(fns.teams.removeMember, { account: "acct-alice" });
     await expect(alice.query(fns.keys.listPasskeys, {})).rejects.toThrow(/KeyAccessRefused/);
+  });
+
+  test("enforces team permissions across workflowFunctions, workflowViewFunctions, proposalFunctions, workflowCommentFunctions, and computeFunctions", async () => {
+    const t = makeTestServer();
+    const owner = t.withIdentity(person("acct-owner", "owner"));
+    const alice = t.withIdentity(person("acct-alice", "member"));
+    await t.run(
+      async (ctx) =>
+        await ctx.runMutation(componentFunction<"mutation">(componentsGeneric(), { mount: "computeDigitalOcean", module: "connection", name: "seed" }), {
+          organization: ORGANIZATION,
+          accountId: "do-1",
+          accountName: "acme-do",
+        }),
+    );
+
+    // Before assignment, Alice has no teams and is refused on workflows, views, proposals, comments, and compute grants.
+    await expect(alice.query(fns.workflows.list, {})).rejects.toThrow(/WorkflowAccessRefused/);
+    await expect(alice.query(fns.workflowView.list, {})).rejects.toThrow(/WorkflowAccessRefused/);
+    await expect(alice.query(fns.proposals.list, { workflow: "review" })).rejects.toThrow(/WorkflowAccessRefused/);
+    await expect(alice.query(fns.comments.list, { workflow: "review", version: { kind: "current" } })).rejects.toThrow(/CommentAccessRefused/);
+    expect(await alice.action(fns.compute.allow, { holder: { account: "self" }, grants: [] })).toEqual({
+      status: "refused",
+      reason: "Only an owner of this organization may grant compute.",
+    });
+
+    // Assigning Alice to `engineering` grants workflows:read and workflows:comment, but NOT workflows:manage or compute:grant.
+    await owner.mutation(fns.teams.setMemberTeams, { account: "acct-alice", teams: ["engineering"] });
+    expect(await alice.query(fns.workflows.list, {})).toEqual([]);
+    expect(await alice.query(fns.workflowView.list, {})).toEqual([]);
+    expect(await alice.query(fns.proposals.list, { workflow: "review" })).toEqual([]);
+    expect(await alice.query(fns.comments.list, { workflow: "review", version: { kind: "current" } })).toEqual([]);
+    await expect(alice.mutation(fns.workflows.unbind, { workflow: "review", resource: "code" })).rejects.toThrow(/WorkflowAccessRefused/);
+    await expect(alice.mutation(fns.workflowView.setWorkflowPause, { paused: true })).rejects.toThrow(/WorkflowAccessRefused/);
+    expect(await alice.action(fns.compute.allow, { holder: { account: "self" }, grants: [] })).toEqual({
+      status: "refused",
+      reason: "Only an owner of this organization may grant compute.",
+    });
+
+    // Owner (in admin team) can pause workflows and grant compute.
+    await owner.mutation(fns.workflowView.setWorkflowPause, { paused: true });
+    expect(await owner.action(fns.compute.allow, { holder: { account: "self" }, grants: [] })).toEqual({
+      status: "allowed",
+      holder: "account:acct-owner",
+    });
   });
 });

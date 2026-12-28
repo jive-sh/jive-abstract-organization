@@ -369,11 +369,13 @@ describe("a machine the launcher started", () => {
     const { read } = await start(server);
     const due = await boundMachines({
       definition,
-      registered: await read("workflow", { workflow: "review" }),
+      maybeRegistered: Option.fromNullOr(await read("workflow", { workflow: "review" })),
       requirements: await read("resourceRequirements", { workflow: "review" }),
       mount: "compute",
-      workerScopedPool: "pool",
+      maybeScopedPool: Option.some("pool"),
       holdAgents: false,
+      maybeModelAvailable: Option.none(),
+      maybeModelChoiceAvailable: Option.none(),
     });
     const { identity } = Option.getOrThrow(Option.fromUndefinedOr(Schema.decodeUnknownSync(Due)(due).byStep.get("write")));
     const { module, ...rest } = machine;

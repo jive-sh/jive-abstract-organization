@@ -1,9 +1,15 @@
+import {
+  ORGANIZATION_WORKER_JWKS_PATH,
+  WORKER_ISSUER,
+  organizationAccessAudience,
+  organizationAudience,
+  organizationWorkerAudience,
+  ownIssuerOfServer,
+} from "@jive-sh/workflow-platform";
 import { convexSiteUrl } from "@jive-sh/server-client";
 import { Array, Option } from "effect";
 import { pipelineIdentitiesOf, type PipelineIdentity } from "./ci-gate/claims";
 import type { InstalledConnector } from "./connectors/inventory";
-import { WORKER_ISSUER, organizationAccessAudience, organizationAudience } from "./worker-access/claims";
-import { ORGANIZATION_WORKER_JWKS_PATH, organizationWorkerAudience, ownIssuerOfServer } from "./worker-access/own-issuer";
 
 /**
  * Where Jive's server publishes the keys it signs an organization's worker and access tokens with: the main server's
@@ -20,7 +26,10 @@ export interface TrustedKeys {
   /** Jive's keys for the access tokens of its people. */
   readonly jiveAccessJwks: string;
   /** This server's own address as an issuer, and its worker keys. With none, it trusts no token of its own. */
-  readonly maybeOwn: Option.Option<{ readonly issuer: string; readonly jwks: string }>;
+  readonly maybeOwn: Option.Option<{
+    readonly issuer: string;
+    readonly jwks: string;
+  }>;
 }
 
 /** The keys as their issuers publish them: each git host connector's, Jive's, and this server's own. */
@@ -28,7 +37,10 @@ export const publishedKeys = (): TrustedKeys => ({
   pipelineJwksOf: ({ jwksUrl }) => jwksUrl,
   jiveJwks: JIVE_JWKS_URL,
   jiveAccessJwks: JIVE_JWKS_URL,
-  maybeOwn: Option.map(ownIssuerOfServer(), (issuer) => ({ issuer, jwks: `${issuer}${ORGANIZATION_WORKER_JWKS_PATH}` })),
+  maybeOwn: Option.map(ownIssuerOfServer(), (issuer) => ({
+    issuer,
+    jwks: `${issuer}${ORGANIZATION_WORKER_JWKS_PATH}`,
+  })),
 });
 
 interface TrustingOrganization {
@@ -53,7 +65,11 @@ interface TrustingOrganization {
  * issuer or another audience is no identity at all.
  */
 export const organizationAuthConfig = ({ organization, installed }: TrustingOrganization) =>
-  organizationAuthConfigWithKeys({ organization, installed, ...publishedKeys() });
+  organizationAuthConfigWithKeys({
+    organization,
+    installed,
+    ...publishedKeys(),
+  });
 
 /** `organizationAuthConfig` with other keys than the published ones, as a test that signs its own tokens needs. */
 export const organizationAuthConfigWithKeys = (input: TrustingOrganization & TrustedKeys) => ({

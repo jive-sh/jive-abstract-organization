@@ -6,7 +6,7 @@ import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims";
 import { findComponentFunction } from "../app/connectors/component-function";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import type { InstalledConnector } from "../app/connectors/inventory";
-import { WORKER_ISSUER } from "../app/worker-access/claims";
+import { WORKER_ISSUER } from "@jive-sh/workflow-platform";
 import { NULL } from "./callers";
 import { GITHUB_ACTIONS_ISSUER, older, PLAIN, WITH_GITHUB } from "./github-pipeline";
 import schema from "./keys/convex/schema";

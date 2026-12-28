@@ -11,11 +11,7 @@ import ts from "typescript";
  *
  * To fix a failure, let the connector declare what differs. Don't add an exception.
  */
-const EXCEPTIONS: Readonly<Record<string, string>> = {
-  // https://github.com/jive-sh/jive-abstract-organization/issues/15
-  "app/compute/prepare.ts": "compute on DigitalOcean",
-  "app/workflows/organization-resources.ts": "compute on DigitalOcean",
-};
+const EXCEPTIONS: Readonly<Record<string, string>> = {};
 
 /** The systems Jive has connectors for. A comparison with any other name is caught by what it is compared with. */
 const PROVIDERS = ["github", "npm", "cloudflare", "digitalocean", "convex", "jira", "maple", "typesafe"];

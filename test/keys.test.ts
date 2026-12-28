@@ -25,8 +25,7 @@ import {
   SSH_KEY_COMMENT,
   sshKeyBinding,
 } from "../app/keys/index";
-import { WORKER_ISSUER } from "../app/worker-access/claims";
-import { workflowHolder } from "../app/compute/launcher-tables";
+import { WORKER_ISSUER, workflowHolder } from "@jive-sh/workflow-platform";
 import { GITHUB_ACTIONS_ISSUER } from "./github-pipeline";
 import * as keys from "./keys/convex/keys";
 import * as keysNoWorkers from "./keys/convex/keysNoWorkers";
