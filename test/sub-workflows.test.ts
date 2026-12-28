@@ -4,7 +4,7 @@ import { componentsGeneric, makeFunctionReference } from "convex/server";
 import { convexTest } from "convex-test";
 import { Array, Option, Order, Schema } from "effect";
 import { componentFunction } from "../app/connectors/component-function";
-import { WORKER_ISSUER } from "../app/worker-access/claims";
+import { seedSyncedSession } from "./synced-session-fixture";
 import { NULL } from "./callers";
 import { platformModules, platformSchema } from "./platform-component";
 import schema from "./sub-workflows/convex/schema";
@@ -18,7 +18,6 @@ const NAMES = ["answerQuestion", "delegate", "askEach", "delegateToMissing", "ti
 const Fields = Schema.Record(Schema.String, Schema.Unknown);
 const Task = Schema.Struct({ fields: Fields, places: Schema.Array(Schema.Struct({ place: Schema.String })) });
 const Child = Schema.Struct({ run: Schema.String, task: Schema.Struct({ id: Schema.String, fields: Fields }) });
-const owner = { issuer: WORKER_ISSUER, subject: "account", organization: "acme", role: "owner" };
 
 const start = async () => {
   const app = convexTest(schema, {
@@ -51,11 +50,16 @@ const start = async () => {
     app.mutation(makeFunctionReference<"mutation">("workflows:take"), { worker: "worker-1", steps: [{ workflow, step: "work" }], leaseMs: 60_000 });
   const takeChild = async () => Schema.decodeUnknownSync(Child)(await take());
   const completeChild = (run: string, endState: string, more: object = {}) => change("complete", { workflow: "answerQuestion", run, endState, ...more });
+  const ownerToken = await seedSyncedSession(app.run.bind(app), {
+    organization: "acme",
+    accountId: "account",
+    isAdmin: true,
+  });
   const asOwner = {
     read: (name: string, args: object = {}): Promise<unknown> =>
-      app.withIdentity(owner).query(makeFunctionReference<"query">(`workflowView:${name}`), { ...args }),
+      app.query(makeFunctionReference<"query">(`workflowView:${name}`), { ...args, sessionToken: ownerToken }),
     pause: (paused: boolean): Promise<unknown> =>
-      app.withIdentity(owner).mutation(makeFunctionReference<"mutation">("workflowView:setWorkflowPause"), { paused }),
+      app.mutation(makeFunctionReference<"mutation">("workflowView:setWorkflowPause"), { paused, sessionToken: ownerToken }),
   };
   await act("workflows:register");
   return { app, component, settle, act, change, read, createTask, taskOf, placesOf, take, takeChild, completeChild, asOwner };

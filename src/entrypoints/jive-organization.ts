@@ -49,7 +49,18 @@ const program = Effect.gen(function* () {
       maybeDeployKey: maybeVariable("CONVEX_DEPLOY_KEY"),
       maybeAdminKey: maybeVariable("CONVEX_SELF_HOSTED_ADMIN_KEY"),
     });
-    const status = yield* bootstrapOrganization({ ...request, abstractDirectory: path.resolve(root, maybeAbstractDirectory.value), base });
+    const maybeSessionSyncSecret = Option.map(
+      Option.filter(maybeVariable("JIVE_SESSION_SYNC_SECRET"), (value) => value.trim() !== ""),
+      Redacted.make,
+    );
+    const maybeCreatorAccountId = Option.filter(maybeVariable("JIVE_BOOTSTRAP_CREATOR_ACCOUNT_ID"), (value) => value.trim() !== "");
+    const status = yield* bootstrapOrganization({
+      ...request,
+      abstractDirectory: path.resolve(root, maybeAbstractDirectory.value),
+      base,
+      maybeSessionSyncSecret,
+      maybeCreatorAccountId,
+    });
     return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify({ status })}\n`));
   }
   const manifestText = yield* fileSystem.readFileString(path.join(root, "package.json"));

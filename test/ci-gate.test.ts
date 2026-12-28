@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Option, Struct } from "effect";
-import { organizationAuthConfig, organizationAuthConfigWithKeys, publishedKeys, JIVE_JWKS_URL } from "../app/auth-config";
+import { organizationAuthConfig, organizationAuthConfigWithKeys, publishedKeys } from "../app/auth-config";
 import { callerOf } from "../app/callers";
 import { JOB_TOKEN_MAX_AGE_MS, pipelineCiJobOf, pipelineIdentitiesOf, pipelineJobOf, type GateExpectation } from "../app/ci-gate/claims";
 import { NULL } from "./callers";
@@ -168,24 +168,11 @@ describe("the narrower gate for the pipeline's other jobs", () => {
 });
 
 describe("callers who are people", () => {
-  const person = { issuer: "https://api.jive.sh", subject: "account-7", organization: "jive-sh", role: "owner" };
+  const legacyPersonJwt = { issuer: "https://api.jive.sh", subject: "account-7", organization: "jive-sh", role: "owner" };
 
-  test("a token Jive signed for this organization names the account and its role", () => {
-    expect(caller(person)).toEqual({ status: "allowed", caller: { kind: "person", holder: "account:account-7", account: "account-7", role: "owner" } });
-    expect(caller({ ...person, role: "member" })).toMatchObject({ status: "allowed", caller: { role: "member" } });
-  });
-
-  const work = { purpose: "work", device: "d", deviceName: "box", workflows: ["flow"] };
-  test.each([
-    { name: "another organization's", claims: { ...person, organization: "other" } },
-    { name: "a worker's, which has no role", claims: { ...Struct.omit(person, ["role"]), ...work } },
-    { name: "a worker's that claims a role", claims: { ...person, ...work } },
-    { name: "one that names a purpose alone", claims: { ...person, purpose: "work" } },
-    { name: "one that names a device alone", claims: { ...person, device: "d" } },
-    { name: "a role Jive never gives", claims: { ...person, role: "admin" } },
-    { name: "no account", claims: { ...person, subject: "" } },
-  ])("$name is refused", ({ claims }) => {
-    expect(caller(claims).status).toBe("refused");
+  test("legacy Jive-signed person JWTs are refused (people authenticate via push-synced sessions)", () => {
+    expect(caller(legacyPersonJwt).status).toBe("refused");
+    expect(caller({ ...legacyPersonJwt, role: "member" }).status).toBe("refused");
   });
 
   test("a GitHub token claiming a role is still only a job, and only if the gate lets it in", () => {
@@ -196,25 +183,20 @@ describe("callers who are people", () => {
 });
 
 describe("the organization's auth config", () => {
-  test("trusts GitHub Actions jobs and Jive's workers for this organization's audience, and Jive's access tokens for its own", () => {
+  test("trusts GitHub Actions jobs for this organization's audience and zero Jive central JWT providers", () => {
     expect(organizationAuthConfig({ organization: "jive-sh", installed: WITH_GITHUB }).providers).toEqual([
       { type: "customJwt", issuer: GITHUB_ACTIONS_ISSUER, jwks: GITHUB_ACTIONS_JWKS_URL, algorithm: "RS256", applicationID: "jive-organization:jive-sh" },
-      { type: "customJwt", issuer: "https://api.jive.sh", jwks: JIVE_JWKS_URL, algorithm: "ES256", applicationID: "jive-organization:jive-sh" },
-      { type: "customJwt", issuer: "https://api.jive.sh", jwks: JIVE_JWKS_URL, algorithm: "ES256", applicationID: "jive-organization-access:jive-sh" },
     ]);
-    expect(JIVE_JWKS_URL).toBe("https://adventurous-viper-740.convex.site/.well-known/jwks.json");
   });
 
-  test("takes other key sets in place of GitHub's and Jive's, each its own", () => {
+  test("takes other key sets in place of GitHub's", () => {
     const providers = organizationAuthConfigWithKeys({
       ...publishedKeys(),
       organization: "o",
       installed: WITH_GITHUB,
       pipelineJwksOf: () => "data:github",
-      jiveJwks: "data:jive",
-      jiveAccessJwks: "data:access",
     }).providers;
-    expect(providers.map(({ jwks }) => jwks)).toEqual(["data:github", "data:jive", "data:access"]);
+    expect(providers.map(({ jwks }) => jwks)).toEqual(["data:github"]);
   });
 });
 

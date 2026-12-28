@@ -8,7 +8,6 @@ import {
   paginationOptsValidator,
   queryGeneric,
   type ActionBuilder,
-  type Auth,
   type MutationBuilder,
   type QueryBuilder,
 } from "convex/server";
@@ -29,6 +28,7 @@ import {
   type WorkflowGraph,
 } from "@jive-sh/workflow-platform";
 import { provisionResource } from "../compute/provision";
+import type { SessionSyncAuthCtx } from "../session-sync/index";
 import { TEAM_AUTH_DEFAULTS, type TeamAuthCtx, type TeamAuthSettings } from "../teams/index";
 import { WORKFLOW_FUNCTIONS_MODULE } from "../../src/shared/organization-workflows";
 import { workflowsPaused } from "./admission";
@@ -112,8 +112,10 @@ export const workflowFunctions = (input: WorkflowInstallation, teams: TeamAuthSe
   const take = taskTaker(installation);
   const readResourceOfRun = runResourceReader(installation);
   const callResource = runResourceCaller(installation);
-  const member = (ctx: TeamAuthCtx & { readonly auth: Auth }) => requireWorkflowPerson(ctx, { organization, ownerOnly: false }, teams);
-  const owner = (ctx: TeamAuthCtx & { readonly auth: Auth }) => requireWorkflowPerson(ctx, { organization, ownerOnly: true }, teams);
+  const member = (ctx: TeamAuthCtx & SessionSyncAuthCtx, sessionToken?: string) =>
+    requireWorkflowPerson(ctx, { organization, ownerOnly: false, ...Record.getSomes({ sessionToken: Option.fromUndefinedOr(sessionToken) }) }, teams);
+  const owner = (ctx: TeamAuthCtx & SessionSyncAuthCtx, sessionToken?: string) =>
+    requireWorkflowPerson(ctx, { organization, ownerOnly: true, ...Record.getSomes({ sessionToken: Option.fromUndefinedOr(sessionToken) }) }, teams);
   /** A task's fields with some of them changed, as Convex stores them. */
   const changedFields = (workflow: string, { fields }: { readonly fields: unknown }, changes: unknown) =>
     checkedFields(workflow, Object.assign({}, fields, changes));
@@ -126,44 +128,44 @@ export const workflowFunctions = (input: WorkflowInstallation, teams: TeamAuthSe
   return {
     /** The organization's installed workflows, for a member signed in directly to this server. */
     list: query({
-      args: {},
-      handler: async (ctx) => {
-        await member(ctx);
+      args: { sessionToken: v.optional(v.string()) },
+      handler: async (ctx, { sessionToken }) => {
+        await member(ctx, sessionToken);
         return readInstalledOverview(ctx, list);
       },
     }),
     /** A member reads an installed workflow's declarations and effective bindings. */
     requirements: query({
-      args: { workflow: v.string() },
+      args: { workflow: v.string(), sessionToken: v.optional(v.string()) },
       returns: v.array(resourceRequirementWithUseValidator),
-      handler: async (ctx, { workflow }) => {
-        await member(ctx);
+      handler: async (ctx, { workflow, sessionToken }) => {
+        await member(ctx, sessionToken);
         return resources.requirementsWithUse(ctx, installed(workflow).definition.name);
       },
     }),
     /** A member previews resource needs, including for a package the organization is considering installing. */
     checkNeeds: query({
-      args: { workflows: v.array(workflowNeedsInput) },
+      args: { workflows: v.array(workflowNeedsInput), sessionToken: v.optional(v.string()) },
       returns: v.array(workflowNeedsResult),
-      handler: async (ctx, { workflows }) => {
-        await member(ctx);
+      handler: async (ctx, { workflows, sessionToken }) => {
+        await member(ctx, sessionToken);
         return checkWorkflowNeeds(ctx, inventory, workflows);
       },
     }),
     bind: mutation({
-      args: resourceBindingArgs,
+      args: { ...resourceBindingArgs, sessionToken: v.optional(v.string()) },
       returns: v.null(),
-      handler: async (ctx, args) => {
-        await owner(ctx);
+      handler: async (ctx, { sessionToken, ...args }) => {
+        await owner(ctx, sessionToken);
         await resources.bind(ctx, args);
         return answerNull();
       },
     }),
     unbind: mutation({
-      args: { workflow: v.string(), resource: v.string() },
+      args: { workflow: v.string(), resource: v.string(), sessionToken: v.optional(v.string()) },
       returns: v.null(),
-      handler: async (ctx, args) => {
-        await owner(ctx);
+      handler: async (ctx, { sessionToken, ...args }) => {
+        await owner(ctx, sessionToken);
         await resources.unbind(ctx, args);
         return answerNull();
       },
@@ -346,15 +348,19 @@ export const workflowFunctions = (input: WorkflowInstallation, teams: TeamAuthSe
     }),
     /** Activity reads never reserve a slot. Only the reporting account can see its latest device snapshot. */
     modelGroups: internalQuery({
-      args: { workflow: v.string() },
-      handler: async (ctx, { workflow }) => {
+      args: { workflow: v.string(), account: v.optional(v.string()), sessionToken: v.optional(v.string()) },
+      handler: async (ctx, { workflow, account, sessionToken }) => {
         const { component, definition } = installed(workflow);
         const local = declarations.workerResources(workflow);
         const names = Object.values(groupsOf(definition.graph)).flatMap(({ choices }) => choices.map(({ resource }) => resource));
         const read = async (maybeReport: Option.Option<ModelReport>) =>
           models.readGroups(ctx, workflow, await resources.boundAmong(ctx, workflow, names), maybeReport);
         if (local.length === 0) return read(Option.none());
-        await member(ctx);
+        let maybeAccount = Option.filter(Option.fromUndefinedOr(account), (value) => value.length > 0);
+        if (Option.isNone(maybeAccount)) {
+          const caller = await member(ctx, sessionToken);
+          maybeAccount = Option.some(caller.account);
+        }
         const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow }));
         const maybeCurrent = Option.filter(
           Option.all({ source: findPackage(definition), registered: maybeRegistered }),
@@ -363,8 +369,7 @@ export const workflowFunctions = (input: WorkflowInstallation, teams: TeamAuthSe
             compareValues(registered.graph, definition.graph) === 0,
         );
         if (Option.isNone(maybeCurrent)) return answerNull();
-        const maybeIdentity = Option.fromNullOr(await ctx.auth.getUserIdentity());
-        const maybeSaved = Option.isSome(maybeIdentity) ? await models.findReport(ctx, workflow, maybeIdentity.value.subject) : Option.none();
+        const maybeSaved = Option.isSome(maybeAccount) ? await models.findReport(ctx, workflow, maybeAccount.value) : Option.none();
         const maybeLive = Option.filter(maybeSaved, ({ expiresAt, version }) => expiresAt > Date.now() && version === maybeCurrent.value.source.version);
         return read(Option.map(maybeLive, (saved) => ({ ...saved, offers: permittedOffers(definition.graph, local, saved.offers) })));
       },

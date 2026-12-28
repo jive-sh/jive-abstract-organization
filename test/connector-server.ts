@@ -16,9 +16,12 @@ import { CI_HTTP_DEFAULTS, installCiHttp } from "../app/ci-gate/http";
 import { connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import type { InstalledConnector } from "../app/connectors/inventory";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
 import { resourceTables } from "../app/workflows/resources";
 import { ORGANIZATION, NULL, owner, member, buildJob } from "./callers";
 import { PLAIN } from "./github-pipeline";
+import { isTestSyncedCaller, seedSyncedCallerToken } from "./synced-session-fixture";
 
 /**
  * An organization's server as the command line and CI jobs reach it: the organization's own functions over its tables,
@@ -190,10 +193,16 @@ export const start = async (server: Server) => {
     operations: functions.ci,
     maybePipelineJwks: Option.some(PIPELINE_KEYS),
   });
-  const tables: GenericSchema = Option.isSome(server.maybeRows) ? { ...connectorCliTables, ...resourceTables } : {};
+  const tables: GenericSchema = {
+    ...sessionSyncTables,
+    ...teamTables,
+    ...(Option.isSome(server.maybeRows) ? { ...connectorCliTables, ...resourceTables } : {}),
+  };
   const app = convexTest(defineSchema(tables), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
     "./convex/connectors.ts": () => Promise.resolve(functions),
+    "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+    "./convex/teams.ts": () => Promise.resolve(teamFunctions({ organization: ORGANIZATION, policy: createTeamPolicy(ORGANIZATION, []), connectors: [], components: {} })),
     "./convex/http.ts": () => Promise.resolve({ default: routes }),
     ...Record.getSomes({
       "./convex/dependencies.ts": Option.map(
@@ -289,15 +298,31 @@ export const start = async (server: Server) => {
       for (const table of Object.keys(rows).filter(isTable)) for (const row of rows[table]) await db.insert(table, { ...row });
     });
   }
-  /** The functions as one caller reaches them: with their token, or with none. */
+  /** The functions as one caller reaches them: with their synced session or pipeline token, or with none. */
   const as = (maybeIdentity: Option.Option<object>) => {
-    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
+    const resolveCall = async (args: object) => {
+      if (Option.isSome(maybeIdentity) && isTestSyncedCaller(maybeIdentity.value)) {
+        const sessionToken = await seedSyncedCallerToken(app.run.bind(app), maybeIdentity.value, ORGANIZATION);
+        return { caller: app, args: { ...args, sessionToken } };
+      }
+      return {
+        caller: Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) }),
+        args: { ...args },
+      };
+    };
     return {
-      discover: (): Promise<unknown> => caller.query(makeFunctionReference<"query">("connectors:discover"), {}),
-      change: (name: "setProviderDefault" | "clearProviderDefault" | "setBinding" | "removeBinding", args: object): Promise<unknown> =>
-        caller.mutation(makeFunctionReference<"mutation">(`connectors:${name}`), { ...args }),
-      act: (name: "connect" | "pollConnect" | "disconnect" | "allow" | "on", args: object): Promise<unknown> =>
-        caller.action(makeFunctionReference<"action">(`connectors:${name}`), { ...args }),
+      discover: async (): Promise<unknown> => {
+        const { caller, args } = await resolveCall({});
+        return caller.query(makeFunctionReference<"query">("connectors:discover"), args);
+      },
+      change: async (name: "setProviderDefault" | "clearProviderDefault" | "setBinding" | "removeBinding", args: object): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.mutation(makeFunctionReference<"mutation">(`connectors:${name}`), withAuth);
+      },
+      act: async (name: "connect" | "pollConnect" | "disconnect" | "allow" | "on", args: object): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.action(makeFunctionReference<"action">(`connectors:${name}`), withAuth);
+      },
     };
   };
   /** The rows of one table, without what Convex adds and when they were written. */

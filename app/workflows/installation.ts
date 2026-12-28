@@ -1,6 +1,7 @@
 import { ConvexError } from "convex/values";
 import { Result } from "effect";
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory";
+import type { SessionSyncModel } from "../session-sync/index";
 import type { TeamModel } from "../teams/index";
 import type { AdmissionModel } from "./admission";
 import { WorkflowDeclarations } from "./declarations";
@@ -15,7 +16,7 @@ import type { SpendingModel } from "./spending-limit";
 import { encodedTaskFields } from "./task-fields";
 
 /** The tables the functions over an organization's workflows read and write. */
-export type WorkflowModel = ResourceDataModel & SpendingModel & AdmissionModel & TeamModel;
+export type WorkflowModel = ResourceDataModel & SpendingModel & AdmissionModel & TeamModel & SessionSyncModel;
 
 export interface WorkflowInstallation {
   /** The model resources each workflow's own workers provide, by the workflow's name: `{}` where every model is a connector's. */

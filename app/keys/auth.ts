@@ -1,12 +1,15 @@
 import type { Auth } from "convex/server";
 import { ConvexError } from "convex/values";
 import { Option, Record } from "effect";
-import { callerOf, type Caller } from "../callers";
+import { resolvePersonCaller, type PersonCaller } from "../callers";
 import { findLiveLaunch, type LaunchReader } from "../compute/launcher-tables";
+import type { SessionSyncAuthCtx } from "../session-sync/index";
 import {
+  ADMIN_TEAM,
   TEAM_AUTH_DEFAULTS,
   authorizePersonCapability,
   hasPasskeyPermission,
+  lookupAccountTeams,
   resolvePersonTeams,
   type OrgCapability,
   type TeamAuthCtx,
@@ -16,27 +19,21 @@ import { workerOf, type Worker } from "../worker-access/claims";
 import { ownIssuerOfServer } from "../worker-access/organization-tokens";
 
 /**
- * Authorization for organization passkey and SSH key APIs. Reuses the organization's existing `callerOf` and
- * `workerOf` JWT verification (from `organizationAuthConfig`) with zero new auth schemes, and enforces IaC team
- * permissions when `teams` is supplied:
- * - Signed-in people (`organizations:accessToken`, `jive-organization-access:<org>`):
- *   - Without `teams` (legacy): `owner` may create/list/sign passkeys and read/sign SSH; `member` may read metadata.
- *   - With `teams`: authorized via org Convex team memberships (`keys:read`, `keys:manage`, `keys:signPasskey`,
- *     `keys:signSsh`, or per-`rpId` `orgPermissions.keys.passkey(rpId, "read" | "sign")`).
- * - Automated workers (`jive-organization:<org>` or `jive-organization-worker:<org>`, purpose `work`):
- *   - Never allowed to create passkeys, list all passkeys, read the SSH key, or sign SSH.
- *   - Allowed to call `lookupPasskey` and `signPasskeyAssertion` ONLY for an `rpId` explicitly granted to one of the
- *     worker's workflows via `workerPasskeyRpIds`. Compute workers (`compute:<worker>`) must also have a live launch
- *     row in `computeLaunches` for this organization.
- * - Unauthenticated callers, wrong-org tokens, CI jobs and `intake` workers are refused on every public API.
+ * Authorization for organization passkey and SSH key APIs:
+ * - Signed-in people authenticate via derived per-organization `sessionToken` (`syncedSessions`) and are authorized
+ *   locally via `organizationTeamMemberships` (`teams`).
+ * - Compute workers (`jive-organization-worker:<org>`, purpose `work`, `device: "compute:..."`) authenticate via
+ *   `ctx.auth.getUserIdentity()` + `workerOf` + live `computeLaunches` row, restricted strictly to `workerPasskeyRpIds`.
+ * - Unauthenticated callers, wrong-org tokens, CI jobs, and unauthorized accounts are refused.
  */
 
-export type AuthCtx = TeamAuthCtx & { readonly auth: Auth };
+export type AuthCtx = TeamAuthCtx & SessionSyncAuthCtx & { readonly auth: Auth };
 
-export type KeyPersonCaller = Extract<Caller, { readonly kind: "person" }>;
+export type KeyPersonCaller = PersonCaller;
 
 export type PasskeyCaller =
-  { readonly kind: "person"; readonly caller: KeyPersonCaller } | { readonly kind: "worker"; readonly worker: Worker; readonly isCompute: boolean };
+  | { readonly kind: "person"; readonly caller: KeyPersonCaller }
+  | { readonly kind: "worker"; readonly worker: Worker; readonly isCompute: boolean };
 
 /** The sites (`rpId`) each workflow's `work` workers may use the organization's passkeys on, by the workflow's name. */
 export type WorkerPasskeyRpIds = Readonly<Record<string, ReadonlyArray<string>>>;
@@ -45,13 +42,8 @@ const refuseAccess = (message: string): never => {
   throw new ConvexError({ tag: "KeyAccessRefused", message });
 };
 
-/** Who an identity is among the organization's people: no pipeline is trusted here, so a CI job is nobody. */
-const personOrRefusal = (maybeIdentity: Parameters<typeof callerOf>[0], organization: string) =>
-  callerOf(maybeIdentity, { organization, maybeGithubOwnerId: Option.none(), now: Date.now(), pipelineIdentities: [] });
-
 /**
- * Requires a signed-in person of `organization` via `callerOf`, authorized via `teams` when provided (or `ownerOnly`
- * fallback for legacy organizations without `teams`).
+ * Requires a signed-in person of `organization` via `syncedSessions`, authorized via local `organizationTeamMemberships`.
  */
 export const requireKeyPerson = async (
   ctx: AuthCtx,
@@ -59,11 +51,15 @@ export const requireKeyPerson = async (
     readonly organization: string;
     readonly ownerOnly: boolean;
     readonly capability: OrgCapability;
+    readonly sessionToken?: string;
   },
   teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS,
 ): Promise<KeyPersonCaller> => {
-  const answer = personOrRefusal(Option.fromNullOr(await ctx.auth.getUserIdentity()), input.organization);
-  if (answer.status !== "allowed" || answer.caller.kind !== "person") {
+  const answer = await resolvePersonCaller(ctx, {
+    organization: input.organization,
+    maybeSessionToken: Option.fromUndefinedOr(input.sessionToken),
+  });
+  if (answer.status !== "allowed") {
     return refuseAccess(
       input.ownerOnly ? "Only an owner of this organization may use this key operation." : "Only a member of this organization may read its keys.",
     );
@@ -86,8 +82,8 @@ export const requireKeyPerson = async (
 };
 
 /**
- * Requires either a signed-in person of `organization` via `callerOf` (checked against `teams` when supplied, including
- * per-`rpId` passkey permissions, or `allowMember` fallback), or a `work` worker authorized for `rpId`.
+ * Requires either a signed-in person of `organization` via `syncedSessions` (checked against local team memberships /
+ * per-`rpId` passkey permissions), or an organization-signed compute worker authorized for `rpId`.
  */
 export const requirePasskeyCaller = async (
   ctx: AuthCtx,
@@ -96,13 +92,21 @@ export const requirePasskeyCaller = async (
     readonly rpId: string;
     readonly allowMember: boolean;
     readonly workerPasskeyRpIds: WorkerPasskeyRpIds;
+    readonly sessionToken?: string;
   },
   teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS,
 ): Promise<PasskeyCaller> => {
-  const maybeIdentity = Option.fromNullOr(await ctx.auth.getUserIdentity());
-  const answer = personOrRefusal(maybeIdentity, input.organization);
-  if (answer.status === "allowed") {
-    if (answer.caller.kind !== "person") return refuseAccess("This caller may not use organization passkeys.");
+  const maybeSessionToken = Option.fromUndefinedOr(input.sessionToken);
+  if (Option.isSome(maybeSessionToken)) {
+    const answer = await resolvePersonCaller(ctx, {
+      organization: input.organization,
+      maybeSessionToken,
+    });
+    if (answer.status !== "allowed") {
+      return refuseAccess(
+        input.allowMember ? "Only a member of this organization may read its passkeys." : "Only an owner of this organization may sign with its passkeys.",
+      );
+    }
     if (Option.isSome(teams.maybeTeams)) {
       const policy = teams.maybeTeams.value;
       const effectiveTeams = await resolvePersonTeams(ctx, {
@@ -119,8 +123,15 @@ export const requirePasskeyCaller = async (
             : "You do not belong to a team permitted to sign with this passkey.",
         );
       }
-    } else if (!input.allowMember && answer.caller.role !== "owner") {
-      return refuseAccess("Only an owner of this organization may sign with its passkeys.");
+    } else if (!input.allowMember) {
+      const lookup = await lookupAccountTeams(ctx, {
+        organization: input.organization,
+        account: answer.caller.account,
+        teamsModule: teams.teamsModule,
+      });
+      if (!lookup.teams.includes(ADMIN_TEAM)) {
+        return refuseAccess("Only an owner of this organization may sign with its passkeys.");
+      }
     }
     return { kind: "person", caller: answer.caller };
   }
@@ -131,6 +142,7 @@ export const requirePasskeyCaller = async (
     );
   }
 
+  const maybeIdentity = Option.fromNullOr(await ctx.auth.getUserIdentity());
   // workerOf refuses by throwing, and says the same to every caller: here a caller hears about passkeys instead.
   const maybeWorker = Option.liftThrowable(workerOf)(maybeIdentity, { organization: input.organization, purpose: "work", maybeOwnIssuer: ownIssuerOfServer() });
   if (Option.isNone(maybeWorker)) return refuseAccess("This caller may not use organization passkeys.");

@@ -136,9 +136,9 @@ export const connectorFunctions = (
 
   const call = async (
     ctx: GenericActionCtx<GenericDataModel>,
-    args: { readonly connection: string; readonly module: string; readonly function: string; readonly args: unknown },
+    args: { readonly connection: string; readonly module: string; readonly function: string; readonly args: unknown; readonly maybeSessionToken?: Option.Option<string> },
   ): Promise<unknown> => {
-    const who = await callerOfCall(ctx, { organization, pipelineIdentities });
+    const who = await callerOfCall(ctx, { organization, pipelineIdentities, maybeSessionToken: args.maybeSessionToken ?? Option.none() });
     if (who.status !== "allowed") return refused(who.reason);
     const target = await resourceFunctionOf({
       findAddress: () => findOwnConnection(ctx, args.connection),
@@ -178,9 +178,10 @@ export const connectorFunctions = (
       readonly connection: string;
       readonly grant: Grant;
       readonly maybeIdToken: Option.Option<string>;
+      readonly maybeSessionToken?: Option.Option<string>;
     },
   ): Promise<unknown> => {
-    const who = await callerOfCall(ctx, { organization, pipelineIdentities });
+    const who = await callerOfCall(ctx, { organization, pipelineIdentities, maybeSessionToken: args.maybeSessionToken ?? Option.none() });
     if (who.status !== "allowed") return refused(who.reason);
     if (who.caller.kind !== "job") return refused("a credential is made for a job of the CI gate, never a person");
     const maybeAddress = await findOwnConnection(ctx, args.connection);
@@ -226,9 +227,10 @@ export const connectorFunctions = (
         connectionId: v.optional(v.string()),
         connection: v.optional(v.string()),
         forgetUnreadable: v.optional(v.boolean()),
+        sessionToken: v.optional(v.string()),
       },
       handler: async (ctx, args) => {
-        const who = await callerOfCall(ctx, { organization, pipelineIdentities });
+        const who = await callerOfCall(ctx, { organization, pipelineIdentities, maybeSessionToken: Option.fromUndefinedOr(args.sessionToken) });
         if (who.status !== "allowed") return refused(who.reason);
         if (who.caller.kind !== "person") return refused("Only an owner can disconnect an account.");
         const canManage = await authorizePersonCapability(ctx, {
@@ -295,9 +297,10 @@ export const connectorFunctions = (
         connection: v.string(),
         holder: v.union(v.object({ repository: v.string() }), v.object({ ciRepository: v.string() }), v.object({ account: v.literal("self") })),
         grants: v.array(v.object({ resourceType: v.string(), instance: v.string(), permission: v.string(), immutableId: v.optional(v.string()) })),
+        sessionToken: v.optional(v.string()),
       },
       handler: async (ctx, args): Promise<unknown> => {
-        const who = await callerOfCall(ctx, { organization, pipelineIdentities });
+        const who = await callerOfCall(ctx, { organization, pipelineIdentities, maybeSessionToken: Option.fromUndefinedOr(args.sessionToken) });
         if (who.status !== "allowed") return refused(who.reason);
         if (who.caller.kind !== "person") return refused("Only an owner of this organization may grant.");
         const canGrant = await authorizePersonCapability(ctx, {
@@ -420,22 +423,23 @@ export const connectorFunctions = (
      * organization's own deploy job fails the deploy. It says nothing a caller doesn't already hold.
      */
     caller: query({
-      args: {},
-      handler: async (ctx) => {
-        const who = await callerOfCall(ctx, { organization, pipelineIdentities });
+      args: { sessionToken: v.optional(v.string()) },
+      handler: async (ctx, { sessionToken }) => {
+        const who = await callerOfCall(ctx, { organization, pipelineIdentities, maybeSessionToken: Option.fromUndefinedOr(sessionToken) });
         if (who.status !== "allowed") return refused(who.reason);
         return { status: "allowed" as const, kind: who.caller.kind, holder: who.caller.holder };
       },
     }),
     /**
-     * Calls one function of one of the organization's connections for a job the CI gate let in or a person Jive signed a
-     * token for: a resource type's function (`repositories.get`, `workers.create`), never the connection's own or `setup`.
-     * The connector is given the connection and the caller, as this server read them, and checks the caller's grant on what
-     * the call touches before it opens the credential; the credential itself never leaves the connector.
+     * Calls one function of one of the organization's connections for a job the CI gate let in or a person authenticated
+     * via synced session: a resource type's function (`repositories.get`, `workers.create`), never the connection's own
+     * or `setup`. The connector is given the connection and the caller, as this server read them, and checks the
+     * caller's grant on what the call touches before it opens the credential; the credential itself never leaves the connector.
      */
     call: action({
-      args: { connection: v.string(), module: v.string(), function: v.string(), args: v.optional(v.any()) },
-      handler: async (ctx, { args, ...named }) => await call(ctx, { ...named, args }),
+      args: { connection: v.string(), module: v.string(), function: v.string(), args: v.optional(v.any()), sessionToken: v.optional(v.string()) },
+      handler: async (ctx, { args, sessionToken, ...named }) =>
+        await call(ctx, { ...named, args, maybeSessionToken: Option.fromUndefinedOr(sessionToken) }),
     }),
     /**
      * A credential for a job the CI gate let in, made by the connection's connector for one grant the job's repository
@@ -447,8 +451,15 @@ export const connectorFunctions = (
         connection: v.string(),
         grant: v.object({ resourceType: v.string(), instance: v.string(), permission: v.string() }),
         idToken: v.optional(v.string()),
+        sessionToken: v.optional(v.string()),
       },
-      handler: async (ctx, args) => await issue(ctx, { connection: args.connection, grant: args.grant, maybeIdToken: Option.fromUndefinedOr(args.idToken) }),
+      handler: async (ctx, args) =>
+        await issue(ctx, {
+          connection: args.connection,
+          grant: args.grant,
+          maybeIdToken: Option.fromUndefinedOr(args.idToken),
+          maybeSessionToken: Option.fromUndefinedOr(args.sessionToken),
+        }),
     }),
   };
 

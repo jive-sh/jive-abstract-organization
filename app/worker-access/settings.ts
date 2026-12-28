@@ -1,6 +1,8 @@
 import type { DefaultFunctionArgs, FunctionReference, FunctionType, FunctionVisibility } from "convex/server";
 import { Option } from "effect";
+import { TEAM_AUTH_DEFAULTS, type TeamAuthSettings } from "../teams/index";
 import type { WorkerModelResources } from "../workflows/model-offers";
+import type { WorkerPurpose } from "./claims";
 
 /** A function by its app's generated API, or by `makeFunctionReference`, whose type calls every function public. */
 export type Reference<Type extends FunctionType> = FunctionReference<Type, FunctionVisibility, DefaultFunctionArgs, unknown>;
@@ -32,7 +34,7 @@ export interface FeedbackSettings {
   readonly earlierTriesFile: string;
 }
 
-export interface WorkerAccessInput {
+export interface WorkerAccessInput extends Partial<TeamAuthSettings> {
   /** The one pool this organization's compute workers may belong to, or none where any may work. Trusted connector setting, never supplied by the worker. */
   readonly maybeWorkerScopedPool: Option.Option<string>;
   /** The Jive organization whose server this is. */
@@ -46,6 +48,8 @@ export interface WorkerAccessInput {
   readonly workerModelResources: WorkerModelResources;
   /** With none, no feedback item is taken. */
   readonly maybeFeedback: Option.Option<FeedbackSettings>;
+  /** Optional per-purpose workflow allowlist for synced-session local workers; when absent, authorized local workers may serve any installed workflow. */
+  readonly maybeWorkerWorkflows?: Option.Option<Readonly<Record<WorkerPurpose, ReadonlyArray<string>>>>;
 }
 
 /**
@@ -53,7 +57,8 @@ export interface WorkerAccessInput {
  * first: `{ ...WORKER_ACCESS_DEFAULTS, organization, … }`. It leaves out `maybeWorkerScopedPool` and
  * `requirePackageVersionFor`, since a worker may do more without them: an organization always says which it means.
  */
-export const WORKER_ACCESS_DEFAULTS: Pick<WorkerAccessInput, "workerModelResources" | "maybeFeedback"> = {
+export const WORKER_ACCESS_DEFAULTS: Pick<WorkerAccessInput, "workerModelResources" | "maybeFeedback" | "maybeTeams" | "teamsModule"> = {
   workerModelResources: {},
   maybeFeedback: Option.none(),
+  ...TEAM_AUTH_DEFAULTS,
 };

@@ -3,18 +3,26 @@ import { ConvexError } from "convex/values";
 import { Option } from "effect";
 import type { LauncherModel } from "@jive-sh/workflow-platform";
 import { findLiveLaunch, type LaunchReader } from "../compute/launcher-tables";
+import { resolveSyncedSession, type SessionSyncModel } from "../session-sync/index";
+import { TEAM_AUTH_DEFAULTS, authorizePersonCapability, type TeamAuthSettings, type TeamModel } from "../teams/index";
 import { REFUSED, refuseWorkflow, workerOf, type Worker, type WorkerPurpose } from "./claims";
 import { ownIssuerOfServer } from "./own-issuer";
 import type { workerTables } from "./tables";
 
 type WorkerTables = DataModelFromSchemaDefinition<SchemaDefinition<typeof workerTables, true>>;
-/** The tables the worker functions keep, and the launcher's record of the compute workers it started. */
-export type WorkerModel = WorkerTables & Pick<LauncherModel, "computeLaunches">;
+/** The tables the worker functions keep, synced sessions, team memberships, and the launcher's compute workers. */
+export type WorkerModel = WorkerTables & Pick<LauncherModel, "computeLaunches"> & SessionSyncModel & TeamModel;
 
-/** What the checks read: the caller's identity, the runs devices took, and the compute workers that were started. */
+/** What the checks read: the caller's identity, synced sessions, team memberships, runs taken, and compute launches. */
 export interface WorkerCtx {
   readonly auth: Auth;
-  readonly db: LaunchReader & { query(table: "workerRuns"): QueryInitializer<WorkerTables["workerRuns"]> };
+  readonly db: LaunchReader & {
+    query(table: "workerRuns"): QueryInitializer<WorkerTables["workerRuns"]>;
+    query(table: "syncedSessions"): QueryInitializer<SessionSyncModel["syncedSessions"]>;
+    query(table: "revokedSyncedSessions"): QueryInitializer<SessionSyncModel["revokedSyncedSessions"]>;
+    query(table: "sessionSyncState"): QueryInitializer<SessionSyncModel["sessionSyncState"]>;
+    query(table: "organizationTeamMemberships"): QueryInitializer<TeamModel["organizationTeamMemberships"]>;
+  };
 }
 
 /** A run as `workerRuns` records it when a device takes it. */
@@ -29,17 +37,55 @@ export interface WorkerRun {
 /** Whether a worker is a machine the organization's launcher started, by the device its token names. */
 export const isComputeWorker = ({ device }: Worker): boolean => device.startsWith("compute:");
 
+const refuseWorker = (): never => {
+  throw new ConvexError({ tag: "WorkerRefused", message: REFUSED });
+};
+
 /**
- * The two checks every function a worker calls makes before it reads or writes anything: who the token names
- * (`worker`), and that the run it names is one this device took (`ownRun`). `workerFunctions` and the worker functions
- * of `workflowCommentFunctions` both use these, so a worker is let in by one rule.
+ * The two checks every function a worker calls makes before it reads or writes anything:
+ * 1. `worker`: authenticates either a local worker proxied through `jive-daemon` (via `sessionToken` -> `syncedSessions`
+ *    + local `organizationTeamMemberships` check for `workflows:work` or `workflows:intake`) OR an organization-signed
+ *    compute worker JWT (verified against live `computeLaunches`).
+ * 2. `ownRun`: ensures the run named is one this device took.
  */
-export const workerChecks = ({ organization }: { readonly organization: string }) => {
-  /**
-   * The worker the call's token names. A token this server signed names a compute worker its launcher started, and is
-   * refused once that worker has ended or been removed, whatever its expiry says.
-   */
-  const worker = async (ctx: WorkerCtx, purpose: WorkerPurpose): Promise<Worker> => {
+export const workerChecks = ({
+  organization,
+  teams = TEAM_AUTH_DEFAULTS,
+  maybeWorkerWorkflows = Option.none(),
+}: {
+  readonly organization: string;
+  readonly teams?: TeamAuthSettings;
+  readonly maybeWorkerWorkflows?: Option.Option<Readonly<Record<WorkerPurpose, ReadonlyArray<string>>>>;
+}) => {
+  const worker = async (ctx: WorkerCtx, purpose: WorkerPurpose, maybeSessionToken: Option.Option<string> = Option.none()): Promise<Worker> => {
+    if (Option.isSome(maybeSessionToken)) {
+      const resolved = await resolveSyncedSession(ctx, { organization, maybeSessionToken });
+      if (resolved.status !== "authenticated") return refuseWorker();
+      const { accountId, maybeDeviceId } = resolved.session;
+      const allowed = await authorizePersonCapability(ctx, {
+        organization,
+        person: { account: accountId },
+        teams,
+        capability: purpose === "work" ? "workflows:work" : "workflows:intake",
+        ownerOnlyFallback: true,
+      });
+      if (!allowed) return refuseWorker();
+      const device = Option.getOrElse(maybeDeviceId, () => `account:${accountId}`);
+      if (device.startsWith("compute:")) return refuseWorker();
+      const workflows = Option.match(maybeWorkerWorkflows, {
+        onNone: () => ["*"],
+        onSome: (byPurpose) => byPurpose[purpose],
+      });
+      if (workflows.length === 0) return refuseWorker();
+      return {
+        issuedBy: "session",
+        device,
+        deviceName: device,
+        workflows,
+        maybeAccount: Option.some(accountId),
+      };
+    }
+
     const who = workerOf(Option.fromNullOr(await ctx.auth.getUserIdentity()), { organization, purpose, maybeOwnIssuer: ownIssuerOfServer() });
     if (who.issuedBy === "organization" && isComputeWorker(who)) {
       const isAnothers = (maybeOwner: Option.Option<string>) => Option.exists(maybeOwner, (owner) => owner !== organization);
@@ -47,7 +93,7 @@ export const workerChecks = ({ organization }: { readonly organization: string }
         await findLiveLaunch(ctx.db, who.device, who.workflows),
         (launch) => !isAnothers(Option.map(Option.fromUndefinedOr(launch.receipt), (receipt) => receipt.organization)),
       );
-      if (Option.isNone(maybeLaunch)) throw new ConvexError({ tag: "WorkerRefused", message: REFUSED });
+      if (Option.isNone(maybeLaunch)) return refuseWorker();
     }
     return who;
   };

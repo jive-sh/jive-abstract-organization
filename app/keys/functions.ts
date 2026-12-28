@@ -14,8 +14,9 @@ import {
   type SchemaDefinition,
 } from "convex/server";
 import { ConvexError, v, type Infer } from "convex/values";
-import { Option, Schema } from "effect";
+import { Option, Record, Schema } from "effect";
 import type { computeLauncherTables } from "@jive-sh/workflow-platform";
+import type { sessionSyncTables } from "../session-sync/index";
 import { TEAM_AUTH_DEFAULTS, type TeamAuthSettings, type teamTables } from "../teams/index";
 import { isLiveComputeLaunch, requireKeyPerson, requirePasskeyCaller, type WorkerPasskeyRpIds } from "./auth";
 import {
@@ -47,7 +48,9 @@ const PASSKEY_KEY_NOT_INITIALIZED = "This organization has no passkey signing ke
 const SSH_KEY_NOT_INITIALIZED = "This organization has no SSH key yet.";
 
 /** What these functions read: the key tables, team memberships, and the launches a compute worker is checked against. */
-type KeyModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof keyTables & typeof computeLauncherTables & typeof teamTables, true>>;
+type KeyModel = DataModelFromSchemaDefinition<
+  SchemaDefinition<typeof keyTables & typeof computeLauncherTables & typeof teamTables & typeof sessionSyncTables, true>
+>;
 
 const action: ActionBuilder<KeyModel, "public"> = actionGeneric;
 const query: QueryBuilder<KeyModel, "public"> = queryGeneric;
@@ -312,11 +315,16 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
         rpId: v.string(),
         origin: v.optional(v.string()),
         challenge: v.optional(v.union(v.string(), v.bytes())),
+        sessionToken: v.optional(v.string()),
       },
       returns: publicPasskeyValidator,
       handler: async (ctx, args): Promise<PublicPasskey> => {
         const { rpId } = args;
-        await requireKeyPerson(ctx, { organization, ownerOnly: true, capability: "keys:manage" }, teams);
+        await requireKeyPerson(
+          ctx,
+          { organization, ownerOnly: true, capability: "keys:manage", ...Record.getSomes({ sessionToken: Option.fromUndefinedOr(args.sessionToken) }) },
+          teams,
+        );
         refuseInvalidRpId(rpId);
         const maybeOrigin = Option.fromUndefinedOr(args.origin);
         if (Option.isSome(maybeOrigin)) refuseInvalidOrigin(maybeOrigin.value, rpId);
@@ -341,10 +349,14 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
      * authorized for `rpId`.
      */
     lookupPasskey: query({
-      args: { rpId: v.string() },
+      args: { rpId: v.string(), sessionToken: v.optional(v.string()) },
       returns: lookedUpPasskeyValidator,
-      handler: async (ctx, { rpId }) => {
-        const caller = await requirePasskeyCaller(ctx, { organization, rpId, allowMember: true, workerPasskeyRpIds }, teams);
+      handler: async (ctx, { rpId, sessionToken }) => {
+        const caller = await requirePasskeyCaller(
+          ctx,
+          { organization, rpId, allowMember: true, workerPasskeyRpIds, ...Record.getSomes({ sessionToken: Option.fromUndefinedOr(sessionToken) }) },
+          teams,
+        );
         if (caller.kind === "worker" && caller.isCompute) {
           const live = await isLiveComputeLaunch(ctx.db, organization, caller.worker.device, caller.worker.workflows);
           if (!live) throw new ConvexError({ tag: "KeyAccessRefused", message: "This compute worker is no longer active." });
@@ -359,14 +371,18 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
      * signed-in organization owners and members.
      */
     listPasskeys: query({
-      args: {},
+      args: { sessionToken: v.optional(v.string()) },
       returns: v.array(publicPasskeyValidator),
-      handler: async (ctx): Promise<Array<PublicPasskey>> => {
-        await requireKeyPerson(ctx, { organization, ownerOnly: false, capability: "keys:read" }, teams);
+      handler: async (ctx, { sessionToken }): Promise<Array<PublicPasskey>> => {
+        await requireKeyPerson(
+          ctx,
+          { organization, ownerOnly: false, capability: "keys:read", ...Record.getSomes({ sessionToken: Option.fromUndefinedOr(sessionToken) }) },
+          teams,
+        );
         const rows = await ctx.db
           .query("organizationPasskeys")
           .withIndex("by_organization_rp", (q) => q.eq("organization", organization))
-          .collect();
+          .take(500);
         return rows.map(publishedPasskey).sort((a, b) => a.rpId.localeCompare(b.rpId));
       },
     }),
@@ -377,10 +393,14 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
      * Accessible to organization owners and to `work` workers scoped to `rpId` via `workerPasskeyRpIds`.
      */
     signPasskeyAssertion: action({
-      args: { rpId: v.string(), credentialId: v.string(), signedBytes: v.bytes() },
+      args: { rpId: v.string(), credentialId: v.string(), signedBytes: v.bytes(), sessionToken: v.optional(v.string()) },
       returns: v.object({ signature: v.bytes() }),
-      handler: async (ctx, { rpId, credentialId, signedBytes }): Promise<{ signature: ArrayBuffer }> => {
-        const caller = await requirePasskeyCaller(ctx, { organization, rpId, allowMember: false, workerPasskeyRpIds }, teams);
+      handler: async (ctx, { rpId, credentialId, signedBytes, sessionToken }): Promise<{ signature: ArrayBuffer }> => {
+        const caller = await requirePasskeyCaller(
+          ctx,
+          { organization, rpId, allowMember: false, workerPasskeyRpIds, ...Record.getSomes({ sessionToken: Option.fromUndefinedOr(sessionToken) }) },
+          teams,
+        );
         refuseInvalidRpId(rpId);
         refuseInvalidCredentialId(credentialId);
         refuseInvalidSignedBytes(signedBytes);
@@ -397,10 +417,14 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
 
     /** The organization's OpenSSH public key (`ssh-ed25519 ... jive.sh`), or null before initialization. */
     sshPublicKey: query({
-      args: {},
+      args: { sessionToken: v.optional(v.string()) },
       returns: v.union(v.null(), sshPublicKeyValidator),
-      handler: async (ctx) => {
-        await requireKeyPerson(ctx, { organization, ownerOnly: false, capability: "keys:read" }, teams);
+      handler: async (ctx, { sessionToken }) => {
+        await requireKeyPerson(
+          ctx,
+          { organization, ownerOnly: false, capability: "keys:read", ...Record.getSomes({ sessionToken: Option.fromUndefinedOr(sessionToken) }) },
+          teams,
+        );
         return Option.match(await findSshKey(ctx.db, organization), { onNone: answerNull, onSome: ({ publicKey }) => ({ publicKey }) });
       },
     }),
@@ -410,10 +434,14 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
      * (`string "ssh-ed25519" || string <64 bytes>`). Restricted to organization owners.
      */
     signWithSshKey: action({
-      args: { data: v.bytes() },
+      args: { data: v.bytes(), sessionToken: v.optional(v.string()) },
       returns: v.object({ signature: v.bytes() }),
-      handler: async (ctx, { data }): Promise<{ signature: ArrayBuffer }> => {
-        await requireKeyPerson(ctx, { organization, ownerOnly: true, capability: "keys:signSsh" }, teams);
+      handler: async (ctx, { data, sessionToken }): Promise<{ signature: ArrayBuffer }> => {
+        await requireKeyPerson(
+          ctx,
+          { organization, ownerOnly: true, capability: "keys:signSsh", ...Record.getSomes({ sessionToken: Option.fromUndefinedOr(sessionToken) }) },
+          teams,
+        );
         const { signature } = await signSsh(ctx, data);
         return { signature };
       },

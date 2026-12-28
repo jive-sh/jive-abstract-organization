@@ -23,8 +23,11 @@ import { connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import { connectorAppEnv, installConnectors, type ConnectorEnvManifest } from "../app/connectors/install";
 import type { InstalledConnector } from "../app/connectors/inventory";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
 import { NULL } from "./callers";
 import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./github-pipeline";
+import { isTestSyncedCaller, seedSyncedCallerToken, syncedCaller } from "./synced-session-fixture";
 
 /**
  * The organization's connector functions as Convex runs them, over registered connector components that record each
@@ -47,8 +50,8 @@ const job = {
   environment: "Production",
   iat: Math.floor(Date.now() / 1000),
 };
-const owner = { issuer: "https://api.jive.sh", subject: "account-7", organization: ORGANIZATION, role: "owner" };
-const member = { ...owner, role: "member" };
+const owner = syncedCaller({ accountId: "account-7", organization: ORGANIZATION, isAdmin: true });
+const member = syncedCaller({ accountId: "account-member", organization: ORGANIZATION, isAdmin: false });
 
 const isKeyPair = (value: unknown): value is CryptoKeyPair => Predicate.isObject(value) && "publicKey" in value && "privateKey" in value;
 
@@ -245,14 +248,41 @@ const startServer = (input: {
     operations: { ...connectors.ci, ...compute.ci },
     maybePipelineJwks: Option.some(githubJwks),
   });
-  const app = convexTest(defineSchema(connectorCliTables), {
+  const app = convexTest(defineSchema({ ...connectorCliTables, ...sessionSyncTables, ...teamTables }), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
     "./convex/connectors.ts": () => Promise.resolve(connectors),
     "./convex/compute.ts": () => Promise.resolve(compute),
+    "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+    "./convex/teams.ts": () => Promise.resolve(teamFunctions({ organization: ORGANIZATION, policy: createTeamPolicy(ORGANIZATION, []), connectors: [], components: {} })),
     "./convex/http.ts": () => Promise.resolve({ default: http }),
   });
   for (const connector of input.connectorsList) registerFakeComponent(app, connector.mount);
-  const as = (maybeIdentity: Option.Option<object>) => Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
+  const as = (maybeIdentity: Option.Option<object>) => {
+    const resolveCall = async (args: Record<string, unknown>) => {
+      if (Option.isSome(maybeIdentity) && isTestSyncedCaller(maybeIdentity.value)) {
+        const sessionToken = await seedSyncedCallerToken(app.run.bind(app), maybeIdentity.value, ORGANIZATION);
+        return { caller: app, args: { ...args, sessionToken } };
+      }
+      return {
+        caller: Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) }),
+        args,
+      };
+    };
+    return {
+      query: async (ref: Parameters<typeof app.query>[0], args: Record<string, unknown>) => {
+        const resolved = await resolveCall(args);
+        return resolved.caller.query(ref, resolved.args);
+      },
+      mutation: async (ref: Parameters<typeof app.mutation>[0], args: Record<string, unknown>) => {
+        const resolved = await resolveCall(args);
+        return resolved.caller.mutation(ref, resolved.args);
+      },
+      action: async (ref: Parameters<typeof app.action>[0], args: Record<string, unknown>) => {
+        const resolved = await resolveCall(args);
+        return resolved.caller.action(ref, resolved.args);
+      },
+    };
+  };
   const ciPost = async (path: string, body: Record<string, unknown>, bearer: string) => {
     const response = await app.fetch(path, {
       method: "POST",
@@ -652,7 +682,7 @@ describe("calling a connector through the CI gate", () => {
     const server = startServer({ connectorsList: installed, signInOf: {} });
     await callAs(server, Option.some(member), {});
     const first = Option.getOrThrow(Arr.head(toComponents()));
-    expect(first.args["caller"]).toEqual({ holder: "account:account-7", organization: ORGANIZATION });
+    expect(first.args["caller"]).toEqual({ holder: "account:account-member", organization: ORGANIZATION });
   });
 
   test.each([

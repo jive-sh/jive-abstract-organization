@@ -51,6 +51,8 @@ export interface OnRequest {
   readonly maybeWorkflow: Option.Option<string>;
   /** The action's own arguments, or nothing. */
   readonly args: unknown;
+  /** Optional derived per-organization session token for person calls. */
+  readonly maybeSessionToken?: Option.Option<string>;
 }
 
 interface Chosen {
@@ -192,7 +194,12 @@ export const onFunction = (
   };
 
   const dispatchOn = async (ctx: GenericActionCtx<GenericDataModel>, request: OnRequest): Promise<OnResult> => {
-    const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true });
+    const who = await cliCallerOf(ctx, {
+      organization,
+      pipelineIdentities,
+      allowNarrowCiJob: true,
+      maybeSessionToken: request.maybeSessionToken ?? Option.none(),
+    });
     if (who.status !== "allowed") return refused(who.reason);
     const { provider, resource, maybeWorkflow } = request;
     if (!isValidProviderName(provider) || !isValidResourceName(resource) || !isValidActionName(request.action))
@@ -272,6 +279,7 @@ export const onFunction = (
         connector: v.optional(v.string()),
         workflow: v.optional(v.string()),
         args: v.optional(v.any()),
+        sessionToken: v.optional(v.string()),
       },
       returns: onResultValidator,
       handler: async (ctx, asked): Promise<OnResult> =>
@@ -282,6 +290,7 @@ export const onFunction = (
           maybeConnector: Option.fromUndefinedOr(asked.connector),
           maybeWorkflow: Option.fromUndefinedOr(asked.workflow),
           args: asked.args,
+          maybeSessionToken: Option.fromUndefinedOr(asked.sessionToken),
         }),
     }),
   };

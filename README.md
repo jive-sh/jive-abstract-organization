@@ -9,9 +9,15 @@ implementations of the interfaces they use.
 
 This package is a library: its pipeline publishes it to npm.
 
-Jive's main server keeps accounts, sessions, organizations, memberships and roles, and never queries an organization's
-server. Everything that comes from a component dependency (connectors, workflows) lives on the organization's own
-server, built from this abstract and deployed from the organization's repository.
+Jive's main server owns user identity (accounts, passkeys, sessions), organization membership (`organizationMemberships`),
+organization creation, and billing tiers, and pushes session lifecycle events (`upsert`, `revoke`, `revokeAccount`,
+`heartbeat`, `snapshot`) to each organization's `POST /jive/session-sync` endpoint. Payloads contain ONLY
+`{ sessionId, accountId, orgTokenHash, deviceId?, expiresAt }` — never raw session tokens and never `role` or resource
+permissions. Organizations authenticate callers via O(1) lookup in `syncedSessions` (failing closed after 5 minutes
+without a sync heartbeat) and evaluate authorization locally against `organizationTeamMemberships` and IaC team
+policies. Local background workers communicate through local `jive-daemon` (zero `/worker/token` endpoint and zero
+10-minute Jive org/worker JWTs). Everything that comes from a component dependency (connectors, workflows) lives on the
+organization's own server, built from this abstract and deployed from the organization's repository.
 
 ## What it provides
 
@@ -36,17 +42,19 @@ server, built from this abstract and deployed from the organization's repository
     `installed.ts`'s `workflowNames`, read from each workflow package's `<package>/workflow-names`, a module that imports
     nothing (0.23.0). Convex evaluates `convex.config.ts` within one second on every push, so the config loads none of
     the workflows' code: the definitions, which load every step's code, stay in `installedWorkflows.ts`.
-- For `auth.config.ts`: `organizationAuthConfig({ organization, installed })`, the only callers the server knows: the
-  pipelines of each git host connector in `installed`, by the issuer and keys its identity declares (GitHub Actions:
-  issuer `https://token.actions.githubusercontent.com`, GitHub's keys, RS256), and Jive's server (issuer
-  `https://api.jive.sh`, ES256, keys at `JIVE_JWKS_URL`, the main server's `/.well-known/jwks.json`), for this
-  organization's workers (`jive-organization:<organization>`) and its people (`jive-organization-access:<organization>`).
-  Where the server knows its own address (`CONVEX_SITE_URL`, which Convex sets), it also trusts itself for its compute
-  workers (Worker access, below). Tests that sign their own tokens call
-  `organizationAuthConfigWithKeys({ ...publishedKeys(), organization, installed, jiveJwks })`, with the keys they replace
-  (0.38.0). Convex evaluates the auth config within one second when the app is pushed, so the template's
-  `auth.config.ts` imports this from `app/auth-config.js`, which loads neither the workflows nor the connectors'
-  functions.
+- For `auth.config.ts`: `organizationAuthConfig({ organization, installed })`, the only JWT callers the server trusts:
+  the pipelines of each git host connector in `installed`, by the issuer and keys its identity declares (GitHub Actions:
+  issuer `https://token.actions.githubusercontent.com`, GitHub's keys, RS256), and where the server knows its own
+  address (`CONVEX_SITE_URL`, which Convex sets), itself for its compute workers (`jive-organization-worker:<organization>`).
+  People and local machine workers authenticate via push-synced per-organization session tokens (`syncedSessions`)
+  rather than Jive-signed 10-minute JWTs. Tests that sign their own JWTs call
+  `organizationAuthConfigWithKeys({ ...publishedKeys(), organization, installed, ... })`. Convex evaluates the auth
+  config within one second when the app is pushed, so the template's `auth.config.ts` imports this from
+  `app/auth-config.js`, which loads neither the workflows nor the connectors' functions.
+- For `sessionSync.ts` and `http.ts`: `sessionSyncFunctions({ organization })` and `installSessionSyncHttp(http, { organization })`
+  mount `POST /jive/session-sync` (authenticated with `JIVE_SESSION_SYNC_SECRET` HMAC-SHA256 + ±5m replay window),
+  maintain `syncedSessions`, `revokedSyncedSessions`, and `sessionSyncState` (`sessionSyncTables`), and enforce the
+  5-minute fail-closed stale-sync cutoff (`STALE_SYNC_CUTOFF_MS`).
 - For the app's function modules:
   - `connectorFunctions({ ...CONNECTOR_DEFAULTS, organization, installed, components })`, the functions over the connectors (below).
     What an organization says of its own (`ConnectorSettings`, `signInOf` for one) follows the defaults.

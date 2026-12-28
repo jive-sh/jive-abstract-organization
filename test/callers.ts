@@ -1,8 +1,9 @@
 import { Option, Schema, Struct } from "effect";
 import { JOB_TOKEN_MAX_AGE_MS } from "../app/ci-gate/claims";
 import { GITHUB_ACTIONS_ISSUER } from "./github-pipeline";
+import { syncedCaller } from "./synced-session-fixture";
 
-/** Who may call an organization's server, and everyone who may not, each as the identity Convex verified. */
+/** Who may call an organization's server, and everyone who may not. */
 export const ORGANIZATION = "jive-sh";
 export const GITHUB_OWNER_ID = "1001";
 /** What Convex and JSON send for nothing. */
@@ -11,11 +12,11 @@ export const NULL = Schema.decodeSync(Schema.fromJsonString(Schema.Unknown))("nu
 export const headersOf = (response: Response, ...names: ReadonlyArray<string>) =>
   names.map((name) => Option.getOrElse(Option.fromNullOr(response.headers.get(name)), () => ""));
 
-export const owner = { issuer: "https://api.jive.sh", subject: "account-owner", organization: ORGANIZATION, role: "owner" };
-export const otherOwner = { ...owner, subject: "account-owner-2" };
-export const member = { ...owner, subject: "account-member", role: "member" };
-const worker = {
-  issuer: owner.issuer,
+export const owner = syncedCaller({ accountId: "account-owner", organization: ORGANIZATION, isAdmin: true });
+export const otherOwner = syncedCaller({ accountId: "account-owner-2", organization: ORGANIZATION, isAdmin: true });
+export const member = syncedCaller({ accountId: "account-member", organization: ORGANIZATION, isAdmin: false });
+const legacyWorker = {
+  issuer: "https://api.jive.sh",
   subject: "device-1",
   organization: ORGANIZATION,
   purpose: "work",
@@ -57,8 +58,9 @@ export const JOBS: ReadonlyArray<{ readonly name: string; readonly maybeIdentity
 export const STRANGERS: ReadonlyArray<{ readonly name: string; readonly maybeIdentity: Option.Option<object> }> = [
   { name: "a call with no token", maybeIdentity: Option.none() },
   ...[
-    { name: "an owner of another organization", identity: { ...owner, organization: "other-org" } },
-    { name: "a worker", identity: worker },
+    { name: "an owner of another organization", identity: syncedCaller({ accountId: "account-owner", organization: "other-org", isAdmin: true }) },
+    { name: "a legacy Jive JWT", identity: { issuer: "https://api.jive.sh", subject: "account-owner", organization: ORGANIZATION, role: "owner" } },
+    { name: "a worker", identity: legacyWorker },
     { name: "a job of another owner's repository", identity: { ...buildJob, repository_owner_id: "9999", repository: "evil/repo" } },
     { name: "a pull_request_target job", identity: { ...buildJob, event_name: "pull_request_target" } },
     { name: "a scheduled job", identity: { ...buildJob, event_name: "schedule" } },

@@ -18,6 +18,8 @@ export const ORG_CAPABILITIES = [
   "workflows:read",
   "workflows:manage",
   "workflows:comment",
+  "workflows:work",
+  "workflows:intake",
   "dependencies:read",
   "dependencies:manage",
   "keys:read",
@@ -87,6 +89,10 @@ export const orgPermissions = {
     manage: cap("workflows:manage"),
     /** Read, add, react to, and edit workflow diagram comments. */
     comment: cap("workflows:comment"),
+    /** Take and complete workflow runs from local workers proxied through `jive-daemon`. */
+    work: cap("workflows:work"),
+    /** Submit workflow feedback items from local workers proxied through `jive-daemon`. */
+    intake: cap("workflows:intake"),
   },
   dependencies: {
     /** Read recorded package additions. */

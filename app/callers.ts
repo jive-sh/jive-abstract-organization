@@ -1,48 +1,94 @@
-import { Option } from "effect";
+import type { Auth } from "convex/server";
+import { Option, Record } from "effect";
 import { jobHolder, pipelineJobOf, type GateExpectation, type PipelineJob } from "./ci-gate/claims";
-import { WORKER_ISSUER } from "./worker-access/claims";
+import { resolveSyncedSession, type SessionSyncAuthCtx, type SyncedSession } from "./session-sync/index";
 
 /**
- * WHO IS CALLING the organization's connectors, from the identity Convex verified (`organizationAuthConfig`), and the
- * holder its grants name. Two callers may: a job the CI gate lets in (`pipelineJobOf`), acting as its repository, and a
- * person whose token Jive's server signed for this organization, acting as their account. Nothing else is a caller:
- * a worker's token (it has no role) opens none of these functions.
+ * WHO IS CALLING the organization's functions, and the holder its grants name.
+ *
+ * Two callers may act on an organization server:
+ * - A CI pipeline job verified through the CI gate (`ctx.auth.getUserIdentity()` + `pipelineJobOf`), acting as its repository.
+ * - A signed-in person authenticated via a push-synced per-organization session token (`syncedSessions`), acting as
+ *   their account (`account:<accountId>`). Strictly carries NO `role` claim — the organization checks local team
+ *   memberships (`organizationTeamMemberships`) for authorization.
  */
 export type Caller =
   | { readonly kind: "job"; readonly holder: string; readonly job: PipelineJob }
-  | { readonly kind: "person"; readonly holder: string; readonly account: string; readonly role: "owner" | "member" };
+  | {
+      readonly kind: "person";
+      readonly holder: string;
+      readonly account: string;
+      readonly sessionId: string;
+      readonly maybeDeviceId: Option.Option<string>;
+    };
+
+export type PersonCaller = Extract<Caller, { readonly kind: "person" }>;
 
 export type CallerAnswer = { readonly status: "allowed"; readonly caller: Caller } | { readonly status: "refused"; readonly reason: string };
 
-const NOT_ALLOWED = "This caller may not use this organization's connectors.";
+export type PersonCallerAnswer = { readonly status: "allowed"; readonly caller: PersonCaller } | { readonly status: "refused"; readonly reason: string };
+
+/** Converts a verified push-synced session into a person caller (strictly without any central `role` claim). */
+export const personCallerFromSession = (session: SyncedSession): PersonCaller => ({
+  kind: "person",
+  holder: `account:${session.accountId}`,
+  account: session.accountId,
+  sessionId: session.sessionId,
+  maybeDeviceId: session.maybeDeviceId,
+});
 
 /**
- * A person's access token from Jive's server (the app's, audience `jive-organization-access:<organization>`, at most ten
- * minutes): Jive's issuer, this organization, their account (`sub`, which Convex gives as `subject`) and their role in
- * the organization as Jive read it when it signed the token. A worker's token, under its own audience, has no role.
- */
-const personOf = (identity: Readonly<Record<string, unknown>>, organization: string): CallerAnswer => {
-  const account = identity["subject"];
-  const role = identity["role"];
-  if (identity["organization"] !== organization || typeof account !== "string" || account.length === 0 || account.length > 200)
-    return { status: "refused", reason: NOT_ALLOWED };
-  // A worker's token (under the workers' own audience) names a device and a purpose; it is never a person's, whatever else it claims.
-  if (["purpose", "device"].some((claim) => Option.isSome(Option.fromUndefinedOr(identity[claim])))) return { status: "refused", reason: NOT_ALLOWED };
-  if (role !== "owner" && role !== "member") return { status: "refused", reason: NOT_ALLOWED };
-  return { status: "allowed", caller: { kind: "person", holder: `account:${account}`, account, role } };
-};
-
-/**
- * The caller an identity is, for this organization, or why it is none. `maybeGithubOwnerId` is this organization's GitHub
- * owner; `pipelineIdentities` are its installed git host connectors' (`pipelineIdentitiesOf`), the only pipelines a job
- * may come from.
+ * Verifies a CI pipeline job identity from Convex `ctx.auth.getUserIdentity()`.
+ *
+ * People no longer authenticate via Jive-signed 10-minute JWTs; use `resolveCaller` or `resolvePersonCaller` with the
+ * derived per-organization `sessionToken` instead.
  */
 export const callerOf = (
   maybeIdentity: Option.Option<Readonly<Record<string, unknown>>>,
   expected: GateExpectation & { readonly organization: string },
 ): CallerAnswer => {
   if (Option.isNone(maybeIdentity)) return { status: "refused", reason: "the call carries no token for this organization" };
-  if (maybeIdentity.value["issuer"] === WORKER_ISSUER) return personOf(maybeIdentity.value, expected.organization);
   const gate = pipelineJobOf(maybeIdentity, expected);
   return gate.status === "refused" ? gate : { status: "allowed", caller: { kind: "job", holder: jobHolder(gate.job), job: gate.job } };
+};
+
+/**
+ * Authenticates a person caller from a derived per-organization `sessionToken` via `syncedSessions`.
+ * Never accepts CI jobs or central JWTs.
+ */
+export const resolvePersonCaller = async (
+  ctx: SessionSyncAuthCtx,
+  input: {
+    readonly organization: string;
+    readonly maybeSessionToken: Option.Option<string>;
+    readonly sessionSyncModule?: string;
+    readonly now?: number;
+  },
+): Promise<PersonCallerAnswer> => {
+  const resolved = await resolveSyncedSession(ctx, input);
+  if (resolved.status !== "authenticated") return { status: "refused", reason: resolved.reason };
+  return { status: "allowed", caller: personCallerFromSession(resolved.session) };
+};
+
+/**
+ * Authenticates either a person (via derived per-organization `sessionToken` -> `syncedSessions`) or a CI pipeline job
+ * (via `ctx.auth.getUserIdentity()` -> `pipelineJobOf`).
+ */
+export const resolveCaller = async (
+  ctx: SessionSyncAuthCtx & { readonly auth: Auth },
+  expected: GateExpectation & {
+    readonly organization: string;
+    readonly maybeSessionToken: Option.Option<string>;
+    readonly sessionSyncModule?: string;
+  },
+): Promise<CallerAnswer> => {
+  if (Option.isSome(expected.maybeSessionToken)) {
+    return await resolvePersonCaller(ctx, {
+      organization: expected.organization,
+      maybeSessionToken: expected.maybeSessionToken,
+      ...Record.getSomes({ sessionSyncModule: Option.fromUndefinedOr(expected.sessionSyncModule) }),
+      now: expected.now,
+    });
+  }
+  return callerOf(Option.fromNullOr(await ctx.auth.getUserIdentity()), expected);
 };

@@ -1,30 +1,28 @@
-import type { Auth } from "convex/server";
 import { ConvexError } from "convex/values";
 import { Option } from "effect";
-import { callerOf } from "../callers";
+import { resolvePersonCaller, type PersonCaller } from "../callers";
+import type { SessionSyncAuthCtx } from "../session-sync/index";
 import { TEAM_AUTH_DEFAULTS, authorizePersonCapability, type TeamAuthCtx, type TeamAuthSettings } from "../teams/index";
 
 /**
- * Refuses a call that isn't a person of `organization`, by the token Jive's server signed for them, or isn't authorized
- * by the organization's IaC team policy (falling back to `ownerOnly` when no `teams` policy is supplied).
+ * Refuses a call that isn't a person of `organization` authenticated via `syncedSessions`, or isn't authorized by the
+ * organization's local team memberships (`organizationTeamMemberships`).
  */
 export const requireWorkflowPerson = async (
-  ctx: TeamAuthCtx & { readonly auth: Auth },
-  input: { readonly organization: string; readonly ownerOnly: boolean },
+  ctx: TeamAuthCtx & SessionSyncAuthCtx,
+  input: { readonly organization: string; readonly ownerOnly: boolean; readonly sessionToken?: string },
   teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS,
-): Promise<void> => {
-  const answer = callerOf(Option.fromNullOr(await ctx.auth.getUserIdentity()), {
+): Promise<PersonCaller> => {
+  const answer = await resolvePersonCaller(ctx, {
     organization: input.organization,
-    maybeGithubOwnerId: Option.none(),
-    now: Date.now(),
-    pipelineIdentities: [],
+    maybeSessionToken: Option.fromUndefinedOr(input.sessionToken),
   });
   const refusal = () =>
     new ConvexError({
       tag: "WorkflowAccessRefused",
       message: input.ownerOnly ? "Only an owner of this organization may change its workflows." : "Only a member of this organization may read its workflows.",
     });
-  if (answer.status !== "allowed" || answer.caller.kind !== "person") throw refusal();
+  if (answer.status !== "allowed") throw refusal();
   const allowed = await authorizePersonCapability(ctx, {
     organization: input.organization,
     person: answer.caller,
@@ -33,4 +31,5 @@ export const requireWorkflowPerson = async (
     ownerOnlyFallback: input.ownerOnly,
   });
   if (!allowed) throw refusal();
+  return answer.caller;
 };

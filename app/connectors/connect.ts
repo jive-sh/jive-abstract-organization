@@ -251,10 +251,12 @@ export const connectFunctions = (
         requested: v.optional(v.array(requestedResourceValidator)),
         blob: v.optional(v.string()),
         reach: v.optional(v.array(v.string())),
+        sessionToken: v.optional(v.string()),
       },
       returns: connectResultValidator,
       handler: async (ctx, args): Promise<ConnectResult> => {
-        const owner = await ownerOf(ctx, caller);
+        const maybeSessionToken = Option.fromUndefinedOr(args.sessionToken);
+        const owner = await ownerOf(ctx, { ...caller, maybeSessionToken });
         if (Result.isFailure(owner)) return owner.failure;
         const maybeName = Option.fromUndefinedOr(args.id);
         const alias = Option.getOrElse(maybeName, () => "default");
@@ -264,7 +266,13 @@ export const connectFunctions = (
         if (Option.isNone(maybeConnector)) {
           const system = systemNamed(args.connector);
           if (!isValidConnectorSlug(system)) return refused(`"${args.connector}" is not a valid connector name.`);
-          return await installMissing(ctx, { connector: system, package: `${CONNECTOR_PACKAGE_PREFIX}${system}`, maybeInstallConnector, dependenciesModule });
+          return await installMissing(ctx, {
+            connector: system,
+            package: `${CONNECTOR_PACKAGE_PREFIX}${system}`,
+            maybeInstallConnector,
+            dependenciesModule,
+            maybeSessionToken,
+          });
         }
         const connector = maybeConnector.value;
         const {
@@ -312,11 +320,12 @@ export const connectFunctions = (
         connector: v.string(),
         requestId: v.string(),
         id: v.optional(v.string()),
+        sessionToken: v.optional(v.string()),
       },
       returns: connectResultValidator,
       handler: async (ctx, args): Promise<ConnectResult> => {
         const { requestId } = args;
-        const owner = await ownerOf(ctx, caller);
+        const owner = await ownerOf(ctx, { ...caller, maybeSessionToken: Option.fromUndefinedOr(args.sessionToken) });
         if (Result.isFailure(owner)) return owner.failure;
         const maybeConnector = findConnector(args.connector);
         if (Option.isNone(maybeConnector)) return UNAVAILABLE;

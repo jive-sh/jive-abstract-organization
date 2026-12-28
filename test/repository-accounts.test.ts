@@ -3,9 +3,12 @@ import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, 
 import { convexTest } from "convex-test";
 import { Option, Predicate, Struct } from "effect";
 import { repositoryAccountFunctions, repositoryAccountTables } from "../app/connectors/repository-accounts";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
 import { SOURCE_OWNER_ID_VARIABLE, SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE } from "../src/shared/source-repository";
 import { deployJob, GITHUB_OWNER_ID, JOBS, member, NULL, ORGANIZATION, owner, STRANGERS } from "./callers";
 import { GITHUB, MAPLE } from "./connector-server";
+import { isTestSyncedCaller, seedSyncedCallerToken } from "./synced-session-fixture";
 
 /** Which account of a connector each repository uses, over the organization's own tables, with connectors that list the accounts a test connects. */
 beforeEach(() => {
@@ -43,9 +46,11 @@ const start = async (connected: Readonly<Record<string, ReadonlyArray<string>>>,
     module: "repositoryAccounts",
     additionalAccountMounts: [mount],
   });
-  const app = convexTest(defineSchema(repositoryAccountTables), {
+  const app = convexTest(defineSchema({ ...repositoryAccountTables, ...sessionSyncTables, ...teamTables }), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
     "./convex/repositoryAccounts.ts": () => Promise.resolve(functions),
+    "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+    "./convex/teams.ts": () => Promise.resolve(teamFunctions({ organization: ORGANIZATION, policy: createTeamPolicy(ORGANIZATION, []), connectors: [], components: {} })),
     // What the organization's other functions ask of it.
     "./convex/others.ts": () =>
       Promise.resolve({
@@ -91,11 +96,16 @@ const start = async (connected: Readonly<Record<string, ReadonlyArray<string>>>,
       accounts.set(on, connections);
     },
     ensure: (repository: typeof ALPHA, on = mount) => change("ensure", { ...repository, mount: on }),
-    reassign: (maybeIdentity: Option.Option<object>, args: object): Promise<unknown> =>
-      Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) }).mutation(
+    reassign: async (maybeIdentity: Option.Option<object>, args: object): Promise<unknown> => {
+      if (Option.isSome(maybeIdentity) && isTestSyncedCaller(maybeIdentity.value)) {
+        const sessionToken = await seedSyncedCallerToken(app.run.bind(app), maybeIdentity.value, ORGANIZATION);
+        return app.mutation(makeFunctionReference<"mutation">("repositoryAccounts:reassign"), { ...args, sessionToken });
+      }
+      return Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) }).mutation(
         makeFunctionReference<"mutation">("repositoryAccounts:reassign"),
         { ...args },
-      ),
+      );
+    },
     list: (on = mount): Promise<unknown> => app.query(makeFunctionReference<"query">("others:list"), { mount: on }),
     movePins: (from: string, to: string): Promise<unknown> => app.mutation(makeFunctionReference<"mutation">("others:movePins"), { from, to }),
     act,

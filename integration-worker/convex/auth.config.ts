@@ -7,7 +7,5 @@ export default organizationAuthConfigWithKeys({
   ...publishedKeys(),
   organization: "fixture",
   installed: [],
-  jiveJwks: jwks,
-  jiveAccessJwks: jwks,
   maybeOwn: Option.some({ issuer: "https://worker-fixture.invalid", jwks }),
 });

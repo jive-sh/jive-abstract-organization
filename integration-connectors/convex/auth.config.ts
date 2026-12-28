@@ -10,6 +10,4 @@ export default organizationAuthConfigWithKeys({
   organization,
   installed: connectors,
   pipelineJwksOf: () => pipelineJwks,
-  jiveJwks: Option.getOrThrow(Option.fromUndefinedOr(process.env["JIVE_JWKS"])),
-  jiveAccessJwks: Option.getOrThrow(Option.fromUndefinedOr(process.env["JIVE_ACCESS_JWKS"])),
 });

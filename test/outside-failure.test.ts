@@ -3,7 +3,7 @@ import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { makeFunctionReference } from "convex/server";
 import { convexTest } from "convex-test";
 import { Schema } from "effect";
-import { WORKER_ISSUER } from "../app/worker-access/claims";
+import { seedSyncedSession } from "./synced-session-fixture";
 import schema from "./comments/convex/schema";
 import { platformModules, platformSchema } from "./platform-component";
 
@@ -33,19 +33,32 @@ test("a task whose run an outside service failed waits for the service's retry t
   for (const name of ["commentAnswering", "reviewing"]) app.registerComponent(name, platformSchema, platformModules);
   await app.action(makeFunctionReference<"action">("workflows:register"), {});
   await app.finishAllScheduledFunctions(() => {});
-  const worker = app.withIdentity({
-    issuer: WORKER_ISSUER,
-    subject: "device-1",
+  const sessionToken = await seedSyncedSession(app.run.bind(app), {
     organization: "acme",
-    purpose: "work",
-    device: "device-1",
-    deviceName: "machine device-1",
-    workflows: ["reviewing"],
+    accountId: "account-1",
+    deviceId: "device-1",
+    isAdmin: true,
+    now,
+    expiresAt: now + 24 * HOUR,
   });
-  const take = async () =>
-    Schema.decodeUnknownSync(Taken)(
-      await worker.mutation(makeFunctionReference<"mutation">("workers:take"), { steps: [{ workflow: "reviewing", step: "review" }], leaseMs: 60_000 }),
+  const refreshSync = () =>
+    app.run(async (ctx) => {
+      const state = await ctx.db
+        .query("sessionSyncState")
+        .withIndex("by_organization", (q) => q.eq("organization", "acme"))
+        .unique();
+      if (state) await ctx.db.patch(state._id, { lastSyncAt: now });
+    });
+  const take = async () => {
+    await refreshSync();
+    return Schema.decodeUnknownSync(Taken)(
+      await app.mutation(makeFunctionReference<"mutation">("workers:take"), {
+        sessionToken,
+        steps: [{ workflow: "reviewing", step: "review" }],
+        leaseMs: 60_000,
+      }),
     );
+  };
 
   for (const name of ["first", "second", "third"]) {
     await app.mutation(makeFunctionReference<"mutation">("workflows:createTask"), { workflow: "reviewing", fields: { name } });
@@ -54,7 +67,8 @@ test("a task whose run an outside service failed waits for the service's retry t
   const first = await take();
   expect(first.task.fields.name).toBe("first");
   const outside: OutsideFailure = { service: "claude", reason: "You've hit your weekly limit", retryAt: now + 3 * HOUR };
-  await worker.mutation(makeFunctionReference<"mutation">("workers:fail"), {
+  await app.mutation(makeFunctionReference<"mutation">("workers:fail"), {
+    sessionToken,
     workflow: "reviewing",
     run: first.run,
     error: "claude: You've hit your weekly limit",

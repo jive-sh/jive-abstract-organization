@@ -3,8 +3,53 @@
  * workflows, the functions over them, resource binding, the CI gate and worker access. Kept apart from the package's
  * main entry, which holds the CLI's deploy code and `jive create`'s hook, neither of which Convex can bundle.
  */
-export { organizationAuthConfig, organizationAuthConfigWithKeys, publishedKeys, JIVE_JWKS_URL, type TrustedKeys } from "./auth-config";
-export { callerOf, type Caller, type CallerAnswer } from "./callers";
+export { organizationAuthConfig, organizationAuthConfigWithKeys, publishedKeys, type TrustedKeys } from "./auth-config";
+export {
+  callerOf,
+  personCallerFromSession,
+  resolveCaller,
+  resolvePersonCaller,
+  type Caller,
+  type CallerAnswer,
+  type PersonCaller,
+  type PersonCallerAnswer,
+} from "./callers";
+export {
+  DEFAULT_SESSION_SYNC_MODULE,
+  ORG_MASTER_LABEL,
+  ORG_SESSION_LABEL_PREFIX,
+  ORG_SESSION_TOKEN_PREFIX,
+  SESSION_SYNC_PATH,
+  SESSION_SYNC_SECRET_VARIABLE,
+  SESSION_SYNC_SIGNATURE_HEADER,
+  SESSION_SYNC_SIGNATURE_WINDOW_MS,
+  SESSION_SYNC_TIMESTAMP_HEADER,
+  STALE_SYNC_CUTOFF_MS,
+  bearerTokenFromRequest,
+  deriveOrgMaster,
+  deriveOrgSessionToken,
+  deriveOrgSessionTokenHash,
+  installSessionSyncHttp,
+  resolveBearerSyncedSession,
+  resolveSyncedSession,
+  resolveSyncedSessionHashInDb,
+  sessionSyncEventValidator,
+  sessionSyncFunctions,
+  sessionSyncHttp,
+  sessionSyncTables,
+  sha256Hex,
+  signSessionSyncPush,
+  syncedSessionPayloadValidator,
+  verifySessionSyncPush,
+  type SessionSyncActionReader,
+  type SessionSyncAuthCtx,
+  type SessionSyncDbReader,
+  type SessionSyncEvent,
+  type SessionSyncModel,
+  type SyncedSession,
+  type SyncedSessionPayload,
+  type SyncedSessionResolution,
+} from "./session-sync/index";
 export {
   commentTables,
   workflowCommentFunctions,
@@ -125,8 +170,7 @@ export { type ResourceUseRecords } from "./workflows/resource-uses";
 export { resourceTables, resourceUseValidator, type ResourceUse } from "./workflows/resources";
 export {
   WORKER_ACCESS_DEFAULTS,
-  WORKER_ISSUER,
-  organizationAccessAudience,
+  allowsWorkflow,
   organizationAudience,
   workerOf,
   workerTables,
@@ -149,8 +193,6 @@ export {
   WORKER_SIGNING_KEY_VARIABLE,
   workerJwksOf,
 } from "./worker-access/organization-tokens";
-export { MANAGED_ISSUER_DEFAULTS, managedWorkerIssuer, type ManagedWorkerAuthority, type ManagedWorkerAuthorization } from "./worker-access/managed-issuer";
-export { managedWorkerTokenHttp } from "./worker-access/device-authority";
 export { repositoryAccountFunctions, repositoryAccountTables } from "./connectors/repository-accounts";
 export { ORGANIZATION_REQUIRED_RESOURCES, type OrganizationRequiredResource } from "./required-resources";
 export { proposalFunctions, proposalTables } from "./workflows/proposals";

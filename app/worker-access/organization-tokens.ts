@@ -100,11 +100,8 @@ interface OrganizationWorkerClaims {
   readonly workflows: ReadonlyArray<string>;
 }
 
-/** Shares the deployment key and JWKS between token issuers. Callers own the authorization policy. */
-export const signOrganizationWorkerJwt = async (
-  maybeSigningKey: Option.Option<string>,
-  claims: OrganizationWorkerClaims | (OrganizationWorkerClaims & { readonly workerKind: "managed" }),
-): Promise<string> => {
+/** Signs a compute worker JWT with this server's `WORKER_SIGNING_KEY`. */
+export const signOrganizationWorkerJwt = async (maybeSigningKey: Option.Option<string>, claims: OrganizationWorkerClaims): Promise<string> => {
   const jwk = Option.getOrThrowWith(findSigningJwk(maybeSigningKey), () => new Error(`the server has no ${WORKER_SIGNING_KEY_VARIABLE}; its deploy makes one`));
   const key = await crypto.subtle.importKey("jwk", { ...jwk, ext: true }, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
   const header = base64urlJson({ alg: "ES256", typ: "JWT", kid: keyIdOf(jwk) });

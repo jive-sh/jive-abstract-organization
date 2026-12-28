@@ -9,8 +9,9 @@ import {
   type SchemaDefinition,
 } from "convex/server";
 import { ConvexError, v } from "convex/values";
-import { Option } from "effect";
+import { Option, Record } from "effect";
 import { graphValidator, problemsOf } from "@jive-sh/workflow-platform";
+import type { sessionSyncTables } from "../session-sync/index";
 import { TEAM_AUTH_DEFAULTS, type TeamAuthSettings, type teamTables } from "../teams/index";
 import { requireWorkflowPerson } from "./person";
 
@@ -38,7 +39,7 @@ export const proposalTables = {
   }).index("by_workflow_ref", ["workflow", "ref"]),
 };
 
-type ProposalModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof proposalTables & typeof teamTables, true>>;
+type ProposalModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof proposalTables & typeof teamTables & typeof sessionSyncTables, true>>;
 type Reads = Pick<GenericQueryCtx<ProposalModel>, "db">;
 const query: QueryBuilder<ProposalModel, "public"> = queryGeneric;
 const internalMutation: MutationBuilder<ProposalModel, "internal"> = internalMutationGeneric;
@@ -61,19 +62,23 @@ const proposalSummary = v.object({ workflow: v.string(), ref: v.string(), title:
 
 /** The member reads and the internal writes over `workflowProposals`; the app exports them from its `proposals` module. */
 export const proposalFunctions = (input: { readonly organization: string }, teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS) => {
-  const member = (ctx: Parameters<typeof requireWorkflowPerson>[0]) =>
-    requireWorkflowPerson(ctx, { organization: input.organization, ownerOnly: false }, teams);
+  const member = (ctx: Parameters<typeof requireWorkflowPerson>[0], sessionToken?: string) =>
+    requireWorkflowPerson(
+      ctx,
+      { organization: input.organization, ownerOnly: false, ...Record.getSomes({ sessionToken: Option.fromUndefinedOr(sessionToken) }) },
+      teams,
+    );
   return {
     /** A workflow's proposals, newest first, without their graphs. */
     list: query({
-      args: { workflow: v.string() },
+      args: { workflow: v.string(), sessionToken: v.optional(v.string()) },
       returns: v.array(proposalSummary),
       handler: async (ctx, args) => {
-        await member(ctx);
+        await member(ctx, args.sessionToken);
         const rows = await ctx.db
           .query("workflowProposals")
           .withIndex("by_workflow_ref", (q) => q.eq("workflow", args.workflow))
-          .collect();
+          .take(200);
         return rows
           .map((row) => ({ workflow: row.workflow, ref: row.ref, title: row.title, source: row.source, updatedAt: row.updatedAt }))
           .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -81,9 +86,9 @@ export const proposalFunctions = (input: { readonly organization: string }, team
     }),
     /** One proposal with its graph, or null when there is none. */
     get: query({
-      args: { workflow: v.string(), ref: v.string() },
+      args: { workflow: v.string(), ref: v.string(), sessionToken: v.optional(v.string()) },
       handler: async (ctx, args) => {
-        await member(ctx);
+        await member(ctx, args.sessionToken);
         const maybeProposal = await findProposal(ctx, args);
         if (Option.isNone(maybeProposal)) return answerNull();
         const { workflow, ref, title, source, graph, updatedAt } = maybeProposal.value;

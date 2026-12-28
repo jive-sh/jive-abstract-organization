@@ -8,6 +8,7 @@ import {
   type SchemaDefinition,
 } from "convex/server";
 import { Array, Option, pipe, Schema } from "effect";
+import type { sessionSyncTables } from "../session-sync/index";
 import type { teamTables } from "../teams/index";
 import type { resourceTables } from "../workflows/resources";
 import { parseConnectionSpecifier, type connectorCliTables } from "./cli-tables";
@@ -15,7 +16,7 @@ import type { InstalledConnector } from "./inventory";
 
 /** The tables this server keeps its named connections, defaults and bindings in, and the workflows' own bindings. */
 export type CliModel = DataModelFromSchemaDefinition<
-  SchemaDefinition<typeof connectorCliTables & Pick<typeof resourceTables, "resourceBindings"> & typeof teamTables, true>
+  SchemaDefinition<typeof connectorCliTables & Pick<typeof resourceTables, "resourceBindings"> & typeof teamTables & typeof sessionSyncTables, true>
 >;
 
 /** One connection a repository or a workflow is bound to, for a provider: for one resource of it, or for all of them. */

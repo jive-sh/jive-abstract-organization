@@ -135,10 +135,15 @@ export const cliFunctions = (
        * `<resource-provider>`, and visible bindings. Readable by organization members/owners and verified CI jobs.
        */
       discover: query({
-        args: {},
+        args: { sessionToken: v.optional(v.string()) },
         returns: discoverResultValidator,
-        handler: async (ctx): Promise<DiscoverResult> => {
-          const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true });
+        handler: async (ctx, args): Promise<DiscoverResult> => {
+          const who = await cliCallerOf(ctx, {
+            organization,
+            pipelineIdentities,
+            allowNarrowCiJob: true,
+            maybeSessionToken: Option.fromUndefinedOr(args.sessionToken),
+          });
           if (who.status !== "allowed") return who;
           return await discoverFor(ctx, who.caller, await readStoredCliState(ctx.db, organization));
         },

@@ -4,6 +4,8 @@ import { convexTest } from "convex-test";
 import { Array, Option, Record, Schema } from "effect";
 import { machineLaunchUses } from "../app/compute/launcher-tables";
 import type { InstalledConnector } from "../app/connectors/inventory";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
 import { workflowAdmissionTables } from "../app/workflows/admission";
 import { workflowFunctions } from "../app/workflows/functions";
 import type { OrganizationWorkflow } from "../app/workflows/installed";
@@ -11,6 +13,7 @@ import { resourceTables } from "../app/workflows/resources";
 import { spendingLimitTables } from "../app/workflows/spending-limit";
 import { NULL, ORGANIZATION, owner } from "./callers";
 import { PLAIN } from "./github-pipeline";
+import { isTestSyncedCaller, seedSyncedCallerToken } from "./synced-session-fixture";
 
 /**
  * An organization's server over two workflows and three connectors that are made here: they answer what a test says, and
@@ -199,10 +202,15 @@ export const start = async (server: Server) => {
     return answer(args);
   };
   const graph = graphOf(server);
-  const app = convexTest(defineSchema({ ...resourceTables, ...computeLauncherTables, ...spendingLimitTables, ...workflowAdmissionTables }), {
-    "./convex/_generated/api.ts": nothing,
-    "./convex/workflows.ts": () => Promise.resolve(functionsOf(server)),
-  });
+  const app = convexTest(
+    defineSchema({ ...resourceTables, ...computeLauncherTables, ...spendingLimitTables, ...workflowAdmissionTables, ...sessionSyncTables, ...teamTables }),
+    {
+      "./convex/_generated/api.ts": nothing,
+      "./convex/workflows.ts": () => Promise.resolve(functionsOf(server)),
+      "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+      "./convex/teams.ts": () => Promise.resolve(teamFunctions({ organization: ORGANIZATION, policy: createTeamPolicy(ORGANIZATION, []), connectors: [], components: {} })),
+    },
+  );
   /** The platform's component of one workflow. */
   const register = (name: string, registered: () => unknown) =>
     app.registerComponent(name, defineSchema({}), {
@@ -341,13 +349,31 @@ export const start = async (server: Server) => {
     for (const row of server.spending) await db.insert("spendingLimit", { ...row });
   });
 
-  /** The functions as one caller reaches them: with their token, or with none. The server's own code calls the internal ones. */
+  /** The functions as one caller reaches them: with their synced session or pipeline token, or with none. */
   const as = (maybeIdentity: Option.Option<object>) => {
-    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
+    const resolveCall = async (args: object) => {
+      if (Option.isSome(maybeIdentity) && isTestSyncedCaller(maybeIdentity.value)) {
+        const sessionToken = await seedSyncedCallerToken(app.run.bind(app), maybeIdentity.value, ORGANIZATION);
+        return { caller: app, args: { ...args, sessionToken } };
+      }
+      return {
+        caller: Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) }),
+        args: { ...args },
+      };
+    };
     return {
-      read: (name: string, args: object = {}): Promise<unknown> => caller.query(makeFunctionReference<"query">(`workflows:${name}`), { ...args }),
-      change: (name: string, args: object = {}): Promise<unknown> => caller.mutation(makeFunctionReference<"mutation">(`workflows:${name}`), { ...args }),
-      act: (name: string, args: object = {}): Promise<unknown> => caller.action(makeFunctionReference<"action">(`workflows:${name}`), { ...args }),
+      read: async (name: string, args: object = {}): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.query(makeFunctionReference<"query">(`workflows:${name}`), withAuth);
+      },
+      change: async (name: string, args: object = {}): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.mutation(makeFunctionReference<"mutation">(`workflows:${name}`), withAuth);
+      },
+      act: async (name: string, args: object = {}): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.action(makeFunctionReference<"action">(`workflows:${name}`), withAuth);
+      },
     };
   };
   const rows = async () => (await app.run(({ db }) => db.query("resourceBindings").collect())).map(({ _id, _creationTime, ...row }) => row);

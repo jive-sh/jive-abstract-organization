@@ -7,17 +7,19 @@ import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci
 import { connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import type { InstalledConnector } from "../app/connectors/inventory";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
 import { NULL } from "./callers";
 import { GITHUB_ACTIONS_ISSUER, older, PLAIN, WITH_GITHUB } from "./github-pipeline";
+import { isTestSyncedCaller, seedSyncedCallerToken, syncedCaller } from "./synced-session-fixture";
 
 /**
  * The app's Connectors flow on the organization's server: `groups` for any member, and a device-code sign-in for an
- * owner, each called as the person their access token names. The functions are the organization's own; each connector is a
- * component made here, which records what it is asked.
+ * owner, each called with their synced session token.
  */
 const ORGANIZATION = "jive-sh";
-const owner = { issuer: "https://api.jive.sh", subject: "account-7", organization: ORGANIZATION, role: "owner" };
-const member = { ...owner, role: "member" };
+const owner = syncedCaller({ accountId: "account-7", organization: ORGANIZATION, isAdmin: true });
+const member = syncedCaller({ accountId: "account-member", organization: ORGANIZATION, isAdmin: false });
 const job = {
   issuer: GITHUB_ACTIONS_ISSUER,
   subject: "repo:jive-sh/site",
@@ -109,9 +111,11 @@ const SERVER: Server = {
 const start = (server: Server) => {
   const calls: Array<Call> = [];
   const functions = connectorFunctions({ ...server.settings, organization: ORGANIZATION, installed: server.installed, components: componentsGeneric() });
-  const app = convexTest(defineSchema(connectorCliTables), {
+  const app = convexTest(defineSchema({ ...connectorCliTables, ...sessionSyncTables, ...teamTables }), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
     "./convex/connectors.ts": () => Promise.resolve(functions),
+    "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+    "./convex/teams.ts": () => Promise.resolve(teamFunctions({ organization: ORGANIZATION, policy: createTeamPolicy(ORGANIZATION, []), connectors: [], components: {} })),
   });
   for (const { mount } of server.installed) {
     const answering =
@@ -141,16 +145,39 @@ const start = (server: Server) => {
         }),
     });
   }
-  /** The functions as one caller reaches them: with their token, or with none. */
+  /** The functions as one caller reaches them: with their synced session or pipeline token, or with none. */
   const as = (maybeIdentity: Option.Option<object>) => {
-    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
+    const resolveCall = async (args: object) => {
+      if (Option.isSome(maybeIdentity) && isTestSyncedCaller(maybeIdentity.value)) {
+        const sessionToken = await seedSyncedCallerToken(app.run.bind(app), maybeIdentity.value, ORGANIZATION);
+        return { caller: app, args: { ...args, sessionToken } };
+      }
+      return {
+        caller: Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) }),
+        args: { ...args },
+      };
+    };
     return {
-      groups: (): Promise<Groups> => caller.query(makeFunctionReference<"query">("connectors:groups"), {}),
-      request: (args: object): Promise<unknown> => caller.query(makeFunctionReference<"query">("connectors:request"), { ...args }),
-      startSignIn: (mount: string, args: object = { inputs: {} }): Promise<unknown> =>
-        caller.action(makeFunctionReference<"action">("connectors:startSignIn"), { mount, ...args }),
-      pollSignIn: (mount: string): Promise<unknown> => caller.action(makeFunctionReference<"action">("connectors:pollSignIn"), { mount, requestId: "req-1" }),
-      call: (name: string, args: object): Promise<unknown> => caller.action(makeFunctionReference<"action">(`connectors:${name}`), { ...args }),
+      groups: async (): Promise<Groups> => {
+        const { caller, args } = await resolveCall({});
+        return caller.query(makeFunctionReference<"query">("connectors:groups"), args);
+      },
+      request: async (args: object): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.query(makeFunctionReference<"query">("connectors:request"), withAuth);
+      },
+      startSignIn: async (mount: string, args: object = { inputs: {} }): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall({ mount, ...args });
+        return caller.action(makeFunctionReference<"action">("connectors:startSignIn"), withAuth);
+      },
+      pollSignIn: async (mount: string): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall({ mount, requestId: "req-1" });
+        return caller.action(makeFunctionReference<"action">("connectors:pollSignIn"), withAuth);
+      },
+      call: async (name: string, args: object): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.action(makeFunctionReference<"action">(`connectors:${name}`), withAuth);
+      },
     };
   };
   const signsIn = () => calls.filter(({ name }) => name !== "request");

@@ -3,11 +3,14 @@ import { AgentRunner, TaskSchema, Workflow } from "@jive-sh/workflow-platform";
 import { componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
 import { convexTest } from "convex-test";
 import { Array, Option, Record, Schema } from "effect";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
 import { workflowAdmissionTables } from "../app/workflows/admission";
 import { proposalFunctions, proposalTables } from "../app/workflows/proposals";
 import { recordSpendingReading, spendingLimitTables, spendingReadArgs } from "../app/workflows/spending-limit";
 import { workflowViewFunctions } from "../app/workflows/view";
 import { JOBS, member, NULL, ORGANIZATION, owner, STRANGERS } from "./callers";
+import { isTestSyncedCaller, seedSyncedCallerToken } from "./synced-session-fixture";
 
 /** What a member sees of the organization's workflows, and what an owner sets, over components that record what they are asked. */
 const define = (name: string) =>
@@ -79,11 +82,15 @@ interface Call {
 const start = (changed: Readonly<Record<string, unknown>> = {}, workflows = [review, plain, writing]) => {
   const calls: Array<Call> = [];
   const answers = { ...ANSWERS, ...changed };
-  const app = convexTest(defineSchema({ ...workflowAdmissionTables, ...spendingLimitTables, ...proposalTables }), {
-    "./convex/_generated/api.ts": () => Promise.resolve({}),
-    "./convex/workflowView.ts": () => Promise.resolve(workflowViewFunctions({ organization: ORGANIZATION, workflows, components: componentsGeneric() })),
-    "./convex/proposals.ts": () => Promise.resolve(proposalFunctions({ organization: ORGANIZATION })),
-    "./convex/workflows.ts": () =>
+  const app = convexTest(
+    defineSchema({ ...workflowAdmissionTables, ...spendingLimitTables, ...proposalTables, ...sessionSyncTables, ...teamTables }),
+    {
+      "./convex/_generated/api.ts": () => Promise.resolve({}),
+      "./convex/workflowView.ts": () => Promise.resolve(workflowViewFunctions({ organization: ORGANIZATION, workflows, components: componentsGeneric() })),
+      "./convex/proposals.ts": () => Promise.resolve(proposalFunctions({ organization: ORGANIZATION })),
+      "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+      "./convex/teams.ts": () => Promise.resolve(teamFunctions({ organization: ORGANIZATION, policy: createTeamPolicy(ORGANIZATION, []), connectors: [], components: {} })),
+      "./convex/workflows.ts": () =>
       Promise.resolve(
         Object.fromEntries(
           ["counts", "modelGroups"].map((name) => [
@@ -114,12 +121,25 @@ const start = (changed: Readonly<Record<string, unknown>> = {}, workflows = [rev
     });
   }
   const as = (maybeIdentity: Option.Option<object>) => {
-    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
+    const resolveCall = async (args: object) => {
+      if (Option.isSome(maybeIdentity) && isTestSyncedCaller(maybeIdentity.value)) {
+        const sessionToken = await seedSyncedCallerToken(app.run.bind(app), maybeIdentity.value, ORGANIZATION);
+        return { caller: app, args: { ...args, sessionToken } };
+      }
+      return {
+        caller: Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) }),
+        args: { ...args },
+      };
+    };
     return {
-      read: (name: string, args: object = {}): Promise<unknown> =>
-        caller.query(makeFunctionReference<"query">(name.includes(":") ? name : `workflowView:${name}`), { ...args }),
-      set: (name: string, args: object): Promise<unknown> =>
-        caller.mutation(makeFunctionReference<"mutation">(name.includes(":") ? name : `workflowView:${name}`), { ...args }),
+      read: async (name: string, args: object = {}): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.query(makeFunctionReference<"query">(name.includes(":") ? name : `workflowView:${name}`), withAuth);
+      },
+      set: async (name: string, args: object): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.mutation(makeFunctionReference<"mutation">(name.includes(":") ? name : `workflowView:${name}`), withAuth);
+      },
     };
   };
   return { app, calls, as, member: as(Option.some(member)), owner: as(Option.some(owner)) };
@@ -190,7 +210,7 @@ describe("a member", () => {
     expect(calls).toEqual([
       { workflow: "the organization", name: "counts", args: { workflow: "writing" } },
       { workflow: "writing", name: "steps.activityRuntime", args: { workflow: "writing", asOf: 5 } },
-      { workflow: "the organization", name: "modelGroups", args: { workflow: "writing" } },
+      { workflow: "the organization", name: "modelGroups", args: { workflow: "writing", account: "account-member" } },
     ]);
     expect(await start().member.read("activityRuntime", { workflow: "writing", asOf: 5 })).toEqual({ asOf: 5, steps: {}, edges: {} });
     const unregistered = start({ "steps.activityRuntime": NULL, "own.modelGroups": modelGroups });

@@ -219,8 +219,11 @@ test("an owner adds a workflow by its names in installed.ts and its definitions 
   expect(await rowsOf("dependencyAdditions")).toMatchObject([{ kind: "workflow" }]);
 });
 
-/** A person's token but for who signed it. */
-const FORGED = { name: "an owner by another issuer's word", maybeIdentity: Option.some({ ...owner, issuer: "https://issuer.example" }) };
+/** A forged JWT claiming to be an owner from another issuer. */
+const FORGED = {
+  name: "an owner by another issuer's word",
+  maybeIdentity: Option.some({ issuer: "https://issuer.example", subject: owner.subject, organization: ORGANIZATION, role: "owner" }),
+};
 describe("nothing is committed", () => {
   const NOT_OWNERS = [...STRANGERS, ...JOBS, FORGED, { name: "a member who is no owner", maybeIdentity: Option.some(member) }];
   test("for anyone who is no owner of the organization, whose call reaches no connector", async () => {
@@ -240,10 +243,11 @@ describe("nothing is committed", () => {
     expect(started.calls).toEqual([]);
   });
 
-  test("for a token that names a worker's purpose or a device beside an owner's role", async () => {
+  test("for a legacy JWT that names a worker's purpose or a device beside an owner's role", async () => {
     for (const claim of [{ purpose: "work" }, { device: "device-1" }]) {
       const { as, calls } = start(SERVER);
-      expect(await as(Option.some({ ...owner, ...claim })).act("add", { package: JIRA })).toMatchObject({ status: "refused" });
+      const legacy = { issuer: "https://api.jive.sh", subject: owner.subject, organization: ORGANIZATION, role: "owner", ...claim };
+      expect(await as(Option.some(legacy)).act("add", { package: JIRA })).toMatchObject({ status: "refused" });
       expect(calls).toEqual([]);
     }
   });

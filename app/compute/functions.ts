@@ -73,8 +73,12 @@ export const computeFunctions = (
   }
 
   /** The caller and the connection to act through: the one named, if it is the organization's, or its only one. */
-  const resolve = async (ctx: Context, maybeNamed: Option.Option<string>): Promise<Result.Result<Resolved, ReturnType<typeof refused>>> => {
-    const who = await callerOfCall(ctx, { organization, pipelineIdentities });
+  const resolve = async (
+    ctx: Context,
+    maybeNamed: Option.Option<string>,
+    maybeSessionToken: Option.Option<string> = Option.none(),
+  ): Promise<Result.Result<Resolved, ReturnType<typeof refused>>> => {
+    const who = await callerOfCall(ctx, { organization, pipelineIdentities, maybeSessionToken });
     if (who.status !== "allowed") return Result.fail(refused(who.reason));
     const connections = Schema.decodeUnknownSync(Connections)(
       await ctx.runQuery(componentFunction<"query">(components, { mount, module: "connection", name: "forOrganization" }), { organization }),
@@ -91,12 +95,17 @@ export const computeFunctions = (
     );
   };
 
-  const identity = { connection: v.optional(v.string()) };
+  const identity = { connection: v.optional(v.string()), sessionToken: v.optional(v.string()) };
   /** One of the connector's functions, run on the connection the call names, or the only one, trying matching team holders first when teams are wired. */
   const asCaller =
     (module: "workers" | "filesystems", name: "create" | "get" | "remove") =>
-    async (ctx: Context, maybeConnection: Option.Option<string>, own: Readonly<Record<string, unknown>>): Promise<unknown> => {
-      const found = await resolve(ctx, maybeConnection);
+    async (
+      ctx: Context,
+      maybeConnection: Option.Option<string>,
+      own: Readonly<Record<string, unknown>>,
+      maybeSessionToken: Option.Option<string> = Option.none(),
+    ): Promise<unknown> => {
+      const found = await resolve(ctx, maybeConnection, maybeSessionToken);
       if (Result.isFailure(found)) return found.failure;
       const { caller, connection } = found.success;
       const reference = componentFunction<"action">(components, { mount, module, name });
@@ -143,7 +152,7 @@ export const computeFunctions = (
       },
       handler: async (ctx, args) => {
         const { holder, grants } = args;
-        const found = await resolve(ctx, Option.fromUndefinedOr(args.connection));
+        const found = await resolve(ctx, Option.fromUndefinedOr(args.connection), Option.fromUndefinedOr(args.sessionToken));
         if (Result.isFailure(found)) return found.failure;
         const { caller, connection } = found.success;
         if (caller.kind !== "person") return refused("Only an owner of this organization may grant compute.");
@@ -171,27 +180,29 @@ export const computeFunctions = (
     /** Starts a worker from `spec`, the compute provider's worker spec, passed to the connector, which checks it, unchanged. */
     run: action({
       args: { ...identity, spec: v.any() },
-      handler: async (ctx, args) => await run(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }),
+      handler: async (ctx, args) => await run(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }, Option.fromUndefinedOr(args.sessionToken)),
     }),
     /** A worker: its state, exit code and output, before and after its machine is gone. */
     get: action({
       args: { ...identity, id: v.string() },
-      handler: async (ctx, args) => await get(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }),
+      handler: async (ctx, args) => await get(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, Option.fromUndefinedOr(args.sessionToken)),
     }),
     /** Removes a worker at once. */
     remove: action({
       args: { ...identity, id: v.string() },
-      handler: async (ctx, args) => await remove(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }),
+      handler: async (ctx, args) => await remove(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, Option.fromUndefinedOr(args.sessionToken)),
     }),
     /** Makes a filesystem, which workers granted `mount` on it may mount. */
     createFilesystem: action({
       args: { ...identity, spec: v.any() },
-      handler: async (ctx, args) => await createFilesystem(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }),
+      handler: async (ctx, args) =>
+        await createFilesystem(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }, Option.fromUndefinedOr(args.sessionToken)),
     }),
     /** Removes a filesystem. */
     removeFilesystem: action({
       args: { ...identity, id: v.string() },
-      handler: async (ctx, args) => await removeFilesystem(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }),
+      handler: async (ctx, args) =>
+        await removeFilesystem(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, Option.fromUndefinedOr(args.sessionToken)),
     }),
     /** The path `workerReport` is routed at in the app's `http.ts`. */
     workerReportPath: workerReportPath(system),

@@ -1,7 +1,8 @@
 import type { Auth } from "convex/server";
 import { Option, Result } from "effect";
-import { callerOf, type Caller } from "../callers";
+import { resolveCaller, type Caller } from "../callers";
 import { ciJobHolder, githubOwnerIdOfServer, pipelineCiJobOf, type PipelineCiJob, type PipelineIdentity } from "../ci-gate/claims";
+import type { SessionSyncAuthCtx } from "../session-sync/index";
 import { authorizePersonCapability, type TeamAuthCtx, type TeamAuthSettings } from "../teams/index";
 
 /**
@@ -15,19 +16,22 @@ type CliCallerAnswer = { readonly status: "allowed"; readonly caller: CliCaller 
 const NOT_AN_OWNER = "Only an owner of this organization may manage connectors.";
 
 export const cliCallerOf = async (
-  ctx: { readonly auth: Auth },
+  ctx: SessionSyncAuthCtx & { readonly auth: Auth },
   input: {
     readonly organization: string;
     readonly pipelineIdentities: ReadonlyArray<PipelineIdentity>;
     /** Whether a job that deploys nothing may call. */
     readonly allowNarrowCiJob: boolean;
+    readonly maybeSessionToken?: Option.Option<string>;
   },
 ): Promise<CliCallerAnswer> => {
-  const maybeIdentity = Option.fromNullOr(await ctx.auth.getUserIdentity());
+  const maybeSessionToken = input.maybeSessionToken ?? Option.none();
   const { organization, pipelineIdentities } = input;
   const expected = { organization, maybeGithubOwnerId: githubOwnerIdOfServer(), now: Date.now(), pipelineIdentities };
-  const primary = callerOf(maybeIdentity, expected);
-  if (primary.status === "allowed" || !input.allowNarrowCiJob || Option.isNone(maybeIdentity)) return primary;
+  const primary = await resolveCaller(ctx, { ...expected, maybeSessionToken });
+  if (primary.status === "allowed" || Option.isSome(maybeSessionToken) || !input.allowNarrowCiJob) return primary;
+  const maybeIdentity = Option.fromNullOr(await ctx.auth.getUserIdentity());
+  if (Option.isNone(maybeIdentity)) return primary;
   const narrow = pipelineCiJobOf(maybeIdentity, expected);
   if (narrow.status !== "allowed") return narrow;
   return { status: "allowed", caller: { kind: "ci-job", holder: ciJobHolder(narrow.job), job: narrow.job } };
@@ -35,8 +39,12 @@ export const cliCallerOf = async (
 
 /** The account of the authorized connector manager who calls, or why nobody else may manage the connectors: no member without permission, and no job of any kind. */
 export const ownerOf = async (
-  ctx: TeamAuthCtx & { readonly auth: Auth },
-  input: TeamAuthSettings & { readonly organization: string; readonly pipelineIdentities: ReadonlyArray<PipelineIdentity> },
+  ctx: TeamAuthCtx & SessionSyncAuthCtx & { readonly auth: Auth },
+  input: TeamAuthSettings & {
+    readonly organization: string;
+    readonly pipelineIdentities: ReadonlyArray<PipelineIdentity>;
+    readonly maybeSessionToken?: Option.Option<string>;
+  },
 ): Promise<Result.Result<string, { readonly status: "refused"; readonly reason: string }>> => {
   const who = await cliCallerOf(ctx, { ...input, allowNarrowCiJob: false });
   if (who.status !== "allowed") return Result.fail(who);

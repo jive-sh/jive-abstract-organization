@@ -8,7 +8,7 @@ import { compute, intake, launchOf, machine, managed, SERVER, signAsServer, star
 
 /** What a worker may ask of its organization's server, by the token it calls with and the runs its machine took. */
 signAsServer();
-const NOT_ALLOWED = { data: { tag: "WorkerRefused", message: "This worker's token doesn't allow this." } };
+const NOT_ALLOWED = { data: { tag: "WorkerRefused", message: "This worker's credential doesn't allow this." } };
 const refusal = (tag: string, message: string) => ({ data: { tag, message: expect.stringContaining(message) } });
 const tooLarge = (what: string) => refusal("WorkerRequestTooLarge", `${what} is too large`);
 const ofRun = { workflow: "review", run: "r1" };
@@ -37,8 +37,9 @@ describe("a worker's token", () => {
     { name: "no token", maybeIdentity: Option.none() },
     { name: "a token to add feedback", maybeIdentity: Option.some(intake) },
     { name: "another organization's token", maybeIdentity: Option.some({ ...machine, organization: "other" }) },
-    { name: "another issuer's token", maybeIdentity: Option.some({ ...machine, issuer: "https://evil.test" }) },
-    { name: "a machine that says it is a compute worker", maybeIdentity: Option.some({ ...managed, device: "compute:pool/w1" }) },
+    { name: "a legacy Jive worker JWT", maybeIdentity: Option.some({ issuer: "https://api.jive.sh", subject: "account-1", organization: "acme", purpose: "work", device: "d1", deviceName: "laptop", workflows: ["review"] }) },
+    { name: "another issuer's token", maybeIdentity: Option.some({ issuer: "https://evil.test", subject: "account-1", organization: "acme", purpose: "work", device: "d1", deviceName: "laptop", workflows: ["review"] }) },
+    { name: "a machine that says it is a compute worker", maybeIdentity: Option.some({ ...managed, deviceId: "compute:pool/w1" }) },
   ];
   test.each(CALLS.flatMap((call) => WRONG.map((wrong) => ({ call: call.name, args: call.args, ...wrong }))))(
     "is asked for by $call, which refuses $name",
@@ -76,9 +77,12 @@ describe("a run", () => {
     expect(calls).toEqual([]);
   });
 
-  test.each([...OF_RUN])("of a workflow the token no longer names is refused by $name", async ({ name, args }) => {
-    const { as, calls } = await start(SERVER);
-    await expect(as(Option.some({ ...machine, workflows: ["tally"] })).call(name, args)).rejects.toMatchObject(NOT_ALLOWED);
+  test.each([...OF_RUN])("of a workflow the allowlist no longer names is refused by $name", async ({ name, args }) => {
+    const { as, calls } = await start({
+      ...SERVER,
+      settings: { ...SERVER.settings, maybeWorkerWorkflows: Option.some({ work: ["tally"], intake: ["tally"] }) },
+    });
+    await expect(as(Option.some(machine)).call(name, args)).rejects.toMatchObject(NOT_ALLOWED);
     expect(calls).toEqual([]);
   });
 
@@ -150,7 +154,6 @@ describe("taking a task", () => {
   test.each([
     { name: "of another pool", server: inPool(Option.some("other")), identity: compute },
     { name: "of a pool whose name starts the same", server: live, identity: { ...compute, device: "compute:pools/w1" } },
-    { name: "whose token this server didn't sign", server: live, identity: { ...machine, device: "compute:pool/w1", workflows: ["review"] } },
   ])("is for no compute worker $name", async ({ server, identity }) => {
     const { as, calls } = await start(server);
     expect(await as(Option.some(identity)).call("take", offered)).toEqual(NULL);
@@ -160,7 +163,7 @@ describe("taking a task", () => {
   test("is for a compute worker of any pool only where the organization says so", async () => {
     const { as } = await start(inPool(Option.none()));
     expect(await as(Option.some({ ...compute, device: "compute:pools/w1" })).call("take", offered)).toEqual(TAKEN);
-    expect(Object.keys(WORKER_ACCESS_DEFAULTS)).toEqual(["workerModelResources", "maybeFeedback"]);
+    expect(Object.keys(WORKER_ACCESS_DEFAULTS)).toEqual(["workerModelResources", "maybeFeedback", "maybeTeams", "teamsModule"]);
   });
 });
 
@@ -183,16 +186,15 @@ describe("the models of a worker's own machine", () => {
     );
   });
 
-  test("are left out for a machine that didn't ask by group, or whose token Jive's server signed", async () => {
+  test("are left out for a machine that didn't ask by group", async () => {
     expect(await passedOn(managed, { ...asking, modelGroups: false })).toEqual(
       Option.some({ ...plain, managed: true, modelReports: [{ ...report, offers: [] }] }),
     );
-    expect(await passedOn(machine, asking)).toEqual(Option.some({ ...plain, modelGroups: true, modelReports: [{ ...report, offers: [] }] }));
   });
 
   test("are never reported for a compute worker, or for an account without a name", async () => {
     expect(await passedOn(compute, asking)).toEqual(Option.some({ ...plain, worker: "compute:pool/w1", modelGroups: true }));
-    expect(await passedOn({ ...managed, subject: "" }, asking)).toEqual(Option.some({ ...plain, modelGroups: true }));
+    expect(await passedOn({ ...managed, accountId: "" }, asking)).toEqual(Option.some({ ...plain, modelGroups: true }));
   });
 
   test("count only with the version of the package that is registered", async () => {
