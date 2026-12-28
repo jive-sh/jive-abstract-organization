@@ -1,6 +1,7 @@
 import {
   internalMutationGeneric,
   internalQueryGeneric,
+  makeFunctionReference,
   type GenericDatabaseWriter,
   type MutationBuilder,
   type QueryBuilder,
@@ -8,7 +9,7 @@ import {
 import { v, type Infer } from "convex/values";
 import { Option, Record } from "effect";
 import { resolveSyncedSessionHashInDb } from "./auth";
-import type { SessionSyncModel } from "./tables";
+import { DEFAULT_SESSION_SYNC_MODULE, type SessionSyncModel } from "./tables";
 
 const internalQuery: QueryBuilder<SessionSyncModel, "internal"> = internalQueryGeneric;
 const internalMutation: MutationBuilder<SessionSyncModel, "internal"> = internalMutationGeneric;
@@ -16,7 +17,8 @@ const internalMutation: MutationBuilder<SessionSyncModel, "internal"> = internal
 const TOMBSTONE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const PRUNE_BATCH_SIZE = 50;
 const REVOKE_ACCOUNT_BATCH_SIZE = 100;
-const SNAPSHOT_PAGE_SIZE = 200;
+const SNAPSHOT_CLEANUP_BATCH_SIZE = 200;
+const MAX_SNAPSHOT_CLEANUP_BATCHES = 10;
 
 /** Wire shape of a synced session pushed from `@jive-sh/server` (strictly zero `role` or permissions). */
 export const syncedSessionPayloadValidator = v.object({
@@ -60,7 +62,12 @@ const answerNull = (): void => {};
 
 const touchSyncState = async (
   db: GenericDatabaseWriter<SessionSyncModel>,
-  input: { readonly organization: string; readonly now: number; readonly eventKind: SessionSyncEvent["kind"] },
+  input: {
+    readonly organization: string;
+    readonly now: number;
+    readonly seq: number;
+    readonly eventKind: SessionSyncEvent["kind"];
+  },
 ) => {
   const maybeExisting = Option.fromNullOr(
     await db
@@ -70,6 +77,7 @@ const touchSyncState = async (
   );
   const patch = {
     lastSyncAt: input.now,
+    lastAppliedSeq: input.seq,
     ...(input.eventKind !== "heartbeat" ? { lastEventAt: input.now } : {}),
     ...(input.eventKind === "snapshot" ? { lastSnapshotAt: input.now } : {}),
   };
@@ -84,7 +92,7 @@ const upsertSessionRow = async (
   db: GenericDatabaseWriter<SessionSyncModel>,
   organization: string,
   session: SyncedSessionPayload,
-  now: number,
+  syncedAt: number,
 ) => {
   // Never resurrect a session that was already revoked.
   const maybeTombstone = Option.fromNullOr(
@@ -108,7 +116,7 @@ const upsertSessionRow = async (
     orgTokenHash: session.orgTokenHash,
     ...Record.getSomes({ deviceId: Option.fromUndefinedOr(session.deviceId) }),
     expiresAt: session.expiresAt,
-    syncedAt: now,
+    syncedAt,
   };
   if (Option.isNone(maybeExisting)) {
     await db.insert("syncedSessions", row);
@@ -134,6 +142,30 @@ const recordTombstone = async (
   }
 };
 
+const pruneStaleSnapshotBatches = async (
+  db: GenericDatabaseWriter<SessionSyncModel>,
+  organization: string,
+  syncedBefore: number,
+): Promise<{ readonly deleted: number; readonly hasMore: boolean }> => {
+  let deleted = 0;
+  let hasMore = false;
+  for (let batchIndex = 0; batchIndex < MAX_SNAPSHOT_CLEANUP_BATCHES; batchIndex += 1) {
+    const stale = await db
+      .query("syncedSessions")
+      .withIndex("by_organization_and_synced_at", (q) => q.eq("organization", organization).lt("syncedAt", syncedBefore))
+      .take(SNAPSHOT_CLEANUP_BATCH_SIZE);
+    for (const row of stale) {
+      await db.delete(row._id);
+    }
+    deleted += stale.length;
+    if (stale.length < SNAPSHOT_CLEANUP_BATCH_SIZE) {
+      return { deleted, hasMore: false };
+    }
+    hasMore = true;
+  }
+  return { deleted, hasMore };
+};
+
 const pruneBounded = async (db: GenericDatabaseWriter<SessionSyncModel>, now: number, limit: number) => {
   const expired = await db
     .query("syncedSessions")
@@ -153,110 +185,144 @@ const pruneBounded = async (db: GenericDatabaseWriter<SessionSyncModel>, now: nu
 /**
  * Internal Convex functions powering push-synced sessions on an organization server (`src/convex/sessionSync.ts`).
  *
- * Every database read uses an explicit index with bounded `.take(...)` or `.paginate(...)` (zero unbounded table scans).
+ * Every database read uses an explicit index with bounded `.take(...)` (zero unbounded table scans and zero
+ * multi-call pagination loops inside a single Convex mutation).
  */
-export const sessionSyncFunctions = ({ organization, now: clock = Date.now }: { readonly organization: string; readonly now?: () => number }) => ({
-  /** Applies a verified push-sync event from `@jive-sh/server`. */
-  _applyEvent: internalMutation({
-    args: {
-      seq: v.number(),
-      sentAt: v.number(),
-      event: sessionSyncEventValidator,
-    },
-    returns: v.null(),
-    handler: async (ctx, { event }) => {
-      const now = clock();
-      switch (event.kind) {
-        case "upsert": {
-          await upsertSessionRow(ctx.db, organization, event.session, now);
-          break;
+export const sessionSyncFunctions = ({
+  organization,
+  module = DEFAULT_SESSION_SYNC_MODULE,
+  now: clock = Date.now,
+}: {
+  readonly organization: string;
+  readonly module?: string;
+  readonly now?: () => number;
+}) => {
+  const pruneStaleRef = makeFunctionReference<"mutation", { readonly syncedBefore: number }, null>(`${module}:_pruneStaleSnapshotSessions`);
+
+  return {
+    /** Applies a verified push-sync event from `@jive-sh/server`, enforcing strict `seq` monotonicity. */
+    _applyEvent: internalMutation({
+      args: {
+        seq: v.number(),
+        sentAt: v.number(),
+        event: sessionSyncEventValidator,
+      },
+      returns: v.null(),
+      handler: async (ctx, { seq, event }) => {
+        const maybeState = Option.fromNullOr(
+          await ctx.db
+            .query("sessionSyncState")
+            .withIndex("by_organization", (q) => q.eq("organization", organization))
+            .unique(),
+        );
+        if (
+          Option.isSome(maybeState) &&
+          maybeState.value.lastAppliedSeq !== undefined &&
+          seq <= maybeState.value.lastAppliedSeq
+        ) {
+          // Idempotently ignore duplicate or stale out-of-order events so they never overwrite or delete newer state.
+          return answerNull();
         }
-        case "revoke": {
-          const maybeExisting = Option.fromNullOr(
-            await ctx.db
-              .query("syncedSessions")
-              .withIndex("by_session_id", (q) => q.eq("sessionId", event.sessionId))
-              .unique(),
-          );
-          if (Option.isSome(maybeExisting) && maybeExisting.value.organization === organization) {
-            await ctx.db.delete(maybeExisting.value._id);
+
+        const now = clock();
+        let effectiveNow = now;
+        switch (event.kind) {
+          case "upsert": {
+            await upsertSessionRow(ctx.db, organization, event.session, now);
+            break;
           }
-          await recordTombstone(ctx.db, organization, event.sessionId, event.revokedAt);
-          break;
-        }
-        case "revokeAccount": {
-          while (true) {
-            const batch = await ctx.db
-              .query("syncedSessions")
-              .withIndex("by_organization_and_account", (q) => q.eq("organization", organization).eq("accountId", event.accountId))
-              .take(REVOKE_ACCOUNT_BATCH_SIZE);
-            if (batch.length === 0) break;
-            for (const row of batch) {
-              await ctx.db.delete(row._id);
-              await recordTombstone(ctx.db, organization, row.sessionId, event.revokedAt);
+          case "revoke": {
+            const maybeExisting = Option.fromNullOr(
+              await ctx.db
+                .query("syncedSessions")
+                .withIndex("by_session_id", (q) => q.eq("sessionId", event.sessionId))
+                .unique(),
+            );
+            if (Option.isSome(maybeExisting) && maybeExisting.value.organization === organization) {
+              await ctx.db.delete(maybeExisting.value._id);
             }
-            if (batch.length < REVOKE_ACCOUNT_BATCH_SIZE) break;
+            await recordTombstone(ctx.db, organization, event.sessionId, event.revokedAt);
+            break;
           }
-          break;
-        }
-        case "heartbeat": {
-          break;
-        }
-        case "snapshot": {
-          const keepIds = new Set(event.sessions.map((session) => session.sessionId));
-          for (const session of event.sessions) {
-            await upsertSessionRow(ctx.db, organization, session, now);
-          }
-          let cursor: string | null = null;
-          while (true) {
-            const page = await ctx.db
-              .query("syncedSessions")
-              .withIndex("by_organization_and_account", (q) => q.eq("organization", organization))
-              .paginate({ cursor, numItems: SNAPSHOT_PAGE_SIZE });
-            for (const row of page.page) {
-              if (!keepIds.has(row.sessionId)) {
+          case "revokeAccount": {
+            while (true) {
+              const batch = await ctx.db
+                .query("syncedSessions")
+                .withIndex("by_organization_and_account", (q) => q.eq("organization", organization).eq("accountId", event.accountId))
+                .take(REVOKE_ACCOUNT_BATCH_SIZE);
+              if (batch.length === 0) break;
+              for (const row of batch) {
                 await ctx.db.delete(row._id);
+                await recordTombstone(ctx.db, organization, row.sessionId, event.revokedAt);
               }
+              if (batch.length < REVOKE_ACCOUNT_BATCH_SIZE) break;
             }
-            if (page.isDone) break;
-            cursor = page.continueCursor;
+            break;
           }
-          break;
+          case "heartbeat": {
+            break;
+          }
+          case "snapshot": {
+            const priorSyncAt = Option.getOrElse(Option.map(maybeState, (state) => state.lastSyncAt), () => 0);
+            const snapshotSyncedAt = Math.max(now, priorSyncAt + 1);
+            effectiveNow = snapshotSyncedAt;
+            for (const session of event.sessions) {
+              await upsertSessionRow(ctx.db, organization, session, snapshotSyncedAt);
+            }
+            const { hasMore } = await pruneStaleSnapshotBatches(ctx.db, organization, snapshotSyncedAt);
+            if (hasMore) {
+              await ctx.scheduler.runAfter(0, pruneStaleRef, { syncedBefore: snapshotSyncedAt });
+            }
+            break;
+          }
         }
-      }
-      await touchSyncState(ctx.db, { organization, now, eventKind: event.kind });
-      await pruneBounded(ctx.db, now, PRUNE_BATCH_SIZE);
-      return answerNull();
-    },
-  }),
+        await touchSyncState(ctx.db, { organization, now: effectiveNow, seq, eventKind: event.kind });
+        await pruneBounded(ctx.db, now, PRUNE_BATCH_SIZE);
+        return answerNull();
+      },
+    }),
 
-  /** O(1) internal lookup used by org actions and HTTP actions to authenticate a hashed per-organization session token. */
-  _resolveSession: internalQuery({
-    args: { orgTokenHash: v.string(), now: v.optional(v.number()) },
-    returns: resolvedSessionValidator,
-    handler: async (ctx, { orgTokenHash, now }) => {
-      const resolved = await resolveSyncedSessionHashInDb(ctx, {
-        organization,
-        orgTokenHash,
-        ...Record.getSomes({ now: Option.fromUndefinedOr(now) }),
-      });
-      if (resolved.status !== "authenticated") return resolved;
-      return {
-        status: "authenticated" as const,
-        session: {
-          sessionId: resolved.session.sessionId,
-          accountId: resolved.session.accountId,
-          ...Record.getSomes({ deviceId: resolved.session.maybeDeviceId }),
-          expiresAt: resolved.session.expiresAt,
-        },
-      };
-    },
-  }),
+    /** Bounded follow-up deletion for snapshots that drop more than `MAX_SNAPSHOT_CLEANUP_BATCHES * SNAPSHOT_CLEANUP_BATCH_SIZE` rows. */
+    _pruneStaleSnapshotSessions: internalMutation({
+      args: { syncedBefore: v.number() },
+      returns: v.null(),
+      handler: async (ctx, { syncedBefore }) => {
+        const { hasMore } = await pruneStaleSnapshotBatches(ctx.db, organization, syncedBefore);
+        if (hasMore) {
+          await ctx.scheduler.runAfter(0, pruneStaleRef, { syncedBefore });
+        }
+        return answerNull();
+      },
+    }),
 
-  /** Bounded cleanup of expired synced sessions and old revocation tombstones. */
-  pruneExpired: internalMutation({
-    args: { now: v.optional(v.number()) },
-    returns: v.object({ expiredDeleted: v.number(), tombstonesDeleted: v.number() }),
-    handler: async (ctx, { now }) => pruneBounded(ctx.db, now ?? Date.now(), 200),
-  }),
-});
+    /** O(1) internal lookup used by org actions and HTTP actions to authenticate a hashed per-organization session token. */
+    _resolveSession: internalQuery({
+      args: { orgTokenHash: v.string(), now: v.optional(v.number()) },
+      returns: resolvedSessionValidator,
+      handler: async (ctx, { orgTokenHash, now }) => {
+        const resolved = await resolveSyncedSessionHashInDb(ctx, {
+          organization,
+          orgTokenHash,
+          ...Record.getSomes({ now: Option.fromUndefinedOr(now) }),
+        });
+        if (resolved.status !== "authenticated") return resolved;
+        return {
+          status: "authenticated" as const,
+          session: {
+            sessionId: resolved.session.sessionId,
+            accountId: resolved.session.accountId,
+            ...Record.getSomes({ deviceId: resolved.session.maybeDeviceId }),
+            expiresAt: resolved.session.expiresAt,
+          },
+        };
+      },
+    }),
+
+    /** Bounded cleanup of expired synced sessions and old revocation tombstones. */
+    pruneExpired: internalMutation({
+      args: { now: v.optional(v.number()) },
+      returns: v.object({ expiredDeleted: v.number(), tombstonesDeleted: v.number() }),
+      handler: async (ctx, { now }) => pruneBounded(ctx.db, now ?? clock(), 200),
+    }),
+  };
+};

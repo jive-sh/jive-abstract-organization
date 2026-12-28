@@ -262,6 +262,78 @@ describe("organization push-synced sessions and local authorization", () => {
     expect(replayUpsert.status).toBe(200);
     const stillRevoked = await t.run((ctx) => resolveSyncedSession(ctx, { organization: ORG, maybeSessionToken: Option.some(orgAToken), now: nowRef.value }));
     expect(stillRevoked.status).toBe("unauthenticated");
+
+    // 6. Strict seq monotonicity: a newer session added at seq=5 cannot be overwritten or deleted by a stale seq<=5 snapshot/upsert,
+    //    while a newer seq=6 snapshot removes sessions absent from it (even within the same millisecond).
+    const newerRaw = "jive_session_newer_beta";
+    const newerToken = await deriveOrgSessionToken(newerRaw, ORG);
+    const newerHash = await deriveOrgSessionTokenHash(newerRaw, ORG);
+    const seq5Res = await t.fetch(
+      SESSION_SYNC_PATH,
+      await makeSignedSyncRequest(
+        {
+          organization: ORG,
+          seq: 5,
+          sentAt: nowRef.value,
+          event: { kind: "upsert", session: { sessionId: "sess_newer", accountId: "acc_2", orgTokenHash: newerHash, expiresAt } },
+        },
+        { timestamp: nowRef.value },
+      ),
+    );
+    expect(seq5Res.status).toBe(200);
+    expect((await t.run((ctx) => resolveSyncedSession(ctx, { organization: ORG, maybeSessionToken: Option.some(newerToken), now: nowRef.value }))).status).toBe(
+      "authenticated",
+    );
+
+    // Stale seq=4 empty snapshot must be ignored idempotently (HTTP 200) and MUST NOT delete sess_newer!
+    const staleSnapshotRes = await t.fetch(
+      SESSION_SYNC_PATH,
+      await makeSignedSyncRequest(
+        { organization: ORG, seq: 4, sentAt: nowRef.value, event: { kind: "snapshot", sessions: [] } },
+        { timestamp: nowRef.value },
+      ),
+    );
+    expect(staleSnapshotRes.status).toBe(200);
+    expect((await t.run((ctx) => resolveSyncedSession(ctx, { organization: ORG, maybeSessionToken: Option.some(newerToken), now: nowRef.value }))).status).toBe(
+      "authenticated",
+    );
+
+    // Duplicate seq=5 empty snapshot must also be ignored idempotently.
+    const dupSnapshotRes = await t.fetch(
+      SESSION_SYNC_PATH,
+      await makeSignedSyncRequest(
+        { organization: ORG, seq: 5, sentAt: nowRef.value, event: { kind: "snapshot", sessions: [] } },
+        { timestamp: nowRef.value },
+      ),
+    );
+    expect(dupSnapshotRes.status).toBe(200);
+    expect((await t.run((ctx) => resolveSyncedSession(ctx, { organization: ORG, maybeSessionToken: Option.some(newerToken), now: nowRef.value }))).status).toBe(
+      "authenticated",
+    );
+
+    // Newer seq=6 snapshot replacing sess_newer with sess_third deletes sess_newer via by_organization_and_synced_at (even at same nowRef.value!).
+    const thirdRaw = "jive_session_third_gamma";
+    const thirdToken = await deriveOrgSessionToken(thirdRaw, ORG);
+    const thirdHash = await deriveOrgSessionTokenHash(thirdRaw, ORG);
+    const seq6Res = await t.fetch(
+      SESSION_SYNC_PATH,
+      await makeSignedSyncRequest(
+        {
+          organization: ORG,
+          seq: 6,
+          sentAt: nowRef.value,
+          event: { kind: "snapshot", sessions: [{ sessionId: "sess_third", accountId: "acc_3", orgTokenHash: thirdHash, expiresAt }] },
+        },
+        { timestamp: nowRef.value },
+      ),
+    );
+    expect(seq6Res.status).toBe(200);
+    expect((await t.run((ctx) => resolveSyncedSession(ctx, { organization: ORG, maybeSessionToken: Option.some(newerToken), now: nowRef.value }))).status).toBe(
+      "unauthenticated",
+    );
+    expect((await t.run((ctx) => resolveSyncedSession(ctx, { organization: ORG, maybeSessionToken: Option.some(thirdToken), now: nowRef.value }))).status).toBe(
+      "authenticated",
+    );
   });
 
   test("org-side team authorization enforces bootstrapAdmin and team memberships without central role", async () => {
@@ -471,7 +543,7 @@ describe("organization push-synced sessions and local authorization", () => {
     expect(revokedFeedback.status).toBe(403);
   });
 
-  test("session-sync and teams Convex code contain zero unbounded .collect() calls", () => {
+  test("session-sync and teams Convex code contain zero unbounded .collect() or multi-call .paginate() loops", () => {
     const files = [
       "app/session-sync/tables.ts",
       "app/session-sync/auth.ts",
@@ -483,6 +555,7 @@ describe("organization push-synced sessions and local authorization", () => {
     for (const rel of files) {
       const source = readFileSync(path.resolve(import.meta.dir, "..", rel), "utf8");
       expect(source).not.toContain(".collect()");
+      expect(source).not.toContain(".paginate(");
     }
   });
 });

@@ -36,7 +36,7 @@ const internalQuery: QueryBuilder<TeamAndSessionModel, "internal"> = internalQue
 const internalMutation: MutationBuilder<TeamAndSessionModel, "internal"> = internalMutationGeneric;
 const internalAction: ActionBuilder<TeamAndSessionModel, "internal"> = internalActionGeneric;
 
-const MEMBERSHIPS_PAGE_SIZE = 200;
+const MAX_ORG_TEAM_MEMBERSHIPS = 1000;
 const MAX_TEAMS_PER_ACCOUNT = 100;
 
 /** Convex sends null for a function that returns nothing. */
@@ -114,20 +114,15 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
 
   const readAllMemberships = async (db: GenericDatabaseReader<TeamAndSessionModel>): Promise<Array<{ account: string; teams: Array<string> }>> => {
     const byAccount = new Map<string, Set<string>>();
-    let cursor: string | null = null;
-    while (true) {
-      const page = await db
-        .query("organizationTeamMemberships")
-        .withIndex("by_organization", (q) => q.eq("organization", organization))
-        .paginate({ cursor, numItems: MEMBERSHIPS_PAGE_SIZE });
-      for (const row of page.page) {
-        if (Option.isNone(Record.get(policy.teamsByName, row.team))) continue;
-        const set = Option.getOrElse(Option.fromUndefinedOr(byAccount.get(row.account)), () => new Set<string>());
-        set.add(row.team);
-        byAccount.set(row.account, set);
-      }
-      if (page.isDone) break;
-      cursor = page.continueCursor;
+    const rows = await db
+      .query("organizationTeamMemberships")
+      .withIndex("by_organization", (q) => q.eq("organization", organization))
+      .take(MAX_ORG_TEAM_MEMBERSHIPS);
+    for (const row of rows) {
+      if (Option.isNone(Record.get(policy.teamsByName, row.team))) continue;
+      const set = Option.getOrElse(Option.fromUndefinedOr(byAccount.get(row.account)), () => new Set<string>());
+      set.add(row.team);
+      byAccount.set(row.account, set);
     }
     return [...byAccount.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([account, teams]) => ({ account, teams: [...teams].sort() }));
   };

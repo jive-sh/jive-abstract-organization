@@ -31,6 +31,7 @@ export const sessionSyncTables = {
     .index("by_token_hash", ["orgTokenHash"])
     .index("by_session_id", ["sessionId"])
     .index("by_organization_and_account", ["organization", "accountId"])
+    .index("by_organization_and_synced_at", ["organization", "syncedAt"])
     .index("by_expires_at", ["expiresAt"]),
   revokedSyncedSessions: defineTable({
     organization: v.string(),
@@ -44,6 +45,7 @@ export const sessionSyncTables = {
     lastSyncAt: v.number(),
     lastEventAt: v.optional(v.number()),
     lastSnapshotAt: v.optional(v.number()),
+    lastAppliedSeq: v.optional(v.number()),
   }).index("by_organization", ["organization"]),
 };
 
