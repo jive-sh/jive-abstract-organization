@@ -94,7 +94,9 @@ export const task = internalQuery({
   handler: async (ctx, args) => {
     const maybeId = Option.fromNullOr(ctx.db.normalizeId("tasks", args.task));
     if (Option.isNone(maybeId)) return;
-    return await ctx.db.get(maybeId.value);
+    const maybeTask = Option.fromNullOr(await ctx.db.get(maybeId.value));
+    if (Option.isNone(maybeTask)) return;
+    return maybeTask.value;
   },
 });
 /** Answers what it was asked, so the test sees which run's workflow and step the worker function named. */
