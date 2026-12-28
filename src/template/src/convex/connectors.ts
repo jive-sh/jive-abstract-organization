@@ -55,6 +55,7 @@ export const {
   ...teamAuth(organizationDefinition.policy),
   organization,
   installed: connectors,
+  declaredResources: organizationDefinition.resources,
   components: componentsGeneric(),
 });
 

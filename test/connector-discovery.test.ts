@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { makeFunctionReference } from "convex/server";
 import { Option } from "effect";
+import { gitHost } from "jive-resource-provider-git-host";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims";
+import { connector, RESOURCE_METADATA_DEFAULTS, resourceProvider } from "../app/teams/index";
 import { buildJob, deployJob, GITHUB_OWNER_ID, JOBS, member, NULL, ORGANIZATION, owner, pullRequestJob, STRANGERS } from "./callers";
 import {
   account,
@@ -46,6 +48,7 @@ describe("what a person is told", () => {
       organization: ORGANIZATION,
       canManage: true,
       bindings: [],
+      declaredResources: [],
       connectors: [
         {
           connector: "github",
@@ -339,6 +342,43 @@ describe("the bindings a caller is told", () => {
       canManage: false,
       bindings: [told("repository", "42"), told("repository", "Jive-sh/Jive", { resource: "metric" })],
     });
+  });
+});
+
+describe("the declared resources a caller is told", () => {
+  const githubConnector = connector(GITHUB);
+  const git = resourceProvider(gitHost);
+  const jiveShOrg = git.resource(
+    "organization",
+    { connector: githubConnector, id: "Jive-Sh" },
+    { maybeImmutableId: Option.some("214628231"), maybeName: Option.some("jiveShOrganization") },
+  );
+  const orgRepo = git.resource("repository", { connector: githubConnector, id: "jive-sh/organization" }, RESOURCE_METADATA_DEFAULTS);
+  const declared = { ...SERVER, settings: { ...SERVER.settings, declaredResources: [jiveShOrg, orgRepo] } };
+  const expected = [
+    {
+      provider: "git-host",
+      resourceType: "organization",
+      connectorMount: "github",
+      id: "jive-sh",
+      immutableId: "214628231",
+      name: "jiveShOrganization",
+    },
+    { provider: "git-host", resourceType: "repository", connectorMount: "github", id: "jive-sh/organization" },
+  ];
+
+  test("are the organization's IaC-declared resources for owners and members", async () => {
+    const running = await start(declared);
+    expect(await running.owner.discover()).toHaveProperty("declaredResources", expected);
+    expect(await running.member.discover()).toHaveProperty("declaredResources", expected);
+  });
+
+  test.each([
+    { name: "a deploy job", identity: deployJob },
+    { name: "a build job", identity: buildJob },
+    { name: "a pull request's job", identity: pullRequestJob },
+  ])("are empty for $name", async ({ identity }) => {
+    expect(await (await start(declared)).as(Option.some(identity)).discover()).toHaveProperty("declaredResources", []);
   });
 });
 

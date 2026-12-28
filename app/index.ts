@@ -92,7 +92,14 @@ export {
   type DiscoveredConnector,
   type ProviderDefault,
 } from "./connectors/catalog";
-export { discoveredBindingValidator, discoverResultValidator, type DiscoveredBinding, type DiscoverResult } from "./connectors/cli";
+export {
+  declaredResourceValidator,
+  discoveredBindingValidator,
+  discoverResultValidator,
+  type DeclaredResource,
+  type DiscoveredBinding,
+  type DiscoverResult,
+} from "./connectors/cli";
 export { connectResultValidator, type ConnectResult } from "./connectors/connect";
 export { type InstallConnectorOutcome } from "./connectors/missing-connector";
 export { onResultValidator, resolvedConnectionValidator, type OnResult, type ResolvedConnection } from "./connectors/on";
