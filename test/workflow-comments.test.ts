@@ -104,7 +104,7 @@ const start = async (server: Server) => {
   /** Adds the author's comment on one step, and answers its id. */
   const add = async (text: string, more: object = {}, by = byAuthor): Promise<string> => idOf(await by("add", { ...PLACE, text, ...more }));
   const rowsOf = async (table: "workflowComments" | "workflowCommentReactions"): Promise<ReadonlyArray<object>> =>
-    (await app.run(({ db }) => db.query(table).collect())).map((row) =>
+    (await app.run(({ db }) => db.query(table).withIndex("by_creation_time").take(256))).map((row) =>
       Object.fromEntries(Object.entries(row).filter(([name]) => !["_id", "_creationTime"].includes(name))),
     );
   return { app, tasks, as, byAuthor, byReader: as(Option.some(reader)), byWorker: as(Option.some(worker)), add, rowsOf };
@@ -302,7 +302,7 @@ describe("a member's reaction", () => {
       await expect(byAuthor("react", { comment, emoji, on: true })).rejects.toMatchObject(refused("a reaction is one emoji of at most 16 characters"));
     await byAuthor("react", { comment, emoji: THUMBS_UP.repeat(16), on: true });
     await app.run(async ({ db }) => {
-      for (const { _id } of await db.query("workflowComments").collect()) await db.delete(_id);
+      for (const { _id } of await db.query("workflowComments").withIndex("by_creation_time").take(256)) await db.delete(_id);
     });
     await expect(byAuthor("react", { comment, emoji: "🎉", on: true })).rejects.toMatchObject(refusal("CommentNotFound", "there is no such comment"));
     expect(await rowsOf("workflowCommentReactions")).toHaveLength(1);

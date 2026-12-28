@@ -279,7 +279,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         const hour = await ctx.db
           .query("feedbackItems")
           .withIndex("by_device_added", (q) => q.eq("device", device).gt("addedAt", Date.now() - 60 * 60_000))
-          .collect();
+          .take(MAX_FEEDBACK_PER_HOUR);
         refuseMoreThan("this hour's feedback", hour.length + 1, MAX_FEEDBACK_PER_HOUR);
         const maybeEarlier = Option.map(Option.fromUndefinedOr(args.earlierRef), (earlier) => ({ name: earlierTriesFile, ref: storageIdOf(ctx, earlier) }));
         const files = [{ name: textFile, ref: storageIdOf(ctx, ref) }, ...Option.toArray(maybeEarlier)];

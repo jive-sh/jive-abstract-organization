@@ -69,7 +69,7 @@ export class OrganizationResources {
     permissions: ReadonlyArray<string>,
   ): Promise<boolean> {
     if (!validComputeInstance(type, instance) || (type === "worker" && !permissions.includes("run"))) return false;
-    const maybeInstallation = Option.fromNullOr(await ctx.db.query("computePreparation").unique());
+    const maybeInstallation = Option.fromNullOr(await ctx.db.query("computePreparation").withIndex("by_creation_time").unique());
     const isInstalled = Option.exists(
       maybeInstallation,
       (prepared) =>
@@ -289,11 +289,11 @@ export class OrganizationResources {
 
   /** A removed declaration has no bind call at deploy. Revoke its stale grants as part of registration. */
   async reconcileComputeBindings(ctx: Writes, workflow: string): Promise<void> {
-    const connections = new Set<string>();
-    for await (const { connection } of ctx.db
+    const bindings = await ctx.db
       .query("resourceBindings")
-      .withIndex("by_provider_workflow", (q) => q.eq("provider", "compute").eq("workflow", workflow)))
-      connections.add(connection);
+      .withIndex("by_provider_workflow", (q) => q.eq("provider", "compute").eq("workflow", workflow))
+      .take(512);
+    const connections = new Set(bindings.map(({ connection }) => connection));
     for (const connection of connections) await this.regrant(ctx, { workflow, connection }, Option.none());
   }
 
@@ -349,23 +349,32 @@ export class OrganizationResources {
    * binding whose workflow no longer declares it keeps nothing to grant, so only its connection changes.
    */
   async moveBindings(ctx: Writes, { from, to }: { readonly from: string; readonly to: string }): Promise<number> {
-    const bindings = (await ctx.db.query("resourceBindings").collect()).filter(({ connection }) => connection === from);
-    for (const binding of bindings) {
-      const { _id, workflow, resource, instance, provider } = binding;
-      if (Option.exists(this.declarations.findResource(workflow, resource), (declared) => isSameType(declared, binding))) {
-        await this.bind(ctx, {
-          workflow,
-          resource,
-          connection: to,
-          instance,
-          ...Record.getSomes({ immutableId: Option.fromUndefinedOr(binding.immutableId) }),
-        });
-        continue;
+    if (from === to) return 0;
+    let moved = 0;
+    for (;;) {
+      const bindings = await ctx.db
+        .query("resourceBindings")
+        .withIndex("by_connection", (q) => q.eq("connection", from))
+        .take(256);
+      if (bindings.length === 0) break;
+      for (const binding of bindings) {
+        const { _id, workflow, resource, instance, provider } = binding;
+        if (Option.exists(this.declarations.findResource(workflow, resource), (declared) => isSameType(declared, binding))) {
+          await this.bind(ctx, {
+            workflow,
+            resource,
+            connection: to,
+            instance,
+            ...Record.getSomes({ immutableId: Option.fromUndefinedOr(binding.immutableId) }),
+          });
+          continue;
+        }
+        await ctx.db.patch(_id, { connection: to });
+        if (provider === "compute") await this.regrant(ctx, { workflow, connection: from }, Option.none());
       }
-      await ctx.db.patch(_id, { connection: to });
-      if (provider === "compute") await this.regrant(ctx, { workflow, connection: from }, Option.none());
+      moved += bindings.length;
     }
-    return bindings.length;
+    return moved;
   }
 
   /** Takes a binding away, declared still or not, so one left from a removed declaration can go too, and the grant it made. */

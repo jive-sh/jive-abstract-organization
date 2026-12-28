@@ -67,7 +67,7 @@ async function fixture(requirePackageVersionFor = [review.workflow]) {
   await app.finishAllScheduledFunctions(() => {});
   const task = await app.mutation(create, { workflow: review.workflow, fields: { name: "queued" } });
   const worker = app.withIdentity(identity);
-  const runs = () => app.run((ctx) => ctx.db.query("workerRuns").collect());
+  const runs = () => app.run((ctx) => ctx.db.query("workerRuns").withIndex("by_creation_time").take(256));
   return { app, component, comments, worker, task, reads, runs };
 }
 

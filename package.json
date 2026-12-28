@@ -17,6 +17,7 @@
     "fflate": "0.8.3",
     "nanotar": "0.3.0",
     "jive-abstract-abstraction": "0.8.0",
+    "jive-abstract-backend-convex": "0.13.0",
     "jive-abstract-connector": "0.19.0",
     "jive-abstract-library": "0.25.0",
     "jive-resource-provider-classifier": "0.2.1",
@@ -38,7 +39,7 @@
   "scripts": {
     "jive:cicd:get-config": "jive-abstraction cicd get-config",
     "jive:cicd:build": "jive-abstraction cicd build",
-    "jive:cicd:audit": "jive-library cicd audit",
+    "jive:cicd:audit": "jive-library cicd audit && jive-backend-convex lint-scans",
     "jive:cicd:deploy:plan": "jive-abstraction cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-abstraction cicd upload-artifacts",
     "jive:cicd:deploy": "jive-abstraction cicd deploy",

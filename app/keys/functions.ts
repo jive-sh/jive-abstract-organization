@@ -366,7 +366,7 @@ export const keyFunctionsWith = ({ organization, module, workerPasskeyRpIds }: K
         const rows = await ctx.db
           .query("organizationPasskeys")
           .withIndex("by_organization_rp", (q) => q.eq("organization", organization))
-          .collect();
+          .take(256);
         return rows.map(publishedPasskey).sort((a, b) => a.rpId.localeCompare(b.rpId));
       },
     }),

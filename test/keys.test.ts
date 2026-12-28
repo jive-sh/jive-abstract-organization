@@ -245,8 +245,8 @@ describe("key initialization and sealing", () => {
     });
 
     // Verify private keys are stored sealed (never plaintext PKCS#8) and no public response leaks key material.
-    const passkeyRows = await t.run((ctx) => ctx.db.query("organizationPasskeyKeys").collect());
-    const sshRows = await t.run((ctx) => ctx.db.query("organizationSshKeys").collect());
+    const passkeyRows = await t.run((ctx) => ctx.db.query("organizationPasskeyKeys").withIndex("by_creation_time").take(256));
+    const sshRows = await t.run((ctx) => ctx.db.query("organizationSshKeys").withIndex("by_creation_time").take(256));
     const sealed = { sealedPrivateKey: expect.stringMatching(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/), keyVersion: 1 };
     expect(passkeyRows).toEqual([expect.objectContaining(sealed)]);
     expect(sshRows).toEqual([expect.objectContaining(sealed)]);
@@ -278,8 +278,8 @@ describe("key initialization and sealing", () => {
   test("missing CONNECTION_KEY refuses initialization and signing without storing unsealed material", async () => {
     delete process.env["CONNECTION_KEY"];
     expect(await tagOf(t.action(fn.initialize, {}))).toBe("KeyUnusable");
-    expect(await t.run((ctx) => ctx.db.query("organizationPasskeyKeys").collect())).toEqual([]);
-    expect(await t.run((ctx) => ctx.db.query("organizationSshKeys").collect())).toEqual([]);
+    expect(await t.run((ctx) => ctx.db.query("organizationPasskeyKeys").withIndex("by_creation_time").take(256))).toEqual([]);
+    expect(await t.run((ctx) => ctx.db.query("organizationSshKeys").withIndex("by_creation_time").take(256))).toEqual([]);
   });
 });
 
@@ -316,7 +316,7 @@ describe("passkey creation, lookup, listing and assertion signing", () => {
     expect(local.publicKeySpki).toBe(initialized.passkeyPublicKeySpki);
 
     // The origin is kept where one was given.
-    const rows = await t.run((ctx) => ctx.db.query("organizationPasskeys").collect());
+    const rows = await t.run((ctx) => ctx.db.query("organizationPasskeys").withIndex("by_creation_time").take(256));
     const publicPart = { organization: ORGANIZATION, publicKeySpki: npm.publicKeySpki };
     expect(rows.map(({ _id, _creationTime, createdAt, ...row }) => row)).toEqual([
       { ...publicPart, rpId: "www.npmjs.com", credentialId: npm.credentialId, origin: "https://www.npmjs.com" },

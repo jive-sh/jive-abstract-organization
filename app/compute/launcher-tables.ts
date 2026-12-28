@@ -47,7 +47,8 @@ export const machineLaunchUses: ResourceUseRecords = {
     const launches = await ctx.db
       .query("computeLaunches")
       .withIndex("by_holder", (q) => q.eq("holder", workflowHolder(workflow)))
-      .collect();
+      .order("desc")
+      .take(256);
     return findNewest(
       launches.flatMap((launch) => {
         if (!Option.contains(Option.fromUndefinedOr(launch.resource), resource) || launch.state !== "ended") return [];

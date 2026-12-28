@@ -398,7 +398,7 @@ test("activation installs one platform wake even after a redeploy and an empty q
   const { app, calls, prepare, component } = fixture();
   const pending = () =>
     app.run(async (ctx) => {
-      const jobs = await ctx.db.system.query("_scheduled_functions").collect();
+      const jobs = await ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").take(256);
       return jobs.filter((job) => job.name === "computeLauncher:wake" && job.state.kind === "pending");
     });
   await prepare();
@@ -410,7 +410,7 @@ test("activation installs one platform wake even after a redeploy and an empty q
   await prepare(true);
   await prepare(true);
   await app.finishAllScheduledFunctions(() => {});
-  const first = Option.getOrThrow(Option.fromNullOr(await app.run((ctx) => ctx.db.query("computeSchedules").unique())));
+  const first = Option.getOrThrow(Option.fromNullOr(await app.run((ctx) => ctx.db.query("computeSchedules").withIndex("by_creation_time").unique())));
   expect(first.module).toBe("computeLauncher");
   expect((await pending()).map((job) => job._id)).toEqual([first.job]);
   await prepare();
@@ -432,7 +432,7 @@ test("machines start only for the installation that was prepared and activated",
   const claim = () => app.mutation(makeFunctionReference<"mutation">("computeLauncher:claim"), { workflow: "build" });
   const change = (fields: object) =>
     app.run(async ({ db }) => {
-      for (const { _id } of await db.query("computePreparation").collect()) await db.patch(_id, fields);
+      for (const { _id } of await db.query("computePreparation").withIndex("by_creation_time").take(256)) await db.patch(_id, fields);
     });
   const right = { organization, mount, active: true, workerScopedPool: installation.workerScopedPool };
   for (const wrong of [{ active: false }, { workerScopedPool: "other" }, { mount: "otherCompute" }, { organization: "foreign" }]) {
@@ -581,7 +581,7 @@ test("registration rebuilds the exact workflow grants from the persisted share p
     ctx.db
       .query("resourceBindings")
       .withIndex("by_workflow_resource", (q) => q.eq("workflow", project.workflow).eq("resource", project.resource))
-      .collect(),
+      .take(256),
   );
   expect(stored).toMatchObject([mount]);
   await app.action(register, {});
@@ -618,7 +618,7 @@ test("another declaration cannot broaden the exact filesystem mount grant", asyn
     await expect(app.mutation(bind, { ...sibling, ...pin })).rejects.toThrow("must agree on the immutable share ID");
   }
   expect(grants).toHaveLength(1);
-  expect(await app.run((ctx) => ctx.db.query("resourceBindings").collect())).toHaveLength(1);
+  expect(await app.run((ctx) => ctx.db.query("resourceBindings").withIndex("by_creation_time").take(256))).toHaveLength(1);
   await app.mutation(bind, { ...sibling, immutableId: shareA });
   expect(grantsOn("owned")).toEqual(
     Option.some([
@@ -725,7 +725,8 @@ test("deployment creates only a missing filesystem under the source repository g
 
 test("migration uses the stored account owner, preserves IDs, and keeps starts gated until registration succeeds", async () => {
   const { app, calls, grants, prepare, migration } = fixture();
-  const isActive = async () => Option.exists(Option.fromNullOr(await app.run((ctx) => ctx.db.query("computePreparation").unique())), (row) => row.active);
+  const isActive = async () =>
+    Option.exists(Option.fromNullOr(await app.run((ctx) => ctx.db.query("computePreparation").withIndex("by_creation_time").unique())), (row) => row.active);
   const id = await app.run((ctx) =>
     ctx.db.insert("resourceBindings", { ...project, provider: "compute", type: "volume", connection, instance: share.instance }),
   );
@@ -828,11 +829,8 @@ test("legacy workers finish their own run, drain before replacement and cannot t
       await ctx.db.patch(row._id, { state: "ended", endedAt: Date.now(), result: "removed" });
     });
     await turn();
-    const active = await app.run((ctx) =>
-      ctx.db
-        .query("computeLaunches")
-        .filter((q) => q.neq(q.field("state"), "ended"))
-        .collect(),
+    const active = await app.run(async (ctx) =>
+      (await ctx.db.query("computeLaunches").withIndex("by_creation_time").take(256)).filter((row) => row.state !== "ended"),
     );
     const [launched] = Schema.decodeUnknownSync(Schema.Tuple([Schema.Struct({ worker: Schema.String })]))(active);
     expect(calls).toContain("create:owned:workflow:build");
@@ -949,7 +947,7 @@ for (const source of ["direct", "named", "unbind"] as const) {
       }
     }
     expect(calls).toEqual([]);
-    const launches = () => app.run((ctx) => ctx.db.query("computeLaunches").collect());
+    const launches = () => app.run((ctx) => ctx.db.query("computeLaunches").withIndex("by_creation_time").take(256));
     expect(await launches()).toMatchObject([
       {
         connection: "owned",
@@ -1064,7 +1062,7 @@ for (const change of ["activation", "model", "filesystem", "share pin"] as const
         state: "ended",
         result: "not started: assignment unavailable",
       });
-      expect(await app.run((ctx) => ctx.db.query("modelRunClaims").collect())).toEqual([]);
+      expect(await app.run((ctx) => ctx.db.query("modelRunClaims").withIndex("by_creation_time").take(256))).toEqual([]);
       expect(grantsOn("owned")).toEqual(
         Option.some([
           poolGrant,
@@ -1106,7 +1104,7 @@ test("a foreign active worker blocks replacement instead of losing its cleanup g
     ctx.db
       .query("resourceBindings")
       .withIndex("by_workflow_resource", (q) => q.eq("workflow", project.workflow).eq("resource", project.resource))
-      .collect(),
+      .take(256),
   );
   expect(binding).toMatchObject([{ instance: share.instance }]);
 });

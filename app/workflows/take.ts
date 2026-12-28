@@ -69,7 +69,7 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
     );
     if (Option.isNone(maybeName)) return false;
     const maybePreparation = Option.filter(
-      Option.fromNullOr(await ctx.db.query("computePreparation").unique()),
+      Option.fromNullOr(await ctx.db.query("computePreparation").withIndex("by_creation_time").unique()),
       (one) => one.active && one.organization === organization,
     );
     if (Option.isNone(maybePreparation)) return false;

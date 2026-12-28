@@ -31,7 +31,7 @@ const hasPool = (state: DocumentByName<ResourceDataModel, "computePreparation">,
 
 /** A failed deploy may still refresh old workers, but cannot start a machine with partially migrated permissions. */
 export const requireActiveCompute = async (db: GenericDatabaseReader<ResourceDataModel>, scope: ComputeScope): Promise<void> => {
-  const maybeState = Option.fromNullOr(await db.query("computePreparation").unique());
+  const maybeState = Option.fromNullOr(await db.query("computePreparation").withIndex("by_creation_time").unique());
   const isActive = Option.exists(
     maybeState,
     (state) => state.active && state.organization === scope.organization && state.mount === scope.mount && hasPool(state, scope),
@@ -74,7 +74,7 @@ export const prepareCompute = (
       ) {
         throw new Error("Filesystem provisioning is outside the compute installation");
       }
-      const maybeState = Option.fromNullOr(await ctx.db.query("computePreparation").unique());
+      const maybeState = Option.fromNullOr(await ctx.db.query("computePreparation").withIndex("by_creation_time").unique());
       if (Option.exists(maybeState, (state) => state.organization !== organization || state.mount !== mount)) throw new Error("Compute installation changed");
       if (Option.contains(Option.fromUndefinedOr(args.activate), true)) {
         const { _id } = Option.getOrThrowWith(
@@ -109,8 +109,11 @@ export const prepareCompute = (
       }
       // Preserve the binding ID as well as the connector's existing share ID.
       const owned = new Set(attached.map(({ connection }) => `${mount}:${connection}`));
-      const legacy = ctx.db.query("resourceBindings").withIndex("by_provider_type", (q) => q.eq("provider", "compute").eq("type", "volume"));
-      for await (const { _id, connection } of legacy) {
+      const legacy = await ctx.db
+        .query("resourceBindings")
+        .withIndex("by_provider_type", (q) => q.eq("provider", "compute").eq("type", "volume"))
+        .take(512);
+      for (const { _id, connection } of legacy) {
         if (owned.has(connection)) await ctx.db.patch(_id, { type: "filesystem" });
       }
       const prepared = { organization, mount, active: false, ...Record.getSomes({ workerScopedPool: maybeWorkerScopedPool }) };

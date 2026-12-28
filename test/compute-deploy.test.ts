@@ -120,7 +120,7 @@ const start = async (compute: Compute) => {
       });
   });
   const rows = async (table: "computePreparation" | "resourceBindings" | "computeSchedules") =>
-    await app.run(async ({ db }) => await db.query(table).collect());
+    await app.run(async ({ db }) => await db.query(table).withIndex("by_creation_time").take(256));
   return {
     calls,
     launcher,

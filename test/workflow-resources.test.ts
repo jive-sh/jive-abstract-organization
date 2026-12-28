@@ -428,7 +428,7 @@ describe("the model a run takes", () => {
       managed: true,
       ...more,
     });
-    return { answer, claims: await app.run(({ db }) => db.query("modelRunClaims").collect()) };
+    return { answer, claims: await app.run(({ db }) => db.query("modelRunClaims").withIndex("by_creation_time").take(256)) };
   };
   const chose = (resource: string, model: string) =>
     expect.objectContaining({ modelChoice: { resource, model, connector: "The claude" }, modelResource: resource });

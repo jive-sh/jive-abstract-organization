@@ -175,10 +175,10 @@ export const start = async (server: Server) => {
   };
   /** The rows of one table, without what Convex adds and when they were written. */
   const rowsOf = async (table: "workerRuns" | "workerFiles" | "feedbackItems"): Promise<ReadonlyArray<object>> =>
-    (await app.run(({ db }) => db.query(table).collect())).map((row) =>
+    (await app.run(({ db }) => db.query(table).withIndex("by_creation_time").take(256))).map((row) =>
       Object.fromEntries(Object.entries(row).filter(([name]) => !["_id", "_creationTime", "takenAt", "writtenAt", "addedAt"].includes(name))),
     );
-  const storedFiles = async (): Promise<number> => (await app.run(({ db }) => db.system.query("_storage").collect())).length;
+  const storedFiles = async (): Promise<number> => (await app.run(({ db }) => db.system.query("_storage").withIndex("by_creation_time").take(256))).length;
   /** Keeps a file of a task, as `POST /worker/files` does, and answers its name in storage. */
   const keepFile = (file: { readonly workflow: string; readonly task: string }): Promise<string> =>
     app.run(async ({ db, storage }) => {

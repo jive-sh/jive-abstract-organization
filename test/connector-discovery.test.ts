@@ -198,7 +198,7 @@ describe("a connection's name", () => {
     expect(await person.change("setProviderDefault", { provider: "observability", connection })).toEqual(
       refusal(`Connection ${connection} is not an active connection of this organization.`),
     );
-    expect(await app.run(({ db }) => db.query("connectorProviderDefaults").collect())).toEqual([]);
+    expect(await app.run(({ db }) => db.query("connectorProviderDefaults").withIndex("by_creation_time").take(256))).toEqual([]);
   });
 
   test.each([...STRANGERS, ...JOBS, { name: "a member", maybeIdentity: Option.some(member) }])(

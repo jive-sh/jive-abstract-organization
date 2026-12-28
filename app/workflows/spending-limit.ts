@@ -33,7 +33,7 @@ export const spendingReadArgs = {
   ),
 };
 
-const findRow = async (ctx: Reads) => Option.fromNullOr(await ctx.db.query("spendingLimit").unique());
+const findRow = async (ctx: Reads) => Option.fromNullOr(await ctx.db.query("spendingLimit").withIndex("by_creation_time").unique());
 
 /** The limit against the newest good reading. Any context that can read the app's tables reads it. */
 export const readSpendingLimit = async (ctx: Reads): Promise<SpendingLimit.SpendingLimitState> => {

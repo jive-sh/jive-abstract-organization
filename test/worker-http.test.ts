@@ -104,7 +104,7 @@ describe("a file of a run", () => {
     const { machine: worker, keepFile, app } = await start(SERVER);
     const ref = await keepFile({ workflow: "review", task: "t1" });
     await app.run(async ({ storage, db }) => {
-      for (const file of await db.query("workerFiles").collect()) await storage.delete(file.ref);
+      for (const file of await db.query("workerFiles").withIndex("by_creation_time").take(256)) await storage.delete(file.ref);
     });
     expect(await read(await worker.fetch(`/worker/files?run=r1&ref=${ref}`, {}))).toEqual(refused(404, "no such file"));
   });
@@ -113,7 +113,7 @@ describe("a file of a run", () => {
     const { machine: worker, app, rowsOf, storedFiles } = await start(SERVER);
     const forgetRuns = () =>
       app.run(async ({ db }) => {
-        for (const { _id } of await db.query("workerRuns").collect()) await db.delete(_id);
+        for (const { _id } of await db.query("workerRuns").withIndex("by_creation_time").take(256)) await db.delete(_id);
       });
     const body = new ReadableStream(
       {

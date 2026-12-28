@@ -76,7 +76,7 @@ const remember = async (ctx: Writer, { id, name }: Repository): Promise<void> =>
 };
 /** Every repository that may use an account: the organization's own first, then each a job was seen from. */
 const repositories = async (ctx: Reader): Promise<ReadonlyArray<Repository>> => {
-  const known = (await ctx.db.query("automationRepositories").collect()).map(({ id, name }) => ({ id, name }));
+  const known = (await ctx.db.query("automationRepositories").withIndex("by_creation_time").take(512)).map(({ id, name }) => ({ id, name }));
   return Option.match(findSource(), { onNone: () => known, onSome: (own) => [own, ...known.filter(({ id }) => id !== own.id)] });
 };
 
@@ -139,7 +139,7 @@ export const repositoryAccountFunctions = (
       const pins = await ctx.db
         .query("repositoryConnectorAccounts")
         .withIndex("by_mount_and_connection", (q) => q.eq("mount", oldMount).eq("connection", oldConnection))
-        .collect();
+        .take(512);
       for (const { repositoryId } of pins) {
         const maybePin = await findPin(ctx, mount, repositoryId);
         if (Option.exists(maybePin, (pin) => pin.connection !== connection))

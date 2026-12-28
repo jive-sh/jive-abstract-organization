@@ -83,16 +83,22 @@ export const connectRecords = (input: {
         args: { connectionId: v.string() },
         returns: v.null(),
         handler: async ({ db }, { connectionId }) => {
-          const aliases = await db
-            .query("connectorConnectionAliases")
-            .withIndex("by_org_connection", (q) => q.eq("organization", organization).eq("connectionId", connectionId))
-            .collect();
-          for (const { _id } of aliases) await db.delete(_id);
-          const defaults = await db
-            .query("connectorProviderDefaults")
-            .withIndex("by_org_connection", (q) => q.eq("organization", organization).eq("connectionId", connectionId))
-            .collect();
-          for (const { _id } of defaults) await db.delete(_id);
+          for (;;) {
+            const aliases = await db
+              .query("connectorConnectionAliases")
+              .withIndex("by_org_connection", (q) => q.eq("organization", organization).eq("connectionId", connectionId))
+              .take(256);
+            if (aliases.length === 0) break;
+            for (const { _id } of aliases) await db.delete(_id);
+          }
+          for (;;) {
+            const defaults = await db
+              .query("connectorProviderDefaults")
+              .withIndex("by_org_connection", (q) => q.eq("organization", organization).eq("connectionId", connectionId))
+              .take(256);
+            if (defaults.length === 0) break;
+            for (const { _id } of defaults) await db.delete(_id);
+          }
           return answerNull();
         },
       }),

@@ -356,7 +356,8 @@ export const start = async (server: Server) => {
       act: (name: string, args: object = {}): Promise<unknown> => caller.action(makeFunctionReference<"action">(`workflows:${name}`), { ...args }),
     };
   };
-  const rows = async () => (await app.run(({ db }) => db.query("resourceBindings").collect())).map(({ _id, _creationTime, ...row }) => row);
+  const rows = async () =>
+    (await app.run(({ db }) => db.query("resourceBindings").withIndex("by_creation_time").take(256))).map(({ _id, _creationTime, ...row }) => row);
   /** Everything called of that name, in order, and what a connector was last told to allow on one of its connections. */
   const asked = (name: string): ReadonlyArray<unknown> => calls.filter((one) => one.name === name).map(({ args }) => args);
   const grantsOn = (connection: string) =>

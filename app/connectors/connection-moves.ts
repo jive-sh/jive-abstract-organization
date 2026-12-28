@@ -125,7 +125,7 @@ export const connectionMoveFunctions = (input: {
       returns: v.array(connectionMoveStepValidator),
       handler: async (ctx) => {
         const steps: Array<ConnectionMoveStep> = [];
-        const recorded = await ctx.db.query("connectionMoves").collect();
+        const recorded = await ctx.db.query("connectionMoves").withIndex("by_creation_time").take(512);
         for (const connector of input.installed) {
           for (const source of connector.movesFrom) {
             const old = Option.getOrThrowWith(
@@ -177,7 +177,8 @@ export const connectionMoveFunctions = (input: {
     connectionMoves: internalQuery({
       args: {},
       returns: v.array(connectionMoveValidator),
-      handler: async (ctx) => (await ctx.db.query("connectionMoves").collect()).map(({ _id, _creationTime, at: _at, ...move }) => move),
+      handler: async (ctx) =>
+        (await ctx.db.query("connectionMoves").withIndex("by_creation_time").take(512)).map(({ _id, _creationTime, at: _at, ...move }) => move),
     }),
     /** Imports one moved connection into the connector replacing its old one, as this app, and answers what it answered. */
     importMovedConnection: internalAction({

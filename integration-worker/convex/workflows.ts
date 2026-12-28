@@ -91,11 +91,11 @@ export const workflow = internalQuery({
 });
 export const task = internalQuery({
   args: { workflow: v.string(), task: v.string() },
-  handler: (ctx, args) =>
-    ctx.db
-      .query("tasks")
-      .filter((q) => q.eq(q.field("_id"), args.task))
-      .unique(),
+  handler: async (ctx, args) => {
+    const maybeId = Option.fromNullOr(ctx.db.normalizeId("tasks", args.task));
+    if (Option.isNone(maybeId)) return;
+    return await ctx.db.get(maybeId.value);
+  },
 });
 /** Answers what it was asked, so the test sees which run's workflow and step the worker function named. */
 export const callResource = internalActionGeneric({
@@ -104,5 +104,5 @@ export const callResource = internalActionGeneric({
 });
 export const calls = internalQuery({
   args: {},
-  handler: async (ctx) => (await ctx.db.query("calls").collect()).map((call) => Struct.pick(call, ["name", "args"])),
+  handler: async (ctx) => (await ctx.db.query("calls").withIndex("by_creation_time").take(256)).map((call) => Struct.pick(call, ["name", "args"])),
 });

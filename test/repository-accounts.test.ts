@@ -99,9 +99,12 @@ const start = async (connected: Readonly<Record<string, ReadonlyArray<string>>>,
     list: (on = mount): Promise<unknown> => app.query(makeFunctionReference<"query">("others:list"), { mount: on }),
     movePins: (from: string, to: string): Promise<unknown> => app.mutation(makeFunctionReference<"mutation">("others:movePins"), { from, to }),
     act,
-    repositories: async () => (await app.run(({ db }) => db.query("automationRepositories").collect())).map(({ id, name }) => ({ id, name })),
+    repositories: async () =>
+      (await app.run(({ db }) => db.query("automationRepositories").withIndex("by_creation_time").take(256))).map(({ id, name }) => ({ id, name })),
     pins: async () =>
-      (await app.run(({ db }) => db.query("repositoryConnectorAccounts").collect())).map((row) => Struct.pick(row, ["mount", "repositoryId", "connection"])),
+      (await app.run(({ db }) => db.query("repositoryConnectorAccounts").withIndex("by_creation_time").take(256))).map((row) =>
+        Struct.pick(row, ["mount", "repositoryId", "connection"]),
+      ),
   };
 };
 

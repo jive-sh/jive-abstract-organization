@@ -1094,6 +1094,9 @@ organization made earlier needs:
   formats them. Add connector and Add workflow then write their lines formatted too.
 - **a value that may be absent as an [`Option`](https://effect.website/docs/data-types/option/)**, made where it arrives:
   `Option.fromNullOr(await ctx.db.get(id))`.
+- **indexed, bounded Convex database queries.** After `jive-library cicd audit`, `jive-organization cicd audit` runs the
+  shared Convex query-scan rules (`no-convex-full-table-scan`, `no-convex-unbounded-read`) from
+  `jive-abstract-backend-convex` across the organization's TypeScript files.
 - **neither `bun test` nor `jive-library cicd audit` in its own `jive:cicd:audit` script**, or its checks run twice. The
   audit runs every test file `bun test` finds. A check of another kind runs after it:
   `"jive:cicd:audit": "jive-organization cicd audit && bash ci/check.test.sh"`.

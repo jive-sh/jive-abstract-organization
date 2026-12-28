@@ -175,11 +175,14 @@ export const passkeyConnectorFunctions = (
       args: { signers: v.array(v.object({ mount: v.string(), key: v.string(), keyHash: v.string() })) },
       returns: configurePasskeySignersResultValidator,
       handler: async (ctx, { signers }): Promise<ConfigurePasskeySignersResult> => {
-        const earlier = await ctx.db
-          .query("connectorPasskeySigners")
-          .withIndex("by_organization_key", (q) => q.eq("organization", organization))
-          .collect();
-        for (const row of earlier) await ctx.db.delete(row._id);
+        for (;;) {
+          const earlier = await ctx.db
+            .query("connectorPasskeySigners")
+            .withIndex("by_organization_key", (q) => q.eq("organization", organization))
+            .take(256);
+          if (earlier.length === 0) break;
+          for (const row of earlier) await ctx.db.delete(row._id);
+        }
         const configured: Array<string> = [];
         const skipped: Array<string> = [];
         if (signers.length === 0) return { configured, skipped };

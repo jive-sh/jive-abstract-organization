@@ -12,7 +12,7 @@ interface Reads {
   readonly db: Pick<GenericDatabaseReader<AdmissionModel>, "query">;
 }
 type Writes = Pick<GenericMutationCtx<AdmissionModel>, "db">;
-const findRow = async (ctx: Reads) => Option.fromNullOr(await ctx.db.query("workflowAdmission").unique());
+const findRow = async (ctx: Reads) => Option.fromNullOr(await ctx.db.query("workflowAdmission").withIndex("by_creation_time").unique());
 
 export const workflowsPaused = async (ctx: Reads): Promise<boolean> => Option.exists(await findRow(ctx), ({ paused }) => paused);
 

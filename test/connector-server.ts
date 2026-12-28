@@ -302,7 +302,7 @@ export const start = async (server: Server) => {
   };
   /** The rows of one table, without what Convex adds and when they were written. */
   const rowsOf = async (table: keyof Rows): Promise<ReadonlyArray<unknown>> =>
-    (await app.run(({ db }) => db.query(table).collect())).map((row: Readonly<Record<string, unknown>>) =>
+    (await app.run(({ db }) => db.query(table).withIndex("by_creation_time").take(256))).map((row: Readonly<Record<string, unknown>>) =>
       Object.fromEntries(Object.entries(row).filter(([name]) => !["_id", "_creationTime", "createdAt", "updatedAt"].includes(name))),
     );
   return { functions, app, calls, rowsOf, as, owner: as(Option.some(owner)), member: as(Option.some(member)) };

@@ -52,7 +52,8 @@ export const resourceTables = {
   })
     .index("by_workflow_resource", ["workflow", "resource"])
     .index("by_provider_workflow", ["provider", "workflow"])
-    .index("by_provider_type", ["provider", "type"]),
+    .index("by_provider_type", ["provider", "type"])
+    .index("by_connection", ["connection"]),
 };
 
 /** A declared resource a workflow cannot start without, and why it counts as unbound. */

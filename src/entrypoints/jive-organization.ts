@@ -4,6 +4,7 @@ import { BunRuntime, BunServices } from "@effect/platform-bun";
 import { Array, Cause, Effect, FileSystem, Layer, Logger, Option, Path, pipe, Record, Redacted, Schema } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { convexUrl } from "@jive-sh/server-client";
+import { auditConvexScans } from "jive-abstract-backend-convex";
 import { runLibraryHook } from "jive-abstract-library";
 import { ChildProcessSpawner } from "effect/process";
 import { auditOrganizationDefinition } from "../deploy/audit-organization";
@@ -107,6 +108,10 @@ const program = Effect.gen(function* () {
       // The shared audit of every Jive package: the type check, the tests, the lint and the format check.
       yield* pipe(
         runLibraryHook("audit"),
+        Effect.mapError((failure) => new Error(failure)),
+      );
+      yield* pipe(
+        auditConvexScans({ rootDir: root, maybeFiles: Option.none() }),
         Effect.mapError((failure) => new Error(failure)),
       );
       const config = yield* organization;

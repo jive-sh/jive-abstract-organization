@@ -243,7 +243,7 @@ export const dependencyFunctions = (input: DependencyInput) => {
           ownerOnlyFallback: false,
         });
         if (!canRead) return { status: "refused" as const, reason: "Only a member of the organization reads its additions." };
-        const rows = await ctx.db.query("dependencyAdditions").order("desc").take(50);
+        const rows = await ctx.db.query("dependencyAdditions").withIndex("by_creation_time").order("desc").take(50);
         return {
           status: "read" as const,
           additions: rows.map(({ _id, _creationTime, ...row }) => ({

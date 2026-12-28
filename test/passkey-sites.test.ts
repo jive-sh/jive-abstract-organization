@@ -225,7 +225,7 @@ describe("a signature from the organization's passkey", () => {
   test("this server keeps only each key's hash, and no function of it signs for a connector without one", async () => {
     const { app, configure, signerOf } = await start(SERVER);
     await configure();
-    const rows = JSON.stringify(await app.run(({ db }) => db.query("connectorPasskeySigners").collect()));
+    const rows = JSON.stringify(await app.run(({ db }) => db.query("connectorPasskeySigners").withIndex("by_creation_time").take(256)));
     for (const mount of ["signs", "signsElsewhere"]) expect(rows).not.toContain((await signerOf(mount)).key);
     const functions = connectorFunctions({ ...CONNECTOR_DEFAULTS, organization: ORGANIZATION, installed: INSTALLED, components: componentsGeneric() });
     for (const one of [functions.signPasskey, functions.configurePasskeySigners, functions._storePasskeySigners, functions._passkeySignerMount]) {
@@ -298,7 +298,7 @@ describe("completing an account's setup step", () => {
   test("says when the organization has no passkey for the site yet", async () => {
     const { app, completeAs, asked } = await connected(SERVER);
     await app.run(async ({ db }) => {
-      for (const row of await db.query("organizationPasskeys").collect()) if (row.rpId === SITE) await db.delete(row._id);
+      for (const row of await db.query("organizationPasskeys").withIndex("by_creation_time").take(256)) if (row.rpId === SITE) await db.delete(row._id);
     });
     expect(await completeAs(maybeOwner, asked)).toEqual(refusal(`This organization has no passkey for ${SITE} yet.`));
   });

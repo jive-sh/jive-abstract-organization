@@ -77,7 +77,7 @@ export const lookupAccountTeams = async (
         ctx.db
           .query("organizationTeamMemberships")
           .withIndex("by_organization_account", (q) => q.eq("organization", input.organization).eq("account", input.account))
-          .collect(),
+          .take(256),
         ctx.db
           .query("organizationTeamMemberships")
           .withIndex("by_organization_team", (q) => q.eq("organization", input.organization).eq("team", ADMIN_TEAM))

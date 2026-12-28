@@ -207,7 +207,7 @@ const start = async (isLocal: boolean) => {
         }),
     };
   };
-  const rowsOf = (table: "modelRunClaims" | "workerModelReports") => app.run(({ db }) => db.query(table).collect());
+  const rowsOf = (table: "modelRunClaims" | "workerModelReports") => app.run(({ db }) => db.query(table).withIndex("by_creation_time").take(256));
   return { app, component, capacity, probes, calls, change, bind, create, finish, asMember, member, activity, groups, worker, rowsOf, ...worker({}) };
 };
 
@@ -404,7 +404,7 @@ describe("models a member's own machine brings", () => {
     expect(JSON.stringify(await f.activity(f.asMember("another")))).not.toContain("Writer A");
     const change = (row: object) =>
       f.app.run(async ({ db }) => {
-        for (const { _id } of await db.query("workerModelReports").collect()) await db.patch(_id, row);
+        for (const { _id } of await db.query("workerModelReports").withIndex("by_creation_time").take(256)) await db.patch(_id, row);
       });
     await change({ version: "1.0.0" });
     expect((await f.groups()).writing.active).toEqual(NULL);

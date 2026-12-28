@@ -116,7 +116,7 @@ describe("an agent's step that names its models and no group", () => {
   test("uses the first with room, asked as the workflow, and no classifier", async () => {
     const { answer, app } = await take(AGENT, [WRITE]);
     expect(answer).toEqual(using("opus"));
-    expect(await app.run(({ db }) => db.query("modelRunClaims").collect())).toMatchObject([
+    expect(await app.run(({ db }) => db.query("modelRunClaims").withIndex("by_creation_time").take(256))).toMatchObject([
       { workflow: "review", run: "new", resource: "opus", connection: "models:a1", instance: "one" },
     ]);
     expect((await take({ ...AGENT, capacity: (instance) => ({ available: instance !== "one" }) }, [WRITE])).answer).toEqual(using("spare"));
@@ -130,7 +130,7 @@ describe("an agent's step that names its models and no group", () => {
     expect((await take(held, [WRITE])).answer).toEqual(using("spare"));
     const { answer, app } = await take({ ...held, runs: { r1: { status: "ended" } } }, [WRITE]);
     expect(answer).toEqual(using("opus"));
-    expect(await app.run(({ db }) => db.query("modelRunClaims").collect())).toHaveLength(1);
+    expect(await app.run(({ db }) => db.query("modelRunClaims").withIndex("by_creation_time").take(256))).toHaveLength(1);
   });
 
   test("is given to no worker that can't use the account picked for it", async () => {
@@ -176,7 +176,8 @@ describe("a workflow whose own workers bring its models", () => {
   const offers = [{ workflow: "review", resource: "opus", model: "big", connector: "Codex", available: true }];
   const report = (more: object = {}) => ({ workflow: "review", version: "1.0.0", account: "me", device: "laptop", offers, ...more });
   const reporting = (...reports: ReadonlyArray<object>) => ({ modelReports: reports });
-  const reportsOf = async ({ app }: Pick<Awaited<ReturnType<typeof take>>, "app">) => app.run(({ db }) => db.query("workerModelReports").collect());
+  const reportsOf = async ({ app }: Pick<Awaited<ReturnType<typeof take>>, "app">) =>
+    app.run(({ db }) => db.query("workerModelReports").withIndex("by_creation_time").take(256));
 
   test("gives its tasks to a worker that reports its models and the version that is registered", async () => {
     const taken = await take(LOCAL, [WRITE], reporting(report()));
@@ -409,6 +410,6 @@ describe("a machine the launcher started", () => {
     const offers = [{ workflow: "review", resource: "opus", model: "big", connector: "Codex", available: true }];
     const taken = await take(server, [WRITE], { worker: device, modelReports: [{ workflow: "review", version: "1.0.0", account: "me", device, offers }] });
     expect(taken.answer).toEqual(NULL);
-    expect(await taken.app.run(({ db }) => db.query("workerModelReports").collect())).toEqual([]);
+    expect(await taken.app.run(({ db }) => db.query("workerModelReports").withIndex("by_creation_time").take(256))).toEqual([]);
   });
 });

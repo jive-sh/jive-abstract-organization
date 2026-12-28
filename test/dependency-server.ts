@@ -337,9 +337,10 @@ export const start = (server: Server) => {
   };
   const add = (name: string, who: object = owner): Promise<unknown> => as(Option.some(who)).act("add", { package: name });
   const rowsOf = async (table: "dependencyAdditions" | "dependencyLockRuns") =>
-    (await app.run(({ db }) => db.query(table).collect())).map(({ _id, _creationTime, ...row }) => row);
+    (await app.run(({ db }) => db.query(table).withIndex("by_creation_time").take(256))).map(({ _id, _creationTime, ...row }) => row);
   /** The answer each run that is waited for has been given, or none. */
-  const answers = async () => (await app.run(({ db }) => db.query("dependencyLockRuns").collect())).map((run) => Option.fromUndefinedOr(run.result));
+  const answers = async () =>
+    (await app.run(({ db }) => db.query("dependencyLockRuns").withIndex("by_creation_time").take(256))).map((run) => Option.fromUndefinedOr(run.result));
   const asked = (name: string): ReadonlyArray<unknown> => calls.filter((one) => one.name === name).map(({ args }) => args);
   return { app, functions, repository, calls, asked, grants, as, add, rowsOf, answers, ...as(Option.none()) };
 };

@@ -53,21 +53,21 @@ export const readStoredCliState = async (db: GenericDatabaseReader<CliModel>, or
       db
         .query("connectorConnectionAliases")
         .withIndex("by_org", (q) => q.eq("organization", organization))
-        .collect(),
+        .take(512),
     ),
     rowsOf(() =>
       db
         .query("connectorProviderDefaults")
         .withIndex("by_org", (q) => q.eq("organization", organization))
-        .collect(),
+        .take(256),
     ),
     rowsOf(() =>
       db
         .query("connectorRepositoryBindings")
         .withIndex("by_org", (q) => q.eq("organization", organization))
-        .collect(),
+        .take(512),
     ),
-    rowsOf(() => db.query("resourceBindings").collect()),
+    rowsOf(() => db.query("resourceBindings").withIndex("by_creation_time").take(512)),
   ]);
   return {
     aliases: aliases.map(({ connector, mount, alias, connectionId }) => ({ connector, mount, alias, connectionId })),

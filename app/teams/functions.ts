@@ -110,7 +110,7 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
     const rows = await db
       .query("organizationTeamMemberships")
       .withIndex("by_organization", (q) => q.eq("organization", organization))
-      .collect();
+      .take(1024);
     const byAccount = new Map<string, Set<string>>();
     for (const row of rows) {
       if (Option.isNone(Record.get(policy.teamsByName, row.team))) continue;
@@ -149,7 +149,7 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
     const admins = await db
       .query("organizationTeamMemberships")
       .withIndex("by_organization_team", (q) => q.eq("organization", organization).eq("team", ADMIN_TEAM))
-      .collect();
+      .take(64);
     const remaining = admins.filter((row) => row.account !== targetAccount);
     if (admins.length > 0 && remaining.length === 0) {
       return refuse("LastAdminRefused", "An organization keeps at least one member in the admin team.");
@@ -261,7 +261,7 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
         const existing = await ctx.db
           .query("organizationTeamMemberships")
           .withIndex("by_organization_account", (q) => q.eq("organization", organization).eq("account", account))
-          .collect();
+          .take(256);
         const existingByTeam = new Map(existing.map((row) => [row.team, row._id]));
         const desiredSet = new Set(desired);
         for (const row of existing) {
@@ -302,11 +302,14 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
         }
         await ensureBootstrapAdmin(ctx.db, caller);
         await refuseRemovingLastAdmin(ctx.db, account, false);
-        const existing = await ctx.db
-          .query("organizationTeamMemberships")
-          .withIndex("by_organization_account", (q) => q.eq("organization", organization).eq("account", account))
-          .collect();
-        for (const row of existing) await ctx.db.delete(row._id);
+        for (;;) {
+          const existing = await ctx.db
+            .query("organizationTeamMemberships")
+            .withIndex("by_organization_account", (q) => q.eq("organization", organization).eq("account", account))
+            .take(256);
+          if (existing.length === 0) break;
+          for (const row of existing) await ctx.db.delete(row._id);
+        }
         return answerNull();
       },
     }),

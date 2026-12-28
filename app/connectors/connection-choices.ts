@@ -118,7 +118,7 @@ export const connectionChoiceFunctions = (
           .withIndex("by_org_scope_provider", (q) =>
             q.eq("organization", organization).eq("scopeKind", scopeKind).eq("scopeId", scopeId).eq("provider", provider),
           )
-          .collect();
+          .take(256);
         const maybeExisting = Array.findFirst(rows, (row) => Equal.equals(Option.fromUndefinedOr(row.resource), maybeResource));
         const updatedAt = Date.now();
         if (Option.isSome(maybeExisting)) await ctx.db.patch(maybeExisting.value._id, { connectionId, updatedAt });
@@ -141,7 +141,7 @@ export const connectionChoiceFunctions = (
           .withIndex("by_org_scope_provider", (q) =>
             q.eq("organization", organization).eq("scopeKind", scopeKind).eq("scopeId", scopeId).eq("provider", provider),
           )
-          .collect();
+          .take(256);
         const maybeExisting = Array.findFirst(rows, (row) => Equal.equals(Option.fromUndefinedOr(row.resource), maybeResource));
         if (Option.isSome(maybeExisting)) await ctx.db.delete(maybeExisting.value._id);
         return { status: "removed" as const };
