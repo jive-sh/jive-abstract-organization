@@ -5,7 +5,7 @@ import { Array, Cause, Effect, FileSystem, Layer, Logger, Option, Path, pipe, Re
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { convexUrl } from "@jive-sh/server-client";
 import { auditConvexScans } from "jive-abstract-backend-convex";
-import { runLibraryHook } from "jive-abstract-library";
+import { runLibraryHook, withCiStepTiming } from "jive-abstract-library";
 import { ChildProcessSpawner } from "effect/process";
 import { auditOrganizationDefinition } from "../deploy/audit-organization";
 import { ConvexCliDeployer, ConvexDeployer } from "../deploy/convex-deployer";
@@ -115,7 +115,10 @@ const program = Effect.gen(function* () {
         Effect.mapError((failure) => new Error(failure)),
       );
       const config = yield* organization;
-      yield* auditOrganizationDefinition({ spawner, root, env: base, maybeExpectedName: Option.some(config.name) });
+      yield* withCiStepTiming(
+        "audit:organization-definition",
+        auditOrganizationDefinition({ spawner, root, env: base, maybeExpectedName: Option.some(config.name) }),
+      );
       return;
     }
     case "upload-artifacts":

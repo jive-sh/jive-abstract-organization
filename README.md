@@ -57,9 +57,18 @@ server, built from this abstract and deployed from the organization's repository
     `workerReportPath` (`/connectors/compute/digitalocean/worker-report` for DigitalOcean).
   - `workflowFunctions({ workflowNames, workflows, components, connectors, workerModelResources, otherUses }, teams?)`: delegates
     to `@jive-sh/workflow-platform`'s `workflowFunctions` wired with this organization's `ConnectorInventory`,
-    `resourceFunctionOf` call guard, provider registry, and person/team authorization: the internal functions over
-    the workflows (registering, budgets, tasks, binding resources, giving out work, and handing a task to the workflow a
+    `resourceFunctionOf` call guard, provider registry, fail-open `observability.metric` step telemetry emitter
+    (`createObservabilityStepTelemetryEmitter`), and person/team authorization: the internal functions over
+    the workflows (registering, budgets, tasks, binding resources, giving out work, emitting step wait/execution timing
+    telemetry via `emitStepTelemetry`, and handing a task to the workflow a
     sub-workflow step names; Sub-workflows, below), and `requirements`, what a member reads of each workflow's resources.
+    When an organization exports `emitStepTelemetry` from `src/convex/workflows.ts` (as `src/template/` does) and has an
+    active `observability.metric` connector (such as `jive-connector-maple`), step wait/input durations
+    (`workflow.step.wait_duration`, `workflow.step.waits`) and active step execution durations
+    (`workflow.step.duration`, `workflow.step.runs`) are emitted asynchronously under namespace `workflows` using an
+    ephemeral single-call `ingest` grant; resolution follows workflow binding > organization `observability` default >
+    first connected connector, and all failures fail open. Existing organizations that have not yet exported
+    `emitStepTelemetry` continue registering without error until they add the export and re-register.
     `workflowNames` is the list `installWorkflows` is given (`installed.ts`), and `workflows` holds the definitions
     (`installedWorkflows.ts`, which only the modules that run workflows import). Definitions naming other workflows than
     `workflowNames` are refused (`WorkflowListsDiffer`), so the components and the functions over them never disagree.
@@ -96,7 +105,9 @@ server, built from this abstract and deployed from the organization's repository
     with a built-in default `admin` team (`ADMIN_TEAM`). User-to-team assignments (`0..N` teams per user) live as
     database records in `organizationTeamMemberships` (`teamTables`), managed through `src/convex/teams.ts`
     (`listTeams`, `listMemberships`, `myTeams`, `setMemberTeams`, `removeMember`, `syncResourceGrants`,
-    `_accountTeams`). `jive-organization cicd audit` validates `organizationDefinition`, and
+    `_accountTeams`). `jive-organization cicd audit` validates `organizationDefinition` (recording
+    `audit:organization-definition` beside `audit:lint-scans` and `jive-abstract-library`'s audit sub-steps when
+    `JIVE_CI_STEP_TIMINGS_FILE` is set), and
     `jive-organization cicd deploy` runs `teams:syncResourceGrants` idempotently after push.
 - For `schema.ts`: `resourceTables` (what each declared resource is bound to), `connectorCliTables` (CLI v2
   `<connector>.<id>` aliases, per-provider defaults, generic repository/workflow bindings, and pending connect aliases),

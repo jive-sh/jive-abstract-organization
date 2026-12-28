@@ -12,7 +12,7 @@ interface SingleGrant {
 
 /** Runs one component action under a fresh single-call holder granted one permission on one resource, always revoking in `finally`. */
 export const withSingleGrant = async <A>(
-  ctx: GenericActionCtx<GenericDataModel>,
+  ctx: Pick<GenericActionCtx<GenericDataModel>, "runMutation">,
   input: {
     readonly organization: string;
     readonly components: Readonly<Record<string, object>>;

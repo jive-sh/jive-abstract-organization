@@ -163,6 +163,7 @@ export {
 export { connectorAppEnv, installConnectors, type ConnectorAppEnv, type ConnectorEnvManifest, type ConnectorMount } from "./connectors/install";
 export { ConnectorInventory, connectionValidator, type Connection, type InstalledConnector } from "./connectors/inventory";
 export { proposalFunctions, workflowFunctions, workflowViewFunctions } from "./workflows/functions";
+export { createObservabilityStepTelemetryEmitter, selectObservabilityConnection, type ObservabilityStepTelemetryInput } from "./workflows/telemetry";
 export { repositoryAccountFunctions, repositoryAccountTables } from "./connectors/repository-accounts";
 export { ORGANIZATION_REQUIRED_RESOURCES, type OrganizationRequiredResource } from "./required-resources";
 export {

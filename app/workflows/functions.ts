@@ -8,11 +8,14 @@ import {
   type ResourceUseRecords,
   type WorkerModelResources,
 } from "@jive-sh/workflow-platform";
+import { Option } from "effect";
+import { DEFAULT_CONNECTORS_MODULE } from "../connectors/cli-tables";
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory";
 import { resourceFunctionOf } from "../connectors/resource-function";
 import { TEAM_AUTH_DEFAULTS, type TeamAuthSettings } from "../teams/index";
 import { authorizeWorkflowPerson } from "./person";
 import { ORGANIZATION_BOUND_CALL_PROVIDERS } from "./resource-call";
+import { createObservabilityStepTelemetryEmitter } from "./telemetry";
 
 export interface OrganizationWorkflowFunctionsInput {
   /** The model resources each workflow's own workers provide, by the workflow's name: `{}` where every model is a connector's. */
@@ -46,6 +49,14 @@ export const workflowFunctions = (input: OrganizationWorkflowFunctionsInput, tea
     otherUses: input.otherUses,
     boundCalls: ORGANIZATION_BOUND_CALL_PROVIDERS,
     authorizePerson: authorizeWorkflowPerson(connectors.organization, teams),
+    maybeEmitStepTelemetry: Option.some(
+      createObservabilityStepTelemetryEmitter({
+        organization: connectors.organization,
+        installed: connectors.installed,
+        components,
+        connectorsModule: DEFAULT_CONNECTORS_MODULE,
+      }),
+    ),
     findResourceFunction: ({ connection, module, function: name, args }) =>
       resourceFunctionOf({
         findAddress: () => Promise.resolve(inventory.findAddress(connection)),

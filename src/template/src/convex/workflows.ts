@@ -51,6 +51,7 @@ export const {
   heartbeat,
   startSubWorkflowTasks,
   subWorkflowTaskEnded,
+  emitStepTelemetry,
   sweepSubWorkflowTasks,
   resourceOfRun,
   callResource,
