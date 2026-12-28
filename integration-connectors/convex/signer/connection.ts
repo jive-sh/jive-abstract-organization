@@ -6,7 +6,6 @@ const { connection } = passkeyConnector({ identity: signerIdentity, proves: () =
 export const {
   status,
   types,
-  offers,
   schema,
   forOrganization,
   connect,

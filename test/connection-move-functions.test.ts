@@ -65,14 +65,14 @@ const start = () => {
 const moved = { from: "gitHostGithub:1", to: "github:a", status: "moved", lacks: [] };
 const step = (...done: ReadonlyArray<object>) => [
   {
-    from: { mount: "gitHostGithub", system: "old-github", offered: [REPOSITORY, { provider: "static-site-host", resourceType: "site" }] },
+    from: { mount: "gitHostGithub", system: "old-github", provides: [REPOSITORY, { provider: "static-site-host", resourceType: "site" }] },
     to: { mount: "github", system: "github" },
     covers: [REPOSITORY],
     done: [...done],
   },
 ];
 
-test("the plan names each replaced connector, what it offered, and what has moved: neither a refused move nor another connector's", async () => {
+test("the plan names each replaced connector, what it provides, and what has moved: neither a refused move nor another connector's", async () => {
   const { plan, record } = start();
   expect(await plan()).toEqual(step());
   await record(

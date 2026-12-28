@@ -69,11 +69,8 @@ const INGEST = {
   args: { id: { fieldType: { type: "string" }, optional: false } },
   returns: { type: "object", value: {} },
 };
-const offered = (provider: string, resourceTypes: ReadonlyArray<ReturnType<typeof resourceType>>): Connector => ({
-  types: resourceTypes.map(({ name }) => ({ provider, type: name })),
-  maybeOffers: Option.some(() =>
-    resourceTypes.map(({ name, label, description, permissions }) => ({ provider, resourceType: name, label, description, permissions })),
-  ),
+const provided = (provider: string, resourceTypes: ReadonlyArray<ReturnType<typeof resourceType>>): Connector => ({
+  types: resourceTypes.map(({ name, permissions }) => ({ provider, type: name, permissions })),
   maybeSchema: Option.some(() => [{ provider, resourceTypes }]),
   accounts: [],
   answer: { status: "done" },
@@ -82,9 +79,10 @@ const offered = (provider: string, resourceTypes: ReadonlyArray<ReturnType<typeo
 });
 
 export interface Connector {
-  readonly types: ReadonlyArray<{ readonly provider: string; readonly type: string }>;
-  /** What it answers to `connection.offers` and `connection.schema`: none for a connector that has no such function. */
-  readonly maybeOffers: Option.Option<() => unknown>;
+  readonly types: ReadonlyArray<
+    { readonly provider: string; readonly type: string } | { readonly provider: string; readonly type: string; readonly permissions: ReadonlyArray<string> }
+  >;
+  /** What it answers to `connection.schema`: none for a connector that has no such function. */
   readonly maybeSchema: Option.Option<() => unknown>;
   /** The organization's accounts, as `connection.forOrganization` lists them. */
   readonly accounts: ReadonlyArray<object>;
@@ -118,7 +116,7 @@ const SIGN_IN: SignIn = {
   present: STARTED,
   maybeActivate: Option.none(),
 };
-const OBSERVABILITY = offered("observability", [resourceType("monitor", "monitors"), resourceType("metric", "metrics", [INGEST])]);
+const OBSERVABILITY = provided("observability", [resourceType("monitor", "monitors"), resourceType("metric", "metrics", [INGEST])]);
 /** An account as its connector lists it. */
 export const account = (connection: string) => ({ connection, account: { id: `id-${connection}`, name: `name-${connection}` }, expiresAt: NULL });
 
@@ -152,10 +150,10 @@ export const SERVER: Server = {
   installed: [GITHUB, MAPLE, DATADOG],
   settings: CONNECTOR_DEFAULTS,
   connectors: {
-    github: { ...offered("git-host", [resourceType("repository", "repositories")]), accounts: [account("gh-1")] },
+    github: { ...provided("git-host", [resourceType("repository", "repositories")]), accounts: [account("gh-1")] },
     observabilityMaple: { ...OBSERVABILITY, accounts: [account("m-1"), account("m-2")] },
     observabilityDatadog: { ...OBSERVABILITY, accounts: [account("dd-1")] },
-    taskBoardJira: offered("task-board", [resourceType("board", "boards")]),
+    taskBoardJira: provided("task-board", [resourceType("board", "boards")]),
   },
   maybeDependencies: Option.none(),
   maybeRows: Option.some(NO_ROWS),
@@ -227,7 +225,6 @@ export const start = async (server: Server) => {
       [`./${mount}/connection.ts`]: () =>
         Promise.resolve({
           types: queryGeneric({ args: {}, handler: () => [...connector.types] }),
-          ...answering("offers", connector.maybeOffers),
           ...answering("schema", connector.maybeSchema),
           forOrganization: queryGeneric((_ctx, { organization }: { readonly organization: string }) =>
             organization === ORGANIZATION

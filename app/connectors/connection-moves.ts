@@ -37,7 +37,7 @@ const movedGrantValidator = v.object({ resourceType: v.string(), instance: v.str
 
 /**
  * How a connection of a connector the organization is replacing ended up: `moved` to the replacing connector with every
- * resource type its old connector offered; `needsSignIn` when it moved but the new connection lacks some of those
+ * resource type its old connector provided; `needsSignIn` when it moved but the new connection lacks some of those
  * (`lacks`), which a new sign-in on the connector's page adds; `refused` when the replacing connector refused it
  * (`reason`), so it stays where it was and the next deploy tries again.
  */
@@ -60,7 +60,7 @@ export const connectionMoveTables = {
 
 /** One connector being replaced by another: what the deploy reads off the old one and imports into the new one. */
 export const connectionMoveStepValidator = v.object({
-  from: v.object({ mount: v.string(), system: v.string(), offered: v.array(providedResource) }),
+  from: v.object({ mount: v.string(), system: v.string(), provides: v.array(providedResource) }),
   to: v.object({ mount: v.string(), system: v.string() }),
   covers: v.array(providedResource),
   /** The old component's connection ids already moved, which the deploy leaves alone. A refused one is tried again. */
@@ -119,7 +119,7 @@ export const connectionMoveFunctions = (input: {
   };
 
   return {
-    /** What the deploy moves now: each replaced connector with what it offered, the replacing one, and what's already moved. */
+    /** What the deploy moves now: each replaced connector with what it provided, the replacing one, and what's already moved. */
     connectionMovePlan: internalQuery({
       args: {},
       returns: v.array(connectionMoveStepValidator),
@@ -132,12 +132,12 @@ export const connectionMoveFunctions = (input: {
               Array.findFirst(input.installed, ({ mount }) => mount === source.mount),
               () => new Error(`${connector.mount} replaces ${source.mount}, which installed.ts doesn't install`),
             );
-            const offered = Schema.decodeUnknownSync(ProvidedTypes)(
+            const provided = Schema.decodeUnknownSync(ProvidedTypes)(
               await ctx.runQuery(componentFunction<"query">(input.components, { mount: source.mount, module: "connection", name: "types" }), {}),
             );
             const prefix = `${source.mount}:`;
             steps.push({
-              from: { mount: source.mount, system: old.identity.system, offered: offered.map(({ provider, type }) => ({ provider, resourceType: type })) },
+              from: { mount: source.mount, system: old.identity.system, provides: provided.map(({ provider, type }) => ({ provider, resourceType: type })) },
               to: { mount: connector.mount, system: connector.identity.system },
               covers: source.covers.map(({ provider, resourceType }) => ({ provider, resourceType })),
               done: recorded.flatMap((move) =>

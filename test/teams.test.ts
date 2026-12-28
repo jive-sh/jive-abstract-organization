@@ -349,7 +349,6 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
             },
           ],
         }),
-        offers: fakeQuery({ args: {}, handler: async () => [] }),
         forOrganization: fakeQuery({
           args: { organization: v.string() },
           handler: async (ctx, { organization }) => {

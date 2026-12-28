@@ -47,7 +47,7 @@ const rowsOf = async <Row>(read: () => Promise<ReadonlyArray<Row>>): Promise<Rea
 };
 
 /** The state as a query or a mutation reads it. */
-export const readStoredCliState = async (db: GenericDatabaseReader<CliModel>, organization: string): Promise<CliState> => {
+export const readStoredCliState = async (db: Pick<GenericDatabaseReader<CliModel>, "query">, organization: string): Promise<CliState> => {
   const [aliases, defaults, bindings, workflowResourceBindings] = await Promise.all([
     rowsOf(() =>
       db

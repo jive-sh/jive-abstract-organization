@@ -13,7 +13,7 @@ type ProvidedResource = typeof ProvidedResource.Type;
 /** What the server's `connectors:connectionMovePlan` answers (`connectionMoveStepValidator`). */
 const MoveSteps = Schema.Array(
   Schema.Struct({
-    from: Schema.Struct({ mount: Schema.String, system: Schema.String, offered: Schema.Array(ProvidedResource) }),
+    from: Schema.Struct({ mount: Schema.String, system: Schema.String, provides: Schema.Array(ProvidedResource) }),
     to: Schema.Struct({ mount: Schema.String, system: Schema.String }),
     covers: Schema.Array(ProvidedResource),
     done: Schema.Array(Schema.Struct({ from: Schema.String, to: Schema.String })),
@@ -65,7 +65,7 @@ export interface OldConnectorData {
   readonly grants: ReadonlyArray<OldGrant>;
 }
 
-/** One old connection the import stands for, and the resource types its old connector offered that the import lacks. */
+/** One old connection the import stands for, and the resource types its old connector provided that the import lacks. */
 interface ImportMember {
   readonly from: string;
   readonly lacks: ReadonlyArray<ProvidedResource>;
@@ -149,7 +149,7 @@ export const planConnectionImports = (input: {
       resources: keeper.step.covers,
       members: group.map((member) => ({
         from: `${member.step.from.mount}:${member.connection._id}`,
-        lacks: member.step.from.offered.filter((offered) => !keeper.step.covers.some((covered) => sameResource(covered, offered))),
+        lacks: member.step.from.provides.filter((provided) => !keeper.step.covers.some((covered) => sameResource(covered, provided))),
       })),
       grants,
     };

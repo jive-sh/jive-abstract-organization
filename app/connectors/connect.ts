@@ -67,6 +67,12 @@ const AttachedAccounts = Schema.Array(Schema.Struct({ connection: Schema.String,
 /** What a connector's `connection.connect` answers when it took the credential. */
 const Connected = Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String, account: Account });
 const Explained = Schema.Struct({ reason: Schema.String });
+const SchemaResourceTypes = Schema.Array(
+  Schema.Struct({
+    provider: Schema.String,
+    resourceTypes: Schema.Array(Schema.Struct({ name: Schema.String })),
+  }),
+);
 
 type Context = GenericActionCtx<GenericDataModel>;
 interface Named {
@@ -131,17 +137,19 @@ export const connectFunctions = (
     }
   };
 
-  /** Every resource type the connector offers, or none where it doesn't say. */
-  const readOffered = async (ctx: Context, mount: string): Promise<Option.Option<ReadonlyArray<typeof ResourceType.Type>>> => {
-    const maybeOffers = findComponentFunction<"query">(components, { mount, module: "connection", name: "offers" });
-    if (Option.isNone(maybeOffers)) return Option.none();
-    return Option.some(Schema.decodeUnknownSync(Schema.Array(ResourceType))(await ctx.runQuery(maybeOffers.value, {})));
-  };
-
-  /** Every resource type the connector offers, or has where it offers none. */
-  const readEverything = async (ctx: Context, mount: string): Promise<ReadonlyArray<typeof ResourceType.Type>> => {
-    const maybeOffered = await readOffered(ctx, mount);
-    if (Option.isSome(maybeOffered)) return maybeOffered.value;
+  /** Every resource type the connector declares, read from `connection.schema` with fallback to `connection.types`. */
+  const readProvided = async (ctx: Context, mount: string): Promise<ReadonlyArray<typeof ResourceType.Type>> => {
+    const maybeSchema = findComponentFunction<"query">(components, { mount, module: "connection", name: "schema" });
+    if (Option.isSome(maybeSchema)) {
+      try {
+        const maybeDecoded = Schema.decodeUnknownOption(SchemaResourceTypes)(await ctx.runQuery(maybeSchema.value, {}));
+        if (Option.isSome(maybeDecoded)) {
+          return maybeDecoded.value.flatMap(({ provider, resourceTypes }) => resourceTypes.map(({ name }) => ({ provider, resourceType: name })));
+        }
+      } catch {
+        // Fall back to `connection.types` for connectors without a readable `connection.schema`.
+      }
+    }
     return Schema.decodeUnknownSync(ProvidedTypes)(await ctx.runQuery(read(mount, "types"), {})).map(({ provider, type }) => ({
       provider,
       resourceType: type,
@@ -176,7 +184,7 @@ export const connectFunctions = (
       organization,
       reach,
       blob,
-      requested: requested.length > 0 ? requested : await readEverything(ctx, mount),
+      requested: requested.length > 0 ? requested : await readProvided(ctx, mount),
     });
     const maybeConnected = Schema.decodeUnknownOption(Connected)(answer);
     if (Option.isNone(maybeConnected)) {
@@ -218,9 +226,9 @@ export const connectFunctions = (
     const device = deviceSignInOf(connector, refused("This connector requires credentials to connect."));
     if (Result.isFailure(device)) return device.failure;
     if (!validInputs(device.success.declaration, inputs)) return refused("Enter the requested connector inputs.");
-    const requested = requestedResources && asked.length === 0 ? Option.getOrElse(await readOffered(ctx, mount), () => []) : asked;
+    const requested = requestedResources && asked.length === 0 ? await readProvided(ctx, mount) : asked;
     if (requestedResources && requested.length === 0) return refused("Select at least one resource to enable.");
-    if (!requestedResources && requested.length > 0) return refused("This connector does not offer resource selection.");
+    if (!requestedResources && requested.length > 0) return refused("This connector does not support resource selection.");
     await reconcile(ctx, mount, true);
     const started = Schema.decodeUnknownSync(DeviceStart)(
       await ctx.runAction(device.success.start, {

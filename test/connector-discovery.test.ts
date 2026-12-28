@@ -39,7 +39,7 @@ const withMaple = (observabilityMaple: Connector): Server => ({ ...SERVER, conne
 const repository = { provider: "git-host", resourceType: "repository" };
 
 describe("what a person is told", () => {
-  test("is each connector with how it signs in, what it offers and what it can do, and the accounts attached to it", async () => {
+  test("is each connector with how it signs in, what it provides and what it can do, and the accounts attached to it", async () => {
     const attached = { ...account("gh-1"), expiresAt: 1_900_000_000_000, resources: [{ ...repository, since: "private" }], reach: ["private"] };
     const only = { ...SERVER, installed: [GITHUB], connectors: { ...SERVER.connectors, github: { ...SERVER.connectors.github, accounts: [attached] } } };
     const connection = { ref: "github.gh-1", connector: "github", mount: "github", connectionId: "github:gh-1" };
@@ -56,9 +56,10 @@ describe("what a person is told", () => {
           name: "GitHub",
           connect: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
           schemaAvailable: true,
-          providers: [{ provider: "git-host", resourceTypes: [resourceType("repository", "repositories")] }],
-          offers: [{ ...repository, label: "repositorys", description: "Every repository", permissions: ["read", "write"] }],
-          connections: [{ ...connection, id: "gh-1", account: { id: "id-gh-1", name: "name-gh-1" }, expiresAt: 1_900_000_000_000, enabled: [repository] }],
+          providers: [{ provider: "git-host", resourceTypes: [{ ...resourceType("repository", "repositories"), neededFor: ["Organization repository"] }] }],
+          connections: [
+            { ...connection, id: "gh-1", account: { id: "id-gh-1", name: "name-gh-1" }, expiresAt: 1_900_000_000_000, enabled: [repository], usedBy: [] },
+          ],
         },
       ],
       defaults: { "git-host": { ...connection, provider: "git-host", id: "gh-1", source: "first-connected" } },
@@ -85,7 +86,7 @@ describe("what a person is told", () => {
     });
   });
 
-  test("is no sign-in for a connector that offers none", async () => {
+  test("is no sign-in for a connector that declares none", async () => {
     const without = { ...MAPLE, identity: { ...MAPLE.identity, signIn: { _tag: "NotOffered" as const } } };
     expect(await (await start({ ...SERVER, installed: [without] })).owner.discover()).toMatchObject({ connectors: [{ connector: "maple", connect: NULL }] });
   });
@@ -94,14 +95,13 @@ describe("what a person is told", () => {
     throw new Error("unavailable");
   };
   test.each([
-    { name: "has no schema or offers", maybeSchema: Option.none(), maybeOffers: Option.none() },
-    { name: "fails to say them", maybeSchema: Option.some(unread), maybeOffers: Option.some(unread) },
+    { name: "has no schema", maybeSchema: Option.none() },
+    { name: "fails to say its schema", maybeSchema: Option.some(unread) },
     {
-      name: "says them in no form this server knows",
+      name: "says its schema in no form this server knows",
       maybeSchema: Option.some(() => [{ provider: "observability" }]),
-      maybeOffers: Option.some(() => "monitors"),
     },
-  ])("is only the names of what a connector provides that $name", async ({ maybeSchema, maybeOffers }) => {
+  ])("is only the names of what a connector provides that $name", async ({ maybeSchema }) => {
     const types = [
       { provider: "observability", type: "monitor" },
       { provider: "alerting", type: "rule" },
@@ -120,13 +120,13 @@ describe("what a person is told", () => {
       changes: NULL,
       parent: NULL,
       operations: [],
+      neededFor: [],
     });
-    const server = await start({ ...withMaple({ ...maple, types, maybeSchema, maybeOffers }), installed: [MAPLE] });
+    const server = await start({ ...withMaple({ ...maple, types, maybeSchema }), installed: [MAPLE] });
     expect(await server.owner.discover()).toMatchObject({
       connectors: [
         {
           schemaAvailable: false,
-          offers: [],
           providers: [
             { provider: "observability", resourceTypes: [undescribed("monitor"), undescribed("metric")] },
             { provider: "alerting", resourceTypes: [undescribed("rule")] },

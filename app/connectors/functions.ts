@@ -14,7 +14,7 @@ import { Array, Option, Predicate, Record, Schema } from "effect";
 import { sealCredential } from "jive-abstract-connector";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { ciArguments, ciOperation, ciPipelineOperation } from "../ci-gate/http";
-import { COMPUTE_PROVIDER, workerReportPath } from "@jive-sh/workflow-platform";
+import { COMPUTE_PROVIDER, workerReportPath, type OrganizationWorkflow } from "@jive-sh/workflow-platform";
 import { DEFAULT_KEYS_MODULE } from "../keys/index";
 import {
   TEAM_AUTH_DEFAULTS,
@@ -29,6 +29,7 @@ import { cliFunctions } from "./cli";
 import { DEFAULT_CONNECTORS_MODULE, DEFAULT_DEPENDENCIES_MODULE } from "./cli-tables";
 import { componentFunction } from "./component-function";
 import { connectionMoveFunctions } from "./connection-moves";
+import { handoffFunctions } from "./handoff";
 import { connectionValidator, ConnectorInventory, type ConnectionAddress, type InstalledConnector, type InventoryReader } from "./inventory";
 import type { InstallConnector } from "./missing-connector";
 import { passkeyConnectorFunctions } from "./passkey";
@@ -70,6 +71,8 @@ export interface ConnectorSettings extends TeamAuthSettings {
   readonly maybeInstallConnector: Option.Option<InstallConnector>;
   /** Resources declared in the organization's IaC (`organizationDefinition.resources`), surfaced on `connectors:discover`. */
   readonly declaredResources: ReadonlyArray<OrganizationResource>;
+  /** Workflows installed in the organization (`organizationDefinition.workflows`), used to derive `neededFor`. */
+  readonly workflows: ReadonlyArray<OrganizationWorkflow>;
 }
 export const CONNECTOR_DEFAULTS: ConnectorSettings = {
   maybeRepositoryAccounts: Option.none(),
@@ -81,6 +84,7 @@ export const CONNECTOR_DEFAULTS: ConnectorSettings = {
   dependenciesModule: DEFAULT_DEPENDENCIES_MODULE,
   maybeInstallConnector: Option.none(),
   declaredResources: [],
+  workflows: [],
   ...TEAM_AUTH_DEFAULTS,
 };
 
@@ -198,6 +202,7 @@ export const connectorFunctions = (
   const functions = {
     ...signInFunctions(input),
     ...connectionMoveFunctions(input),
+    ...handoffFunctions({ ...input, records: cli.records }),
     ...passkeyConnectorFunctions(input),
     ...deploySetupFunctions(input),
     ...cli.functions,

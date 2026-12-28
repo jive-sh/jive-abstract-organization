@@ -74,6 +74,7 @@ export const serializedResourceTypeValidator = v.object({
   idParts: v.optional(v.array(v.string())),
   setup: v.optional(serializedSetupValidator),
   operations: v.array(serializedOperationValidator),
+  neededFor: v.optional(v.array(v.string())),
 });
 export type SerializedResourceType = Infer<typeof serializedResourceTypeValidator>;
 

@@ -24,7 +24,7 @@ export const declarationOf = (connector: InstalledConnector): Option.Option<Conn
     steps: steps.map(({ kind }) => ({ kind })),
   }));
 
-/** What is sent for a connector that offers no sign-in. */
+/** What is sent for a connector that declares no sign-in. */
 export const NO_SIGN_IN = Schema.encodeSync(Schema.Struct({ connect: Schema.OptionFromNullOr(Schema.Never) }))({ connect: Option.none() });
 
 /** Whether a person entered exactly what the sign-in asks for. */

@@ -14,7 +14,7 @@ export interface InstalledConnector {
   readonly mount: string;
   /** A git host connector's identity also says how its pipelines' tokens look, which the CI gate reads (`pipelineIdentitiesOf`). */
   readonly identity: ConnectorIdentity;
-  /** Whether the mounted component implements the requested-resource sign-in and offers APIs. */
+  /** Whether the mounted component supports requested-resource sign-in selection. */
   readonly requestedResources: boolean;
   /** Whether the mounted component checks the workflow grant and exact model in its capacity query. */
   readonly modelGroups: boolean;
@@ -26,7 +26,7 @@ export interface InstalledConnector {
   readonly movesFrom: ReadonlyArray<ConnectionMoveSource>;
 }
 
-/** A resource type of one provider, as a connector's offers and a connection's resources name it. */
+/** A resource type of one provider, as a connector's schema and a connection's resources name it. */
 export interface ProvidedResource {
   readonly provider: string;
   readonly resourceType: string;
@@ -262,9 +262,9 @@ export class ConnectorInventory {
     } = maybeAddress.value;
     if (!this.isMountedOnce(mount) || Option.isNone(findComponentFunction<"query">(this.input.components, { mount, module: "connection", name: "types" })))
       return Option.none();
-    const offered = Schema.decodeUnknownSync(TypesWithPermissions)(await this.read(ctx, mount, "types", {})).filter((one) => one.type === type);
-    const maybePermissions = Option.flatMap(Array.head(offered), ({ provider, permissions }) => (provider === "compute" ? permissions : Option.none()));
-    if (offered.length !== 1 || Option.isNone(maybePermissions)) return Option.none();
+    const provided = Schema.decodeUnknownSync(TypesWithPermissions)(await this.read(ctx, mount, "types", {})).filter((one) => one.type === type);
+    const maybePermissions = Option.flatMap(Array.head(provided), ({ provider, permissions }) => (provider === "compute" ? permissions : Option.none()));
+    if (provided.length !== 1 || Option.isNone(maybePermissions)) return Option.none();
     const permissions = maybePermissions.value;
     if (type === "worker" && !permissions.includes("run")) return Option.none();
     const attached = Schema.decodeUnknownSync(AttachedAccounts)(await this.read(ctx, mount, "forOrganization", { organization: this.input.organization })).map(

@@ -110,7 +110,7 @@ describe("connecting with a credential", () => {
   });
   const given = { organization: ORGANIZATION, reach: ["*"], blob: "key", requested: [MONITOR, METRIC] };
 
-  test("gives the connector the credential for everything it offers, and names the connection", async () => {
+  test("gives the connector the credential for everything it provides, and names the connection", async () => {
     const { answer, calls, rowsOf } = await connect(EMPTY);
     expect(answer).toEqual(connected("default"));
     expect(calls).toEqual([{ mount: "observabilityDatadog", name: "connect", args: given }]);
@@ -127,9 +127,9 @@ describe("connecting with a credential", () => {
     },
     { name: "everything, for no resources and no reach", args: { requested: [], reach: [] }, server: EMPTY, passed: given, as: "default" },
     {
-      name: "only what the connector offers, of every type it has",
+      name: "only what the connector's schema declares, of every type it has",
       args: {},
-      server: withDatadog({ ...datadog, accounts: [], maybeOffers: Option.some(() => [{ ...METRIC, label: "Metrics" }]) }),
+      server: withDatadog({ ...datadog, accounts: [], maybeSchema: Option.some(() => [{ provider: "observability", resourceTypes: [{ name: "metric" }] }]) }),
       passed: { ...given, requested: [METRIC] },
       as: "default",
     },
@@ -214,12 +214,12 @@ describe("starting a sign-in by device code", () => {
     ]);
   });
 
-  test("is refused with nothing to enable, or a selection the connector doesn't offer", async () => {
-    const nothing = await connect(withMaple({ ...maple, accounts: [], maybeOffers: Option.some(() => []) }));
+  test("is refused with nothing to enable, or a selection the connector doesn't support", async () => {
+    const nothing = await connect(withMaple({ ...maple, accounts: [], maybeSchema: Option.some(() => []) }));
     expect(nothing.answer).toEqual(refusal("Select at least one resource to enable."));
     const plain = { ...MAPLE, requestedResources: false };
     const selected = await connect(installing(EMPTY, plain), { requested: [METRIC] });
-    expect(selected.answer).toEqual(refusal("This connector does not offer resource selection."));
+    expect(selected.answer).toEqual(refusal("This connector does not support resource selection."));
     expect([...nothing.calls, ...selected.calls]).toEqual([]);
     const { requested: _all, ...unselected } = asked;
     expect((await connect(installing(EMPTY, plain))).calls).toEqual([{ mount: "observabilityMaple", name: "start", args: unselected }]);

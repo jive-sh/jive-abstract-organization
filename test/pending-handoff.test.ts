@@ -1,0 +1,593 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, queryGeneric } from "convex/server";
+import { convexTest } from "convex-test";
+import { Array, Effect, Option, Redacted, Schema } from "effect";
+import { openCredential, sealCredential } from "jive-abstract-connector";
+import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims";
+import { connectorCliTables } from "../app/connectors/cli-tables";
+import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
+import { BunServices } from "@effect/platform-bun";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { CONNECTION_KEY_VARIABLE, ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS, newConnectionKey } from "../src/deploy/convex-deployer";
+import type { IGitHubActionsIdTokens } from "../src/deploy/github-actions-id-token";
+import {
+  CLAIM_GIT_HOST_HANDOFF_ACTION,
+  importPendingGitHostHandoff,
+  JiveServerPendingConnectorHandoff,
+  type ClaimedConnectorHandoff,
+  type IPendingConnectorHandoff,
+} from "../src/deploy/pending-handoff";
+import { GITHUB_OWNER_ID, NULL, ORGANIZATION } from "./callers";
+import { GITHUB, MAPLE } from "./connector-server";
+
+/**
+ * First-deploy pending `git-host` connector handoff:
+ * - `connectors:pendingGitHostHandoffTarget` and `connectors:importPendingHandoff` (app-side internal functions)
+ * - `importPendingGitHostHandoff` and `JiveServerPendingConnectorHandoff` (deploy-side claim + fail-soft behavior)
+ */
+
+const SECRET_BLOB = '{"accessToken":"gho_superSecretHandoffToken123456","refreshToken":null}';
+const TEST_KEY = Redacted.value(newConnectionKey());
+
+beforeEach(() => {
+  process.env[GITHUB_OWNER_ID_VARIABLE] = GITHUB_OWNER_ID;
+  process.env[GITHUB_OWNER_LOGIN_VARIABLE] = "Acme-Org";
+  process.env[CONNECTION_KEY_VARIABLE] = TEST_KEY;
+});
+
+afterEach(() => {
+  delete process.env[GITHUB_OWNER_ID_VARIABLE];
+  delete process.env[GITHUB_OWNER_LOGIN_VARIABLE];
+  delete process.env[CONNECTION_KEY_VARIABLE];
+});
+
+interface FakeGitHostMode {
+  readonly attached: ReadonlyArray<{ readonly connection: string }>;
+  readonly exportMode: "import" | "importSealed" | "connect";
+  readonly maybeAnswer: Option.Option<object>;
+}
+
+const startHandoffApp = (mode: FakeGitHostMode, installed = [GITHUB, MAPLE]) => {
+  const calls: Array<{
+    readonly mount: string;
+    readonly name: string;
+    readonly args: Record<string, unknown>;
+  }> = [];
+  const reconciled: Array<{
+    readonly mount: string;
+    readonly starting: boolean;
+  }> = [];
+  const unused = () => Promise.reject(new Error("unused"));
+  const functions = connectorFunctions({
+    ...CONNECTOR_DEFAULTS,
+    organization: ORGANIZATION,
+    installed,
+    components: componentsGeneric(),
+    maybeRepositoryAccounts: Option.some({
+      list: () => Promise.resolve([]),
+      findAccount: unused,
+      observeJob: unused,
+      movePins: unused,
+      reconcileSignIn: (_ctx, mount, starting) => {
+        reconciled.push({ mount, starting });
+        return Promise.resolve(NULL);
+      },
+    }),
+  });
+  const app = convexTest(defineSchema(connectorCliTables), {
+    "./convex/_generated/api.ts": () => Promise.resolve({}),
+    "./convex/connectors.ts": () => Promise.resolve(functions),
+  });
+  const record = (mount: string, name: string) => (_ctx: unknown, args: Record<string, unknown>) => {
+    calls.push({ mount, name, args });
+    return Option.getOrElse(mode.maybeAnswer, () => ({
+      status: "connected",
+      connection: "gh-imported",
+      account: { id: "acc-1", name: "acme-owner" },
+    }));
+  };
+  for (const connector of installed) {
+    const { mount } = connector;
+    const isGitHost = mount === "github";
+    app.registerComponent(mount, defineSchema({}), {
+      [`./${mount}/_generated/api.ts`]: () => Promise.resolve({}),
+      [`./${mount}/connection.ts`]: () =>
+        Promise.resolve({
+          types: queryGeneric({
+            args: {},
+            handler: () => (isGitHost ? [{ provider: "git-host", type: "repository" }] : [{ provider: "observability", type: "metric" }]),
+          }),
+          forOrganization: queryGeneric((_ctx, { organization }: { readonly organization: string }) =>
+            isGitHost && organization === ORGANIZATION ? [...mode.attached] : [],
+          ),
+          ...(isGitHost && mode.exportMode === "import" ? { import: actionGeneric(record(mount, "import")) } : {}),
+          ...(isGitHost && mode.exportMode === "importSealed" ? { importSealed: actionGeneric(record(mount, "importSealed")) } : {}),
+          ...(isGitHost && mode.exportMode === "connect" ? { connect: actionGeneric(record(mount, "connect")) } : {}),
+        }),
+    });
+  }
+  return {
+    functions,
+    app,
+    calls,
+    reconciled,
+    target: () => app.query(makeFunctionReference<"query">("connectors:pendingGitHostHandoffTarget"), {}),
+    importHandoff: (args: Record<string, unknown>) => app.action(makeFunctionReference<"action">("connectors:importPendingHandoff"), args),
+  };
+};
+
+describe("organization server pending git-host handoff functions", () => {
+  test("reports ready when a git-host connector has no connection, alreadyConnected when one exists, and noGitHostConnector when none is installed", async () => {
+    expect(
+      await startHandoffApp({
+        attached: [],
+        exportMode: "import",
+        maybeAnswer: Option.none(),
+      }).target(),
+    ).toEqual({
+      status: "ready",
+      connectors: [{ mount: "github", system: "github" }],
+    });
+    expect(
+      await startHandoffApp({
+        attached: [{ connection: "existing" }],
+        exportMode: "import",
+        maybeAnswer: Option.none(),
+      }).target(),
+    ).toEqual({
+      status: "alreadyConnected",
+    });
+    expect(await startHandoffApp({ attached: [], exportMode: "import", maybeAnswer: Option.none() }, [MAPLE]).target()).toEqual({
+      status: "noGitHostConnector",
+    });
+  });
+
+  test("both handoff functions are internal only", () => {
+    const { functions } = startHandoffApp({
+      attached: [],
+      exportMode: "import",
+      maybeAnswer: Option.none(),
+    });
+    expect(functions.pendingGitHostHandoffTarget).toHaveProperty("isInternal", true);
+    expect(functions.pendingGitHostHandoffTarget).not.toHaveProperty("isPublic", true);
+    expect(functions.importPendingHandoff).toHaveProperty("isInternal", true);
+    expect(functions.importPendingHandoff).not.toHaveProperty("isPublic", true);
+  });
+
+  test("imports through connection:import when exposed, enforces repositoryOwner reach, records default alias, and reconciles repository accounts", async () => {
+    const server = startHandoffApp({
+      attached: [],
+      exportMode: "import",
+      maybeAnswer: Option.none(),
+    });
+    const answer = await server.importHandoff({
+      mount: "github",
+      system: "github",
+      account: { id: "acc-1", name: "acme-owner" },
+      blob: SECRET_BLOB,
+      expiresAt: NULL,
+      refreshable: false,
+      reach: ["*"],
+    });
+    expect(answer).toEqual({
+      status: "imported",
+      connectionId: "github:gh-imported",
+    });
+    expect(server.calls).toEqual([
+      {
+        mount: "github",
+        name: "import",
+        args: {
+          organization: ORGANIZATION,
+          account: { id: "acc-1", name: "acme-owner" },
+          reach: ["acme-org"],
+          expiresAt: NULL,
+          refreshable: false,
+          resources: [{ provider: "git-host", resourceType: "repository" }],
+          blob: SECRET_BLOB,
+        },
+      },
+    ]);
+    expect(server.reconciled).toEqual([{ mount: "github", starting: false }]);
+    const aliases = await server.app.run(({ db }) => db.query("connectorConnectionAliases").withIndex("by_creation_time").take(32));
+    expect(aliases).toMatchObject([
+      {
+        organization: ORGANIZATION,
+        connector: "github",
+        mount: "github",
+        alias: "default",
+        connectionId: "github:gh-imported",
+      },
+    ]);
+  });
+
+  test("seals plaintext blob in-process under CONNECTION_KEY and calls connection:importSealed when connection:import is absent", async () => {
+    const server = startHandoffApp({
+      attached: [],
+      exportMode: "importSealed",
+      maybeAnswer: Option.none(),
+    });
+    const answer = await server.importHandoff({
+      mount: "github",
+      system: "github",
+      account: { id: "acc-1", name: "acme-owner" },
+      blob: SECRET_BLOB,
+      expiresAt: 1_900_000_000_000,
+      refreshable: true,
+    });
+    expect(answer).toEqual({
+      status: "imported",
+      connectionId: "github:gh-imported",
+    });
+    expect(server.calls).toHaveLength(1);
+    const call = Option.getOrThrow(Array.head(server.calls));
+    expect(call.name).toBe("importSealed");
+    expect(call.args).toMatchObject({
+      organization: ORGANIZATION,
+      fromSystem: "github",
+      keyVersion: 1,
+      expiresAt: 1_900_000_000_000,
+      refreshable: true,
+      account: { id: "acc-1", name: "acme-owner" },
+      reach: ["acme-org"],
+      resources: [{ provider: "git-host", resourceType: "repository" }],
+    });
+    const sealed = String(call.args["sealed"]);
+    expect(sealed).not.toContain("gho_superSecretHandoffToken123456");
+    const opened = await openCredential(Option.some(TEST_KEY), { sealed, keyVersion: 1 }, JSON.stringify([ORGANIZATION, "github"]));
+    expect(opened).toEqual({ plaintext: SECRET_BLOB });
+  });
+
+  test("passes pre-sealed credentials straight through to connection:importSealed", async () => {
+    const sealed = await sealCredential(Option.some(TEST_KEY), SECRET_BLOB, JSON.stringify([ORGANIZATION, "github"]));
+    if (typeof sealed === "string") throw new Error(sealed);
+    const server = startHandoffApp({
+      attached: [],
+      exportMode: "importSealed",
+      maybeAnswer: Option.none(),
+    });
+    const answer = await server.importHandoff({
+      mount: "github",
+      system: "github",
+      account: { id: "acc-1", name: "acme-owner" },
+      sealed: sealed.sealed,
+      keyVersion: sealed.keyVersion,
+      fromSystem: "github",
+      expiresAt: NULL,
+      refreshable: false,
+    });
+    expect(answer).toEqual({
+      status: "imported",
+      connectionId: "github:gh-imported",
+    });
+    expect(Option.getOrThrow(Array.head(server.calls)).args["sealed"]).toBe(sealed.sealed);
+  });
+
+  test("is idempotent and returns alreadyConnected without calling the connector when a connection already exists", async () => {
+    const server = startHandoffApp({
+      attached: [{ connection: "existing" }],
+      exportMode: "import",
+      maybeAnswer: Option.none(),
+    });
+    expect(
+      await server.importHandoff({
+        mount: "github",
+        system: "github",
+        account: { id: "acc-1", name: "acme-owner" },
+        blob: SECRET_BLOB,
+        expiresAt: NULL,
+        refreshable: false,
+      }),
+    ).toEqual({ status: "alreadyConnected" });
+    expect(server.calls).toEqual([]);
+  });
+
+  test("never leaks the credential when the connector refuses", async () => {
+    const server = startHandoffApp({
+      attached: [],
+      exportMode: "import",
+      maybeAnswer: Option.some({
+        status: "refused",
+        reason: `bad token ${SECRET_BLOB}`,
+      }),
+    });
+    const answer = await server.importHandoff({
+      mount: "github",
+      system: "github",
+      account: { id: "acc-1", name: "acme-owner" },
+      blob: SECRET_BLOB,
+      expiresAt: NULL,
+      refreshable: false,
+    });
+    expect(answer).toEqual({
+      status: "refused",
+      reason: "Connector github refused importing the pending handoff connection.",
+    });
+    expect(JSON.stringify(answer)).not.toContain("gho_superSecretHandoffToken123456");
+  });
+});
+
+describe("deploy-time pending git-host handoff orchestration", () => {
+  const claimed: ClaimedConnectorHandoff = {
+    system: "github",
+    account: { id: "acc-1", name: "acme-owner" },
+    maybeBlob: Option.some(Redacted.make(SECRET_BLOB)),
+    maybeSealed: Option.none(),
+    maybeExpiresAt: Option.none(),
+    refreshable: false,
+    reach: ["acme-org"],
+    maybeOwner: Option.none(),
+    resources: [{ provider: "git-host", resourceType: "repository" }],
+  };
+
+  test("claims and imports when git-host connector has no connection yet", async () => {
+    const serverCalls: Array<{
+      readonly name: string;
+      readonly args: Readonly<Record<string, unknown>>;
+    }> = [];
+    const claimRequests: Array<unknown> = [];
+    const handoff: IPendingConnectorHandoff = {
+      *claimGitHostHandoff(input) {
+        claimRequests.push(input);
+        return Option.some(claimed);
+      },
+    };
+    const result = await Effect.runPromise(
+      Effect.gen(() =>
+        importPendingGitHostHandoff({
+          organization: "acme",
+          access: {
+            *call(call) {
+              serverCalls.push(call);
+              if (call.name === "connectors:pendingGitHostHandoffTarget") {
+                return {
+                  status: "ready",
+                  connectors: [{ mount: "github", system: "github" }],
+                };
+              }
+              if (call.name === "connectors:importPendingHandoff") {
+                return { status: "imported", connectionId: "github:gh-1" };
+              }
+              return yield* Effect.fail(new Error(`unexpected ${call.name}`));
+            },
+          },
+          handoff,
+        }),
+      ),
+    );
+    expect(result).toEqual(Option.some("github:gh-1"));
+    expect(claimRequests).toEqual([{ organization: "acme", systems: ["github"] }]);
+    expect(serverCalls.map(({ name }) => name)).toEqual(["connectors:pendingGitHostHandoffTarget", "connectors:importPendingHandoff"]);
+  });
+
+  test("never contacts @jive-sh/server when git-host connector is already connected", async () => {
+    let claimedCount = 0;
+    const handoff: IPendingConnectorHandoff = {
+      *claimGitHostHandoff() {
+        claimedCount += 1;
+        return Option.some(claimed);
+      },
+    };
+    const result = await Effect.runPromise(
+      Effect.gen(() =>
+        importPendingGitHostHandoff({
+          organization: "acme",
+          access: {
+            *call() {
+              return { status: "alreadyConnected" };
+            },
+          },
+          handoff,
+        }),
+      ),
+    );
+    expect(result).toEqual(Option.none());
+    expect(claimedCount).toBe(0);
+  });
+
+  test("JiveServerPendingConnectorHandoff signs in with pipeline OIDC, claims handoff, and fails soft when endpoint is absent or returns none", async () => {
+    const idTokens: IGitHubActionsIdTokens = {
+      *idToken(audience) {
+        return Redacted.make(`oidc-for-${audience}`);
+      },
+    };
+
+    const requests: Array<{
+      readonly path: string;
+      readonly auth: Option.Option<string>;
+      readonly args: unknown;
+    }> = [];
+    let claimResponse: object = {
+      status: "error",
+      errorMessage: `Could not find public function for '${CLAIM_GIT_HOST_HANDOFF_ACTION}'.`,
+    };
+
+    const RequestBody = Schema.Struct({
+      path: Schema.String,
+      args: Schema.Array(Schema.Unknown),
+    });
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (request) => {
+        const body = Schema.decodeUnknownSync(RequestBody)(await request.json());
+        requests.push({
+          path: body.path,
+          auth: Option.fromNullOr(request.headers.get("authorization")),
+          args: body.args,
+        });
+        if (body.path === "pipelineSessions:signIn") {
+          return Response.json({
+            status: "success",
+            value: {
+              status: "signedIn",
+              sessionToken: "sess_pipeline_123",
+              expiresAt: Date.now() + 60_000,
+            },
+          });
+        }
+        return Response.json(claimResponse);
+      },
+    });
+    try {
+      const client = new JiveServerPendingConnectorHandoff({
+        serverUrl: server.url.origin,
+        idTokens,
+      });
+
+      // 1. Missing endpoint -> fails soft with Option.none()
+      expect(
+        await Effect.runPromise(
+          Effect.gen(() =>
+            client.claimGitHostHandoff({
+              organization: "acme",
+              systems: ["github"],
+            }),
+          ),
+        ),
+      ).toEqual(Option.none());
+
+      // 2. Endpoint returns { status: "none" } -> fails soft with Option.none()
+      claimResponse = { status: "success", value: { status: "none" } };
+      expect(
+        await Effect.runPromise(
+          Effect.gen(() =>
+            client.claimGitHostHandoff({
+              organization: "acme",
+              systems: ["github"],
+            }),
+          ),
+        ),
+      ).toEqual(Option.none());
+
+      // 3. Endpoint returns claimed handoff -> returns redacted ClaimedConnectorHandoff
+      claimResponse = {
+        status: "success",
+        value: {
+          status: "claimed",
+          handoff: {
+            system: "github",
+            account: { id: "acc-1", name: "acme-owner" },
+            blob: SECRET_BLOB,
+            expiresAt: NULL,
+            refreshable: false,
+            reach: ["acme-org"],
+            resources: [{ provider: "git-host", resourceType: "repository" }],
+          },
+        },
+      };
+      const maybeClaimed = await Effect.runPromise(
+        Effect.gen(() =>
+          client.claimGitHostHandoff({
+            organization: "acme",
+            systems: ["github"],
+          }),
+        ),
+      );
+      expect(Option.isSome(maybeClaimed)).toBe(true);
+      if (Option.isSome(maybeClaimed)) {
+        expect(maybeClaimed.value.system).toBe("github");
+        expect(Option.map(maybeClaimed.value.maybeBlob, Redacted.value)).toEqual(Option.some(SECRET_BLOB));
+      }
+
+      expect(Option.getOrThrow(Array.head(requests.filter(({ path }) => path === CLAIM_GIT_HOST_HANDOFF_ACTION))).args).toEqual([
+        {
+          sessionToken: "sess_pipeline_123",
+          organization: "acme",
+          provider: "git-host",
+          systems: ["github"],
+        },
+      ]);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("ConvexCliDeployer runs pending git-host handoff import when exported as internal Query + Action", async () => {
+    const adminPaths: Array<string> = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = Object.assign(
+      async (...args: Parameters<typeof fetch>) => {
+        const body = Schema.decodeUnknownSync(Schema.Struct({ path: Schema.String }))(await new Request(...args).json());
+        adminPaths.push(body.path);
+        if (body.path === "connectors:pendingGitHostHandoffTarget") {
+          return Response.json({
+            status: "success",
+            value: {
+              status: "ready",
+              connectors: [{ mount: "github", system: "github" }],
+            },
+          });
+        }
+        return Response.json({
+          status: "success",
+          value: { status: "imported", connectionId: "github:gh-1" },
+        });
+      },
+      { preconnect: realFetch.preconnect },
+    );
+    try {
+      const functionSpec = JSON.stringify({
+        functions: [
+          {
+            identifier: "connectors.js:pendingGitHostHandoffTarget",
+            functionType: "Query",
+            visibility: { kind: "internal" },
+          },
+          {
+            identifier: "connectors.js:importPendingHandoff",
+            functionType: "Action",
+            visibility: { kind: "internal" },
+          },
+        ],
+      });
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (command._tag !== "StandardCommand") throw new Error("expected command");
+              const args = command.args.map(String);
+              const [first = "", second = ""] = args;
+              let answer = "";
+              if (first === "env" && second === "list") answer = "CONNECTION_KEY\nWORKER_SIGNING_KEY";
+              if (second === "connectors:serverEnvironment") answer = "[]";
+              if (first === "function-spec") answer = functionSpec;
+              return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]));
+            }),
+          );
+          const deployer = new ConvexCliDeployer(
+            {
+              spawner,
+              convex: "convex",
+              cwd: process.cwd(),
+              base: { PATH: "", HOME: "" },
+            },
+            {
+              *claimGitHostHandoff() {
+                return Option.some(claimed);
+              },
+            },
+          );
+          yield* Effect.gen(() =>
+            deployer.deploy(
+              {
+                hosting: "managed",
+                url: "https://configured.convex.cloud",
+                deployKey: Redacted.make("test-only"),
+              },
+              {
+                ...DEPLOY_SETUP_DEFAULTS,
+                organization: "acme",
+                githubOwner: { id: "1001", login: "acme-org" },
+              },
+            ),
+          );
+        }).pipe(Effect.provide(BunServices.layer)),
+      );
+      expect(adminPaths).toEqual(["connectors:pendingGitHostHandoffTarget", "connectors:importPendingHandoff"]);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+});

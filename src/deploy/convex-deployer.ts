@@ -16,6 +16,7 @@ import { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../shared/work
 import { WORKFLOW_FUNCTIONS_MODULE } from "../shared/organization-workflows";
 import { runCommand } from "./command";
 import { type DeploymentAccess, moveConnections } from "./connection-moves";
+import { importPendingGitHostHandoff, NO_PENDING_HANDOFF, type IPendingConnectorHandoff } from "./pending-handoff";
 
 export class DeployFailed extends Data.TaggedError("DeployFailed")<{ readonly url: string; readonly cause: unknown }> {
   override get message() {
@@ -307,11 +308,15 @@ export const pushConvex = (convex: ReturnType<typeof convexCommand>) => convex([
  * workflows' registration.
  */
 export class ConvexCliDeployer implements IConvexDeployer {
-  constructor(private readonly input: ConvexCli) {}
+  constructor(
+    private readonly input: ConvexCli,
+    private readonly pendingHandoff: IPendingConnectorHandoff = NO_PENDING_HANDOFF,
+  ) {}
 
   *deploy(target: DeploymentTarget, setup: DeploySetup) {
     const convex = convexCommand(this.input, target);
     const key = target.hosting === "managed" ? target.deployKey : target.adminKey;
+    const pendingHandoff = this.pendingHandoff;
     // A component's tables and internal functions, as the deployment's admin. Neither a table's rows nor a function's error
     // reaches a log: the rows hold sealed credentials, and Convex repeats the arguments a validator refused.
     const deploymentAccess: DeploymentAccess = {
@@ -382,6 +387,18 @@ export class ConvexCliDeployer implements IConvexDeployer {
       if (exportsInternal({ identifier: "keys.js:initialize", functionType: "Action" })) yield* convex(["run", "keys:initialize", "{}"]);
       if (exportsInternal({ identifier: "connectors.js:configurePasskeySigners", functionType: "Action" }))
         yield* convex(["run", "connectors:configurePasskeySigners", "{}"]);
+      if (
+        exportsInternal({ identifier: "connectors.js:pendingGitHostHandoffTarget", functionType: "Query" }) &&
+        exportsInternal({ identifier: "connectors.js:importPendingHandoff", functionType: "Action" })
+      ) {
+        yield* importPendingGitHostHandoff({
+          organization: setup.organization,
+          access: {
+            call: ({ name, args }) => deploymentAccess.call({ maybeComponent: Option.none(), name, args }),
+          },
+          handoff: pendingHandoff,
+        });
+      }
       if (exportsInternal({ identifier: "teams.js:syncResourceGrants", functionType: "Action" })) yield* convex(["run", "teams:syncResourceGrants", "{}"]);
       if (setup.setupResources.length > 0) {
         if (!exportsInternal({ identifier: "connectors.js:runDeploySetup", functionType: "Action" })) {

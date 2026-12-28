@@ -236,7 +236,7 @@ const fitsSerializedValidator = (validator: unknown, value: unknown): boolean =>
 };
 
 const provides = (connection: ActiveConnection, provider: string, resourceType: string): boolean =>
-  connection.types.some((offered) => offered.provider === provider && offered.type === resourceType);
+  connection.types.some((provided) => provided.provider === provider && provided.type === resourceType);
 
 interface ResolvedConnection {
   readonly connection: ActiveConnection;

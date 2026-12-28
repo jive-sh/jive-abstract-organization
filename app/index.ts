@@ -151,6 +151,15 @@ export { connectResultValidator, type ConnectResult } from "./connectors/connect
 export { type InstallConnectorOutcome } from "./connectors/missing-connector";
 export { onResultValidator, resolvedConnectionValidator, type OnResult, type ResolvedConnection } from "./connectors/on";
 export { connectionMoveTables } from "./connectors/connection-moves";
+export {
+  importPendingHandoffResultValidator,
+  pendingGitHostHandoffTargetValidator,
+  pendingHandoffImportValidator,
+  type ImportPendingHandoffResult,
+  type PendingGitHostHandoffTarget,
+  type PendingHandoffImport,
+} from "./connectors/handoff";
+export { ORGANIZATION_REPOSITORY_LABEL } from "./connectors/usage";
 export { connectorGroupsValidator, signInResultValidator } from "./connectors/sign-in";
 export {
   completeSetupStepResultValidator,

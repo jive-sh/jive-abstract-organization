@@ -73,7 +73,17 @@ const PROVIDES: Readonly<Record<string, ReadonlyArray<{ readonly provider: strin
   taskBoardJira: [{ provider: "task-board", type: "board" }],
 };
 const repository = { provider: "git-host", resourceType: "repository" };
-const repositoryOffer = { ...repository, label: "Repositories", description: "Git repositories", permissions: ["read"] };
+const repositorySchema = {
+  provider: "git-host",
+  resourceTypes: [{ name: "repository", label: "Repositories", description: "Git repositories", permissions: ["read"] }],
+};
+const repositoryPermission = {
+  ...repository,
+  label: "Repositories",
+  description: "Git repositories",
+  permissions: ["read"],
+  neededFor: ["Organization repository"],
+};
 const started = {
   status: "started",
   requestId: "req-1",
@@ -130,7 +140,7 @@ const start = (server: Server) => {
               ? [{ connection: "g1", account: { id: "1", name: "alex-gh" }, expiresAt: NULL, resources: [repository] }]
               : [],
           ),
-          offers: queryGeneric({ args: {}, handler: () => [repositoryOffer] }),
+          schema: queryGeneric({ args: {}, handler: () => [repositorySchema] }),
           request: queryGeneric(answering("request", server.request)),
         }),
       [`./${mount}/deviceSignIn.ts`]: () =>
@@ -196,8 +206,8 @@ describe("the organization's connectors, grouped", () => {
             connectHosts: ["app"],
             connect: device,
             resourceTypes: ["organization", "repository"],
-            offers: [],
-            connections: [{ connectionId: "gitHostGithub:g1", accountName: "alex-gh", resources: NULL, enabled: [repository] }],
+            resourcePermissions: [],
+            connections: [{ connectionId: "gitHostGithub:g1", accountName: "alex-gh", resources: NULL, enabled: [repository], usedBy: [] }],
           },
         ],
       },
@@ -207,7 +217,7 @@ describe("the organization's connectors, grouped", () => {
   test("lists enabled resources separately and passes only the owner's selected resources to a new sign-in", async () => {
     const server = start({ ...SERVER, installed: [{ ...GITHUB, requestedResources: true }] });
     expect(await server.owner.groups()).toMatchObject({
-      categories: [{ connectors: [{ offers: [repositoryOffer], connections: [{ enabled: [repository] }] }] }],
+      categories: [{ connectors: [{ resourcePermissions: [repositoryPermission], connections: [{ enabled: [repository], usedBy: [] }] }] }],
     });
     const requested = [repository];
     expect(await server.owner.request({ mount: "gitHostGithub", requested })).toEqual({ warning: "Can read repositories." });
@@ -242,14 +252,14 @@ describe("the organization's connectors, grouped", () => {
     });
   });
 
-  test("warn of what a new credential may do only for a connector that offers a selection, and pass on its refusal", async () => {
+  test("warn of what a new credential may do only for a connector that supports a selection, and pass on its refusal", async () => {
     const plain = start(SERVER);
     for (const mount of ["gitHostGithub", "gitLab"]) {
-      await expect(plain.member.request({ mount, requested: [repository] })).rejects.toThrow("This connector does not offer resource selection.");
+      await expect(plain.member.request({ mount, requested: [repository] })).rejects.toThrow("This connector does not support resource selection.");
     }
     expect(plain.calls).toEqual([]);
-    const offering = start({ ...SERVER, installed: [{ ...GITHUB, requestedResources: true }], request: refusal("No such resource.") });
-    await expect(offering.member.request({ mount: "gitHostGithub", requested: [repository] })).rejects.toThrow("No such resource.");
+    const selectable = start({ ...SERVER, installed: [{ ...GITHUB, requestedResources: true }], request: refusal("No such resource.") });
+    await expect(selectable.member.request({ mount: "gitHostGithub", requested: [repository] })).rejects.toThrow("No such resource.");
   });
 
   test("a member reads them, but may not connect", async () => {
@@ -303,10 +313,10 @@ describe("an owner's sign-in", () => {
     expect(await server.owner.startSignIn("computeDigitalOcean", { inputs: { region: "ams3" } })).toEqual(waiting);
   });
 
-  test("asks no resources of a connector that offers no selection", async () => {
+  test("asks no resources of a connector that supports no selection", async () => {
     const server = start(SERVER);
     expect(await server.owner.startSignIn("gitHostGithub", { inputs: {}, requested: [repository] })).toEqual(
-      refusal("This connector does not offer resource selection."),
+      refusal("This connector does not support resource selection."),
     );
     expect(server.signsIn()).toEqual([]);
   });

@@ -441,7 +441,7 @@ describe("the Convex CLI deploy", () => {
         expect(requestPaths).toEqual(supported ? ["connectors:connectionMovePlan"] : []);
         expect(lastArgs(calls)).toEqual(["run", "workflows:register", "{}"]);
       }
-      plan = [{ from: { mount: "old", system: "github", offered: [] }, to: { mount: "new", system: "github" }, covers: [], done: [] }];
+      plan = [{ from: { mount: "old", system: "github", provides: [] }, to: { mount: "new", system: "github" }, covers: [], done: [] }];
       requestPaths.length = 0;
       const full = await cliRun({
         ...CLI_RUN,
@@ -711,7 +711,7 @@ const moving = async (failing: { readonly table: string; readonly call: string }
   const answers = new Map<string, unknown>([
     [
       "connectors:connectionMovePlan",
-      [{ from: { mount: "old", system: "github", offered: [] }, to: { mount: "new", system: "github" }, covers: [], done: [] }],
+      [{ from: { mount: "old", system: "github", provides: [] }, to: { mount: "new", system: "github" }, covers: [], done: [] }],
     ],
     ["connection:sealedOf", { sealed: secret, keyVersion: 1 }],
     ["connectors:importMovedConnection", { status: "connected", connection: "moved" }],

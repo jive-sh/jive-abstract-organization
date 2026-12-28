@@ -1,3 +1,4 @@
+import type { OrganizationWorkflow } from "@jive-sh/workflow-platform";
 import { internalQueryGeneric, queryGeneric, type GenericActionCtx, type GenericDataModel, type QueryBuilder } from "convex/server";
 import { v, type Infer } from "convex/values";
 import { Array, Option, Record, Schema } from "effect";
@@ -69,6 +70,7 @@ export const cliFunctions = (
     /** The Convex module that exports these functions, for references to its internal ones. */
     readonly module: string;
     readonly dependenciesModule: string;
+    readonly workflows: ReadonlyArray<OrganizationWorkflow>;
     readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
     readonly maybeInstallConnector: Option.Option<InstallConnector>;
     readonly declaredResources: ReadonlyArray<OrganizationResource>;
@@ -78,7 +80,13 @@ export const cliFunctions = (
   const declaredResources = input.declaredResources.map(summarizeDeclaredResource);
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
 
-  const discoverFor = async (ctx: InventoryReader & TeamAuthCtx, caller: CliCaller, state: CliState): Promise<DiscoverResult> => {
+  const discoverFor = async (
+    ctx: InventoryReader & TeamAuthCtx,
+    caller: CliCaller,
+    state: CliState,
+    repositoryAccounts: ReadonlyArray<{ readonly id: string; readonly name: string; readonly connectionId: Option.Option<string> }>,
+    hasRepositoryAccounts: boolean,
+  ): Promise<DiscoverResult> => {
     if (caller.kind === "person") {
       const canRead = await authorizePersonCapability(ctx, {
         organization,
@@ -89,7 +97,11 @@ export const cliFunctions = (
       });
       if (!canRead) return { status: "refused", reason: "Only a member of this organization may read its connectors." };
     }
-    const { connectors, active, defaults } = await readCatalog(ctx, input, state);
+    const { connectors, active, defaults } = await readCatalog(ctx, input, state, {
+      workflows: input.workflows,
+      repositoryAccounts,
+      hasRepositoryAccounts,
+    });
     /** A CI job is told only what its own repository is bound to. */
     const mayRead = ({ scopeKind, scopeId }: CliState["bindings"][number]): boolean => {
       if (caller.kind === "person") return true;
@@ -140,7 +152,26 @@ export const cliFunctions = (
         handler: async (ctx): Promise<DiscoverResult> => {
           const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true });
           if (who.status !== "allowed") return who;
-          return await discoverFor(ctx, who.caller, await readStoredCliState(ctx.db, organization));
+          const repositoryAccounts: Array<{ readonly id: string; readonly name: string; readonly connectionId: Option.Option<string> }> = [];
+          if (Option.isSome(input.maybeRepositoryAccounts)) {
+            for (const { mount } of input.installed) {
+              try {
+                const listed = await input.maybeRepositoryAccounts.value.list(ctx, mount);
+                for (const repo of listed) {
+                  repositoryAccounts.push({ id: repo.id, name: repo.name, connectionId: Option.fromNullOr(repo.connectionId) });
+                }
+              } catch {
+                // Schemas without repository account tables fall back cleanly.
+              }
+            }
+          }
+          return await discoverFor(
+            ctx,
+            who.caller,
+            await readStoredCliState(ctx.db, organization),
+            repositoryAccounts,
+            Option.isSome(input.maybeRepositoryAccounts),
+          );
         },
       }),
       ...connectFunctions({ ...input, records }),
@@ -152,10 +183,11 @@ export const cliFunctions = (
         handler: async (ctx) => Schema.encodeSync(CliState)(await readStoredCliState(ctx.db, organization)),
       }),
     },
+    records,
     discoverAction: async (ctx: GenericActionCtx<GenericDataModel>): Promise<DiscoverResult> => {
       const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true });
       if (who.status !== "allowed") return who;
-      return await discoverFor(ctx, who.caller, await readCliState(ctx, module));
+      return await discoverFor(ctx, who.caller, await readCliState(ctx, module), [], false);
     },
     dispatchOn,
     /** The connection a person names, as one of the organization's that is attached now. */

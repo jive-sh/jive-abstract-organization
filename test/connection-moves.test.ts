@@ -24,7 +24,7 @@ test("a recorded import repairs bindings without reading or importing credential
       if (input.name === "connectors:connectionMovePlan")
         return [
           {
-            from: { mount: "gitHostGithub", system: "github", offered: [] },
+            from: { mount: "gitHostGithub", system: "github", provides: [] },
             to: { mount: "github", system: "github" },
             covers: [],
             done: [move],
@@ -61,7 +61,7 @@ test("a fresh import goes through the app's internal functions and never calls t
       if (input.name === "connectors:connectionMovePlan")
         return [
           {
-            from: { mount: "gitHostGithub", system: "github", offered: [{ provider: "git-host", resourceType: "repository" }] },
+            from: { mount: "gitHostGithub", system: "github", provides: [{ provider: "git-host", resourceType: "repository" }] },
             to: { mount: "github", system: "github" },
             covers: [{ provider: "git-host", resourceType: "repository" }],
             done: [],
@@ -141,7 +141,7 @@ const callsMoving = async (...old: ReadonlyArray<OldConnector>) => {
       calls.push({ name, args });
       if (name === "connectors:connectionMovePlan") {
         return old.map(({ mount, covers }) => ({
-          from: { mount, system: "github", offered: [REPOSITORY] },
+          from: { mount, system: "github", provides: [REPOSITORY] },
           to: { mount: "new", system: "github" },
           covers,
           done: [],

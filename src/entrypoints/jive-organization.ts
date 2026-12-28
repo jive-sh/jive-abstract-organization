@@ -15,6 +15,7 @@ import { GitHubActionsIdTokenRequester, GitHubActionsIdTokens } from "../deploy/
 import { decodeOrganizationManifest } from "../deploy/manifest";
 import { JiveServerOrganizationDirectory, OrganizationDirectory } from "../deploy/organization-directory";
 import { ConvexOrganizationServer, OrganizationServer } from "../deploy/organization-server";
+import { JiveServerPendingConnectorHandoff } from "../deploy/pending-handoff";
 
 /**
  * `jive-organization cicd <hook>`: the six CI/CD hooks of an organization package, run from its root. `get-config` and
@@ -72,7 +73,15 @@ const program = Effect.gen(function* () {
           inGitHubActions: Option.contains(maybeVariable("GITHUB_ACTIONS"), "true"),
         }),
       ),
-      Layer.succeed(ConvexDeployer, new ConvexCliDeployer({ spawner, convex: path.join(root, "node_modules", ".bin", "convex"), cwd: root, base })),
+      Layer.effect(
+        ConvexDeployer,
+        Effect.gen(function* () {
+          return new ConvexCliDeployer(
+            { spawner, convex: path.join(root, "node_modules", ".bin", "convex"), cwd: root, base },
+            new JiveServerPendingConnectorHandoff({ serverUrl: convexUrl, idTokens: yield* GitHubActionsIdTokens }),
+          );
+        }),
+      ),
       Layer.succeed(OrganizationServer, new ConvexOrganizationServer()),
       Layer.effect(
         OrganizationDirectory,

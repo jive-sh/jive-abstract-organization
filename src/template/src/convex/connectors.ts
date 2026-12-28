@@ -28,6 +28,8 @@ export const {
   caller,
   connectFromVariable,
   sealForImport,
+  pendingGitHostHandoffTarget,
+  importPendingHandoff,
   groups,
   startSignIn,
   pollSignIn,
@@ -56,6 +58,7 @@ export const {
   organization,
   installed: connectors,
   declaredResources: organizationDefinition.resources,
+  workflows: organizationDefinition.workflows,
   components: componentsGeneric(),
 });
 

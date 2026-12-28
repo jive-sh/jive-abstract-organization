@@ -1,0 +1,449 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { TaskSchema, Workflow, type OrganizationWorkflow } from "@jive-sh/workflow-platform";
+import { makeFunctionReference } from "convex/server";
+import { Option, Schema } from "effect";
+import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims";
+import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE } from "../app/dependencies/source-repository";
+import { GITHUB_OWNER_ID, ORGANIZATION, owner } from "./callers";
+import { account, GITHUB, MAPLE, NO_ROWS, resourceType, SERVER, start, type Server } from "./connector-server";
+
+/**
+ * Verifies generic `neededFor` and `usedBy` metadata on both `connectors:groups` and `connectors:discover`,
+ * derived dynamically from organization required resources, installed workflows, live `resourceBindings`,
+ * `connectorRepositoryBindings`, `repositoryAccounts`, and the deploying source repository — with zero `offers` fields.
+ */
+
+const REPOSITORY = { provider: "git-host", resourceType: "repository" };
+const SITE = { provider: "static-site-host", resourceType: "site" };
+
+const noopStep = {
+  ...Workflow.STEP_DEFAULTS,
+  endStates: ["done"],
+  run: function* () {
+    return Workflow.outcome("done");
+  },
+} as const;
+
+const workflowNamed = (
+  name: string,
+  resources: Readonly<
+    Record<
+      string,
+      {
+        readonly provider: string;
+        readonly type: string;
+        readonly permissions: ReadonlyArray<string>;
+      }
+    >
+  >,
+): OrganizationWorkflow => {
+  const base = Workflow.make({
+    ...Workflow.WORKFLOW_DEFAULTS,
+    name,
+    task: TaskSchema.make({ fields: Schema.Struct({}) }),
+    endStates: ["done"],
+    budgets: { agents: 0, cpu: 1 },
+    events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
+    steps: (steps) => ({ run: steps.code(noopStep) }),
+    lines: [
+      {
+        ...Workflow.LINE_DEFAULTS,
+        from: { event: "arrive" },
+        to: { step: "run" },
+      },
+      {
+        ...Workflow.LINE_DEFAULTS,
+        from: { step: "run", endState: "done" },
+        to: { end: "done" },
+      },
+    ],
+  });
+  return {
+    ...base,
+    graph: {
+      ...base.graph,
+      resources: Object.fromEntries(
+        Object.entries(resources).map(([key, value]) => [
+          key,
+          {
+            provider: value.provider,
+            type: value.type,
+            permissions: [...value.permissions],
+          },
+        ]),
+      ),
+    },
+  };
+};
+
+const skillRefinement = workflowNamed("skillRefinement", {
+  repo: { provider: "git-host", type: "repository", permissions: ["read"] },
+  metrics: {
+    provider: "observability",
+    type: "metric",
+    permissions: ["write"],
+  },
+});
+
+const codeReview = workflowNamed("codeReview", {
+  repo: { provider: "git-host", type: "repository", permissions: ["read"] },
+});
+
+beforeEach(() => {
+  process.env[GITHUB_OWNER_ID_VARIABLE] = GITHUB_OWNER_ID;
+  process.env[GITHUB_OWNER_LOGIN_VARIABLE] = "jive-sh";
+});
+
+afterEach(() => {
+  delete process.env[GITHUB_OWNER_ID_VARIABLE];
+  delete process.env[GITHUB_OWNER_LOGIN_VARIABLE];
+  delete process.env[SOURCE_REPOSITORY_VARIABLE];
+  delete process.env[SOURCE_REPOSITORY_ID_VARIABLE];
+});
+
+const multiProviderGithub = {
+  ...SERVER.connectors.github,
+  types: [
+    {
+      provider: "git-host",
+      type: "repository",
+      permissions: ["read", "write"],
+    },
+    { provider: "static-site-host", type: "site", permissions: ["publish"] },
+  ],
+  maybeSchema: Option.some(() => [
+    {
+      provider: "git-host",
+      resourceTypes: [resourceType("repository", "repositories")],
+    },
+    {
+      provider: "static-site-host",
+      resourceTypes: [resourceType("site", "sites")],
+    },
+  ]),
+  accounts: [
+    { ...account("gh-1"), resources: [REPOSITORY, SITE] },
+    { ...account("gh-unused"), resources: [REPOSITORY] },
+  ],
+};
+
+describe("neededFor and usedBy on connectors:groups and connectors:discover", () => {
+  test("derives neededFor from organization repository and installed workflows, and usedBy from live bindings and source repository", async () => {
+    process.env[SOURCE_REPOSITORY_VARIABLE] = "jive-sh/organization";
+    process.env[SOURCE_REPOSITORY_ID_VARIABLE] = "9901";
+
+    const server: Server = {
+      ...SERVER,
+      installed: [GITHUB, MAPLE],
+      settings: {
+        ...SERVER.settings,
+        workflows: [skillRefinement, codeReview],
+      },
+      connectors: {
+        ...SERVER.connectors,
+        github: multiProviderGithub,
+      },
+      maybeRows: Option.some({
+        ...NO_ROWS,
+        resourceBindings: [
+          {
+            workflow: "skillRefinement",
+            resource: "repo",
+            connection: "github:gh-1",
+            provider: "git-host",
+            type: "repository",
+            instance: "jive-sh/skills",
+          },
+          {
+            workflow: "skillRefinement",
+            resource: "metrics",
+            connection: "observabilityMaple:m-1",
+            provider: "observability",
+            type: "metric",
+            instance: "prod",
+          },
+        ],
+        connectorRepositoryBindings: [
+          {
+            organization: ORGANIZATION,
+            scopeKind: "repository",
+            scopeId: "9901",
+            provider: "git-host",
+            connectionId: "github:gh-1",
+            updatedAt: 0,
+          },
+        ],
+      }),
+    };
+
+    const running = await start(server);
+    const groups = await running.app.withIdentity(owner).query(makeFunctionReference<"query">("connectors:groups"), {});
+    const discovered = await running.owner.discover();
+
+    // Confirm zero `offers` fields anywhere in either response.
+    expect(JSON.stringify(groups)).not.toContain('"offers"');
+    expect(JSON.stringify(discovered)).not.toContain('"offers"');
+
+    // `connectors:groups`: git-host/repository needed for Organization repository + installed workflows, site needed for none.
+    expect(groups).toMatchObject({
+      categories: [
+        {
+          kind: "git-host",
+          connectors: [
+            {
+              mount: "github",
+              resourcePermissions: [
+                {
+                  provider: "git-host",
+                  resourceType: "repository",
+                  neededFor: ["Organization repository", "codeReview", "skillRefinement"],
+                },
+                {
+                  provider: "static-site-host",
+                  resourceType: "site",
+                  neededFor: [],
+                },
+              ],
+              connections: [
+                {
+                  connectionId: "github:gh-1",
+                  usedBy: ["Organization repository", "skillRefinement"],
+                },
+                { connectionId: "github:gh-unused", usedBy: [] },
+              ],
+            },
+          ],
+        },
+        {
+          kind: "static-site-host",
+          connectors: [{ mount: "github" }],
+        },
+        {
+          kind: "observability",
+          connectors: [
+            {
+              mount: "observabilityMaple",
+              resourcePermissions: [
+                {
+                  provider: "observability",
+                  resourceType: "monitor",
+                  neededFor: [],
+                },
+                {
+                  provider: "observability",
+                  resourceType: "metric",
+                  neededFor: ["skillRefinement"],
+                },
+              ],
+              connections: [
+                {
+                  connectionId: "observabilityMaple:m-1",
+                  usedBy: ["skillRefinement"],
+                },
+                { connectionId: "observabilityMaple:m-2", usedBy: [] },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    // `connectors:discover`: same `neededFor` on `providers[].resourceTypes` and `usedBy` on connections.
+    expect(discovered).toMatchObject({
+      status: "discovered",
+      connectors: [
+        {
+          mount: "github",
+          providers: [
+            {
+              provider: "git-host",
+              resourceTypes: [
+                {
+                  name: "repository",
+                  neededFor: ["Organization repository", "codeReview", "skillRefinement"],
+                },
+              ],
+            },
+            {
+              provider: "static-site-host",
+              resourceTypes: [{ name: "site", neededFor: [] }],
+            },
+          ],
+          connections: [
+            {
+              connectionId: "github:gh-1",
+              usedBy: ["Organization repository", "skillRefinement"],
+            },
+            { connectionId: "github:gh-unused", usedBy: [] },
+          ],
+        },
+        {
+          mount: "observabilityMaple",
+          providers: [
+            {
+              provider: "observability",
+              resourceTypes: [
+                { name: "monitor", neededFor: [] },
+                { name: "metric", neededFor: ["skillRefinement"] },
+              ],
+            },
+          ],
+          connections: [
+            {
+              connectionId: "observabilityMaple:m-1",
+              usedBy: ["skillRefinement"],
+            },
+            { connectionId: "observabilityMaple:m-2", usedBy: [] },
+          ],
+        },
+      ],
+    });
+  });
+
+  test("marks the sole active git-host repository connection as used by Organization repository when deploying repository env is set", async () => {
+    process.env[SOURCE_REPOSITORY_VARIABLE] = "jive-sh/organization";
+    process.env[SOURCE_REPOSITORY_ID_VARIABLE] = "9901";
+
+    const server: Server = {
+      ...SERVER,
+      installed: [GITHUB],
+      connectors: {
+        ...SERVER.connectors,
+        github: {
+          ...SERVER.connectors.github,
+          accounts: [{ ...account("gh-1"), resources: [REPOSITORY] }],
+        },
+      },
+    };
+    const running = await start(server);
+    expect(await running.app.withIdentity(owner).query(makeFunctionReference<"query">("connectors:groups"), {})).toMatchObject({
+      categories: [
+        {
+          connectors: [
+            {
+              connections: [
+                {
+                  connectionId: "github:gh-1",
+                  usedBy: ["Organization repository"],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(await running.owner.discover()).toMatchObject({
+      connectors: [
+        {
+          connections: [
+            {
+              connectionId: "github:gh-1",
+              usedBy: ["Organization repository"],
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  test("derives usedBy from repositoryAccounts pins when configured", async () => {
+    process.env[SOURCE_REPOSITORY_VARIABLE] = "jive-sh/organization";
+    process.env[SOURCE_REPOSITORY_ID_VARIABLE] = "9901";
+
+    const encodeAccount = Schema.encodeSync(Schema.Struct({ connectionId: Schema.OptionFromNullOr(Schema.String) }));
+    const unused = () => Promise.reject(new Error("unused"));
+    const server: Server = {
+      ...SERVER,
+      installed: [GITHUB],
+      settings: {
+        ...SERVER.settings,
+        maybeRepositoryAccounts: Option.some({
+          list: (_ctx, mount) =>
+            Promise.resolve(
+              mount === "github"
+                ? [
+                    {
+                      id: "9901",
+                      name: "jive-sh/organization",
+                      ...encodeAccount({
+                        connectionId: Option.some("github:gh-1"),
+                      }),
+                    },
+                    {
+                      id: "42",
+                      name: "jive-sh/site",
+                      ...encodeAccount({
+                        connectionId: Option.some("github:gh-unused"),
+                      }),
+                    },
+                    {
+                      id: "43",
+                      name: "jive-sh/unpinned",
+                      ...encodeAccount({ connectionId: Option.none() }),
+                    },
+                  ]
+                : [],
+            ),
+          findAccount: unused,
+          observeJob: unused,
+          reconcileSignIn: unused,
+          movePins: unused,
+        }),
+      },
+      connectors: { ...SERVER.connectors, github: multiProviderGithub },
+    };
+    const running = await start(server);
+    expect(await running.app.withIdentity(owner).query(makeFunctionReference<"query">("connectors:groups"), {})).toMatchObject({
+      categories: [
+        {
+          kind: "git-host",
+          connectors: [
+            {
+              connections: [
+                {
+                  connectionId: "github:gh-1",
+                  usedBy: ["Organization repository"],
+                },
+                { connectionId: "github:gh-unused", usedBy: ["jive-sh/site"] },
+              ],
+            },
+          ],
+        },
+        { kind: "static-site-host" },
+      ],
+    });
+  });
+
+  test("falls back to connection.types when connection.schema is absent while still populating neededFor", async () => {
+    const server: Server = {
+      ...SERVER,
+      installed: [GITHUB],
+      connectors: {
+        ...SERVER.connectors,
+        github: { ...SERVER.connectors.github, maybeSchema: Option.none() },
+      },
+    };
+    const running = await start(server);
+    expect(await running.app.withIdentity(owner).query(makeFunctionReference<"query">("connectors:groups"), {})).toMatchObject({
+      categories: [
+        {
+          kind: "git-host",
+          connectors: [
+            {
+              resourcePermissions: [
+                {
+                  provider: "git-host",
+                  resourceType: "repository",
+                  label: "repository",
+                  description: "",
+                  permissions: ["read", "write"],
+                  neededFor: ["Organization repository"],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+  });
+});

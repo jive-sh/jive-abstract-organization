@@ -1,13 +1,19 @@
+import type { OrganizationWorkflow } from "@jive-sh/workflow-platform";
 import { v, type Infer } from "convex/values";
-import { Array, Option, Record, Schema } from "effect";
+import { Array, Option, Record, Result, Schema } from "effect";
+import { sourceRepositoryOf } from "../dependencies/source-repository";
 import { nameConnections, type CliState, type NamedConnection } from "./cli-state";
 import { providerSchemaValidator, type ConnectorProviderSchema } from "./cli-tables";
 import { findComponentFunction } from "./component-function";
 import { connectDeclarationValidator, declarationOf, NO_SIGN_IN } from "./connect-declaration";
-import { Offers, ProvidedTypes, ResourceType } from "./connection-answers";
+import { ProvidedTypesWithPermissions, ResourceType, type ProvidedTypes } from "./connection-answers";
 import type { InstalledConnector, InventoryReader } from "./inventory";
+import { neededForByResource, usedByConnection, type ConnectionUsageTarget } from "./usage";
 
-export const requestedResourceValidator = v.object({ provider: v.string(), resourceType: v.string() });
+export const requestedResourceValidator = v.object({
+  provider: v.string(),
+  resourceType: v.string(),
+});
 
 export const discoveredConnectionValidator = v.object({
   ref: v.string(),
@@ -18,6 +24,7 @@ export const discoveredConnectionValidator = v.object({
   account: v.object({ id: v.string(), name: v.string() }),
   expiresAt: v.union(v.number(), v.null()),
   enabled: v.array(requestedResourceValidator),
+  usedBy: v.array(v.string()),
 });
 export type DiscoveredConnection = Infer<typeof discoveredConnectionValidator>;
 
@@ -28,7 +35,6 @@ export const discoveredConnectorValidator = v.object({
   connect: v.union(connectDeclarationValidator, v.null()),
   schemaAvailable: v.boolean(),
   providers: v.array(providerSchemaValidator),
-  offers: v.array(v.object({ ...requestedResourceValidator.fields, label: v.string(), description: v.string(), permissions: v.array(v.string()) })),
   connections: v.array(discoveredConnectionValidator),
 });
 export type DiscoveredConnector = Infer<typeof discoveredConnectorValidator>;
@@ -68,7 +74,13 @@ const ProviderSchemas = Schema.mutable(
             label: Schema.String,
             description: Schema.String,
             permissions: Strings,
-            requires: Schema.Struct({ create: Schema.String, get: Schema.String, list: Schema.String, update: Schema.String, remove: Schema.String }),
+            requires: Schema.Struct({
+              create: Schema.String,
+              get: Schema.String,
+              list: Schema.String,
+              update: Schema.String,
+              remove: Schema.String,
+            }),
             spec: Schema.Unknown,
             resource: Schema.Unknown,
             changes: Schema.Unknown,
@@ -98,7 +110,15 @@ const ProviderSchemas = Schema.mutable(
                   name: Schema.String,
                   requires: Schema.String,
                   authorizeAt: AuthorizeAt,
-                  idArguments: Schema.mutable(Schema.Array(Schema.Struct({ argument: Schema.String, resourceType: Schema.String, permission: Schema.String }))),
+                  idArguments: Schema.mutable(
+                    Schema.Array(
+                      Schema.Struct({
+                        argument: Schema.String,
+                        resourceType: Schema.String,
+                        permission: Schema.String,
+                      }),
+                    ),
+                  ),
                   args: SerializedFields,
                   returns: Schema.Unknown,
                 }),
@@ -126,21 +146,35 @@ const UNDESCRIBED = Schema.encodeSync(
   changes: Option.none(),
   parent: Option.none(),
 });
-const undescribed = (name: string): ConnectorProviderSchema["resourceTypes"][number] => ({
+const undescribed = (name: string, permissions: ReadonlyArray<string>, neededFor: Array<string>): ConnectorProviderSchema["resourceTypes"][number] => ({
   name,
   module: "",
   label: name,
   description: "",
-  permissions: [],
+  permissions: [...permissions],
   requires: { create: "", get: "", list: "", update: "", remove: "" },
   ...UNDESCRIBED,
   operations: [],
+  neededFor,
 });
 /** The providers of a connector that doesn't say its schema: only which types it has. */
-const namesOnly = (types: typeof ProvidedTypes.Type): Array<ConnectorProviderSchema> =>
+const namesOnly = (
+  types: typeof ProvidedTypesWithPermissions.Type,
+  neededForOf: (provider: string, resourceType: string) => Array<string>,
+): Array<ConnectorProviderSchema> =>
   Array.dedupe(types.map(({ provider }) => provider)).map((provider) => ({
     provider,
-    resourceTypes: Array.dedupe(types.filter((one) => one.provider === provider).map(({ type }) => type)).map(undescribed),
+    resourceTypes: Array.dedupe(types.filter((one) => one.provider === provider).map(({ type }) => type)).map((name) => {
+      const maybePermissions = Option.flatMap(
+        Array.findFirst(types, (one) => one.provider === provider && one.type === name),
+        (one) => one.permissions,
+      );
+      return undescribed(
+        name,
+        Option.getOrElse(maybePermissions, () => []),
+        neededForOf(provider, name),
+      );
+    }),
   }));
 
 /** A connection of the organization's that is attached now, with what its connector provides. */
@@ -178,44 +212,104 @@ const findDefault = (active: ReadonlyArray<ActiveConnection>, chosen: CliState["
   );
 };
 
+export interface CatalogUsageContext {
+  readonly workflows: ReadonlyArray<OrganizationWorkflow>;
+  readonly repositoryAccounts: ReadonlyArray<{
+    readonly id: string;
+    readonly name: string;
+    readonly connectionId: Option.Option<string>;
+  }>;
+  readonly hasRepositoryAccounts: boolean;
+}
+
+export const CATALOG_USAGE_DEFAULTS: CatalogUsageContext = {
+  workflows: [],
+  repositoryAccounts: [],
+  hasRepositoryAccounts: false,
+};
+
 /** Reads every installed connector as it is now, and names its connections by what the organization calls them (`state`). */
 export const readCatalog = async (
   ctx: InventoryReader,
-  input: { readonly organization: string; readonly installed: ReadonlyArray<InstalledConnector>; readonly components: Readonly<Record<string, object>> },
+  input: {
+    readonly organization: string;
+    readonly installed: ReadonlyArray<InstalledConnector>;
+    readonly components: Readonly<Record<string, object>>;
+  },
   state: CliState,
+  usage: CatalogUsageContext = CATALOG_USAGE_DEFAULTS,
 ): Promise<Catalog> => {
-  /** What a connector says only since a later version of its abstract: none where it doesn't say, or not in a form this server knows. */
-  const readIfSaid = async <A, I>(mount: string, name: "offers" | "schema", answer: Schema.Codec<A, I>): Promise<Option.Option<A>> => {
-    const maybeRead = findComponentFunction<"query">(input.components, { mount, module: "connection", name });
+  /** What a connector says since `connection.schema` existed: none where it doesn't say, or not in a form this server knows. */
+  const readSchema = async (mount: string): Promise<Option.Option<typeof ProviderSchemas.Type>> => {
+    const maybeRead = findComponentFunction<"query">(input.components, {
+      mount,
+      module: "connection",
+      name: "schema",
+    });
     if (Option.isNone(maybeRead)) return Option.none();
     try {
-      return Schema.decodeUnknownOption(answer)(await ctx.runQuery(maybeRead.value, {}));
+      return Schema.decodeUnknownOption(ProviderSchemas)(await ctx.runQuery(maybeRead.value, {}));
     } catch {
       return Option.none();
     }
   };
+  const neededForOf = neededForByResource({
+    workflows: usage.workflows,
+    workflowResourceBindings: state.workflowResourceBindings,
+  });
   const nameConnection = nameConnections(state);
-  const connectors: Array<DiscoveredConnector> = [];
+  const rawConnectors: Array<{
+    readonly connector: InstalledConnector;
+    readonly maybeProviders: Option.Option<Array<ConnectorProviderSchema>>;
+    readonly providers: Array<ConnectorProviderSchema>;
+    readonly connections: Array<Omit<DiscoveredConnection, "usedBy">>;
+  }> = [];
   const active: Array<ActiveConnection> = [];
+  const usageTargets: Array<ConnectionUsageTarget> = [];
   for (const connector of input.installed) {
     const {
       mount,
-      identity: { system, name },
+      identity: { system },
     } = connector;
     const maybeReads = Option.all({
-      types: findComponentFunction<"query">(input.components, { mount, module: "connection", name: "types" }),
-      forOrganization: findComponentFunction<"query">(input.components, { mount, module: "connection", name: "forOrganization" }),
+      types: findComponentFunction<"query">(input.components, {
+        mount,
+        module: "connection",
+        name: "types",
+      }),
+      forOrganization: findComponentFunction<"query">(input.components, {
+        mount,
+        module: "connection",
+        name: "forOrganization",
+      }),
     });
     if (Option.isNone(maybeReads)) continue;
-    const types = Schema.decodeUnknownSync(ProvidedTypes)(await ctx.runQuery(maybeReads.value.types, {}));
+    const rawTypes = Schema.decodeUnknownSync(ProvidedTypesWithPermissions)(await ctx.runQuery(maybeReads.value.types, {}));
+    const types = rawTypes.map(({ provider, type }) => ({ provider, type }));
     const attached = Schema.decodeUnknownSync(Schema.Array(AttachedAccount))(
-      await ctx.runQuery(maybeReads.value.forOrganization, { organization: input.organization }),
+      await ctx.runQuery(maybeReads.value.forOrganization, {
+        organization: input.organization,
+      }),
     );
-    const maybeOffers = await readIfSaid(mount, "offers", Offers);
-    const maybeProviders = await readIfSaid(mount, "schema", ProviderSchemas);
+    const maybeProviders = Option.map(await readSchema(mount), (providers) =>
+      providers.map((providerSchema) => ({
+        ...providerSchema,
+        resourceTypes: providerSchema.resourceTypes.map((rt) => ({
+          ...rt,
+          neededFor: neededForOf(providerSchema.provider, rt.name),
+        })),
+      })),
+    );
     const connections = attached.map(({ connection, account, expiresAt, resources }) => {
       const named = nameConnection(connector, connection);
+      const enabled = [...Option.getOrElse(resources, () => [])];
       active.push({ ...named, types, maybeProviders });
+      usageTargets.push({
+        mount,
+        connectionId: named.connectionId,
+        types,
+        enabled,
+      });
       return {
         ref: named.ref,
         connector: system,
@@ -224,20 +318,41 @@ export const readCatalog = async (
         connectionId: named.connectionId,
         account,
         ...encodeExpiry({ expiresAt }),
-        enabled: [...Option.getOrElse(resources, () => [])],
+        enabled,
       };
     });
-    connectors.push({
-      connector: system,
-      mount,
-      name,
-      ...Option.match(declarationOf(connector), { onNone: () => NO_SIGN_IN, onSome: (connect) => ({ connect }) }),
-      schemaAvailable: Option.isSome(maybeProviders),
-      providers: Option.getOrElse(maybeProviders, () => namesOnly(types)),
-      offers: Option.getOrElse(maybeOffers, () => []),
+    rawConnectors.push({
+      connector,
+      maybeProviders,
+      providers: Option.getOrElse(maybeProviders, () => namesOnly(rawTypes, neededForOf)),
       connections,
     });
   }
+  const usedByOf = usedByConnection({
+    installed: input.installed,
+    connections: usageTargets,
+    workflowResourceBindings: state.workflowResourceBindings,
+    cliBindings: state.bindings,
+    defaults: state.defaults,
+    repositoryAccounts: usage.repositoryAccounts,
+    hasRepositoryAccounts: usage.hasRepositoryAccounts,
+    maybeSourceRepository: Result.getSuccess(sourceRepositoryOf(process.env)),
+  });
+  const connectors: Array<DiscoveredConnector> = rawConnectors.map(({ connector, maybeProviders, providers, connections }) => ({
+    connector: connector.identity.system,
+    mount: connector.mount,
+    name: connector.identity.name,
+    ...Option.match(declarationOf(connector), {
+      onNone: () => NO_SIGN_IN,
+      onSome: (connect) => ({ connect }),
+    }),
+    schemaAvailable: Option.isSome(maybeProviders),
+    providers,
+    connections: connections.map((connection) => ({
+      ...connection,
+      usedBy: usedByOf(connection.connectionId),
+    })),
+  }));
   const providers = Array.dedupe(connectors.flatMap((one) => one.providers.map(({ provider }) => provider)));
   return {
     connectors,
