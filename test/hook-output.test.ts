@@ -48,25 +48,24 @@ test.each(hooks)("$hook reports its failure on stderr and prints nothing on stdo
   expect(result.stderr).toContain(resolve(withoutManifest, "package.json"));
 });
 
-test("deploy-plan's failure names its cause on stderr: outside GitHub Actions there is no ID token", async () => {
+test("deploy-plan's failure names its cause on stderr when no organization server URL is configured", async () => {
   const result = await runHook({ hook: "deploy-plan", cwd: withManifest, env: {} });
   expect(result.exitCode).not.toBe(0);
   expect(result.stdout).toBe("");
-  expect(result.stderr).toContain("the organization acme has no Convex server on Jive: GitHub Actions gave the job no ID token for https://api.jive.sh");
+  expect(result.stderr).toContain("the organization acme has no Convex server URL configured");
 });
 
-test("deploy-plan's failure on stderr never repeats the bearer that asks GitHub for the ID token", async () => {
-  const github = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("refused", { status: 403 }) });
+test("deploy-plan succeeds directly from JIVE_ORGANIZATION_URL without calling GitHub OIDC or @jive-sh/server", async () => {
   const result = await runHook({
     hook: "deploy-plan",
     cwd: withManifest,
-    env: { ACTIONS_ID_TOKEN_REQUEST_URL: `${github.url.origin}/oidc`, ACTIONS_ID_TOKEN_REQUEST_TOKEN: "request-secret" },
+    env: { JIVE_ORGANIZATION_URL: "https://acme.convex.cloud" },
   });
-  await github.stop(true);
-  expect(result.exitCode).not.toBe(0);
-  expect(result.stdout).toBe("");
-  expect(result.stderr).toContain("GitHub answered 403");
-  expect(result.stderr).not.toContain("request-secret");
+  expect(result).toEqual({
+    stdout: `${JSON.stringify({ deploy: true, url: "https://acme.convex.cloud" })}\n`,
+    stderr: "",
+    exitCode: 0,
+  });
 });
 
 test("get-config's failure on an invalid manifest is on stderr", async () => {

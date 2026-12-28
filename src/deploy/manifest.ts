@@ -21,8 +21,8 @@ export {
 };
 
 /**
- * A connector the deploy connects from one of its job's pipeline variables (`NPM_TOKEN`, which Jive's server hands the
- * deploy job): the connector's mount, the variable, and the reach the connection gets.
+ * A connector the deploy connects from one of its job's pipeline variables (`NPM_TOKEN`, issued by the organization's
+ * connector to the deploy job): the connector's mount, the variable, and the reach the connection gets.
  */
 const ConnectFromVariable = Schema.Struct({
   mount: Schema.NonEmptyString,
@@ -36,13 +36,15 @@ const listOf = <Item extends Schema.Constraint>(item: Item) => Schema.Array(item
 
 /**
  * The part of an organization package's `package.json` its deploy hooks read: `jive.organization.name`, the Jive
- * organization whose Convex server the package deploys. Whether that server is managed by Jive or self-hosted is the
- * organization's choice, recorded on `@jive-sh/server` when the organization was created, never in the manifest.
+ * organization whose Convex server the package deploys, and optionally `jive.organization.url`, that Convex server's
+ * URL (also configurable via `JIVE_ORGANIZATION_URL` or `CONVEX_SELF_HOSTED_URL`) so deploys talk directly to the
+ * organization server without contacting `@jive-sh/server`.
  */
 export const OrganizationManifest = Schema.Struct({
   jive: Schema.Struct({
     organization: Schema.Struct({
       name: Schema.String,
+      url: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
       namedResources: listOf(NamedResource),
       resources: listOf(ManifestBinding),
       connect: listOf(ConnectFromVariable),

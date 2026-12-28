@@ -1039,15 +1039,15 @@ and can read its environment. Only run an abstract whose publisher you trust.
 ## Deploying an organization
 
 An organization package names its Jive organization in `jive.organization.name`, which its app reads too
-(`organization.ts` imports `package.json`). Where its Convex server is, managed or self-hosted, is recorded on
-`@jive-sh/server` when the organization was created, never in the manifest, and the package needs no secret for it.
+(`organization.ts` imports `package.json`), and configures its Convex server URL via `JIVE_ORGANIZATION_URL`,
+`jive.organization.url`, or `CONVEX_SELF_HOSTED_URL`. Deploys talk directly to the organization's own Convex server
+via `jive org` CLIs with zero calls to `@jive-sh/server`.
 
 - `jive-organization cicd deploy-plan` prints `{"deploy":true,"url":"<server address>"}` and nothing else on stdout,
-  reading the address from Jive's server (`organizationBuildPlan:authenticatedUrl`) with the job's GitHub Actions ID
-  token for `https://api.jive.sh` as bearer authentication.
-- `jive-organization cicd deploy` signs the job in (`jive login --cicd`), asks Jive for the server and its key (`jive
-  provision convex-deployment <organization>`), and refuses a server other than the recorded one. Then, with the
-  package's own Convex CLI:
+  reading the address directly from `JIVE_ORGANIZATION_URL`, `jive.organization.url`, or `CONVEX_SELF_HOSTED_URL`.
+- `jive-organization cicd deploy` requests a short-lived deploy key directly from the organization's own server via
+  `jive org <organization> issue backend-host.server deploy --instance <organization>` (or uses `CONVEX_SELF_HOSTED_ADMIN_KEY`
+  for self-hosted servers / `CONVEX_DEPLOY_KEY` when explicitly supplied). Then, with the package's own Convex CLI:
   1. it gives a server with no `CONNECTION_KEY` its own, made here and piped in on stdin, never printed, and never
      replaces one a server has, which seals every connection it holds; the same for `WORKER_SIGNING_KEY`, the ES256 key
      its compute workers' tokens are signed with;
@@ -1162,7 +1162,7 @@ bindings):
 Every hook prints its logs and, when it fails, its error and that error's cause on stderr, which the job log shows. Stdout
 holds only `get-config`'s and `deploy-plan`'s answers, the only output the pipeline reads, and the pipeline drops stdout
 when a hook fails. So a failing `deploy-plan` says why in the log, for example
-`the organization acme has no Convex server on Jive: GitHub Actions gave the job no ID token for https://api.jive.sh: …`.
+`the organization acme has no Convex server URL configured: set JIVE_ORGANIZATION_URL, jive.organization.url in package.json, or CONVEX_SELF_HOSTED_URL`.
 
 Upgrading from 0.5: the app declares `defineApp({ env: connectorAppEnv })`, lists its connectors in `installed.ts`,
 gives `workflowFunctions` its `connectors`, exports `connectors.ts` and `auth.config.ts` as the template does, and drops

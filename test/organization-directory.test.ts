@@ -1,73 +1,72 @@
 import { afterAll, expect, test } from "bun:test";
-import { Effect, Option, Result, Schema, pipe } from "effect";
+import { Effect, Option, Result, pipe } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { GitHubActionsIdTokenRequester } from "../src/deploy/github-actions-id-token";
-import { JiveServerOrganizationDirectory } from "../src/deploy/organization-directory";
+import { DirectOrganizationDirectory } from "../src/deploy/organization-directory";
 
-const decodeRequest = Schema.decodeUnknownSync(Schema.Struct({ path: Schema.String, args: Schema.Unknown, format: Schema.String }));
-const requests: Array<ReturnType<typeof decodeRequest> & { readonly maybeAuthorization: Option.Option<string> }> = [];
 const audiences: Array<string> = [];
-let recorded = JSON.stringify("https://configured.convex.cloud");
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
-  async fetch(request) {
+  fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/oidc") {
       audiences.push(...url.searchParams.getAll("audience"));
       expect(Option.fromNullOr(request.headers.get("authorization"))).toEqual(Option.some("Bearer request-secret"));
       return Response.json({ value: "job-secret" });
     }
-    requests.push({ ...decodeRequest(await request.json()), maybeAuthorization: Option.fromNullOr(request.headers.get("authorization")) });
-    return new Response(`{"status":"success","value":${recorded}}`, { headers: { "content-type": "application/json" } });
+    throw new Error(`Unexpected request to ${request.url}`);
   },
 });
 afterAll(() => server.stop(true));
 
-const read = (signed: boolean) =>
+const read = (input: {
+  readonly maybeEnvUrl?: Option.Option<string>;
+  readonly maybeManifestUrl?: Option.Option<string>;
+  readonly maybeSelfHostedUrl?: Option.Option<string>;
+}) =>
   Effect.runPromise(
     pipe(
       Effect.gen(function* () {
-        const idTokens = new GitHubActionsIdTokenRequester({
-          client: yield* HttpClient.HttpClient,
-          maybeRequest: signed ? Option.some({ url: `${server.url.origin}/oidc`, token: "request-secret" }) : Option.none(),
+        const directory = new DirectOrganizationDirectory({
+          maybeEnvUrl: input.maybeEnvUrl ?? Option.none(),
+          maybeManifestUrl: input.maybeManifestUrl ?? Option.none(),
+          maybeSelfHostedUrl: input.maybeSelfHostedUrl ?? Option.none(),
         });
-        const directory = new JiveServerOrganizationDirectory({ serverUrl: server.url.origin, idTokens });
         return yield* Effect.gen(() => directory.convexServerUrl("acme"));
       }),
       Effect.result,
-      Effect.provide(FetchHttpClient.layer),
     ),
   );
 
-test("deploy-plan authenticates the read-only build-plan query with the job's token for Jive's API, without a token argument", async () => {
-  expect(await read(true)).toEqual(Result.succeed("https://configured.convex.cloud"));
-  expect(audiences).toEqual(["https://api.jive.sh"]);
-  expect(requests).toEqual([
-    {
-      path: "organizationBuildPlan:authenticatedUrl",
-      args: [{ name: "acme" }],
-      format: "convex_encoded_json",
-      maybeAuthorization: Option.some("Bearer job-secret"),
-    },
-  ]);
+test("deploy-plan resolves the organization server URL directly from env, manifest, or self-hosted URL without calling @jive-sh/server", async () => {
+  expect(
+    await read({
+      maybeEnvUrl: Option.some("https://env.convex.cloud"),
+      maybeManifestUrl: Option.some("https://manifest.convex.cloud"),
+      maybeSelfHostedUrl: Option.some("https://self-hosted.example"),
+    }),
+  ).toEqual(Result.succeed("https://env.convex.cloud"));
+
+  expect(
+    await read({
+      maybeManifestUrl: Option.some("https://manifest.convex.cloud"),
+      maybeSelfHostedUrl: Option.some("https://self-hosted.example"),
+    }),
+  ).toEqual(Result.succeed("https://manifest.convex.cloud"));
+
+  expect(await read({ maybeSelfHostedUrl: Option.some("http://127.0.0.1:3210") })).toEqual(Result.succeed("http://127.0.0.1:3210"));
 });
 
-test("no identity or a refused read fails closed, without an anonymous fallback or secrets in errors", async () => {
-  const before = requests.length;
-  const unsigned = await read(false);
-  expect(Result.isFailure(unsigned)).toBe(true);
-  expect(requests).toHaveLength(before);
-  recorded = "null";
-  const rejected = await read(true);
-  expect(String(Result.isFailure(rejected) ? rejected.failure : rejected)).toContain("the organization acme has no Convex server on Jive: none is recorded");
-  recorded = JSON.stringify("");
-  expect(String(Result.merge(await read(true)))).toContain("the authenticated build-plan read was refused or unavailable");
-  for (const result of [unsigned, rejected]) {
-    expect(JSON.stringify(result)).not.toContain("job-secret");
-    expect(JSON.stringify(result)).not.toContain("request-secret");
+test("missing or malformed URLs fail closed without network calls", async () => {
+  const missing = await read({});
+  expect(Result.isFailure(missing)).toBe(true);
+  expect(String(Result.isFailure(missing) ? missing.failure : missing)).toContain("set JIVE_ORGANIZATION_URL");
+
+  for (const bad of ["http://insecure.example.com", "https://user:pass@acme.convex.cloud", "https://acme.convex.cloud/path", "not-a-url"]) {
+    const rejected = await read({ maybeEnvUrl: Option.some(bad) });
+    expect(Result.isFailure(rejected)).toBe(true);
   }
-  expect(requests.every(({ path }) => path === "organizationBuildPlan:authenticatedUrl")).toBe(true);
 });
 
 test("the job's ID token is asked for the audience the caller names", async () => {

@@ -11,19 +11,38 @@ const provision = async (input: { readonly stdout: string; readonly exitCode: nu
   mkdirSync(directory, { recursive: true });
   writeFileSync(
     resolve(directory, "bun"),
-    `#!/bin/sh\ncase "$*" in *login*) exit 0;; esac\ncat <<'ANSWER'\n${input.stdout}\nANSWER\necho "stderr text" >&2\nexit ${input.exitCode}\n`,
+    [
+      "#!/bin/sh",
+      'case "$*" in',
+      '  *"org acme issue backend-host.server deploy --instance acme"*) ;;',
+      '  *) echo "unexpected cli args: $*" >&2; exit 2;;',
+      "esac",
+      `cat <<'ANSWER'\n${input.stdout}\nANSWER`,
+      'echo "stderr text" >&2',
+      `exit ${input.exitCode}`,
+      "",
+    ].join("\n"),
   );
   chmodSync(resolve(directory, "bun"), 0o755);
   writeFileSync(
     resolve(directory, "run.ts"),
     `
 import { BunServices } from "@effect/platform-bun"
-import { Effect, pipe } from "effect"
+import { Effect, Option, pipe } from "effect"
 import { ChildProcessSpawner } from "effect/process"
-import { JiveCliDeploymentProvisioner } from "${resolve(import.meta.dir, "../src/deploy/deployment-provisioner")}"
+import { JiveOrgDeploymentProvisioner } from "${resolve(import.meta.dir, "../src/deploy/deployment-provisioner")}"
 const exit = await Effect.runPromiseExit(pipe(Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
-  const provisioner = new JiveCliDeploymentProvisioner({ spawner, cwd: "${directory}", env: { PATH: "${directory}:/usr/bin:/bin" }, inGitHubActions: ${input.inGitHubActions} })
+  const provisioner = new JiveOrgDeploymentProvisioner({
+    spawner,
+    cwd: "${directory}",
+    env: { PATH: "${directory}:/usr/bin:/bin" },
+    maybeUrl: Option.some("https://happy-otter-123.convex.cloud"),
+    maybeSelfHostedAdminKey: Option.none(),
+    maybeDeployKey: Option.none(),
+    maybeJiveBin: Option.none(),
+    inGitHubActions: ${input.inGitHubActions},
+  })
   return yield* Effect.gen(() => provisioner.provision("acme"))
 }), Effect.provide(BunServices.layer)))
 console.log(exit._tag === "Success" ? "OK" : "FAILED " + String(exit.cause) + " " + JSON.stringify(exit.cause))
@@ -35,7 +54,7 @@ console.log(exit._tag === "Success" ? "OK" : "FAILED " + String(exit.cause) + " 
   rmSync(directory, { recursive: true, force: true });
   return stdout + stderr;
 };
-const answer = JSON.stringify({ hosting: "managed", url: "https://happy-otter-123.convex.cloud", deployKey: KEY });
+const answer = JSON.stringify({ status: "issued", variables: { CONVEX_DEPLOY_KEY: KEY } });
 
 describe("the key in a public deploy log", () => {
   test("is masked before anything else is printed, in GitHub Actions", async () => {
@@ -48,7 +67,7 @@ describe("the key in a public deploy log", () => {
   });
 
   test("is not in the error when the answer can't be read", async () => {
-    const output = await provision({ stdout: JSON.stringify({ hosting: "managed", deployKey: KEY }), exitCode: 0, inGitHubActions: false });
+    const output = await provision({ stdout: JSON.stringify({ status: "issued", variables: { WRONG: KEY } }), exitCode: 0, inGitHubActions: false });
     expect(output).toContain("FAILED");
     expect(output).toContain("its answer is not in the shape this deploy reads");
     expect(output).not.toContain("secret%value");

@@ -1,49 +1,65 @@
-import { ConvexHttpClient } from "convex/browser";
-import { makeFunctionReference } from "convex/server";
-import { Context, Data, Effect, Option, pipe, Redacted, Schema } from "effect";
-import type { IGitHubActionsIdTokens } from "./github-actions-id-token";
+import { Context, Data, Effect, Option, pipe } from "effect";
 
 export class NoConvexServer extends Data.TaggedError("NoConvexServer")<{ readonly organization: string; readonly cause: unknown }> {
   override get message() {
-    return `the organization ${this.organization} has no Convex server on Jive: ${String(this.cause)}`;
+    return `the organization ${this.organization} has no Convex server URL configured: ${String(this.cause)}`;
   }
 }
 
-/** Reads where the authenticated pipeline repository's organization's Convex server is, as Jive's server recorded it. */
+/** Reads the organization's Convex server URL directly from CI variables or the organization manifest (never `@jive-sh/server`). */
 export interface IOrganizationDirectory {
   convexServerUrl(organization: string): Effect.fn.Return<string, NoConvexServer>;
 }
 
 export class OrganizationDirectory extends Context.Service<OrganizationDirectory, IOrganizationDirectory>()("OrganizationDirectory") {}
 
-/** What Jive's server answers: the address it recorded, or null for none. */
-const RecordedUrl = Schema.OptionFromNullOr(Schema.NonEmptyString);
+const nonEmpty = (maybeValue: Option.Option<string>): Option.Option<string> =>
+  pipe(
+    maybeValue,
+    Option.map((value) => value.trim()),
+    Option.filter((value) => value !== ""),
+  );
 
-/** The audience a job asks GitHub for when it calls Jive's server. */
-export const JIVE_API_AUDIENCE = "https://api.jive.sh";
+function validateServerUrl(raw: string): string {
+  const url = new URL(raw);
+  const isLoopback = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
+  const validProtocol = url.protocol === "https:" || (url.protocol === "http:" && isLoopback);
+  if (!validProtocol || url.username || url.password || (url.pathname !== "/" && url.pathname !== "") || url.search || url.hash) {
+    throw new Error("expected a clean https:// origin (or loopback http:// for local development)");
+  }
+  return url.origin;
+}
 
-export class JiveServerOrganizationDirectory implements IOrganizationDirectory {
+/**
+ * Resolves the organization's Convex server URL directly from `JIVE_ORGANIZATION_URL`, `jive.organization.url` in
+ * `package.json`, or `CONVEX_SELF_HOSTED_URL` — making zero calls to `@jive-sh/server`.
+ */
+export class DirectOrganizationDirectory implements IOrganizationDirectory {
   constructor(
     private readonly input: {
-      readonly serverUrl: string;
-      readonly idTokens: IGitHubActionsIdTokens;
+      readonly maybeEnvUrl: Option.Option<string>;
+      readonly maybeManifestUrl: Option.Option<string>;
+      readonly maybeSelfHostedUrl: Option.Option<string>;
     },
   ) {}
 
   *convexServerUrl(organization: string) {
-    const failed = () => new NoConvexServer({ organization, cause: "the authenticated build-plan read was refused or unavailable" });
-    const idToken = yield* pipe(
-      Effect.gen(() => this.input.idTokens.idToken(JIVE_API_AUDIENCE)),
-      Effect.mapError((noIdToken) => new NoConvexServer({ organization, cause: noIdToken.message })),
+    const maybeRaw = pipe(
+      nonEmpty(this.input.maybeEnvUrl),
+      Option.orElse(() => nonEmpty(this.input.maybeManifestUrl)),
+      Option.orElse(() => nonEmpty(this.input.maybeSelfHostedUrl)),
     );
-    const client = new ConvexHttpClient(this.input.serverUrl);
-    client.setAuth(Redacted.value(idToken));
-    const value = yield* Effect.tryPromise({
-      try: () => client.query(makeFunctionReference<"query", { name: string }, unknown>("organizationBuildPlan:authenticatedUrl"), { name: organization }),
-      catch: failed,
+    if (Option.isNone(maybeRaw)) {
+      return yield* Effect.fail(
+        new NoConvexServer({
+          organization,
+          cause: "set JIVE_ORGANIZATION_URL, jive.organization.url in package.json, or CONVEX_SELF_HOSTED_URL",
+        }),
+      );
+    }
+    return yield* Effect.try({
+      try: () => validateServerUrl(maybeRaw.value),
+      catch: (error) => new NoConvexServer({ organization, cause: error instanceof Error ? error.message : String(error) }),
     });
-    const maybeUrl = yield* pipe(Schema.decodeUnknownEffect(RecordedUrl)(value), Effect.mapError(failed));
-    if (Option.isNone(maybeUrl)) return yield* Effect.fail(new NoConvexServer({ organization, cause: "none is recorded" }));
-    return maybeUrl.value;
   }
 }
