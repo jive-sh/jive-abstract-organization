@@ -21,23 +21,25 @@ const server = Bun.serve({
 afterAll(() => server.stop(true));
 
 const read = (input: {
-  readonly maybeEnvUrl?: Option.Option<string>;
-  readonly maybeManifestUrl?: Option.Option<string>;
-  readonly maybeSelfHostedUrl?: Option.Option<string>;
+  readonly maybeEnvUrl: Option.Option<string>;
+  readonly maybeManifestUrl: Option.Option<string>;
+  readonly maybeSelfHostedUrl: Option.Option<string>;
 }) =>
   Effect.runPromise(
     pipe(
       Effect.gen(function* () {
-        const directory = new DirectOrganizationDirectory({
-          maybeEnvUrl: input.maybeEnvUrl ?? Option.none(),
-          maybeManifestUrl: input.maybeManifestUrl ?? Option.none(),
-          maybeSelfHostedUrl: input.maybeSelfHostedUrl ?? Option.none(),
-        });
+        const directory = new DirectOrganizationDirectory(input);
         return yield* Effect.gen(() => directory.convexServerUrl("acme"));
       }),
       Effect.result,
     ),
   );
+
+const NONE_URLS = {
+  maybeEnvUrl: Option.none<string>(),
+  maybeManifestUrl: Option.none<string>(),
+  maybeSelfHostedUrl: Option.none<string>(),
+};
 
 test("deploy-plan resolves the organization server URL directly from env, manifest, or self-hosted URL without calling @jive-sh/server", async () => {
   expect(
@@ -50,21 +52,22 @@ test("deploy-plan resolves the organization server URL directly from env, manife
 
   expect(
     await read({
+      ...NONE_URLS,
       maybeManifestUrl: Option.some("https://manifest.convex.cloud"),
       maybeSelfHostedUrl: Option.some("https://self-hosted.example"),
     }),
   ).toEqual(Result.succeed("https://manifest.convex.cloud"));
 
-  expect(await read({ maybeSelfHostedUrl: Option.some("http://127.0.0.1:3210") })).toEqual(Result.succeed("http://127.0.0.1:3210"));
+  expect(await read({ ...NONE_URLS, maybeSelfHostedUrl: Option.some("http://127.0.0.1:3210") })).toEqual(Result.succeed("http://127.0.0.1:3210"));
 });
 
 test("missing or malformed URLs fail closed without network calls", async () => {
-  const missing = await read({});
+  const missing = await read(NONE_URLS);
   expect(Result.isFailure(missing)).toBe(true);
   expect(String(Result.isFailure(missing) ? missing.failure : missing)).toContain("set JIVE_ORGANIZATION_URL");
 
   for (const bad of ["http://insecure.example.com", "https://user:pass@acme.convex.cloud", "https://acme.convex.cloud/path", "not-a-url"]) {
-    const rejected = await read({ maybeEnvUrl: Option.some(bad) });
+    const rejected = await read({ ...NONE_URLS, maybeEnvUrl: Option.some(bad) });
     expect(Result.isFailure(rejected)).toBe(true);
   }
 });
