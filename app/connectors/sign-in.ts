@@ -1,9 +1,20 @@
-import { actionGeneric, queryGeneric, type ActionBuilder, type Auth, type GenericDataModel, type GenericQueryCtx, type QueryBuilder } from "convex/server";
+import {
+  actionGeneric,
+  queryGeneric,
+  type ActionBuilder,
+  type Auth,
+  type DataModelFromSchemaDefinition,
+  type GenericDataModel,
+  type GenericQueryCtx,
+  type QueryBuilder,
+  type SchemaDefinition,
+} from "convex/server";
 import { v, type Infer } from "convex/values";
 import { accountStatus, setupStepState } from "jive-abstract-connector";
 import { Array, Option, Record, Result, Schema } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
-import { authorizePersonCapability, type TeamAuthCtx, type TeamAuthSettings, type TeamModel } from "../teams/index";
+import type { keyTables } from "../keys/index";
+import { authorizePersonCapability, type TeamAuthCtx, type TeamAuthSettings, type teamTables } from "../teams/index";
 import { callerOfCall } from "./caller";
 import { componentFunction, findComponentFunction } from "./component-function";
 import { connectDeclarationValidator, declarationOf, NO_SIGN_IN, validInputs, type ConnectDeclaration } from "./connect-declaration";
@@ -24,8 +35,10 @@ import type { RepositoryAccounts } from "./repository-accounts";
  * redirect route exists.
  */
 
+type SignInModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof teamTables & typeof keyTables, true>>;
+
 const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric;
-const query: QueryBuilder<TeamModel, "public"> = queryGeneric;
+const query: QueryBuilder<SignInModel, "public"> = queryGeneric;
 
 const requestedResource = v.object({ provider: v.string(), resourceType: v.string() });
 const offer = v.object({
@@ -84,8 +97,14 @@ const encodeSetup = Schema.encodeSync(Schema.mutable(Schema.Array(SetupStep)));
 /** The app shows null as unknown. */
 const encodeUnknownResources = Schema.encodeSync(Schema.Struct({ resources: Schema.OptionFromNullOr(Schema.Never) }));
 
-const linkedConnectorOf = (mount: string, { connection, account, resources, status, setup }: typeof AttachedAccount.Type): LinkedConnector => {
-  const maybeSetup = Option.filter(setup, Array.isReadonlyArrayNonEmpty);
+const linkedConnectorOf = (
+  mount: string,
+  { connection, account, resources, status, setup }: typeof AttachedAccount.Type,
+  maybeOrgSshPublicKey: Option.Option<string>,
+): LinkedConnector => {
+  const maybeSetup = Option.map(Option.filter(setup, Array.isReadonlyArrayNonEmpty), (steps) =>
+    steps.map((step) => (step._tag === "OrganizationSshKey" && Option.isNone(step.sshPublicKey) ? { ...step, sshPublicKey: maybeOrgSshPublicKey } : step)),
+  );
   return {
     connectionId: `${mount}:${connection}`,
     accountName: account.name,
@@ -174,10 +193,18 @@ export const signInFunctions = (
   };
 
   /** One installed connector as the app lists it, and the providers it implements. */
-  const describeConnector = async (ctx: GenericQueryCtx<TeamModel>, connector: InstalledConnector) => {
+  const describeConnector = async (
+    ctx: GenericQueryCtx<SignInModel>,
+    connector: InstalledConnector,
+    readOrgSshPublicKey: () => Promise<Option.Option<string>>,
+  ) => {
     const { mount, identity } = connector;
     const types = Schema.decodeUnknownSync(ProvidedTypes)(await ctx.runQuery(connection(mount, "types"), {}));
     const accounts = Schema.decodeUnknownSync(Schema.Array(AttachedAccount))(await ctx.runQuery(connection(mount, "forOrganization"), { organization }));
+    const needsSshKey = accounts.some(({ setup }) =>
+      Option.exists(setup, (steps) => steps.some((step) => step._tag === "OrganizationSshKey" && Option.isNone(step.sshPublicKey))),
+    );
+    const maybeOrgSshPublicKey = needsSshKey ? await readOrgSshPublicKey() : Option.none();
     const offers = connector.requestedResources ? Schema.decodeUnknownSync(Offers)(await ctx.runQuery(connection(mount, "offers"), {})) : [];
     const repositories = await Option.match(maybeRepositoryAccounts, {
       onNone: () => Promise.resolve({}),
@@ -193,7 +220,7 @@ export const signInFunctions = (
       ...Option.match(maybeConnect, { onNone: () => NO_SIGN_IN, onSome: (connect) => ({ connect }) }),
       resourceTypes: [...new Set(types.filter(({ provider }) => provider === kind).map(({ type }) => type))].sort(),
       offers,
-      connections: accounts.map((account) => linkedConnectorOf(mount, account)),
+      connections: accounts.map((account) => linkedConnectorOf(mount, account, maybeOrgSshPublicKey)),
     });
     return [...new Set(types.map(({ provider }) => provider))].map((kind) => ({ kind, connector: listedUnder(kind) }));
   };
@@ -205,9 +232,24 @@ export const signInFunctions = (
       returns: connectorGroupsValidator,
       handler: async (ctx) => {
         const caller = await refuseAnyoneButMembers(ctx);
+        let maybeCachedSshKey = Option.none<Option.Option<string>>();
+        const readOrgSshPublicKey = async (): Promise<Option.Option<string>> => {
+          if (Option.isSome(maybeCachedSshKey)) return maybeCachedSshKey.value;
+          const maybeLoaded = Option.map(
+            Option.fromNullOr(
+              await ctx.db
+                .query("organizationSshKeys")
+                .withIndex("by_organization", (q) => q.eq("organization", organization))
+                .unique(),
+            ),
+            ({ publicKey }) => publicKey,
+          );
+          maybeCachedSshKey = Option.some(maybeLoaded);
+          return maybeLoaded;
+        };
         const categories = new Map<string, Category>();
         for (const installed of input.installed) {
-          for (const { kind, connector } of await describeConnector(ctx, installed)) {
+          for (const { kind, connector } of await describeConnector(ctx, installed, readOrgSshPublicKey)) {
             const category = Option.getOrElse(Option.fromUndefinedOr(categories.get(kind)), (): Category => ({ kind, name: kindName(kind), connectors: [] }));
             category.connectors.push(connector);
             categories.set(kind, category);

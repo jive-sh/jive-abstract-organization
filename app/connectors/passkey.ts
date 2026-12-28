@@ -44,7 +44,7 @@ const internalMutation: MutationBuilder<SignerModel, "internal"> = internalMutat
 const internalQuery: QueryBuilder<SignerModel, "internal"> = internalQueryGeneric;
 
 /** One setup step of an account, as its connector lists it (`setupStepState` in jive-abstract-connector). */
-export const SetupStep = Schema.Struct({
+export const OrganizationPasskeySetupStep = Schema.Struct({
   _tag: Schema.Literal("OrganizationPasskey"),
   step: Schema.String,
   rpId: Schema.String,
@@ -53,6 +53,18 @@ export const SetupStep = Schema.Struct({
   signerConfigured: Schema.Boolean,
   completedAt: Schema.OptionFromOptionalKey(Schema.Number),
 });
+
+export const OrganizationSshKeySetupStep = Schema.Struct({
+  _tag: Schema.Literal("OrganizationSshKey"),
+  step: Schema.String,
+  keyTitle: Schema.String,
+  instructions: Schema.String,
+  url: Schema.OptionFromOptionalKey(Schema.String),
+  sshPublicKey: Schema.OptionFromOptionalKey(Schema.String),
+  completedAt: Schema.OptionFromOptionalKey(Schema.Number),
+});
+
+export const SetupStep = Schema.Union([OrganizationPasskeySetupStep, OrganizationSshKeySetupStep]);
 export type SetupStep = typeof SetupStep.Type;
 
 /** One account's passkey step as apps before 0.76.0 read it. */
@@ -77,15 +89,17 @@ const encodePasskeySetup = Schema.encodeSync(
 );
 
 export const passkeySetupOf = (setup: ReadonlyArray<SetupStep>): Option.Option<PasskeySetup> =>
-  Option.map(Array.head(setup), ({ rpId, url, instructions, signerConfigured, completedAt }) =>
-    encodePasskeySetup({
-      rpId,
-      tfaSetupUrl: url,
-      instructions,
-      signerConfigured,
-      verified: Option.isSome(completedAt),
-      verifiedAt: completedAt,
-    }),
+  Option.map(
+    Array.findFirst(setup, (one) => one._tag === "OrganizationPasskey"),
+    ({ rpId, url, instructions, signerConfigured, completedAt }) =>
+      encodePasskeySetup({
+        rpId,
+        tfaSetupUrl: url,
+        instructions,
+        signerConfigured,
+        verified: Option.isSome(completedAt),
+        verifiedAt: completedAt,
+      }),
   );
 
 export const configurePasskeySignersResultValidator = v.object({
@@ -111,6 +125,7 @@ const AccountsWithSetup = Schema.Array(
 const SetupStepAnswer = Schema.Union([Schema.Struct({ status: Schema.Literal("completed") }), Schema.Struct({ status: Schema.Literal("missing") }), Refused]);
 const MaybeMount = Schema.OptionFromNullOr(Schema.String);
 const MaybePasskey = Schema.OptionFromNullOr(Schema.Struct({ credentialId: Schema.String }));
+const KeyStateSsh = Schema.Struct({ sshKey: Schema.OptionFromNullOr(Schema.Struct({ publicKey: Schema.String })) });
 
 /** Convex sends null for a function that returns nothing. */
 const answerNull = (): void => {};
@@ -146,6 +161,7 @@ export const passkeyConnectorFunctions = (
   const signerMount = makeFunctionReference<"query", { keyHash: string }, unknown>(`${input.module}:_passkeySignerMount`);
   const signPasskey = makeFunctionReference<"action">(`${input.module}:signPasskey`);
   const lookupPasskey = makeFunctionReference<"query", { rpId: string }, unknown>(`${keysModule}:lookupPasskeyInternal`);
+  const keyState = makeFunctionReference<"query", Record<string, never>, unknown>(`${keysModule}:_keyState`);
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
   const inventory = new ConnectorInventory(input);
 
@@ -286,14 +302,27 @@ export const passkeyConnectorFunctions = (
           Array.findFirst((one) => one.step === step),
         );
         if (Option.isNone(maybeWanted)) return refused("That account has no such setup step.");
-        const { rpId } = maybeWanted.value;
-        const maybePasskey = Schema.decodeUnknownSync(MaybePasskey)(await ctx.runQuery(lookupPasskey, { rpId }));
-        if (Option.isNone(maybePasskey)) return refused(`This organization has no passkey for ${rpId} yet.`);
+        const wanted = maybeWanted.value;
+        if (wanted._tag === "OrganizationPasskey") {
+          const maybePasskey = Schema.decodeUnknownSync(MaybePasskey)(await ctx.runQuery(lookupPasskey, { rpId: wanted.rpId }));
+          if (Option.isNone(maybePasskey)) return refused(`This organization has no passkey for ${wanted.rpId} yet.`);
+          const answer = Schema.decodeUnknownSync(SetupStepAnswer)(
+            await ctx.runAction(componentFunction<"action">(components, { mount, module: "connection", name: "completeSetupStep" }), {
+              connection: componentConnection,
+              organization,
+              step,
+            }),
+          );
+          return answer.status === "missing" ? NOT_CONNECTED : answer;
+        }
+        const { sshKey: maybeSshKey } = Schema.decodeUnknownSync(KeyStateSsh)(await ctx.runQuery(keyState, {}));
+        if (Option.isNone(maybeSshKey)) return refused("This organization has no SSH key yet.");
         const answer = Schema.decodeUnknownSync(SetupStepAnswer)(
           await ctx.runAction(componentFunction<"action">(components, { mount, module: "connection", name: "completeSetupStep" }), {
             connection: componentConnection,
             organization,
             step,
+            sshPublicKey: maybeSshKey.value.publicKey,
           }),
         );
         return answer.status === "missing" ? NOT_CONNECTED : answer;
