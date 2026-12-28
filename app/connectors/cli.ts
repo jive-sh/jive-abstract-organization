@@ -2,7 +2,7 @@ import { internalQueryGeneric, queryGeneric, type GenericActionCtx, type Generic
 import { v, type Infer } from "convex/values";
 import { Array, Option, Record, Schema } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
-import { authorizePersonCapability, type TeamAuthCtx, type TeamAuthSettings } from "../teams/index";
+import { authorizePersonCapability, type OrganizationResource, type TeamAuthCtx, type TeamAuthSettings } from "../teams/index";
 import { discoveredConnectorValidator, providerDefaultValidator, readCatalog, type ActiveConnection } from "./catalog";
 import { cliCallerOf, type CliCaller } from "./cli-caller";
 import { CliState, findNamed, readCliState, readStoredCliState, type CliModel } from "./cli-state";
@@ -28,6 +28,16 @@ export const discoveredBindingValidator = v.object({
 });
 export type DiscoveredBinding = Infer<typeof discoveredBindingValidator>;
 
+export const declaredResourceValidator = v.object({
+  provider: v.string(),
+  resourceType: v.string(),
+  connectorMount: v.string(),
+  id: v.string(),
+  immutableId: v.optional(v.string()),
+  name: v.optional(v.string()),
+});
+export type DeclaredResource = Infer<typeof declaredResourceValidator>;
+
 export const discoverResultValidator = v.union(
   v.object({
     status: v.literal("discovered"),
@@ -36,10 +46,19 @@ export const discoverResultValidator = v.union(
     connectors: v.array(discoveredConnectorValidator),
     defaults: v.record(v.string(), providerDefaultValidator),
     bindings: v.array(discoveredBindingValidator),
+    declaredResources: v.array(declaredResourceValidator),
   }),
   v.object({ status: v.literal("refused"), reason: v.string() }),
 );
 export type DiscoverResult = Infer<typeof discoverResultValidator>;
+
+const summarizeDeclaredResource = (resource: OrganizationResource): DeclaredResource => ({
+  provider: resource.provider,
+  resourceType: resource.resourceType,
+  connectorMount: resource.connector.mount,
+  id: resource.id,
+  ...Record.getSomes({ immutableId: resource.maybeImmutableId, name: resource.maybeName }),
+});
 
 /** The functions `jive org <org> connect|disconnect|on` calls, and the ones a CI job reaches by their routes. */
 export const cliFunctions = (
@@ -52,9 +71,11 @@ export const cliFunctions = (
     readonly dependenciesModule: string;
     readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
     readonly maybeInstallConnector: Option.Option<InstallConnector>;
+    readonly declaredResources: ReadonlyArray<OrganizationResource>;
   },
 ) => {
   const { organization, module } = input;
+  const declaredResources = input.declaredResources.map(summarizeDeclaredResource);
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
 
   const discoverFor = async (ctx: InventoryReader & TeamAuthCtx, caller: CliCaller, state: CliState): Promise<DiscoverResult> => {
@@ -100,6 +121,7 @@ export const cliFunctions = (
           connectionId,
         })),
       ),
+      declaredResources: caller.kind === "person" ? declaredResources : [],
     };
   };
   const records = connectRecords(input);

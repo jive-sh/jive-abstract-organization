@@ -16,7 +16,14 @@ import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { ciArguments, ciOperation, ciPipelineOperation } from "../ci-gate/http";
 import { COMPUTE_PROVIDER, workerReportPath } from "../compute/worker-report";
 import { DEFAULT_KEYS_MODULE } from "../keys/index";
-import { TEAM_AUTH_DEFAULTS, authorizePersonCapability, isMissingGrantRefusal, teamHoldersForConnector, type TeamAuthSettings } from "../teams/index";
+import {
+  TEAM_AUTH_DEFAULTS,
+  authorizePersonCapability,
+  isMissingGrantRefusal,
+  teamHoldersForConnector,
+  type OrganizationResource,
+  type TeamAuthSettings,
+} from "../teams/index";
 import { callerArgument, callerOfCall } from "./caller";
 import { cliFunctions } from "./cli";
 import { DEFAULT_CONNECTORS_MODULE, DEFAULT_DEPENDENCIES_MODULE } from "./cli-tables";
@@ -61,6 +68,8 @@ export interface ConnectorSettings extends TeamAuthSettings {
   readonly dependenciesModule: string;
   /** The app's own way to add such a connector, in place of that module. */
   readonly maybeInstallConnector: Option.Option<InstallConnector>;
+  /** Resources declared in the organization's IaC (`organizationDefinition.resources`), surfaced on `connectors:discover`. */
+  readonly declaredResources: ReadonlyArray<OrganizationResource>;
 }
 export const CONNECTOR_DEFAULTS: ConnectorSettings = {
   maybeRepositoryAccounts: Option.none(),
@@ -71,6 +80,7 @@ export const CONNECTOR_DEFAULTS: ConnectorSettings = {
   module: DEFAULT_CONNECTORS_MODULE,
   dependenciesModule: DEFAULT_DEPENDENCIES_MODULE,
   maybeInstallConnector: Option.none(),
+  declaredResources: [],
   ...TEAM_AUTH_DEFAULTS,
 };
 
