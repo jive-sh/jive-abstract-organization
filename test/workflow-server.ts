@@ -194,6 +194,7 @@ export const functionsOf = (server: Server) =>
 
 export const start = async (server: Server) => {
   const calls: Array<Call> = [];
+  const oldestTakeableCalls: Array<Arguments> = [];
   const recording = (name: string, answer: (args: Arguments) => unknown) => (_ctx: unknown, args: Arguments) => {
     calls.push({ name, args });
     return answer(args);
@@ -217,7 +218,12 @@ export const start = async (server: Server) => {
               ),
             ),
           ),
-          oldestTakeable: mutationGeneric(answering(() => Option.getOrElse(Record.get(server.waiting, name), () => NULL))),
+          oldestTakeable: mutationGeneric(
+            answering((args) => {
+              oldestTakeableCalls.push(args);
+              return Option.getOrElse(Record.get(server.waiting, name), () => NULL);
+            }),
+          ),
           take: mutationGeneric(
             recording("take", ({ steps }) => {
               const maybeFirst = Array.head(Schema.decodeUnknownSync(Steps)(steps));
@@ -358,7 +364,7 @@ export const start = async (server: Server) => {
       Array.findLast(calls, ({ name, args }) => name === "allow" && isOn(connection, args)),
       ({ args }) => args,
     );
-  return { app, calls, asked, rows, grantsOn, as, ...as(Option.none()), owner: as(Option.some(owner)) };
+  return { app, calls, oldestTakeableCalls, asked, rows, grantsOn, as, ...as(Option.none()), owner: as(Option.some(owner)) };
 };
 const isOn = (connection: string, args: unknown): boolean =>
   Option.exists(Schema.decodeUnknownOption(Schema.Struct({ connection: Schema.String }))(args), (one) => one.connection === connection);

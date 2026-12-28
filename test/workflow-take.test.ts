@@ -239,6 +239,39 @@ describe("a workflow whose own workers bring its models", () => {
     expect((await take(LOCAL, [CHECK], reporting(report()))).answer).toEqual(from("review"));
   });
 
+  test("skips rewriting workerModelReports when unchanged within half its TTL, renews after half TTL, and writes immediately on change", async () => {
+    setSystemTime(new Date(1_000_000));
+    try {
+      const taken = await take({ ...LOCAL, waiting: {} }, [WRITE], reporting(report()));
+      expect(await reportsOf(taken)).toMatchObject([{ account: "me", expiresAt: 1_180_000 }]);
+      setSystemTime(new Date(1_005_000));
+      await taken.ask(reporting(report()));
+      expect(await reportsOf(taken)).toMatchObject([{ account: "me", expiresAt: 1_180_000 }]);
+      setSystemTime(new Date(1_089_999));
+      await taken.ask(reporting(report()));
+      expect(await reportsOf(taken)).toMatchObject([{ account: "me", expiresAt: 1_180_000 }]);
+      setSystemTime(new Date(1_090_000));
+      await taken.ask(reporting(report()));
+      expect(await reportsOf(taken)).toMatchObject([{ account: "me", expiresAt: 1_270_000 }]);
+      setSystemTime(new Date(1_091_000));
+      await taken.ask(reporting(report({ offers: [] })));
+      expect(await reportsOf(taken)).toMatchObject([{ account: "me", offers: [], expiresAt: 1_271_000 }]);
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("batches oldestTakeable to one component call when idle and avoids redundant prechecks on a single waiting step", async () => {
+    const CHECK = { workflow: "review", step: "check" };
+    const idle = await take({ ...GROUPED, waiting: {} }, [WRITE, CHECK]);
+    expect(idle.answer).toEqual(NULL);
+    expect(idle.oldestTakeableCalls).toHaveLength(1);
+    const single = await take(GROUPED, [WRITE]);
+    expect(single.answer).toMatchObject({ modelChoice: { resource: "opus", model: "big" } });
+    expect(single.oldestTakeableCalls).toHaveLength(1);
+    expect(single.asked("take")).toHaveLength(1);
+  });
+
   test("takes no report of a workflow the worker asks no step of", async () => {
     expect(await reportsOf(await take(LOCAL, [COUNT], reporting(report())))).toEqual([]);
   });

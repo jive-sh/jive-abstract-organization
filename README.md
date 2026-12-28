@@ -540,7 +540,8 @@ resume interrupted steps while registration waits. It receives no new grants. Ne
 **Member reads.** Each runtime group reports ordered choices and the zero-based `active` index for new work,
 or `null` when none is available. A missing group means no report. Reading activity reserves no capacity.
 Members see connector readings and their own account's latest managed device report for the registered
-version. Device readings expire after three minutes and never authorize a take. The task and step history
+version. Device readings expire after three minutes (unchanged reports are only rewritten once half of that
+lifetime has elapsed so idle polls stay read-only) and never authorize a take. The task and step history
 show the model and connector label recorded at claim time, even after routing changes.
 
 ## Proposals (0.9.0)
