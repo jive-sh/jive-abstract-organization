@@ -1,3 +1,4 @@
+import { OBSERVABILITY_INGEST_BATCH_ACTION, OBSERVABILITY_METRIC_RESOURCE, OBSERVABILITY_PROVIDER } from "@jive-sh/workflow-platform";
 import { actionGeneric, type ActionBuilder, type GenericActionCtx, type GenericDataModel } from "convex/server";
 import { v, type Infer } from "convex/values";
 import { Array, Option, Order, pipe, Record, Result, Schema } from "effect";
@@ -11,10 +12,35 @@ import { Refused } from "./connection-answers";
 import type { InstalledConnector } from "./inventory";
 import type { RepositoryAccounts } from "./repository-accounts";
 import { resourceFunctionOf } from "./resource-function";
+import { withSingleGrant } from "./single-grant";
 
 const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric;
 
 const STANDARD_CRUD_ACTIONS: ReadonlySet<string> = new Set(["create", "get", "list", "update", "remove"]);
+const CICD_TELEMETRY_NAMESPACE = "cicd";
+const CICD_TELEMETRY_PERMISSION = "ingest";
+const CI_TELEMETRY_HOLDER_PREFIX = "ci-telemetry";
+
+/**
+ * Whether a `connectors:on` call is a verified CI job of this organization emitting low-cardinality CI/CD metrics
+ * (`observability.metric` `ingestBatch` with `id: "cicd"`) to a connection resolved via repository binding or org
+ * default (never an explicit connector override). Such calls run under a single-call grant scoped strictly to
+ * `metric` `"cicd"` `ingest`, matching workflow step telemetry (`app/workflows/telemetry.ts`).
+ */
+const isCiTelemetryIngest = (input: {
+  readonly caller: CliCaller;
+  readonly provider: string;
+  readonly resource: string;
+  readonly action: string;
+  readonly source: ResolvedConnection["source"];
+  readonly args: Readonly<Record<string, unknown>>;
+}): boolean =>
+  (input.caller.kind === "job" || input.caller.kind === "ci-job") &&
+  (input.source === "binding" || input.source === "default") &&
+  input.provider === OBSERVABILITY_PROVIDER &&
+  input.resource === OBSERVABILITY_METRIC_RESOURCE &&
+  input.action === OBSERVABILITY_INGEST_BATCH_ACTION &&
+  Option.contains(Record.get(input.args, "id"), CICD_TELEMETRY_NAMESPACE);
 
 export const resolvedConnectionValidator = v.object({
   ref: v.string(),
@@ -238,7 +264,33 @@ export const onFunction = (
       });
     let result: unknown = Option.none();
     let answered = false;
-    if (who.caller.kind === "person" && Option.isSome(input.maybeTeams)) {
+    if (
+      isCiTelemetryIngest({
+        caller: who.caller,
+        provider,
+        resource,
+        action: name,
+        source,
+        args: target.args,
+      })
+    ) {
+      result = await withSingleGrant(
+        ctx,
+        {
+          organization,
+          components,
+          connection: { connector, componentConnection },
+          holderPrefix: CI_TELEMETRY_HOLDER_PREFIX,
+          grant: {
+            resourceType: OBSERVABILITY_METRIC_RESOURCE,
+            instance: CICD_TELEMETRY_NAMESPACE,
+            permission: CICD_TELEMETRY_PERMISSION,
+          },
+        },
+        ({ holder }) => runTarget(holder),
+      );
+      answered = true;
+    } else if (who.caller.kind === "person" && Option.isSome(input.maybeTeams)) {
       const teamHolders = await teamHoldersForConnector(ctx, {
         organization,
         person: who.caller,
