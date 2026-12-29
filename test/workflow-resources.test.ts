@@ -274,7 +274,7 @@ describe("binding a resource", () => {
     for (const pin of [{}, { immutableId: OTHER_SHARE }]) {
       await expect(
         change("bindResource", { workflow: "review", resource: "twin", connection: "compute:c1", instance: "pool/data", ...pin }),
-      ).rejects.toMatchObject(refused("ResourcePinConflict", "must agree on the immutable share ID"));
+      ).rejects.toMatchObject(refused("ResourcePinConflict", "must agree on its immutable ID"));
     }
     await change("bindResource", { workflow: "review", resource: "twin", connection: "compute:c1", instance: "pool/data", immutableId: SHARE });
   });

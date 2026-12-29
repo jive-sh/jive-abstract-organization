@@ -630,7 +630,7 @@ test("another declaration cannot broaden the exact filesystem mount grant", asyn
   const sibling = { ...mount, resource: "sibling" };
   await app.mutation(bind, { ...mount, immutableId: shareA });
   for (const pin of [{}, { immutableId: shareB }]) {
-    await expect(app.mutation(bind, { ...sibling, ...pin })).rejects.toThrow("must agree on the immutable share ID");
+    await expect(app.mutation(bind, { ...sibling, ...pin })).rejects.toThrow("must agree on its immutable ID");
   }
   expect(grants).toHaveLength(1);
   expect(await app.run((ctx) => ctx.db.query("resourceBindings").withIndex("by_creation_time").take(256))).toHaveLength(1);

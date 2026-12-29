@@ -48,6 +48,26 @@ describe("a call on a bound repository", () => {
     },
   );
 
+  test("reads the default branch's head and commits, deletions included, by their own permissions", () => {
+    const pin = { repositoryImmutableId: "11", ownerImmutableId: "22" };
+    const commit = {
+      ...pin,
+      branch: "main",
+      expectedHead: "a".repeat(40),
+      title: "Install a change",
+      files: [{ path: "one/SKILL.md", contents: "text" }],
+      deletions: [{ path: "two/SKILL.md" }],
+    };
+    expect(repository("defaultBranchHead")).toEqual(Option.some({ id: "acme/app" }));
+    expect(repository("defaultBranchHead", { pin })).toEqual(Option.some({ pin, id: "acme/app" }));
+    expect(repository("archiveLink", { ref: "a".repeat(40) })).toEqual(Option.some({ ref: "a".repeat(40), id: "acme/app" }));
+    expect(repository("commitSource", commit)).toEqual(Option.some({ ...commit, id: "acme/app" }));
+    const reader = call("git-host", "repository", "acme/app", ["read"], "repositories");
+    expect(Option.isSome(reader("defaultBranchHead"))).toBe(true);
+    expect(reader("commitSource", commit)).toEqual(Option.none());
+    expect(repository("commitSource", { ...commit, renames: [] })).toEqual(Option.none());
+  });
+
   test("is refused in another module, and of a provider or type nobody knows", () => {
     expect(call("git-host", "repository", "acme/app", ["read"], "organizations")("get")).toEqual(Option.none());
     expect(call("git-host", "wiki", "acme/app", ["read"], "wikis")("get")).toEqual(Option.none());

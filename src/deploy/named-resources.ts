@@ -174,10 +174,14 @@ const target = {
   type: Schema.Literals(["worker", "filesystem"]),
 };
 const address = { connection: Schema.NonEmptyString, instance: Schema.NonEmptyString };
-const binding = { ...local, immutableId: Schema.OptionFromOptionalKey(Schema.String.check(Schema.makeFilter(validDigitalOceanShareId))) };
-export const ResourceBinding = exact({ ...binding, ...address });
+/**
+ * A binding of a connection and instance written out may state the resource's immutable id in its system's own form; the
+ * deploy checks it against what the connector answers, where the resource has one (`workflows:bindingImmutableIds`).
+ */
+export const ResourceBinding = exact({ ...local, immutableId: Schema.OptionFromOptionalKey(ResourceId), ...address });
 const isResourceBinding = Schema.is(ResourceBinding);
-export const ManifestBinding = Schema.Union([ResourceBinding, exact({ ...binding, ...target })]);
+const computeBinding = { ...local, immutableId: Schema.OptionFromOptionalKey(Schema.String.check(Schema.makeFilter(validDigitalOceanShareId))) };
+export const ManifestBinding = Schema.Union([ResourceBinding, exact({ ...computeBinding, ...target })]);
 export const ComputeNamedResource = exact({
   ...target,
   ...address,

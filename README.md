@@ -942,6 +942,14 @@ A child key or path stays in the request. For example, a step listing `inputs` c
 | `skill-files.library` | `libraries:listFiles` | optional `cursor` | `read` |
 | `skill-files.library` | `libraries:readFile` | `path` | `read` |
 | `skill-files.library` | `libraries:writeFile` | `path`, `text`, `ifHash` | `write` |
+| `git-host.repository` | `repositories:get` | none | `read` |
+| `git-host.repository` | `repositories:defaultBranchHead` | optional `pin` | `read` |
+| `git-host.repository` | `repositories:archiveLink` | `ref`, optional `pin` | `read` |
+| `git-host.repository` | `repositories:commitSource` | `repositoryImmutableId`, `ownerImmutableId`, `branch`, `expectedHead`, `title`, `files`, optional `deletions` | `write-source` |
+
+`defaultBranchHead` and `commitSource`'s `deletions` are checked against `jive-resource-provider-git-host` 0.5.0 (0.79.0).
+An organization on 0.76.0 or earlier refuses them as reaching outside the binding. `commitSource` also needs the
+repository's binding pinned to its immutable id ([below](#a-binding-pinned-to-its-resources-immutable-id-0790)).
 
 The answer is the connector's own, passed on unchanged. `getObject`'s `ready` answer is
 `{ status: "ready", url, expiresAt, headers, version }` (0.70.0): the step sends a GET to `url` with `headers`, a map of
@@ -954,6 +962,46 @@ definition is refused. Model generation separately requires the run's admitted m
 Every refusal before the connector answers `{ status: "refused", reason }`, the same shape a connector refuses with.
 The app exports `resourceCall` from its `workers` module and `resourceOfRun` and `callResource` from its `workflows`
 module, and passes the second in `WorkerAccessInput.workflows` as `maybeCallResource`. With none, `resourceCall` refuses every call.
+
+### A binding pinned to its resource's immutable id (0.79.0)
+
+A provider may pin some permissions of a resource type to the resource's immutable id (`pinnedPermissions`, in
+`jive-abstract-resource-provider` 0.11.0). git-host pins a repository's `write-source`, and compute pins a filesystem's
+`mount`. When a binding carries the id, `@jive-sh/workflow-platform` 5.9.0 pins the workflow's grants of exactly those
+permissions to it. The grants of the other permissions stay on the name. So a workflow that declares a repository with
+`read` and `write-source` reads it by name, and commits only to the repository that had that id when it was bound, never
+to another later given the name. GitHub refuses every `commitSource` under a `write-source` grant that isn't pinned.
+
+The manifest binds such a repository like any other resource, by connection and instance, and needs no id:
+
+```json
+{
+  "jive": {
+    "organization": {
+      "resources": [
+        { "workflow": "skillRefinement", "resource": "skills", "connection": "github:<connection id>", "instance": "acme/skills" }
+      ]
+    }
+  }
+}
+```
+
+Before it binds anything, the deploy runs the internal `workflows:bindingImmutableIds` action with the manifest's bindings.
+For each binding whose provider pins a permission the workflow declares, and whose resource has an immutable id
+(`git-host.repository`), the action reads the id through the connector's `get`. It reads as a holder made for that one call,
+granted only the permission `get` needs, and revoked in `finally`. The deploy then binds with that id.
+
+- An `immutableId` the binding states must be the one the connector answers. On a direct binding it may be any text
+  without spaces at its ends or control characters. A named compute binding still takes only a DigitalOcean share UUID.
+- Where the connector can't answer, the deploy fails before it binds or registers anything. That covers a connection that
+  isn't the organization's or doesn't reach the repository, a repository that is missing, and an answer with no id. The
+  error names each binding as `<workflow>.<resource>` with the cause:
+  `The deploy binds and registers nothing, since it can't read the immutable id each of these bindings is pinned to: skillRefinement.skills: github has no repository acme/skills`.
+- A compute filesystem's resource has no immutable id, so its binding is bound as the manifest gives it, the share UUID
+  included ([Bind compute resources](#bind-compute-resources)).
+- Export `bindingImmutableIds` from `workflowFunctions` in `workflows.ts`, as the template does. An organization that doesn't
+  export it is deployed as before 0.79.0, with its bindings bound as the manifest gives them, so its repository's commits are
+  refused.
 
 ## Worker access
 
@@ -1094,10 +1142,13 @@ An organization package names its Jive organization in `jive.organization.name`,
      connector's live `connection.schema`: `ready` proceeds, `inProgress` / `personNeeded` / `passkeyApproval` logs a
      warning on stderr with its reason/URL and proceeds, and `refused` (or a missing internal `connectors:runDeploySetup`
      export) fails the deploy closed with per-resource diagnostics;
-  8. it prepares compute if installed, provisions only explicit creation requests, applies the direct and named
-     bindings, moves any replaced connections, registers the workflows, activates compute (activating it as well when
-     any of those steps fails, except while two or more bindings are being applied), and marks the organization
-     deployed on `@jive-sh/server` (`organizationHandoff:markDeployed`, failing soft when unavailable or refused);
+  8. it reads, through `workflows:bindingImmutableIds` if exported, the immutable id of each binding whose provider pins a
+     permission the workflow declares, and fails naming each binding it can't read
+     ([below](#a-binding-pinned-to-its-resources-immutable-id-0790)); then it prepares compute if installed, provisions
+     only explicit creation requests, applies the direct and named bindings, moves any replaced connections, registers the
+     workflows, activates compute (activating it as well when any of those steps fails, except while two or more bindings
+     are being applied), and marks the organization deployed on `@jive-sh/server` (`organizationHandoff:markDeployed`,
+     failing soft when unavailable or refused);
   9. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
      unless the gate lets it in.
 - `get-config` prints the package's `jive` block, and `build` and `upload-artifacts` have nothing to do, since the

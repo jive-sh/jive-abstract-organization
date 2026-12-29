@@ -211,6 +211,8 @@ interface CliRun {
   /** The only table `componentData` is of, the others being empty; none where every table answers it. */
   readonly answersOnlyTable: Option.Option<string>;
   readonly setup: DeploySetup;
+  /** What `workflows:bindingImmutableIds` prints. */
+  readonly bindingImmutableIds: string;
   /** Whether a call, the `call`th (from 1) with its first two arguments, exits non-zero, as a refused or failing server function does. */
   readonly fails: (command: { readonly words: string; readonly call: number }) => boolean;
 }
@@ -221,6 +223,7 @@ const CLI_RUN: CliRun = {
   componentData: "",
   answersOnlyTable: Option.none(),
   setup: { ...acme, bindings: [sourceBinding] },
+  bindingImmutableIds: "[]",
   fails: () => false,
 };
 const lastArgs = (calls: ReadonlyArray<{ readonly args: ReadonlyArray<string> }>) => calls.slice(-1).flatMap(({ args }) => args);
@@ -257,6 +260,7 @@ const cliRun = async (input: CliRun) => {
             let answer = "";
             if (first === "env" && second === "list") answer = input.names;
             if (second === "connectors:serverEnvironment") answer = input.serverEnvironment;
+            if (second === "workflows:bindingImmutableIds") answer = input.bindingImmutableIds;
             if (first === "function-spec") answer = input.functionSpec;
             if (first === "data" && Option.getOrElse(input.answersOnlyTable, () => second) === second) answer = input.componentData;
             return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]));
@@ -685,6 +689,65 @@ test("deploy migrates before grants, binds without creating the proof share and 
     expect(Exit.isFailure(exit)).toBe(true);
     expect(ranNames(calls).some((name) => name.startsWith("workflows:"))).toBe(false);
   }
+});
+
+describe("a binding whose provider pins a permission", () => {
+  const PIN_EXPORT = { identifier: "workflows.js:bindingImmutableIds", functionType: "Action", visibility: { kind: "internal" } };
+  const pinning: CliRun = { ...CLI_RUN, functionSpec: specOf([PIN_EXPORT]) };
+  const answer = (more: object) => JSON.stringify([{ workflow: "review", resource: "source", ...more }]);
+  const read = answer({ status: "read", provider: "git-host", immutableId: "1515672628" });
+  const PINNED_JSON = `{"workflow":"review","resource":"source","immutableId":"1515672628","connection":"gitHostGithub:second","instance":"acme/repo"}`;
+
+  test("is bound with the immutable id its connector answered, read before anything is bound, without the compute launcher", async () => {
+    const asked = `{"workflow":"review","resource":"source","connection":"gitHostGithub:second","instance":"acme/repo"`;
+    for (const { binding, sent } of [
+      { binding: sourceBinding, sent: `{"bindings":[${asked}}]}` },
+      { binding: { ...sourceBinding, immutableId: Option.some("1515672628") }, sent: `{"bindings":[${asked},"immutableId":"1515672628"}]}` },
+    ]) {
+      const { calls, exit } = await cliRun({ ...pinning, bindingImmutableIds: read, setup: { ...CLI_RUN.setup, bindings: [binding] } });
+      expect(Exit.isSuccess(exit)).toBe(true);
+      expect(callsOf(calls, "run")).toEqual([
+        ["connectors:serverEnvironment", "{}"],
+        ["workflows:bindingImmutableIds", sent],
+        ["workflows:bindResource", PINNED_JSON],
+        ["workflows:register", "{}"],
+      ]);
+    }
+  });
+
+  test("is bound as the manifest says where the server reads nothing for it", async () => {
+    for (const status of [{ status: "given", provider: "git-host" }, { status: "undeclared" }]) {
+      const { calls, exit } = await cliRun({ ...pinning, bindingImmutableIds: answer(status) });
+      expect(Exit.isSuccess(exit)).toBe(true);
+      expect(callsOf(calls, "run")).toContainEqual(["workflows:bindResource", SOURCE_BINDING_JSON]);
+    }
+  });
+
+  test.each([
+    {
+      what: "its connector can't answer",
+      printed: answer({ status: "refused", reason: "github has no repository acme/repo" }),
+      cause: "can't read the immutable id each of these bindings is pinned to: review.source: github has no repository acme/repo",
+    },
+    { what: "the server's answer can't be read", printed: "not json", cause: "workflows:bindingImmutableIds returned an answer this deploy can't read." },
+    {
+      what: "the server answers of another binding",
+      printed: JSON.stringify([{ workflow: "review", resource: "other", status: "given", provider: "git-host" }]),
+      cause: "workflows:bindingImmutableIds returned an answer this deploy can't read.",
+    },
+  ])("fails the deploy where $what, naming the binding and why, before binding or registering anything", async ({ printed, cause }) => {
+    const { calls, exit } = await cliRun({ ...pinning, bindingImmutableIds: printed });
+    expect(String(Exit.isFailure(exit) ? Cause.squash(exit.cause) : "deployed")).toContain(cause);
+    expect(ranNames(calls)).toEqual(["connectors:serverEnvironment", "workflows:bindingImmutableIds"]);
+  });
+
+  test("of a provider the server says is compute still needs the compute launcher", async () => {
+    const { calls, exit } = await cliRun({ ...pinning, bindingImmutableIds: answer({ status: "given", provider: "compute" }) });
+    expect(String(Exit.isFailure(exit) ? Cause.squash(exit.cause) : "deployed")).toContain(
+      "Export computeLauncher:prepare as an internal Mutation before binding compute.",
+    );
+    expect(ranNames(calls)).toEqual(["connectors:serverEnvironment", "workflows:bindingImmutableIds"]);
+  });
 });
 
 test.each([

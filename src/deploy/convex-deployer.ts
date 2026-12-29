@@ -150,6 +150,47 @@ const DeploySetupReportSchema = Schema.fromJsonString(
   }),
 );
 
+/** What `workflows:bindingImmutableIds` takes, as JSON: a binding that states no immutable id leaves it out. */
+const encodeBindingsToPin = Schema.encodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      bindings: Schema.Array(
+        Schema.Struct({
+          workflow: Schema.String,
+          resource: Schema.String,
+          connection: Schema.String,
+          instance: Schema.String,
+          immutableId: Schema.OptionFromOptionalKey(Schema.String),
+        }),
+      ),
+    }),
+  ),
+);
+
+/** What `workflows:bindingImmutableIds` answers on stdout: one answer per binding, in the order they were sent. */
+const BindingImmutableIds = Schema.fromJsonString(
+  Schema.Array(
+    Schema.Union([
+      Schema.Struct({
+        workflow: Schema.String,
+        resource: Schema.String,
+        status: Schema.Literal("read"),
+        provider: Schema.String,
+        immutableId: Schema.String,
+      }),
+      Schema.Struct({ workflow: Schema.String, resource: Schema.String, status: Schema.Literal("given"), provider: Schema.String }),
+      Schema.Struct({ workflow: Schema.String, resource: Schema.String, status: Schema.Literal("undeclared") }),
+      Schema.Struct({ workflow: Schema.String, resource: Schema.String, status: Schema.Literal("refused"), reason: Schema.String }),
+    ]),
+  ),
+);
+
+/** A binding as the deploy applies it, with the provider its workflow declares the resource of, where the server said. */
+interface PinnedBinding {
+  readonly binding: BoundResource;
+  readonly maybeProvider: Option.Option<string>;
+}
+
 /** The root functions listed by the deployment's `convex function-spec`. HTTP actions have no function identifier. */
 const FunctionSpec = Schema.fromJsonString(
   Schema.Struct({
@@ -346,6 +387,39 @@ export class ConvexCliDeployer implements IConvexDeployer {
       convex(["env", "list", "--names-only"]).pipe(Effect.mapError(() => new Error("Could not list Convex environment variable names")));
     const setVariable = (name: string, value: Redacted.Redacted<string>) =>
       convex(["env", "set", name], Option.some(value)).pipe(Effect.mapError(() => new Error(`Could not set Convex environment variable ${name}`)));
+    /**
+     * Each binding with the immutable id its resource's connector answers, where its provider pins a permission the
+     * workflow declares, read before anything is bound (`workflows:bindingImmutableIds`). A binding whose id the server
+     * can't read fails the deploy, naming each and why.
+     */
+    const pinBindings = (given: ReadonlyArray<BoundResource>) =>
+      Effect.gen(function* () {
+        if (given.length === 0) return [];
+        const name = `${WORKFLOW_FUNCTIONS_MODULE}:bindingImmutableIds`;
+        const { stdout } = yield* convex(["run", name, yield* encodeBindingsToPin({ bindings: given })]);
+        const paired = yield* pipe(
+          Schema.decodeUnknownEffect(BindingImmutableIds)(stdout.trim()),
+          Effect.map((answers) => Array.zip(given, answers)),
+          Effect.filterOrFail(
+            (pairs) =>
+              pairs.length === given.length && pairs.every(([binding, answer]) => binding.workflow === answer.workflow && binding.resource === answer.resource),
+            () => new Error(),
+          ),
+          Effect.mapError(() => new Error(`${name} returned an answer this deploy can't read.`)),
+        );
+        const refusals = paired.flatMap(([, answer]) => (answer.status === "refused" ? [`${answer.workflow}.${answer.resource}: ${answer.reason}`] : []));
+        if (refusals.length > 0) {
+          return yield* Effect.fail(
+            new Error(
+              `The deploy binds and registers nothing, since it can't read the immutable id each of these bindings is pinned to: ${refusals.join("; ")}`,
+            ),
+          );
+        }
+        return paired.map(([binding, answer]): PinnedBinding => ({
+          binding: answer.status === "read" ? { ...binding, immutableId: Option.some(answer.immutableId) } : binding,
+          maybeProvider: answer.status === "read" || answer.status === "given" ? Option.some(answer.provider) : Option.none(),
+        }));
+      });
     const deploy = Effect.gen(function* () {
       if (!/^[0-9]+$/.test(setup.githubOwner.id)) return yield* Effect.fail(new Error("the organization's GitHub owner id is not a number"));
       if (!/^[A-Za-z0-9-]{1,39}$/.test(setup.githubOwner.login))
@@ -432,10 +506,19 @@ export class ConvexCliDeployer implements IConvexDeployer {
           return yield* Effect.fail(new Error(`Deploy resource setup refused: ${refusedDetails}`));
         }
       }
+      const bindings: ReadonlyArray<PinnedBinding> = exportsInternal({
+        identifier: `${WORKFLOW_FUNCTIONS_MODULE}.js:bindingImmutableIds`,
+        functionType: "Action",
+      })
+        ? yield* pinBindings(setup.bindings)
+        : setup.bindings.map((binding) => ({ binding, maybeProvider: Option.none() }));
       const computeNamedResources = setup.namedResources.filter(isComputeNamedResource);
-      const compute =
-        computeNamedResources.length > 0 ||
-        setup.bindings.some((binding) => Option.contains(binding.provider, "compute") || Option.isSome(binding.immutableId));
+      // An organization that doesn't say which provider a binding is of pins only compute filesystems.
+      const isCompute = ({ binding, maybeProvider }: PinnedBinding): boolean =>
+        Option.contains(binding.provider, "compute") ||
+        Option.contains(maybeProvider, "compute") ||
+        (Option.isNone(maybeProvider) && Option.isSome(binding.immutableId));
+      const compute = computeNamedResources.length > 0 || bindings.some(isCompute);
       if (prepares || compute) {
         for (const [name, functionType] of computeExports) {
           if (!exportsInternal({ identifier: `computeLauncher.js:${name}`, functionType })) {
@@ -473,8 +556,8 @@ export class ConvexCliDeployer implements IConvexDeployer {
             }),
           ]);
         }
-        bindingsMayBeMixed = setup.bindings.length > 1;
-        for (const binding of setup.bindings) yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:bindResource`, yield* encodeBoundResource(binding)]);
+        bindingsMayBeMixed = bindings.length > 1;
+        for (const { binding } of bindings) yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:bindResource`, yield* encodeBoundResource(binding)]);
         bindingsMayBeMixed = false;
         // Organizations opt in by exporting the complete migration API. Older organizations still register normally.
         // Apply the manifest's bindings first so the migration can move bindings that still name a replaced connector.

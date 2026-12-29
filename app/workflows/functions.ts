@@ -13,6 +13,7 @@ import { DEFAULT_CONNECTORS_MODULE } from "../connectors/cli-tables";
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory";
 import { resourceFunctionOf } from "../connectors/resource-function";
 import { TEAM_AUTH_DEFAULTS, type TeamAuthSettings } from "../teams/index";
+import { bindingImmutableIdsFunction } from "./binding-immutable-ids";
 import { authorizeWorkflowPerson } from "./person";
 import { ORGANIZATION_BOUND_CALL_PROVIDERS } from "./resource-call";
 import { createObservabilityStepTelemetryEmitter } from "./telemetry";
@@ -33,12 +34,19 @@ export interface OrganizationWorkflowFunctionsInput {
 
 /**
  * Organization wiring around `@jive-sh/workflow-platform`'s `workflowFunctions`: connects the organization's
- * `ConnectorInventory`, `resourceFunctionOf` call guard, provider registry, and person/team authorization.
+ * `ConnectorInventory`, `resourceFunctionOf` call guard, provider registry, and person/team authorization, and adds
+ * `bindingImmutableIds`, which the deploy reads each binding's immutable id through before it binds.
  */
 export const workflowFunctions = (input: OrganizationWorkflowFunctionsInput, teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS) => {
   const { connectors, components } = input;
   const inventory = new ConnectorInventory({ ...connectors, components });
-  return platformWorkflowFunctions({
+  const bindingImmutableIds = bindingImmutableIdsFunction({
+    ...connectors,
+    components,
+    workflows: input.workflows,
+    workerModelResources: input.workerModelResources,
+  });
+  const platform = platformWorkflowFunctions({
     ...WORKFLOW_FUNCTIONS_DEFAULTS,
     organization: connectors.organization,
     workerModelResources: input.workerModelResources,
@@ -66,6 +74,7 @@ export const workflowFunctions = (input: OrganizationWorkflowFunctionsInput, tea
         args,
       }),
   });
+  return { ...platform, bindingImmutableIds };
 };
 
 /** Organization wiring around `@jive-sh/workflow-platform`'s `workflowViewFunctions`. */

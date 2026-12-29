@@ -45,7 +45,7 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
       ...["register", "registerOne", "remove", "setBudgets", "bindResource", "unbindResource", "unboundResources", "resourceRequirements"],
       ...["createTask", "timerTurnDue", "moveToFront", "requeueTask", "setTaskFields", "task", "counts", "modelGroups", "installedWorkflows"],
       ...["tasksAt", "stepStats", "workflow", "budgets", "spendingLimit", "recordSpendingReading", "take", "complete", "findTasks", "prune"],
-      ...["stepRuns", "fail", "heartbeat", "startSubWorkflowTasks", "subWorkflowTaskEnded", "sweepSubWorkflowTasks"],
+      ...["stepRuns", "fail", "heartbeat", "startSubWorkflowTasks", "subWorkflowTaskEnded", "sweepSubWorkflowTasks", "bindingImmutableIds"],
     ];
     for (const name of names) {
       const path = `workflows:${name}`;

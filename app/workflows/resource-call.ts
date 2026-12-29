@@ -7,10 +7,13 @@ import { skillFiles } from "jive-resource-provider-skill-files";
 
 export type { BoundCall };
 
+/** The resource providers this organization's workflows may declare resources of, as their packages define them. */
+export const ORGANIZATION_PROVIDERS = [classifier, compute, gitHost, objectStore, skillFiles] as const;
+
 /** The resource providers whose operations a workflow run's bound call is checked against. */
 export const ORGANIZATION_BOUND_CALL_PROVIDERS: BoundCallProviders = {
-  providers: [classifier, compute, gitHost, objectStore, skillFiles],
+  providers: ORGANIZATION_PROVIDERS,
   dataOnlyProviders: [classifier.kind, objectStore.kind, skillFiles.kind],
 };
 
-export const { canonicalBindingId, findBoundArguments } = boundCallResolver(ORGANIZATION_BOUND_CALL_PROVIDERS);
+export const { canonicalBindingId, findBoundArguments, pinnedPermissionsOf } = boundCallResolver(ORGANIZATION_BOUND_CALL_PROVIDERS);
