@@ -127,14 +127,11 @@ describe("a model's capacity", () => {
     { capacity: [true] },
     { capacity: { status: "refused", reason: "No grant" } },
     { capacity: { status: "refused", reason: "Different model", available: true, plan: "private", windows: [{ window: "Weekly", remainingPercent: 15 }] } },
-  ])(
-    "is none when the connector answers $capacity",
-    async ({ capacity }) => {
-      const { inventory, ctx } = inventoryOf([MODELS], { ...ANSWERS, capacity });
-      expect(await inventory.findModelCapacity(ctx, generator, HOLDER, "opus")).toEqual(Option.none());
-      expect(await inventory.inferenceAvailable(ctx, generator, HOLDER)).toBe(false);
-    },
-  );
+  ])("is none when the connector answers $capacity", async ({ capacity }) => {
+    const { inventory, ctx } = inventoryOf([MODELS], { ...ANSWERS, capacity });
+    expect(await inventory.findModelCapacity(ctx, generator, HOLDER, "opus")).toEqual(Option.none());
+    expect(await inventory.inferenceAvailable(ctx, generator, HOLDER)).toBe(false);
+  });
 });
 
 describe("a compute connection", () => {
