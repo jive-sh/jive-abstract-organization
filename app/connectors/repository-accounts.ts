@@ -15,6 +15,7 @@ import { v, type Infer } from "convex/values";
 import { Array, Option, Result, Schema } from "effect";
 import { pipelineIdentitiesOf, type PipelineJob } from "../ci-gate/claims";
 import { sourceRepositoryOf } from "../dependencies/source-repository";
+import type { sessionSyncTables } from "../session-sync/index";
 import { TEAM_AUTH_DEFAULTS, authorizePersonCapability, type TeamAuthSettings, type teamTables } from "../teams/index";
 import { callerOfCall } from "./caller";
 import { findComponentFunction, type ComponentFunction } from "./component-function";
@@ -30,7 +31,7 @@ export const repositoryAccountTables = {
     .index("by_mount_and_connection", ["mount", "connection"]),
 };
 
-export type AccountModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof repositoryAccountTables & typeof teamTables, true>>;
+export type AccountModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof repositoryAccountTables & typeof teamTables & typeof sessionSyncTables, true>>;
 const mutation: MutationBuilder<AccountModel, "public"> = mutationGeneric;
 const internalMutation: MutationBuilder<AccountModel, "internal"> = internalMutationGeneric;
 
@@ -185,10 +186,15 @@ export const repositoryAccountFunctions = (
     }),
     /** An owner gives a known repository another account of a connector, one the organization has connected. */
     reassign: mutation({
-      args: { mount: v.string(), repositoryId: v.string(), connectionId: v.string() },
+      args: { mount: v.string(), repositoryId: v.string(), connectionId: v.string(), sessionToken: v.optional(v.string()) },
       returns: v.boolean(),
-      handler: async (ctx, { mount, repositoryId, connectionId }) => {
-        const who = await callerOfCall(ctx, { organization, pipelineIdentities });
+      handler: async (ctx, args) => {
+        const { mount, repositoryId, connectionId } = args;
+        const who = await callerOfCall(ctx, {
+          organization,
+          pipelineIdentities,
+          maybeSessionToken: Option.fromUndefinedOr(args.sessionToken),
+        });
         if (who.status !== "allowed" || who.caller.kind !== "person") return false;
         const canManage = await authorizePersonCapability(ctx, {
           organization,

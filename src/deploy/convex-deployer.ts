@@ -12,6 +12,7 @@ import { makeFunctionReference } from "convex/server";
 import { Array, Context, Data, Effect, Option, pipe, Predicate, Redacted, Result, Schema } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared/organization-ci";
+import { SESSION_SYNC_SECRET_VARIABLE } from "../shared/session-sync";
 import { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../shared/worker-signing-key";
 import { WORKFLOW_FUNCTIONS_MODULE } from "../shared/organization-workflows";
 import { runCommand } from "./command";
@@ -429,6 +430,14 @@ export class ConvexCliDeployer implements IConvexDeployer {
       // The key the server signs its compute workers' tokens with: made once, never replaced, so workers running keep theirs.
       if (!names.includes(WORKER_SIGNING_KEY_VARIABLE))
         yield* setVariable(WORKER_SIGNING_KEY_VARIABLE, Redacted.make(yield* Effect.promise(newWorkerSigningKey)));
+      let maybeCreatorAccountId = Option.none<string>();
+      if (!names.includes(SESSION_SYNC_SECRET_VARIABLE)) {
+        const maybeSessionSyncSetup = yield* Effect.gen(() => pendingHandoff.claimSessionSyncSetup({ organization: setup.organization }));
+        if (Option.isSome(maybeSessionSyncSetup)) {
+          yield* setVariable(SESSION_SYNC_SECRET_VARIABLE, maybeSessionSyncSetup.value.sessionSyncSecret);
+          maybeCreatorAccountId = maybeSessionSyncSetup.value.maybeCreatorAccountId;
+        }
+      }
       yield* setVariable(GITHUB_OWNER_ID_VARIABLE, Redacted.make(setup.githubOwner.id));
       yield* setVariable(GITHUB_OWNER_LOGIN_VARIABLE, Redacted.make(setup.githubOwner.login));
       if (Option.isSome(setup.maybeSource)) {
@@ -472,6 +481,9 @@ export class ConvexCliDeployer implements IConvexDeployer {
           },
           handoff: pendingHandoff,
         });
+      }
+      if (Option.isSome(maybeCreatorAccountId) && exportsInternal({ identifier: "teams.js:bootstrapAdmin", functionType: "Mutation" })) {
+        yield* convex(["run", "teams:bootstrapAdmin", JSON.stringify({ account: maybeCreatorAccountId.value.trim() })]);
       }
       if (exportsInternal({ identifier: "teams.js:syncResourceGrants", functionType: "Action" })) yield* convex(["run", "teams:syncResourceGrants", "{}"]);
       if (setup.setupResources.length > 0) {

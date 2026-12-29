@@ -75,6 +75,8 @@ export interface OnRequest {
   readonly maybeConnector: Option.Option<string>;
   /** The workflow a person asks for, whose bindings then count. */
   readonly maybeWorkflow: Option.Option<string>;
+  /** Optional derived per-organization session token (`jive_org_...`). */
+  readonly maybeSessionToken: Option.Option<string>;
   /** The action's own arguments, or nothing. */
   readonly args: unknown;
 }
@@ -218,7 +220,12 @@ export const onFunction = (
   };
 
   const dispatchOn = async (ctx: GenericActionCtx<GenericDataModel>, request: OnRequest): Promise<OnResult> => {
-    const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true });
+    const who = await cliCallerOf(ctx, {
+      organization,
+      pipelineIdentities,
+      allowNarrowCiJob: true,
+      maybeSessionToken: request.maybeSessionToken,
+    });
     if (who.status !== "allowed") return refused(who.reason);
     const { provider, resource, maybeWorkflow } = request;
     if (!isValidProviderName(provider) || !isValidResourceName(resource) || !isValidActionName(request.action))
@@ -324,6 +331,7 @@ export const onFunction = (
         connector: v.optional(v.string()),
         workflow: v.optional(v.string()),
         args: v.optional(v.any()),
+        sessionToken: v.optional(v.string()),
       },
       returns: onResultValidator,
       handler: async (ctx, asked): Promise<OnResult> =>
@@ -333,6 +341,7 @@ export const onFunction = (
           action: asked.action,
           maybeConnector: Option.fromUndefinedOr(asked.connector),
           maybeWorkflow: Option.fromUndefinedOr(asked.workflow),
+          maybeSessionToken: Option.fromUndefinedOr(asked.sessionToken),
           args: asked.args,
         }),
     }),

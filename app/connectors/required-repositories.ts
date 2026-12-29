@@ -12,9 +12,9 @@ import { ConnectorInventory, type InstalledConnector } from "./inventory";
 const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric;
 
 type Context = GenericActionCtx<GenericDataModel>;
-type ChoiceInput = { readonly resource: string; readonly connection: string };
+type ChoiceInput = { readonly resource: string; readonly connection: string; readonly maybeSessionToken: Option.Option<string> };
 
-const choiceArgs = { resource: v.string(), connection: v.string() };
+const choiceArgs = { resource: v.string(), connection: v.string(), sessionToken: v.optional(v.string()) };
 const refusal = v.object({ status: v.literal("refused"), reason: v.string() });
 const repository = v.object({ id: v.string(), immutableId: v.string(), ownerImmutableId: v.string(), owner: v.string(), name: v.string() });
 
@@ -67,7 +67,11 @@ export const requiredRepositoryFunctions = (
 
   /** The organization's account the choice is read through, for an owner alone. */
   const connectionOf = async (ctx: Context, args: ChoiceInput): Promise<Result.Result<AuthorizedConnection, Refusal>> => {
-    const who = await callerOfCall(ctx, { organization, pipelineIdentities });
+    const who = await callerOfCall(ctx, {
+      organization,
+      pipelineIdentities,
+      maybeSessionToken: args.maybeSessionToken,
+    });
     if (who.status !== "allowed" || who.caller.kind !== "person") {
       return Result.fail(refused("Only an owner of this organization may choose a repository."));
     }
@@ -135,7 +139,11 @@ export const requiredRepositoryFunctions = (
         refusal,
       ),
       handler: async (ctx, args) => {
-        const target = await connectionOf(ctx, args);
+        const target = await connectionOf(ctx, {
+          resource: args.resource,
+          connection: args.connection,
+          maybeSessionToken: Option.fromUndefinedOr(args.sessionToken),
+        });
         if (Result.isFailure(target)) return target.failure;
         const { mount, account, connection } = target.success;
         return await withRead(ctx, target.success, async (caller) => {
@@ -160,7 +168,11 @@ export const requiredRepositoryFunctions = (
       args: { ...choiceArgs, instance: v.string() },
       returns: v.union(v.object({ status: v.literal("verified"), repository }), refusal),
       handler: async (ctx, args) => {
-        const target = await connectionOf(ctx, args);
+        const target = await connectionOf(ctx, {
+          resource: args.resource,
+          connection: args.connection,
+          maybeSessionToken: Option.fromUndefinedOr(args.sessionToken),
+        });
         if (Result.isFailure(target)) return target.failure;
         const { mount, account, connection } = target.success;
         return await withRead(ctx, target.success, async (caller) => {

@@ -9,7 +9,7 @@ import { organizationDefinition } from "./organizationDefinition";
  * assignments live as database records in `organizationTeamMemberships`. `syncResourceGrants` runs idempotently on
  * deploy to push each team's declared resource grants into the installed connectors.
  */
-export const { listTeams, listMemberships, myTeams, setMemberTeams, removeMember, syncResourceGrants, _accountTeams } = teamFunctions({
+export const { bootstrapAdmin, listTeams, listMemberships, myTeams, setMemberTeams, removeMember, syncResourceGrants, _accountTeams } = teamFunctions({
   organization: organizationDefinition,
   components: componentsGeneric(),
 });

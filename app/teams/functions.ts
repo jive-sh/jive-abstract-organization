@@ -1,5 +1,6 @@
 import {
   internalActionGeneric,
+  internalMutationGeneric,
   internalQueryGeneric,
   mutationGeneric,
   queryGeneric,
@@ -12,10 +13,11 @@ import {
 } from "convex/server";
 import { ConvexError, v } from "convex/values";
 import { Option, Record, Schema } from "effect";
-import { callerOf } from "../callers";
+import { resolvePersonCaller } from "../callers";
 import { findComponentFunction } from "../connectors/component-function";
 import { AttachedConnections } from "../connectors/connection-answers";
 import type { InstalledConnector } from "../connectors/inventory";
+import type { SessionSyncAuthCtx, SessionSyncModel } from "../session-sync/index";
 import { DEFAULT_TEAMS_MODULE, hasOrgCapability, lookupAccountTeams, resolvePersonTeams } from "./auth";
 import { type OrganizationDefinition, type TeamDefinition, type TeamPolicy } from "./declaration";
 import { ADMIN_TEAM, type OrgCapability } from "./permissions";
@@ -28,10 +30,16 @@ import {
   type TeamModel,
 } from "./tables";
 
-const query: QueryBuilder<TeamModel, "public"> = queryGeneric;
-const mutation: MutationBuilder<TeamModel, "public"> = mutationGeneric;
-const internalQuery: QueryBuilder<TeamModel, "internal"> = internalQueryGeneric;
-const internalAction: ActionBuilder<TeamModel, "internal"> = internalActionGeneric;
+type TeamAndSessionModel = TeamModel & SessionSyncModel;
+
+const query: QueryBuilder<TeamAndSessionModel, "public"> = queryGeneric;
+const mutation: MutationBuilder<TeamAndSessionModel, "public"> = mutationGeneric;
+const internalQuery: QueryBuilder<TeamAndSessionModel, "internal"> = internalQueryGeneric;
+const internalMutation: MutationBuilder<TeamAndSessionModel, "internal"> = internalMutationGeneric;
+const internalAction: ActionBuilder<TeamAndSessionModel, "internal"> = internalActionGeneric;
+
+const MAX_ORG_TEAM_MEMBERSHIPS = 1000;
+const MAX_TEAMS_PER_ACCOUNT = 100;
 
 /** Convex sends null for a function that returns nothing. */
 const answerNull = (): void => {};
@@ -79,6 +87,8 @@ const summarizeTeam = (team: TeamDefinition) => ({
  * Organization team functions exported from `src/convex/teams.ts`:
  * - `listTeams`, `listMemberships`, `myTeams`: read IaC-declared teams and DB-stored user team memberships.
  * - `setMemberTeams`, `removeMember`: manage which N teams each user belongs to (requires `teams:manage`).
+ * - `bootstrapAdmin`: internal mutation run during organization creation/bootstrap to seed the creator's `accountId`
+ *   into the built-in `admin` team.
  * - `syncResourceGrants`: internal action run on deploy to push each team's IaC-declared resource grants into the
  *   installed connectors under holder `team:<teamName>`.
  * - `_accountTeams`: internal query used by org actions (`keys`, `connectors`, `compute`, `dependencies`) to check
@@ -91,14 +101,12 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
       : { organization: input.organization.name, policy: input.organization.policy, connectors: input.organization.connectors };
   const { components } = input;
 
-  const requirePerson = async (ctx: { readonly auth: Auth }) => {
-    const answer = callerOf(Option.fromNullOr(await ctx.auth.getUserIdentity()), {
+  const requirePerson = async (ctx: SessionSyncAuthCtx & { readonly auth: Auth }, maybeSessionToken: Option.Option<string>) => {
+    const answer = await resolvePersonCaller(ctx, {
       organization,
-      maybeGithubOwnerId: Option.none(),
-      now: Date.now(),
-      pipelineIdentities: [],
+      maybeSessionToken,
     });
-    if (answer.status !== "allowed" || answer.caller.kind !== "person") {
+    if (answer.status !== "allowed") {
       return refuse("TeamAccessRefused", "Only a member of this organization may access its teams.");
     }
     return answer.caller;
@@ -106,12 +114,12 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
 
   const summaries = policy.teams.map(summarizeTeam);
 
-  const readAllMemberships = async (db: GenericDatabaseReader<TeamModel>): Promise<Array<{ account: string; teams: Array<string> }>> => {
+  const readAllMemberships = async (db: GenericDatabaseReader<TeamAndSessionModel>): Promise<Array<{ account: string; teams: Array<string> }>> => {
+    const byAccount = new Map<string, Set<string>>();
     const rows = await db
       .query("organizationTeamMemberships")
       .withIndex("by_organization", (q) => q.eq("organization", organization))
-      .take(1024);
-    const byAccount = new Map<string, Set<string>>();
+      .take(MAX_ORG_TEAM_MEMBERSHIPS);
     for (const row of rows) {
       if (Option.isNone(Record.get(policy.teamsByName, row.team))) continue;
       const set = Option.getOrElse(Option.fromUndefinedOr(byAccount.get(row.account)), () => new Set<string>());
@@ -122,18 +130,22 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
   };
 
   /**
-   * Ensures at least one `admin` team member remains after modifying `targetAccount`.
-   * If no `admin` rows exist yet and the caller is bootstrapping as an `owner`, seeds the caller into `admin` first so
-   * the organization can never lose admin access on its very first write.
+   * Phase 1 bootstrap safety for legacy JWT owners: if zero `admin` rows exist yet and a caller authenticated via
+   * legacy JWT (`role === "owner"`), seeds them into `admin` first so an org can never lose admin access on its first
+   * write. Synced sessions carry no `role`, so this is a no-op for them (`teams:bootstrapAdmin` seeds the first admin).
    */
-  const ensureBootstrapAdmin = async (db: GenericDatabaseWriter<TeamModel>, caller: { readonly account: string; readonly role: "owner" | "member" }) => {
+  const ensureBootstrapAdmin = async (
+    db: GenericDatabaseWriter<TeamAndSessionModel>,
+    caller: { readonly account: string; readonly maybeRole: Option.Option<"owner" | "member"> },
+  ) => {
+    if (!Option.contains(caller.maybeRole, "owner")) return;
     const maybeExistingAdmin = Option.fromNullOr(
       await db
         .query("organizationTeamMemberships")
         .withIndex("by_organization_team", (q) => q.eq("organization", organization).eq("team", ADMIN_TEAM))
         .first(),
     );
-    if (Option.isNone(maybeExistingAdmin) && caller.role === "owner") {
+    if (Option.isNone(maybeExistingAdmin)) {
       await db.insert("organizationTeamMemberships", {
         organization,
         account: caller.account,
@@ -144,12 +156,13 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
     }
   };
 
-  const refuseRemovingLastAdmin = async (db: GenericDatabaseReader<TeamModel>, targetAccount: string, keepingAdmin: boolean) => {
+  const refuseRemovingLastAdmin = async (db: GenericDatabaseReader<TeamAndSessionModel>, targetAccount: string, keepingAdmin: boolean) => {
     if (keepingAdmin) return;
+    // We only need to know whether at least one other admin exists (at most 2 rows read).
     const admins = await db
       .query("organizationTeamMemberships")
       .withIndex("by_organization_team", (q) => q.eq("organization", organization).eq("team", ADMIN_TEAM))
-      .take(64);
+      .take(2);
     const remaining = admins.filter((row) => row.account !== targetAccount);
     if (admins.length > 0 && remaining.length === 0) {
       return refuse("LastAdminRefused", "An organization keeps at least one member in the admin team.");
@@ -157,16 +170,48 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
   };
 
   return {
+    /**
+     * Seeds the initial `admin` team membership for the organization's creator during org bootstrap.
+     * Idempotent: does nothing if any `admin` row already exists.
+     */
+    bootstrapAdmin: internalMutation({
+      args: { account: v.string() },
+      returns: v.object({ bootstrapped: v.boolean() }),
+      handler: async (ctx, args) => {
+        const account = args.account.trim();
+        if (account.length === 0 || account.length > 200) {
+          return refuse("TeamInputRefused", "An account identifier must be 1 to 200 characters.");
+        }
+        const maybeExistingAdmin = Option.fromNullOr(
+          await ctx.db
+            .query("organizationTeamMemberships")
+            .withIndex("by_organization_team", (q) => q.eq("organization", organization).eq("team", ADMIN_TEAM))
+            .first(),
+        );
+        if (Option.isSome(maybeExistingAdmin)) {
+          return { bootstrapped: false };
+        }
+        await ctx.db.insert("organizationTeamMemberships", {
+          organization,
+          account,
+          team: ADMIN_TEAM,
+          addedBy: account,
+          addedAt: Date.now(),
+        });
+        return { bootstrapped: true };
+      },
+    }),
+
     /** Lists all teams defined in the organization's IaC and the caller's own effective teams. */
     listTeams: query({
-      args: {},
+      args: { sessionToken: v.optional(v.string()) },
       returns: v.object({
         teams: v.array(teamSummaryValidator),
         callerTeams: v.array(v.string()),
         canManage: v.boolean(),
       }),
-      handler: async (ctx) => {
-        const caller = await requirePerson(ctx);
+      handler: async (ctx, args) => {
+        const caller = await requirePerson(ctx, Option.fromUndefinedOr(args.sessionToken));
         const callerTeams = await resolvePersonTeams(ctx, { organization, person: caller, policy, teamsModule: DEFAULT_TEAMS_MODULE });
         return {
           teams: summaries,
@@ -178,15 +223,15 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
 
     /** Lists declared teams alongside every user's assigned teams in this organization's Convex database. */
     listMemberships: query({
-      args: {},
+      args: { sessionToken: v.optional(v.string()) },
       returns: v.object({
         teams: v.array(teamSummaryValidator),
         memberships: v.array(teamMembershipEntryValidator),
         callerTeams: v.array(v.string()),
         canManage: v.boolean(),
       }),
-      handler: async (ctx) => {
-        const caller = await requirePerson(ctx);
+      handler: async (ctx, args) => {
+        const caller = await requirePerson(ctx, Option.fromUndefinedOr(args.sessionToken));
         const callerTeams = await resolvePersonTeams(ctx, { organization, person: caller, policy, teamsModule: DEFAULT_TEAMS_MODULE });
         const memberships = await readAllMemberships(ctx.db);
         return {
@@ -200,7 +245,7 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
 
     /** Returns the calling user's own effective teams and combined permissions. */
     myTeams: query({
-      args: {},
+      args: { sessionToken: v.optional(v.string()) },
       returns: v.object({
         account: v.string(),
         teams: v.array(v.string()),
@@ -208,8 +253,8 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
         passkeys: v.array(passkeyPermissionValidator),
         resourceGrants: v.array(resourceGrantPermissionValidator),
       }),
-      handler: async (ctx) => {
-        const caller = await requirePerson(ctx);
+      handler: async (ctx, args) => {
+        const caller = await requirePerson(ctx, Option.fromUndefinedOr(args.sessionToken));
         const callerTeams = await resolvePersonTeams(ctx, { organization, person: caller, policy, teamsModule: DEFAULT_TEAMS_MODULE });
         const capabilities = new Set<OrgCapability>();
         const passkeys: Array<{ kind: "passkey"; rpId: string; action: "read" | "sign" }> = [];
@@ -237,10 +282,10 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
      * Requires `teams:manage`. Refuses unknown team names and refuses removing the last `admin`.
      */
     setMemberTeams: mutation({
-      args: { account: v.string(), teams: v.array(v.string()) },
+      args: { account: v.string(), teams: v.array(v.string()), sessionToken: v.optional(v.string()) },
       returns: v.object({ account: v.string(), teams: v.array(v.string()) }),
       handler: async (ctx, args) => {
-        const caller = await requirePerson(ctx);
+        const caller = await requirePerson(ctx, Option.fromUndefinedOr(args.sessionToken));
         const callerTeams = await resolvePersonTeams(ctx, { organization, person: caller, policy, teamsModule: DEFAULT_TEAMS_MODULE });
         if (!hasOrgCapability(policy, callerTeams, "teams:manage")) {
           return refuse("TeamAccessRefused", "Only a member with team management permission may change team memberships.");
@@ -261,7 +306,7 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
         const existing = await ctx.db
           .query("organizationTeamMemberships")
           .withIndex("by_organization_account", (q) => q.eq("organization", organization).eq("account", account))
-          .take(256);
+          .take(MAX_TEAMS_PER_ACCOUNT);
         const existingByTeam = new Map(existing.map((row) => [row.team, row._id]));
         const desiredSet = new Set(desired);
         for (const row of existing) {
@@ -288,10 +333,10 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
      * Requires `teams:manage`. Refuses removing the last `admin`.
      */
     removeMember: mutation({
-      args: { account: v.string() },
+      args: { account: v.string(), sessionToken: v.optional(v.string()) },
       returns: v.null(),
       handler: async (ctx, args) => {
-        const caller = await requirePerson(ctx);
+        const caller = await requirePerson(ctx, Option.fromUndefinedOr(args.sessionToken));
         const callerTeams = await resolvePersonTeams(ctx, { organization, person: caller, policy, teamsModule: DEFAULT_TEAMS_MODULE });
         if (!hasOrgCapability(policy, callerTeams, "teams:manage")) {
           return refuse("TeamAccessRefused", "Only a member with team management permission may remove team memberships.");
@@ -302,14 +347,11 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
         }
         await ensureBootstrapAdmin(ctx.db, caller);
         await refuseRemovingLastAdmin(ctx.db, account, false);
-        for (;;) {
-          const existing = await ctx.db
-            .query("organizationTeamMemberships")
-            .withIndex("by_organization_account", (q) => q.eq("organization", organization).eq("account", account))
-            .take(256);
-          if (existing.length === 0) break;
-          for (const row of existing) await ctx.db.delete(row._id);
-        }
+        const existing = await ctx.db
+          .query("organizationTeamMemberships")
+          .withIndex("by_organization_account", (q) => q.eq("organization", organization).eq("account", account))
+          .take(MAX_TEAMS_PER_ACCOUNT);
+        for (const row of existing) await ctx.db.delete(row._id);
         return answerNull();
       },
     }),

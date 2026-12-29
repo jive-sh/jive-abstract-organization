@@ -171,8 +171,18 @@ describe("callers who are people", () => {
   const person = { issuer: "https://api.jive.sh", subject: "account-7", organization: "jive-sh", role: "owner" };
 
   test("a token Jive signed for this organization names the account and its role", () => {
-    expect(caller(person)).toEqual({ status: "allowed", caller: { kind: "person", holder: "account:account-7", account: "account-7", role: "owner" } });
-    expect(caller({ ...person, role: "member" })).toMatchObject({ status: "allowed", caller: { role: "member" } });
+    expect(caller(person)).toEqual({
+      status: "allowed",
+      caller: {
+        kind: "person",
+        holder: "account:account-7",
+        account: "account-7",
+        maybeRole: Option.some("owner"),
+        maybeSessionId: Option.none(),
+        maybeDeviceId: Option.none(),
+      },
+    });
+    expect(caller({ ...person, role: "member" })).toMatchObject({ status: "allowed", caller: { maybeRole: Option.some("member") } });
   });
 
   const work = { purpose: "work", device: "d", deviceName: "box", workflows: ["flow"] };

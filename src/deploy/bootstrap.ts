@@ -2,6 +2,7 @@ import { makeFunctionReference } from "convex/server";
 import { Effect, FileSystem, Option, Path, Redacted, Schema } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared/organization-ci";
+import { SESSION_SYNC_SECRET_VARIABLE } from "../shared/session-sync";
 import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE } from "../shared/source-repository";
 import { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../shared/worker-signing-key";
 import { writeBootstrapTemplate } from "./bootstrap-template";
@@ -59,12 +60,21 @@ export const bootstrapTarget = (input: {
     );
   });
 
-export const bootstrapOrganization = Effect.fn(function* (input: {
+interface BootstrapOrganizationBaseInput {
   readonly abstractDirectory: string;
   readonly organization: string;
   readonly target: DeploymentTarget;
   readonly base: { readonly PATH: string; readonly HOME: string };
-}) {
+}
+
+interface BootstrapOrganizationSessionSyncInput {
+  readonly maybeSessionSyncSecret: Option.Option<Redacted.Redacted<string>>;
+  readonly maybeCreatorAccountId: Option.Option<string>;
+}
+
+export type BootstrapOrganizationInput = BootstrapOrganizationBaseInput | (BootstrapOrganizationBaseInput & BootstrapOrganizationSessionSyncInput);
+
+export const bootstrapOrganization = Effect.fn(function* (input: BootstrapOrganizationInput) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -137,6 +147,17 @@ export const bootstrapOrganization = Effect.fn(function* (input: {
       Option.some(Redacted.make(yield* Effect.promise(newWorkerSigningKey))),
     );
   }
+  const maybeSyncSecret = "maybeSessionSyncSecret" in input ? input.maybeSessionSyncSecret : Option.none<Redacted.Redacted<string>>();
+  if (Option.isSome(maybeSyncSecret)) {
+    yield* command(["env", "set", SESSION_SYNC_SECRET_VARIABLE], "Could not configure the Convex session sync secret.", Option.some(maybeSyncSecret.value));
+  }
   yield* pushConvex(convex).pipe(Effect.mapError(() => new Error("Could not push the default organization template to Convex.")));
+  const maybeCreator = Option.filter("maybeCreatorAccountId" in input ? input.maybeCreatorAccountId : Option.none<string>(), (id) => id.trim() !== "");
+  if (Option.isSome(maybeCreator)) {
+    yield* command(
+      ["run", "teams:bootstrapAdmin", JSON.stringify({ account: maybeCreator.value.trim() })],
+      "Could not bootstrap the initial organization admin team membership.",
+    );
+  }
   return "bootstrapped" as const;
 }, Effect.scoped);

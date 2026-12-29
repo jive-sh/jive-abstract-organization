@@ -160,7 +160,7 @@ describe("taking a task", () => {
   test("is for a compute worker of any pool only where the organization says so", async () => {
     const { as } = await start(inPool(Option.none()));
     expect(await as(Option.some({ ...compute, device: "compute:pools/w1" })).call("take", offered)).toEqual(TAKEN);
-    expect(Object.keys(WORKER_ACCESS_DEFAULTS)).toEqual(["workerModelResources", "maybeFeedback"]);
+    expect(Object.keys(WORKER_ACCESS_DEFAULTS)).toEqual(["workerModelResources", "maybeFeedback", "maybeAuthorizeSession", "maybeWorkerWorkflows"]);
   });
 });
 

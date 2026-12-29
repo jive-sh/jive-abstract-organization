@@ -12,12 +12,14 @@ import { CONNECTION_KEY_VARIABLE, ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS, newC
 import type { IGitHubActionsIdTokens } from "../src/deploy/github-actions-id-token";
 import {
   CLAIM_GIT_HOST_HANDOFF_ACTION,
+  CLAIM_SESSION_SYNC_SETUP_ACTION,
   importPendingGitHostHandoff,
   JiveServerPendingConnectorHandoff,
   MARK_DEPLOYED_ACTION,
   type ClaimedConnectorHandoff,
   type IPendingConnectorHandoff,
 } from "../src/deploy/pending-handoff";
+import { SESSION_SYNC_SECRET_VARIABLE } from "../src/shared/session-sync";
 import { GITHUB_OWNER_ID, NULL, ORGANIZATION } from "./callers";
 import { GITHUB, MAPLE } from "./connector-server";
 
@@ -333,6 +335,9 @@ describe("deploy-time pending git-host handoff orchestration", () => {
         claimRequests.push(input);
         return Option.some({ ...claimed, maybeMount: Option.some("githubSecondary") });
       },
+      *claimSessionSyncSetup() {
+        return Option.none();
+      },
       *markOrganizationDeployed() {
         return;
       },
@@ -378,6 +383,9 @@ describe("deploy-time pending git-host handoff orchestration", () => {
       *claimGitHostHandoff() {
         return Option.some({ ...claimed, maybeMount: Option.some("otherMount") });
       },
+      *claimSessionSyncSetup() {
+        return Option.none();
+      },
       *markOrganizationDeployed() {
         return;
       },
@@ -415,6 +423,9 @@ describe("deploy-time pending git-host handoff orchestration", () => {
       *claimGitHostHandoff() {
         claimedCount += 1;
         return Option.some(claimed);
+      },
+      *claimSessionSyncSetup() {
+        return Option.none();
       },
       *markOrganizationDeployed() {
         return;
@@ -455,6 +466,10 @@ describe("deploy-time pending git-host handoff orchestration", () => {
       status: "error",
       errorMessage: `Could not find public function for '${CLAIM_GIT_HOST_HANDOFF_ACTION}'.`,
     };
+    let sessionSyncResponse: object = {
+      status: "error",
+      errorMessage: `Could not find public function for '${CLAIM_SESSION_SYNC_SETUP_ACTION}'.`,
+    };
     let markDeployedResponse: object = {
       status: "error",
       errorMessage: `Could not find public function for '${MARK_DEPLOYED_ACTION}'.`,
@@ -483,6 +498,9 @@ describe("deploy-time pending git-host handoff orchestration", () => {
               expiresAt: Date.now() + 60_000,
             },
           });
+        }
+        if (body.path === CLAIM_SESSION_SYNC_SETUP_ACTION) {
+          return Response.json(sessionSyncResponse);
         }
         if (body.path === MARK_DEPLOYED_ACTION) {
           return Response.json(markDeployedResponse);
@@ -530,7 +548,27 @@ describe("deploy-time pending git-host handoff orchestration", () => {
         expect(Option.map(maybeClaimed.value.maybeBlob, Redacted.value)).toEqual(Option.some(SECRET_BLOB));
       }
 
-      // 4. markOrganizationDeployed fails soft when endpoint is absent or refuses, and succeeds when recorded, reusing pipeline session
+      // 4. claimSessionSyncSetup fails soft when endpoint is absent or refuses, and decodes claimed setup with redacted secret
+      expect(await Effect.runPromise(Effect.gen(() => client.claimSessionSyncSetup({ organization: "acme" })))).toEqual(Option.none());
+      sessionSyncResponse = { status: "success", value: { status: "refused", reason: "already claimed" } };
+      expect(await Effect.runPromise(Effect.gen(() => client.claimSessionSyncSetup({ organization: "acme" })))).toEqual(Option.none());
+      sessionSyncResponse = {
+        status: "success",
+        value: {
+          status: "claimed",
+          organization: "acme",
+          syncSecret: "jive_sync_claimed_secret_123",
+          creatorAccountId: "acc_creator_1",
+        },
+      };
+      const maybeSyncSetup = await Effect.runPromise(Effect.gen(() => client.claimSessionSyncSetup({ organization: "acme" })));
+      expect(Option.isSome(maybeSyncSetup)).toBe(true);
+      if (Option.isSome(maybeSyncSetup)) {
+        expect(Redacted.value(maybeSyncSetup.value.sessionSyncSecret)).toBe("jive_sync_claimed_secret_123");
+        expect(maybeSyncSetup.value.maybeCreatorAccountId).toEqual(Option.some("acc_creator_1"));
+      }
+
+      // 5. markOrganizationDeployed fails soft when endpoint is absent or refuses, and succeeds when recorded, reusing pipeline session
       await Effect.runPromise(Effect.gen(() => client.markOrganizationDeployed({ organization: "acme" })));
       markDeployedResponse = { status: "success", value: { status: "refused", reason: "not authorized" } };
       await Effect.runPromise(Effect.gen(() => client.markOrganizationDeployed({ organization: "acme" })));
@@ -565,8 +603,9 @@ describe("deploy-time pending git-host handoff orchestration", () => {
     }
   });
 
-  test("ConvexCliDeployer runs pending git-host handoff import and calls markOrganizationDeployed after deploy succeeds", async () => {
+  test("ConvexCliDeployer runs pending git-host handoff, claims session-sync setup when missing, bootstraps creator admin, and calls markOrganizationDeployed after deploy succeeds", async () => {
     const adminPaths: Array<string> = [];
+    const convexInvocations: Array<ReadonlyArray<string>> = [];
     const markedOrganizations: Array<string> = [];
     const realFetch = globalThis.fetch;
     globalThis.fetch = Object.assign(
@@ -602,6 +641,11 @@ describe("deploy-time pending git-host handoff orchestration", () => {
             functionType: "Action",
             visibility: { kind: "internal" },
           },
+          {
+            identifier: "teams.js:bootstrapAdmin",
+            functionType: "Mutation",
+            visibility: { kind: "internal" },
+          },
         ],
       });
       await Effect.runPromise(
@@ -611,6 +655,7 @@ describe("deploy-time pending git-host handoff orchestration", () => {
             Effect.gen(function* () {
               if (command._tag !== "StandardCommand") throw new Error("expected command");
               const args = command.args.map(String);
+              convexInvocations.push(args);
               const [first = "", second = ""] = args;
               let answer = "";
               if (first === "env" && second === "list") answer = "CONNECTION_KEY\nWORKER_SIGNING_KEY";
@@ -629,6 +674,12 @@ describe("deploy-time pending git-host handoff orchestration", () => {
             {
               *claimGitHostHandoff() {
                 return Option.some(claimed);
+              },
+              *claimSessionSyncSetup() {
+                return Option.some({
+                  sessionSyncSecret: Redacted.make("jive_sync_first_deploy_secret"),
+                  maybeCreatorAccountId: Option.some("acc_creator_1"),
+                });
               },
               *markOrganizationDeployed({ organization }) {
                 markedOrganizations.push(organization);
@@ -652,6 +703,8 @@ describe("deploy-time pending git-host handoff orchestration", () => {
         }).pipe(Effect.provide(BunServices.layer)),
       );
       expect(adminPaths).toEqual(["connectors:pendingGitHostHandoffTarget", "connectors:importPendingHandoff"]);
+      expect(convexInvocations).toContainEqual(["env", "set", SESSION_SYNC_SECRET_VARIABLE]);
+      expect(convexInvocations).toContainEqual(["run", "teams:bootstrapAdmin", JSON.stringify({ account: "acc_creator_1" })]);
       expect(markedOrganizations).toEqual(["acme"]);
     } finally {
       globalThis.fetch = realFetch;

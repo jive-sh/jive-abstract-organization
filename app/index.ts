@@ -4,10 +4,64 @@
  * main entry, which holds the CLI's deploy code and `jive create`'s hook, neither of which Convex can bundle.
  */
 export { organizationAuthConfig, organizationAuthConfigWithKeys, publishedKeys, JIVE_JWKS_URL, type TrustedKeys } from "./auth-config";
-export { callerOf, type Caller, type CallerAnswer } from "./callers";
+export {
+  RESOLVE_CALLER_DEFAULTS,
+  callerOf,
+  personCallerFromSession,
+  resolveCaller,
+  resolvePersonCaller,
+  type Caller,
+  type CallerAnswer,
+  type PersonCaller,
+  type PersonCallerAnswer,
+  type ResolveCallerOptions,
+} from "./callers";
+export {
+  DEFAULT_SESSION_SYNC_MODULE,
+  ORG_MASTER_LABEL,
+  ORG_SESSION_LABEL_PREFIX,
+  ORG_SESSION_TOKEN_PREFIX,
+  RESOLVE_SYNCED_SESSION_DEFAULTS,
+  SESSION_SYNC_FUNCTIONS_DEFAULTS,
+  SESSION_SYNC_HTTP_DEFAULTS,
+  SESSION_SYNC_PATH,
+  SESSION_SYNC_SECRET_VARIABLE,
+  SESSION_SYNC_SIGNATURE_HEADER,
+  SESSION_SYNC_SIGNATURE_WINDOW_MS,
+  SESSION_SYNC_TIMESTAMP_HEADER,
+  STALE_SYNC_CUTOFF_MS,
+  bearerTokenFromRequest,
+  deriveOrgMaster,
+  deriveOrgSessionToken,
+  deriveOrgSessionTokenHash,
+  installSessionSyncHttp,
+  resolveBearerSyncedSession,
+  resolveSyncedSession,
+  resolveSyncedSessionHashInDb,
+  sessionSyncEventValidator,
+  sessionSyncFunctions,
+  sessionSyncHttp,
+  sessionSyncTables,
+  sha256Hex,
+  signSessionSyncPush,
+  syncedSessionPayloadValidator,
+  verifySessionSyncPush,
+  type ResolveSyncedSessionOptions,
+  type SessionSyncActionReader,
+  type SessionSyncAuthCtx,
+  type SessionSyncDbReader,
+  type SessionSyncEvent,
+  type SessionSyncFunctionsOptions,
+  type SessionSyncHttpOptions,
+  type SessionSyncModel,
+  type SyncedSession,
+  type SyncedSessionPayload,
+  type SyncedSessionResolution,
+} from "./session-sync/index";
 export {
   commentTables,
   workflowCommentFunctions,
+  WORKFLOW_COMMENTS_DEFAULTS,
   WORKFLOW_COMMENTS_SERVICE,
   type CommentAuthor,
   type CommentTaskFields,
@@ -38,6 +92,7 @@ export { computeLauncherFunctions } from "./compute/integration";
 export {
   COMPUTE_PROVIDER,
   MANAGED_ISSUER_DEFAULTS,
+  ORG_SESSION_TOKEN_HEADER,
   ORGANIZATION_WORKER_JWKS_PATH,
   WORKER_ACCESS_DEFAULTS,
   WORKER_ISSUER,
@@ -69,6 +124,10 @@ export {
   workerTables,
   workflowAdmissionTables,
   workflowHolder,
+  type AuthorizeWorkerSession,
+  type AuthorizeWorkflowAccount,
+  type AuthorizeWorkflowPerson,
+  type AuthorizeWorkflowPersonInput,
   type ChangeThatStays,
   type FeedbackRetraction,
   type FeedbackSettings,
@@ -83,6 +142,12 @@ export {
   type WorkerAccessInput,
   type WorkerHttpReferences,
   type WorkerPurpose,
+  type WorkerSession,
+  type WorkerSessionAnswer,
+  type WorkerSessionCtx,
+  type WorkflowAccountAnswer,
+  type WorkflowAuthCtx,
+  type WorkflowPersonAnswer,
   type WorkflowReferences,
 } from "@jive-sh/workflow-platform";
 export {
@@ -172,6 +237,7 @@ export {
 export { connectorAppEnv, installConnectors, type ConnectorAppEnv, type ConnectorEnvManifest, type ConnectorMount } from "./connectors/install";
 export { ConnectorInventory, connectionValidator, type Connection, type InstalledConnector } from "./connectors/inventory";
 export { proposalFunctions, workflowFunctions, workflowViewFunctions } from "./workflows/functions";
+export { authorizeWorkerSession, authorizeWorkflowCommentAccount, authorizeWorkflowPerson } from "./workflows/person";
 export { createObservabilityStepTelemetryEmitter, selectObservabilityConnection, type ObservabilityStepTelemetryInput } from "./workflows/telemetry";
 export { repositoryAccountFunctions, repositoryAccountTables } from "./connectors/repository-accounts";
 export { ORGANIZATION_REQUIRED_RESOURCES, type OrganizationRequiredResource } from "./required-resources";

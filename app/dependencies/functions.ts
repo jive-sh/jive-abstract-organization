@@ -13,7 +13,8 @@ import {
 } from "convex/server";
 import { v } from "convex/values";
 import { Array, Option, Record, Result } from "effect";
-import { callerOf } from "../callers";
+import { resolvePersonCaller } from "../callers";
+import type { SessionSyncAuthCtx, SessionSyncModel } from "../session-sync/index";
 import { TEAM_AUTH_DEFAULTS, authorizePersonCapability, type TeamAuthCtx, type TeamAuthSettings, type TeamModel } from "../teams/index";
 import { dependencyCommitter, refused, type CommitSettings, type Outcome } from "./commit";
 import { gitHosts, type DependencyContext, type GitHostInput } from "./git-host";
@@ -23,7 +24,7 @@ import { HttpPackageCatalog, JIVE_PACKAGE_INDEX_URL, NPM_REGISTRY_URL, type Pack
 import { sourceRepositoryOf, type SourceRepository } from "./source-repository";
 import { additionValidator, lockResultValidator, lockRunValidator, type Addition, type DependencyModel } from "./tables";
 
-const query: QueryBuilder<DependencyModel & TeamModel, "public"> = queryGeneric;
+const query: QueryBuilder<DependencyModel & TeamModel & SessionSyncModel, "public"> = queryGeneric;
 const action: ActionBuilder<DependencyModel, "public"> = actionGeneric;
 const internalQuery: QueryBuilder<DependencyModel, "internal"> = internalQueryGeneric;
 const internalMutation: MutationBuilder<DependencyModel, "internal"> = internalMutationGeneric;
@@ -97,18 +98,16 @@ export const dependencyFunctions = (input: DependencyInput) => {
   const { writersOf, grantCommit, accessThrough } = gitHosts(input);
   const commitOnce = dependencyCommitter({ module, tracksLock, maybeSourceHead, maybeResolveBunLock });
 
-  /** The person of this organization a call is from, or none for a call without a token, with another organization's, a worker's or a job's. */
-  const findPerson = async (ctx: { readonly auth: Auth }) => {
-    const who = callerOf(Option.fromNullOr(await ctx.auth.getUserIdentity()), {
+  /** The person of this organization a call is from, or none for a call without a valid session/token, with another organization's, a worker's or a job's. */
+  const findPerson = async (ctx: SessionSyncAuthCtx & { readonly auth: Auth }, maybeSessionToken: Option.Option<string>) => {
+    const who = await resolvePersonCaller(ctx, {
       organization,
-      maybeGithubOwnerId: Option.none(),
-      now: Date.now(),
-      pipelineIdentities: [],
+      maybeSessionToken,
     });
-    return who.status === "allowed" && who.caller.kind === "person" ? Option.some(who.caller) : Option.none();
+    return who.status === "allowed" ? Option.some(who.caller) : Option.none();
   };
-  const findManager = async (ctx: TeamAuthCtx & { readonly auth: Auth }) => {
-    const maybePerson = await findPerson(ctx);
+  const findManager = async (ctx: TeamAuthCtx & SessionSyncAuthCtx & { readonly auth: Auth }, maybeSessionToken: Option.Option<string>) => {
+    const maybePerson = await findPerson(ctx, maybeSessionToken);
     if (Option.isNone(maybePerson)) return Option.none();
     const canManage = await authorizePersonCapability(ctx, {
       organization,
@@ -149,10 +148,11 @@ export const dependencyFunctions = (input: DependencyInput) => {
      * commit, or why nothing was committed.
      */
     add: action({
-      args: { package: v.string() },
+      args: { package: v.string(), sessionToken: v.optional(v.string()) },
       returns: answer,
-      handler: async (ctx, { package: name }): Promise<Answer> => {
-        const maybeOwner = await findManager(ctx);
+      handler: async (ctx, args): Promise<Answer> => {
+        const { package: name } = args;
+        const maybeOwner = await findManager(ctx, Option.fromUndefinedOr(args.sessionToken));
         if (Option.isNone(maybeOwner)) return refused("Only an owner of the organization adds a connector or a workflow.");
         const maybeKind = findKind(name);
         if (Option.isNone(maybeKind)) return refused(`${name} is neither a connector nor a workflow package`);
@@ -191,10 +191,10 @@ export const dependencyFunctions = (input: DependencyInput) => {
       },
     }),
     installAvailability: action({
-      args: {},
-      handler: async (ctx) => {
+      args: { sessionToken: v.optional(v.string()) },
+      handler: async (ctx, args) => {
         const unavailable = (reason: string) => ({ available: false, reason });
-        if (Option.isNone(await findManager(ctx))) return unavailable("Owners only");
+        if (Option.isNone(await findManager(ctx, Option.fromUndefinedOr(args.sessionToken)))) return unavailable("Owners only");
         const source = sourceRepositoryOf(process.env);
         if (Result.isFailure(source)) return unavailable("The organization’s deployment repository is unavailable.");
         if ((await writersOf(ctx, source.success)).length !== 1) return unavailable(needsWriter(source.success).reason);
@@ -231,9 +231,9 @@ export const dependencyFunctions = (input: DependencyInput) => {
      * version (`dependencies`), and deploying until then. A member of the organization may read it.
      */
     additions: query({
-      args: {},
-      handler: async (ctx) => {
-        const maybePerson = await findPerson(ctx);
+      args: { sessionToken: v.optional(v.string()) },
+      handler: async (ctx, args) => {
+        const maybePerson = await findPerson(ctx, Option.fromUndefinedOr(args.sessionToken));
         if (Option.isNone(maybePerson)) return { status: "refused" as const, reason: "Only a member of the organization reads its additions." };
         const canRead = await authorizePersonCapability(ctx, {
           organization,

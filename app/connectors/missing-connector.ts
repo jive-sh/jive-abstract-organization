@@ -1,5 +1,5 @@
 import { makeFunctionReference, type DefaultFunctionArgs, type GenericActionCtx, type GenericDataModel } from "convex/server";
-import { Array, Option, Schema } from "effect";
+import { Array, Option, Record, Schema } from "effect";
 import { Refused } from "./connection-answers";
 
 export type InstallConnectorOutcome =
@@ -42,8 +42,10 @@ export const installMissing = async (
     readonly maybeInstallConnector: Option.Option<InstallConnector>;
     /** The Convex module that exports `dependencyFunctions`. An organization may have none. */
     readonly dependenciesModule: string;
+    readonly maybeSessionToken: Option.Option<string>;
   },
 ) => {
+  const sessionArgs = Record.getSomes({ sessionToken: input.maybeSessionToken });
   const installing = ({ package: name, version, commit, repository }: typeof Addition.Type, alreadyPending: boolean) => ({
     status: "installing" as const,
     connector: input.connector,
@@ -71,7 +73,7 @@ export const installMissing = async (
   const findPending = async () => {
     const additions = makeFunctionReference<"query", DefaultFunctionArgs, unknown>(`${input.dependenciesModule}:additions`);
     try {
-      return Option.flatMap(Schema.decodeUnknownOption(Additions)(await ctx.runQuery(additions, {})), (read) =>
+      return Option.flatMap(Schema.decodeUnknownOption(Additions)(await ctx.runQuery(additions, sessionArgs)), (read) =>
         Array.findFirst(read.additions, (one) => one.package === input.package && !one.deployed),
       );
     } catch {
@@ -84,7 +86,10 @@ export const installMissing = async (
   const add = async () => {
     try {
       return Option.some(
-        await ctx.runAction(makeFunctionReference<"action", DefaultFunctionArgs, unknown>(`${input.dependenciesModule}:add`), { package: input.package }),
+        await ctx.runAction(makeFunctionReference<"action", DefaultFunctionArgs, unknown>(`${input.dependenciesModule}:add`), {
+          package: input.package,
+          ...sessionArgs,
+        }),
       );
     } catch {
       return Option.none();

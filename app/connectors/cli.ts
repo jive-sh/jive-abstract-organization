@@ -147,10 +147,15 @@ export const cliFunctions = (
        * `<resource-provider>`, and visible bindings. Readable by organization members/owners and verified CI jobs.
        */
       discover: query({
-        args: {},
+        args: { sessionToken: v.optional(v.string()) },
         returns: discoverResultValidator,
-        handler: async (ctx): Promise<DiscoverResult> => {
-          const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true });
+        handler: async (ctx, args): Promise<DiscoverResult> => {
+          const who = await cliCallerOf(ctx, {
+            organization,
+            pipelineIdentities,
+            allowNarrowCiJob: true,
+            maybeSessionToken: Option.fromUndefinedOr(args.sessionToken),
+          });
           if (who.status !== "allowed") return who;
           const repositoryAccounts: Array<{ readonly id: string; readonly name: string; readonly connectionId: Option.Option<string> }> = [];
           if (Option.isSome(input.maybeRepositoryAccounts)) {
@@ -185,7 +190,7 @@ export const cliFunctions = (
     },
     records,
     discoverAction: async (ctx: GenericActionCtx<GenericDataModel>): Promise<DiscoverResult> => {
-      const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true });
+      const who = await cliCallerOf(ctx, { organization, pipelineIdentities, allowNarrowCiJob: true, maybeSessionToken: Option.none() });
       if (who.status !== "allowed") return who;
       return await discoverFor(ctx, who.caller, await readCliState(ctx, module), [], false);
     },

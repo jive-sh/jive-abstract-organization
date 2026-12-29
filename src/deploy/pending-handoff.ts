@@ -7,8 +7,17 @@ import { JIVE_API_AUDIENCE } from "./organization-directory";
 /** Action on `@jive-sh/server` that claims a newly created organization's pending `git-host` connector handoff. */
 export const CLAIM_GIT_HOST_HANDOFF_ACTION = "organizationHandoff:claimPendingConnection";
 
+/** Action on `@jive-sh/server` that claims a newly created organization's session-sync secret and creator account for first deploy. */
+export const CLAIM_SESSION_SYNC_SETUP_ACTION = "organizationHandoff:claimSessionSyncSetup";
+
 /** Action on `@jive-sh/server` that flips `awaitingFirstDeploy` to `false` once the organization's deploy completes. */
 export const MARK_DEPLOYED_ACTION = "organizationHandoff:markDeployed";
+
+/** Session-sync setup claimed from `@jive-sh/server` on first deploy, with the shared secret kept redacted. */
+export interface ClaimedSessionSyncSetup {
+  readonly sessionSyncSecret: Redacted.Redacted<string>;
+  readonly maybeCreatorAccountId: Option.Option<string>;
+}
 
 /** A pending connector handoff claimed from `@jive-sh/server`, with credential material kept redacted. */
 export interface ClaimedConnectorHandoff {
@@ -32,11 +41,13 @@ export interface ClaimedConnectorHandoff {
 }
 
 /**
- * Claims an organization's pending `git-host` connector handoff from `@jive-sh/server` and marks first deploy
- * complete. Both operations always fail soft (`never`) so existing organizations and older servers are unaffected.
+ * Claims an organization's pending `git-host` connector handoff and first-deploy session-sync setup from
+ * `@jive-sh/server`, and marks first deploy complete. Every operation always fails soft (`never`) so existing
+ * organizations and older servers are unaffected.
  */
 export interface IPendingConnectorHandoff {
   claimGitHostHandoff(input: { readonly organization: string }): Effect.fn.Return<Option.Option<ClaimedConnectorHandoff>, never>;
+  claimSessionSyncSetup(input: { readonly organization: string }): Effect.fn.Return<Option.Option<ClaimedSessionSyncSetup>, never>;
   markOrganizationDeployed(input: { readonly organization: string }): Effect.fn.Return<void, never>;
 }
 
@@ -44,6 +55,9 @@ export class PendingConnectorHandoff extends Context.Service<PendingConnectorHan
 
 export const NO_PENDING_HANDOFF: IPendingConnectorHandoff = {
   *claimGitHostHandoff() {
+    return Option.none();
+  },
+  *claimSessionSyncSetup() {
     return Option.none();
   },
   *markOrganizationDeployed() {
@@ -86,6 +100,20 @@ const ClaimAnswer = Schema.Union([
   Schema.Struct({
     status: Schema.Literal("claimed"),
     connection: HandoffConnectionPayload,
+  }),
+]);
+
+const SessionSyncSetupAnswer = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("refused"), reason: Schema.String }),
+  Schema.Struct({
+    status: Schema.Literal("claimed"),
+    sessionSyncSecret: Schema.NonEmptyString,
+    creatorAccountId: Schema.OptionFromOptionalNullOr(Schema.NonEmptyString),
+  }),
+  Schema.Struct({
+    status: Schema.Literal("claimed"),
+    syncSecret: Schema.NonEmptyString,
+    creatorAccountId: Schema.OptionFromOptionalNullOr(Schema.NonEmptyString),
   }),
 ]);
 
@@ -212,6 +240,42 @@ export class JiveServerPendingConnectorHandoff implements IPendingConnectorHando
       ),
       Effect.map((decoded) => (decoded.status === "claimed" ? Option.some(toClaimedHandoff(decoded.connection)) : Option.none<ClaimedConnectorHandoff>())),
       Effect.catch(() => Effect.succeed(Option.none<ClaimedConnectorHandoff>())),
+    );
+  }
+
+  *claimSessionSyncSetup(asked: { readonly organization: string }) {
+    const maybeSession = yield* Effect.gen(() => this.pipelineSessionToken());
+    if (Option.isNone(maybeSession)) return Option.none();
+
+    return yield* pipe(
+      Effect.tryPromise({
+        try: async () => {
+          const client = noRedirectClient(this.input.serverUrl);
+          return await client.action(
+            makeFunctionReference<"action", { sessionToken: string; organization: string }, unknown>(CLAIM_SESSION_SYNC_SETUP_ACTION),
+            {
+              sessionToken: Redacted.value(maybeSession.value),
+              organization: asked.organization,
+            },
+          );
+        },
+        catch: () => "session-sync setup claim unavailable",
+      }),
+      Effect.flatMap((answer) =>
+        pipe(
+          Schema.decodeUnknownEffect(SessionSyncSetupAnswer)(answer),
+          Effect.mapError(() => "unreadable session-sync setup reply"),
+        ),
+      ),
+      Effect.map((decoded): Option.Option<ClaimedSessionSyncSetup> => {
+        if (decoded.status !== "claimed") return Option.none();
+        const secret = "sessionSyncSecret" in decoded ? decoded.sessionSyncSecret : decoded.syncSecret;
+        return Option.some({
+          sessionSyncSecret: Redacted.make(secret),
+          maybeCreatorAccountId: Option.filter(decoded.creatorAccountId, (id) => id.trim().length > 0),
+        });
+      }),
+      Effect.catch(() => Effect.succeed(Option.none<ClaimedSessionSyncSetup>())),
     );
   }
 

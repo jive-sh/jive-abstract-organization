@@ -268,10 +268,15 @@ export const passkeyConnectorFunctions = (
      * system for proof before it records the step; the owner's word alone completes nothing.
      */
     completeSetupStep: action({
-      args: { connectionId: v.string(), step: v.string() },
+      args: { connectionId: v.string(), step: v.string(), sessionToken: v.optional(v.string()) },
       returns: completeSetupStepResultValidator,
-      handler: async (ctx, { connectionId, step }): Promise<CompleteSetupStepResult> => {
-        const who = await callerOfCall(ctx, { organization, pipelineIdentities });
+      handler: async (ctx, args): Promise<CompleteSetupStepResult> => {
+        const { connectionId, step } = args;
+        const who = await callerOfCall(ctx, {
+          organization,
+          pipelineIdentities,
+          maybeSessionToken: Option.fromUndefinedOr(args.sessionToken),
+        });
         if (who.status !== "allowed") return refused(who.reason);
         if (who.caller.kind !== "person") {
           return refused("Only an owner of this organization may complete an account's setup.");
@@ -334,7 +339,7 @@ export const passkeyConnectorFunctions = (
      * connector's system for proof, so it completes nothing and says where to do it.
      */
     markPasskeyVerified: mutation({
-      args: { connectionId: v.string() },
+      args: { connectionId: v.string(), sessionToken: v.optional(v.string()) },
       returns: v.object({ status: v.literal("refused"), reason: v.string() }),
       handler: () => refused("Update Jive to finish this account's setup."),
     }),

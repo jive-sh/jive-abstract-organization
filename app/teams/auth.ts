@@ -7,6 +7,8 @@ import { teamHolder, type TeamModel } from "./tables";
 /** Default Convex module name exporting `teamFunctions` (`src/convex/teams.ts`). */
 export const DEFAULT_TEAMS_MODULE = "teams";
 
+const MAX_TEAMS_PER_ACCOUNT = 100;
+
 export interface TeamAuthSettings {
   readonly maybeTeams: Option.Option<TeamPolicy>;
   readonly teamsModule: string;
@@ -33,9 +35,15 @@ export interface TeamActionReader {
 
 export type TeamAuthCtx = TeamDbReader | TeamActionReader;
 
+/**
+ * Authenticated person identity.
+ *
+ * Synced sessions (`syncedSessions`) carry strictly `account` with zero central `role`. Legacy ES256 person JWTs
+ * (Phase 1 fallback when `sessionToken` is omitted) may still carry `role` for bootstrap compatibility.
+ */
 export interface PersonIdentity {
   readonly account: string;
-  readonly role: "owner" | "member";
+  readonly maybeRole: Option.Option<"owner" | "member">;
 }
 
 export interface AccountTeamsLookup {
@@ -77,7 +85,7 @@ export const lookupAccountTeams = async (
         ctx.db
           .query("organizationTeamMemberships")
           .withIndex("by_organization_account", (q) => q.eq("organization", input.organization).eq("account", input.account))
-          .take(256),
+          .take(MAX_TEAMS_PER_ACCOUNT),
         ctx.db
           .query("organizationTeamMemberships")
           .withIndex("by_organization_team", (q) => q.eq("organization", input.organization).eq("team", ADMIN_TEAM))
@@ -132,7 +140,7 @@ export const resolvePersonTeams = async (
   for (const name of lookup.teams) {
     if (Option.isSome(Record.get(input.policy.teamsByName, name))) effective.add(name);
   }
-  if (!lookup.hasAdmins && input.person.role === "owner" && Option.isSome(Record.get(input.policy.teamsByName, ADMIN_TEAM))) {
+  if (!lookup.hasAdmins && Option.contains(input.person.maybeRole, "owner") && Option.isSome(Record.get(input.policy.teamsByName, ADMIN_TEAM))) {
     effective.add(ADMIN_TEAM);
   }
   return [...effective].sort();
@@ -178,7 +186,16 @@ export const authorizePersonCapability = async (
   },
 ): Promise<boolean> => {
   if (Option.isNone(input.teams.maybeTeams)) {
-    return !input.ownerOnlyFallback || input.person.role === "owner";
+    if (!input.ownerOnlyFallback) return true;
+    if (Option.isSome(input.person.maybeRole)) {
+      return input.person.maybeRole.value === "owner";
+    }
+    const lookup = await lookupAccountTeams(ctx, {
+      organization: input.organization,
+      account: input.person.account,
+      teamsModule: input.teams.teamsModule,
+    });
+    return lookup.teams.includes(ADMIN_TEAM);
   }
   const policy = input.teams.maybeTeams.value;
   const effectiveTeams = await resolvePersonTeams(ctx, {

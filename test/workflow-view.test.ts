@@ -198,7 +198,7 @@ describe("a member", () => {
     expect(calls).toEqual([
       { workflow: "the organization", name: "counts", args: { workflow: "writing" } },
       { workflow: "writing", name: "steps.activityRuntime", args: { workflow: "writing", asOf: 5 } },
-      { workflow: "the organization", name: "modelGroups", args: { workflow: "writing" } },
+      { workflow: "the organization", name: "modelGroups", args: { workflow: "writing", account: "account-member" } },
     ]);
     expect(await start().member.read("activityRuntime", { workflow: "writing", asOf: 5 })).toEqual({ asOf: 5, steps: {}, edges: {} });
     const unregistered = start({ "steps.activityRuntime": NULL, "own.modelGroups": modelGroups });
