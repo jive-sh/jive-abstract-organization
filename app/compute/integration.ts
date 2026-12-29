@@ -1,10 +1,8 @@
+import { getWorkerSessionToken } from "../session-sync/crypto";
 import {
   computeHostLauncherFunctions,
-  findSigningKey,
   migrateLegacyVolumeBindings,
-  ownIssuerOfServer,
   readSpendingLimit,
-  signWorkerToken,
   workflowInstallation,
   type ComputeHostLauncherInput,
 } from "@jive-sh/workflow-platform";
@@ -53,9 +51,8 @@ export const computeLauncherFunctions = (input: ComputeInstallation) => {
       findBoundFor: (ctx, asked) => resources.findBoundOfStep(ctx, asked),
     },
     readSpendingLimit,
-    findOrganizationIssuer: ownIssuerOfServer,
-    findSigningKey,
-    signWorkerToken,
+    findOrganizationSiteUrl: () => Option.fromUndefinedOr(process.env["CONVEX_SITE_URL"]),
+    getWorkerSessionToken,
     maybeMigrateLegacyBindings: Option.some(migrateLegacyVolumeBindings),
   });
 };

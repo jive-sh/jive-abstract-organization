@@ -219,8 +219,16 @@ test("an owner adds a workflow by its names in installed.ts and its definitions 
   expect(await rowsOf("dependencyAdditions")).toMatchObject([{ kind: "workflow" }]);
 });
 
-/** A person's token but for who signed it. */
-const FORGED = { name: "an owner by another issuer's word", maybeIdentity: Option.some({ ...owner, issuer: "https://issuer.example" }) };
+/** A forged JWT claiming to be an owner from another issuer. */
+const FORGED = {
+  name: "an owner by another issuer's word",
+  maybeIdentity: Option.some({
+    issuer: "https://issuer.example",
+    subject: owner.subject,
+    organization: ORGANIZATION,
+    role: "owner",
+  }),
+};
 describe("nothing is committed", () => {
   const NOT_OWNERS = [...STRANGERS, ...JOBS, FORGED, { name: "a member who is no owner", maybeIdentity: Option.some(member) }];
   test("for anyone who is no owner of the organization, whose call reaches no connector", async () => {
@@ -240,10 +248,17 @@ describe("nothing is committed", () => {
     expect(started.calls).toEqual([]);
   });
 
-  test("for a token that names a worker's purpose or a device beside an owner's role", async () => {
+  test("for a legacy JWT that names a worker's purpose or a device beside an owner's role", async () => {
     for (const claim of [{ purpose: "work" }, { device: "device-1" }]) {
       const { as, calls } = start(SERVER);
-      expect(await as(Option.some({ ...owner, ...claim })).act("add", { package: JIRA })).toMatchObject({ status: "refused" });
+      const legacy = {
+        issuer: "https://api.jive.sh",
+        subject: owner.subject,
+        organization: ORGANIZATION,
+        role: "owner",
+        ...claim,
+      };
+      expect(await as(Option.some(legacy)).act("add", { package: JIRA })).toMatchObject({ status: "refused" });
       expect(calls).toEqual([]);
     }
   });
@@ -431,9 +446,21 @@ describe("the account that commits", () => {
       connection: "connection-2",
       organization: ORGANIZATION,
       holder,
-      grants: [{ resourceType: "repository", instance: REPOSITORY.id, permission: "read", immutableId: REPOSITORY.immutableId }],
+      grants: [
+        {
+          resourceType: "repository",
+          instance: REPOSITORY.id,
+          permission: "read",
+          immutableId: REPOSITORY.immutableId,
+        },
+      ],
     });
-    expect(taken).toEqual({ connection: "connection-2", organization: ORGANIZATION, holder, grants: [] });
+    expect(taken).toEqual({
+      connection: "connection-2",
+      organization: ORGANIZATION,
+      holder,
+      grants: [],
+    });
     expect(started.asked("sourceWriteAccess")).toEqual([
       {
         connection: "connection-2",
@@ -612,12 +639,30 @@ describe("a repository that tracks bun.lock", () => {
   });
 
   test("reads the package's jive block as the same whatever order npm gives its keys in", async () => {
-    const maybeJive = Option.some({ connector: { environment: ["REQUIRE_ACCOUNT_ACTIVATION"], component: "taskBoardJira", identity: "jiraIdentity" } });
-    const maybeReordered = Option.some({ connector: { identity: "jiraIdentity", component: "taskBoardJira", environment: ["REQUIRE_ACCOUNT_ACTIVATION"] } });
-    const { add } = resolving(async (answer) => ({ ...answer, jiveSha256: await sha256(canonicalJson(maybeReordered)) }), {
-      ...cataloged({ ...jira, maybeJive }),
-      files: TRACKING.files,
+    const maybeJive = Option.some({
+      connector: {
+        environment: ["REQUIRE_ACCOUNT_ACTIVATION"],
+        component: "taskBoardJira",
+        identity: "jiraIdentity",
+      },
     });
+    const maybeReordered = Option.some({
+      connector: {
+        identity: "jiraIdentity",
+        component: "taskBoardJira",
+        environment: ["REQUIRE_ACCOUNT_ACTIVATION"],
+      },
+    });
+    const { add } = resolving(
+      async (answer) => ({
+        ...answer,
+        jiveSha256: await sha256(canonicalJson(maybeReordered)),
+      }),
+      {
+        ...cataloged({ ...jira, maybeJive }),
+        files: TRACKING.files,
+      },
+    );
     expect(await add(JIRA)).toMatchObject({ status: "committed" });
   });
 
@@ -638,10 +683,20 @@ describe("a repository that tracks bun.lock", () => {
     },
     {
       name: "another package.json than its hash says",
-      change: async (answer: LockAnswer) => ({ ...answer, manifestSha256: await sha256("other") }),
+      change: async (answer: LockAnswer) => ({
+        ...answer,
+        manifestSha256: await sha256("other"),
+      }),
       reason: different,
     },
-    { name: "another old lockfile", change: async (answer: LockAnswer) => ({ ...answer, baseLockSha256: await sha256("other lock\n") }), reason: different },
+    {
+      name: "another old lockfile",
+      change: async (answer: LockAnswer) => ({
+        ...answer,
+        baseLockSha256: await sha256("other lock\n"),
+      }),
+      reason: different,
+    },
     {
       name: "another jive block",
       change: async (answer: LockAnswer) => ({ ...answer, jiveSha256: await sha256(canonicalJson(Option.some({ connector: {} }))) }),

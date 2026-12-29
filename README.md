@@ -9,9 +9,25 @@ implementations of the interfaces they use.
 
 This package is a library: its pipeline publishes it to npm.
 
-Jive's main server keeps accounts, sessions, organizations, memberships and roles, and never queries an organization's
-server. Everything that comes from a component dependency (connectors, workflows) lives on the organization's own
-server, built from this abstract and deployed from the organization's repository.
+Jive's main server pushes account sessions to each organization. The organization stores the hash of
+each derived session token and checks its own teams and policy on each request.
+
+## Upgrading to 0.83.0
+
+Use `@jive-sh/workflow-platform` 6 and regenerate the Convex API after updating the organization modules.
+All authenticated public Convex calls below take a required `sessionToken: string` alongside their other
+arguments. Send the session derived for this organization (`jive_org_…`). A global login token, a Convex
+identity or a missing argument cannot authorize a request. Keep GitHub Actions jobs on the CI HTTP routes.
+
+1. Include `...teamTables` and `...sessionSyncTables` in the schema. These store team membership and the
+   `syncedSessions`, `revokedSyncedSessions` and `sessionSyncState` records. Keep the launch tables for compute.
+2. Export `_applyEvent`, `_pruneStaleSnapshotSessions`, `_resolveSession`, `_resolveWorkerSession` and
+   `pruneExpired` from `sessionSyncFunctions({ organization })` in `sessionSync.ts`. Keep `teams:bootstrapAdmin`.
+3. Use `export default { providers: [] }` in `auth.config.ts`. Call `installSessionSyncHttp(http, { organization })`
+   alongside `installCiHttp` and keep the worker data routes where present. Remove the old worker credential
+   and key discovery routes. Deployment claims the session sync setup and configures `JIVE_SESSION_SYNC_SECRET`.
+4. Configure worker access as shown under [Worker access](#worker-access). Drain old compute launches
+   before switching. The launcher supplies a session bound to the launch and uses the deployment's site URL.
 
 ## What it provides
 
@@ -36,17 +52,6 @@ server, built from this abstract and deployed from the organization's repository
     `installed.ts`'s `workflowNames`, read from each workflow package's `<package>/workflow-names`, a module that imports
     nothing (0.23.0). Convex evaluates `convex.config.ts` within one second on every push, so the config loads none of
     the workflows' code: the definitions, which load every step's code, stay in `installedWorkflows.ts`.
-- For `auth.config.ts`: `organizationAuthConfig({ organization, installed })`, the only callers the server knows: the
-  pipelines of each git host connector in `installed`, by the issuer and keys its identity declares (GitHub Actions:
-  issuer `https://token.actions.githubusercontent.com`, GitHub's keys, RS256), and Jive's server (issuer
-  `https://api.jive.sh`, ES256, keys at `JIVE_JWKS_URL`, the main server's `/.well-known/jwks.json`), for this
-  organization's workers (`jive-organization:<organization>`) and its people (`jive-organization-access:<organization>`).
-  Where the server knows its own address (`CONVEX_SITE_URL`, which Convex sets), it also trusts itself for its compute
-  workers (Worker access, below). Tests that sign their own tokens call
-  `organizationAuthConfigWithKeys({ ...publishedKeys(), organization, installed, jiveJwks })`, with the keys they replace
-  (0.38.0). Convex evaluates the auth config within one second when the app is pushed, so the template's
-  `auth.config.ts` imports this from `app/auth-config.js`, which loads neither the workflows nor the connectors'
-  functions.
 - For the app's function modules:
   - `connectorFunctions({ ...CONNECTOR_DEFAULTS, organization, installed, components })`, the functions over the connectors (below).
     What an organization says of its own (`ConnectorSettings`, `signInOf` for one) follows the defaults.
@@ -87,8 +92,7 @@ server, built from this abstract and deployed from the organization's repository
     organization's person/team authorization (Proposals, below). The app exports them from its `proposals` module.
   - `computeLauncherFunctions({ organization, module, mount, workerModule, maybeWorkerScopedPool, workflows, connectors, components })`:
     delegates to `@jive-sh/workflow-platform`'s `computeHostLauncherFunctions` wired with this organization's
-    `ConnectorInventory` and provider registry (Compute, below), alongside `organizationWorkerJwks` re-exported from
-    `@jive-sh/workflow-platform`, which `http.ts` routes at `ORGANIZATION_WORKER_JWKS_PATH`.
+    `ConnectorInventory` and provider registry (Compute, below).
   - `workerFunctions` and `workerHttp`, re-exported from `@jive-sh/workflow-platform`, the restricted interface the organization's workers use (below).
   - `dependencyFunctions({ ...DEPENDENCY_DEFAULTS, organization, connectors, components, dependencies, module,
     maybeRepositoryAccounts, checkWriteAccess, maybeSourceHead })`: Add connector and Add workflow, which commit a
@@ -172,28 +176,23 @@ an organization whose workers may use its passkeys:
 | Function | Kind | Who may call | What it does |
 | --- | --- | --- | --- |
 | `initialize` | internal action, `{}` | Deployment admin key (deploy) | Idempotently creates the org's P-256 root key and Ed25519 SSH key if missing |
-| `createPasskey` | public action, `{ rpId, origin?, challenge? }` | Organization `owner` | Site-agnostic passkey registration (`fmt: "none"`, no signing). Idempotent per `rpId`; returns `{ credentialId, publicKeySpki, rpId }` backed by the org's single P-256 root key |
-| `lookupPasskey` | public query, `{ rpId }` | Organization `owner` or `member`, or `work` worker scoped to `rpId` | Returns `{ credentialId, publicKeySpki, rpId }` or `null` so the Jive app's native OS Passkey Provider (or daemon/client) can match `allowCredentials` on `credentials.get` |
-| `listPasskeys` | public query, `{}` | Organization `owner` or `member` | Lists every registered passkey for the organization (public metadata only, sorted by `rpId`) |
-| `signPasskeyAssertion` | public action, `{ rpId, credentialId, signedBytes }` | Organization `owner`, or `work` worker scoped to `rpId` | Verifies `credentialId` belongs to this organization and `rpId`, checks that `signedBytes` (`v.bytes()`) is an assertion for `rpId`, signs it with the sealed P-256 root key, and returns `{ signature }` (`v.bytes()`, 64-byte raw ECDSA `r\|\|s`) |
-| `sshPublicKey` | public query, `{}` | Organization `owner` or `member` | Returns `{ publicKey }` (`ssh-ed25519 <blob> jive.sh`) or `null` before initialization |
-| `signWithSshKey` | public action, `{ data }` | Organization `owner` | Signs `data` (`v.bytes()`) with the sealed Ed25519 key and returns `{ signature }` (`v.bytes()`, RFC 8709 wire signature `string "ssh-ed25519" \|\| string <64 bytes>`) |
+| `createPasskey` | public action, `{ sessionToken, rpId, origin?, challenge? }` | Organization `owner` | Site-agnostic passkey registration (`fmt: "none"`, no signing). Idempotent per `rpId`; returns `{ credentialId, publicKeySpki, rpId }` backed by the org's single P-256 root key |
+| `lookupPasskey` | public query, `{ sessionToken, rpId }` | Organization `owner` or `member`, or `work` worker scoped to `rpId` | Returns `{ credentialId, publicKeySpki, rpId }` or `null` so the Jive app's native OS Passkey Provider (or daemon/client) can match `allowCredentials` on `credentials.get` |
+| `listPasskeys` | public query, `{ sessionToken }` | Organization `owner` or `member` | Lists every registered passkey for the organization (public metadata only, sorted by `rpId`) |
+| `signPasskeyAssertion` | public action, `{ sessionToken, rpId, credentialId, signedBytes }` | Organization `owner`, or `work` worker scoped to `rpId` | Verifies `credentialId` belongs to this organization and `rpId`, checks that `signedBytes` (`v.bytes()`) is an assertion for `rpId`, signs it with the sealed P-256 root key, and returns `{ signature }` (`v.bytes()`, 64-byte raw ECDSA `r\|\|s`) |
+| `sshPublicKey` | public query, `{ sessionToken }` | Organization `owner` or `member` | Returns `{ publicKey }` (`ssh-ed25519 <blob> jive.sh`) or `null` before initialization |
+| `signWithSshKey` | public action, `{ sessionToken, data }` | Organization `owner` | Signs `data` (`v.bytes()`) with the sealed Ed25519 key and returns `{ signature }` (`v.bytes()`, RFC 8709 wire signature `string "ssh-ed25519" \|\| string <64 bytes>`) |
 | `lookupPasskeyInternal` | internal query, `{ rpId }` | Org Convex server / mounted connectors | Reads `{ credentialId, publicKeySpki, rpId } \| null` internally |
 | `signSshInternal` | internal action, `{ data }` | Org Convex server | Signs SSH bytes in-process with no HTTP loopback and returns `{ publicKey, signature }` |
 
 ### Authentication and security guarantees
 
-Every public function reuses `organizationAuthConfig` and `callerOf` / `workerOf` with no new token scheme:
+The server resolves the session and checks permissions for the requested operation.
 
-- **Signed-in people (`jive-organization-access:<organization>`):** `owner` may create passkeys, read public metadata,
-  sign passkey assertions and sign SSH payloads. `member` may read public metadata (`lookupPasskey`, `listPasskeys`,
-  `sshPublicKey`) and is refused passkey creation and all signing operations (`KeyAccessRefused`).
-- **Automated workers (`jive-organization:<organization>` and `jive-organization-worker:<organization>`, purpose `work`):**
-  denied by `keyFunctions`, and where `workerPasskeyRpIds` is empty. When `workerPasskeyRpIds` maps a workflow name to allowed
-  `rpId`s (for example `{ publishing: ["www.npmjs.com"] }`), a `work` worker whose token names that workflow may call
-  `lookupPasskey` and `signPasskeyAssertion` only for those `rpId`s. Organization-signed `compute:` workers must also
-  have a live launch row in `computeLaunches` for this organization (failing closed if absent, ended or expired).
-  Workers are never allowed to call `createPasskey`, `listPasskeys`, `sshPublicKey` or `signWithSshKey`.
+- **People** need the relevant team permission for each operation. Passkey access can be restricted by relying party.
+- **Compute workers** may use `lookupPasskey` and `signPasskeyAssertion` only for a relying party listed
+  under their workflow in `workerPasskeyRpIds`. The server checks the live launch and its organization.
+  Workers cannot create or enumerate passkeys or use the SSH key.
 - **Refused callers and inputs:** unauthenticated calls, wrong-organization tokens, GitHub Actions CI jobs, `intake`
   workers and unknown roles are refused (`KeyAccessRefused`). Invalid `rpId`s, mismatched `origin`s, malformed
   `challenge` / `credentialId` values, and empty or oversized payloads are refused (`KeyInputRefused`). Credentials from
@@ -459,8 +458,7 @@ sorted, or of nothing when the package has no such block (`canonicalJson` in `ap
 
 ## Workflow views (0.9.0)
 
-A member of the organization reads its workflows directly from its server, with the token Jive's server signs for
-them (`jive-organization-access:<organization>`, through the app's organization client). `workflowViewFunctions`
+A member reads workflows with their synced organization session. `workflowViewFunctions`
 provides the queries and controls in the template’s `workflowView` module. To add activity diagrams to an existing
 organization, export `activityRuntime` alongside `workflow` in that module and install
 `@jive-sh/workflow-platform@^5.6.0`. Pass the graph from `workflow` to `activityOfGraph`. Use the result and the separate measurements
@@ -544,7 +542,7 @@ Omit `id` on both calls. The server supplies the pinned instance and refuses a c
 **Managed workers.** For device-provided models, supply the same `workerModelResources` map to both
 `workerFunctions` and `workflowFunctions`. For example, `{ editing: ["primary", "backup", "judge"] }`
 allows only those declarations of the `editing` workflow. No connector binding is needed for those resources.
-The organization-issued managed work token identifies the account, device and authorized workflows.
+The synced session identifies the account and device. The organization configures allowed workflows.
 Send the exact registered `packageVersions` by workflow name and a top-level `modelOffers` array on
 `workers:take`. Each entry has `workflow`, `resource`, `model`, a public `connector` label, `available` and
 optional `windows` and `plan` as above. Deploy the organization before a worker sends `plan` or `resetsAt`, because
@@ -661,7 +659,7 @@ person's comment.
 
 ### Member functions
 
-A member calls these with a person's token from Jive's server (`callerOf`, owner or member). Every other caller is
+A member calls these with a synced organization session. Every other caller is
 refused with `CommentAccessRefused`: no token, a worker's token, another organization's member, or a CI job.
 
 - query `list({ workflow, version })` answers with each element's conversations on that version, elements in the order
@@ -737,7 +735,7 @@ lets in only a job that is all of these, the checks Jive's server makes before i
 - with a token issued at most an hour ago, what a pipeline session on Jive's server lasts.
 
 A job it lets in acts as `repository:<GitHub repository id>`, and the connector refuses whatever that holder hasn't been
-granted. A person's token from Jive's server acts as `account:<account>` with the role Jive signed into it.
+granted. A synced session acts as `account:<account>` with the permissions its teams grant.
 
 ## CI HTTP routes
 
@@ -837,7 +835,7 @@ export const { prepare, wake, launch, worker, claim, settle, launched } = comput
 ```
 
 The workflow step's `machine.most` caps concurrent workers within the workflow's budgets. The app supplies
-the organization's live bindings and signing key. Before reserving a worker and again immediately before
+the organization's live bindings and launch session. Before reserving a worker and again immediately before
 requesting a machine, the platform reads the current activation, graph, bindings and spending limit. For
 agent steps it uses the same model priority, active claims and connector capacity as a task take. Admission
 does not reserve the model. Only taking a task writes its model claim.
@@ -869,7 +867,7 @@ Before upgrading, suspend the old cron, manual checks, sign-in changes and grant
 workers and in-flight launcher actions finish. Then verify zero queued and running compute tasks in the component counts, zero `starting` and `running` rows
 in `computeLaunches` and zero tracked workers awaiting removal at the provider. Keep the trigger suspended
 through the checks and deployment so an old action cannot race the new launcher. Leave ended rows in place.
-Keep the original mount, table, worker signing key and report route. Complete the connector's metadata
+Keep the original mount, table and report route. Complete the connector's metadata
 migration and wait for the launch indexes before activation. Leave the old cron disabled. Older launch rows have no step or
 scheduled job. Their original workflow, deadline and terminal state still govern access and their history remains readable.
 
@@ -893,8 +891,8 @@ because a bind call that failed may still have committed and a machine could the
 its error says so, and the next deploy that completes switches starts on. A workflow whose registration did not match
 its code still gets no machine. When the hold itself fails, nothing is activated. That mutation also initializes the platform
 scheduler. Repeated activation keeps one scheduled wake. The platform keeps checking live workers for
-completion and removal even when queues are empty. A legacy token can still heartbeat and finish the
-run that device already took. It cannot take another one. For a scoped connector, pass its trusted pool name
+completion and removal even when queues are empty. Drain old workers before switching versions.
+For a scoped connector, pass its trusted pool name
 to `computeLauncherFunctions` and `workerFunctions` as `maybeWorkerScopedPool`, an `Option`. Keep the same value in the
 connector's `WORKER_SCOPED_POOL` setting. For the isolated test pool, set
 `env: { ...existingEnv, WORKER_SCOPED_POOL: "jive-compute-test" }` on the `computeDigitalOcean` component and
@@ -1005,12 +1003,11 @@ granted only the permission `get` needs, and revoked in `finally`. The deploy th
 
 ## Worker access
 
-`workerFunctions` and `workerHttp` provide a separate, restricted worker interface. A worker's token, signed by Jive's
-server for one machine of the organization's owner, names one organization, device, purpose and workflow list. `work`
-permits take, complete, fail, heartbeat, findTasks, budgets, resourceCall and file operations; `intake` permits only
-feedback. No worker helper exposes registration, budgets, resource binding or arbitrary task creation; a worker's token
-names no role, so it is no caller of the connector functions, and reaches a connector only through `resourceCall`, as
-one of its runs, for a resource that run's step lists (Resource calls, above). Taking a run records its device in the same transaction,
+Workers send `sessionToken` to `workerFunctions` or use `x-jive-session-token` or a Bearer header with
+`workerHttp`. Local workers need a device-bound synced session and the team's `workflows:work` or
+`workflows:intake` permission. Configure a workflow list for each purpose. Intake permits feedback.
+Work permits task operations and resource calls restricted to the run's declared resources.
+Taking a run records its device in the same transaction,
 and completion, failure, heartbeats, task reads and file reads require that binding. `fail` passes on a run's
 optional `outside` (`@jive-sh/workflow-platform` 2.5.0, an outside service failed it), so its task keeps its queue
 place, waits for the service's `retryAt` and counts no try. Files travel through
@@ -1018,7 +1015,7 @@ authenticated HTTP routes, never public storage URLs. Feedback deduplicates by d
 and rate-limits each device; organizations that also wire `maybeRetraction` (in `FeedbackSettings`), `maybeWithdrawTask`
 (in `WorkflowReferences`), and `POST /worker/feedback/retract` (`workerHttp(...).retractFeedback`) let the delivering
 device retract a feedback item it added, while organizations setting either to `Option.none()` refuse retraction with
-HTTP 404. Tokens last ten minutes; issuing them and managing their keys belong to Jive's server.
+HTTP 404.
 The worker functions of the workflow comments (above) let a worker in by the same token and run checks (`workerChecks`),
 and only for runs of the workflow that answers comments.
 
@@ -1029,6 +1026,8 @@ do more without them, so every organization says which it means:
 ```ts
 const access: WorkerAccessInput = {
   ...WORKER_ACCESS_DEFAULTS, organization, module: "workers", workflows,
+  maybeAuthorizeSession: Option.some(authorizeWorkerSession(teamAuth(organizationDefinition.policy))),
+  maybeWorkerWorkflows: Option.some({ work: ["reviewing"], intake: [] }),
   // The one pool compute workers may belong to, or `Option.none()` for any.
   maybeWorkerScopedPool: Option.some("jive-compute-test"),
   // The workflows a worker must report the registered package version for, or `[]` for none.
@@ -1047,25 +1046,9 @@ its registered `package.version` in the same transaction that claims the task. I
 the strings differ, `take` skips that workflow's steps. Other eligible steps in the request can still run.
 If none remain, `take` returns `null`. Workflows outside the list keep accepting workers that omit the field.
 
-A compute worker the launcher starts is no machine of a person, so the organization's server signs its token itself:
-
-- issuer: the server's own HTTP address, `CONVEX_SITE_URL` (`https://<deployment>.convex.site`);
-- audience: `jive-organization-worker:<organization>`, apart from every audience Jive's server signs for;
-- key: ES256, the private JWK in the server's `WORKER_SIGNING_KEY`, which the deploy makes once; its public half is
-  served at `ORGANIZATION_WORKER_JWKS_PATH` (`/.well-known/organization-worker-jwks.json`), which `auth.config.ts` trusts;
-- claims: device `compute:<worker id>`, purpose `work`, the one workflow the machine serves, expiring at the machine's
-  deadline.
-
-`workerOf` takes such a token only for a `compute:` device and purpose `work`, and every worker function refuses it once
-the launcher has recorded the machine as ended or removed, whatever its expiry says.
-
-`managedWorkerIssuer` prepares grants for long-lived workers using that same deployment key. It signs one purpose
-and its server-configured workflow list. The token expires at the deadline returned by the device authority or after
-ten minutes, whichever comes first. The issuer calls `ManagedWorkerAuthority.findAuthorization` with the same proof before
-and after signing, then compares the account, membership, device, device key, expiry and issuer key.
-`managedWorkerTokenHttp` supplies an authority based on the three-minute device-bound Jive access token. The
-machine signs the organization, purpose, time and access-token digest. The grant cannot outlive that access token.
-Membership changes and key replacements after Jive issued the access token take effect when it expires.
+The launcher derives a separate work session from the sync secret, organization, worker, workflow and
+launch deadline. The server checks the credential against the live launch and its organization receipt.
+An expired or ended launch loses access. Compute sessions cannot submit feedback.
 
 ## Making an organization
 
@@ -1129,8 +1112,7 @@ An organization package names its Jive organization in `jive.organization.name`,
   provision convex-deployment <organization>`), and refuses a server other than the recorded one. Then, with the
   package's own Convex CLI:
   1. it gives a server with no `CONNECTION_KEY` its own, made here and piped in on stdin, never printed, and never
-     replaces one a server has, which seals every connection it holds; the same for `WORKER_SIGNING_KEY`, the ES256 key
-     its compute workers' tokens are signed with;
+     replaces one a server has, which seals every connection it holds;
   2. it sets `ORGANIZATION_GITHUB_OWNER_ID` from the job's own repository's owner (`GITHUB_REPOSITORY_OWNER_ID`);
   3. it pushes the app;
   4. it sets each variable `connectors:serverEnvironment` names (`WORKER_REPORT_URL`);
@@ -1275,16 +1257,6 @@ Upgrading to 0.23.0, so that `convex.config.ts` loads the workflows' names inste
 5. Every module that runs workflows imports `workflows` from `installedWorkflows.ts`: `workflows.ts`, which also gives
    `workflowFunctions` the `workflowNames` from `installed.ts`, and any module calling `workflowViewFunctions` or
    `computeLauncherFunctions`.
-
-Upgrading to 0.37.0: a module of the organization's own that calls `callerOf`, `pipelineJobOf` or `pipelineCiJobOf` gives
-each an Effect `Option` of the identity and of the GitHub owner:
-`callerOf(Option.fromNullOr(await ctx.auth.getUserIdentity()), { …, maybeGithubOwnerId: Option.fromUndefinedOr(process.env[GITHUB_OWNER_ID_VARIABLE]) })`.
-A caller written for an earlier version doesn't compile. `PipelineCiJob` holds `maybeEnvironment` in place of
-`environment`.
-
-Upgrading to 0.38.0: `organizationAuthConfig` takes only `organization` and `installed`. A fixture that gave it other
-keys calls `organizationAuthConfigWithKeys`. `workerOf` takes an `Option` of the identity, and `maybeOwnIssuer` in place
-of `ownIssuer`.
 
 Upgrading to 0.39.0: `keyFunctions` takes only `organization`. An organization that gave it a `module` or
 `workerPasskeyRpIds` calls `keyFunctionsWith` with both. `signOrganizationPasskey` and `signOrganizationSsh` name the

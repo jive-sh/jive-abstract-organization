@@ -6,7 +6,10 @@ import { githubIdentity } from "jive-connector-github";
 import { gitHost } from "jive-resource-provider-git-host";
 import { requiredRepositoryFunctions } from "../app/connectors/required-repositories";
 import { ORGANIZATION_REQUIRED_RESOURCES } from "../app/required-resources";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
 import { PLAIN } from "./github-pipeline";
+import { SYNCED_CALLER_DEFAULTS, isTestSyncedCaller, seedSyncedCallerToken, syncedCaller } from "./synced-session-fixture";
 
 test("an organization requires its infra-as-code repository from the git host provider, and nothing else today", () => {
   expect(ORGANIZATION_REQUIRED_RESOURCES).toEqual([
@@ -26,8 +29,26 @@ test("each required resource has its own name, so a record keyed by name holds o
 
 describe("repository choices on the organization's server", () => {
   const organization = "acme";
-  const owner = { issuer: "https://api.jive.sh", subject: "owner", organization, role: "owner" };
-  const MAIN = { id: "octo/main", immutableId: "10", organization: "octo", name: "main", ownerImmutableId: "1", defaultBranch: "main" };
+  const owner = syncedCaller({
+    ...SYNCED_CALLER_DEFAULTS,
+    accountId: "owner",
+    organization,
+    isAdmin: true,
+  });
+  const member = syncedCaller({
+    ...SYNCED_CALLER_DEFAULTS,
+    accountId: "member",
+    organization,
+    isAdmin: false,
+  });
+  const MAIN = {
+    id: "octo/main",
+    immutableId: "10",
+    organization: "octo",
+    name: "main",
+    ownerImmutableId: "1",
+    defaultBranch: "main",
+  };
   interface GitHost {
     readonly types: ReadonlyArray<object>;
     readonly account: string;
@@ -53,8 +74,18 @@ describe("repository choices on the organization's server", () => {
   const start = (host: GitHost) => {
     const grants: Array<unknown> = [];
     const calls: Array<{ readonly name: string; readonly args: unknown }> = [];
-    const app = convexTest(defineSchema({}), {
+    const app = convexTest(defineSchema({ ...sessionSyncTables, ...teamTables }), {
       "./convex/_generated/api.ts": () => Promise.resolve({}),
+      "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization })),
+      "./convex/teams.ts": () =>
+        Promise.resolve(
+          teamFunctions({
+            organization,
+            policy: createTeamPolicy(organization, []),
+            connectors: [],
+            components: {},
+          }),
+        ),
       "./convex/connectors.ts": () =>
         Promise.resolve(
           requiredRepositoryFunctions({ organization, installed: [{ ...PLAIN, mount: "github", identity: githubIdentity }], components: componentsGeneric() }),
@@ -84,19 +115,37 @@ describe("repository choices on the organization's server", () => {
           }),
         }),
     });
-    const as = (identity: object) => ({
-      choices: (args: object): Promise<unknown> =>
-        app
-          .withIdentity(identity)
-          .action(makeFunctionReference<"action">("connectors:repositoryChoices"), { resource: "infrastructureRepository", connection: "github:own", ...args }),
-      verify: (args: object): Promise<unknown> =>
-        app.withIdentity(identity).action(makeFunctionReference<"action">("connectors:verifyRepositoryChoice"), {
-          resource: "infrastructureRepository",
-          connection: "github:own",
-          instance: "octo/main",
-          ...args,
-        }),
-    });
+    const as = (identity: object) => {
+      const resolve = async (args: object) => {
+        if (isTestSyncedCaller(identity)) {
+          const sessionToken = await seedSyncedCallerToken(app.run.bind(app), identity, organization);
+          return { caller: app, args: { ...args, sessionToken } };
+        }
+        return {
+          caller: app.withIdentity(identity),
+          args: { ...args, sessionToken: "invalid" },
+        };
+      };
+      return {
+        choices: async (args: object): Promise<unknown> => {
+          const { caller, args: withAuth } = await resolve({
+            resource: "infrastructureRepository",
+            connection: "github:own",
+            ...args,
+          });
+          return caller.action(makeFunctionReference<"action">("connectors:repositoryChoices"), withAuth);
+        },
+        verify: async (args: object): Promise<unknown> => {
+          const { caller, args: withAuth } = await resolve({
+            resource: "infrastructureRepository",
+            connection: "github:own",
+            instance: "octo/main",
+            ...args,
+          });
+          return caller.action(makeFunctionReference<"action">("connectors:verifyRepositoryChoice"), withAuth);
+        },
+      };
+    };
     return { grants, calls, as, owner: as(owner) };
   };
   const refusal = (reason: string) => ({ status: "refused", reason });
@@ -114,7 +163,13 @@ describe("repository choices on the organization's server", () => {
   });
 
   test.each([
-    { name: "a member", identity: { ...owner, role: "member" }, args: {}, host: HOST, reason: "Only an owner of this organization may choose a repository." },
+    {
+      name: "a member",
+      identity: member,
+      args: {},
+      host: HOST,
+      reason: "Only an owner of this organization may choose a repository.",
+    },
     {
       name: "an owner of another organization",
       identity: { ...owner, organization: "other" },

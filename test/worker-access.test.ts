@@ -1,15 +1,23 @@
 import { describe, expect, test } from "bun:test";
-import { getFunctionName } from "convex/server";
+import { getWorkerSessionToken } from "../app/session-sync/crypto";
+import { getFunctionName, makeFunctionReference } from "convex/server";
 import { Option, Schema } from "effect";
 import type { GetObjectResult } from "jive-resource-provider-object-store";
 import { WORKER_ACCESS_DEFAULTS } from "@jive-sh/workflow-platform";
 import { NULL } from "./callers";
-import { compute, intake, launchOf, machine, managed, SERVER, signAsServer, start, TAKEN, type Server } from "./worker-server";
+import { compute, intake, launchOf, machine, SERVER, signAsServer, start, TAKEN, type Server } from "./worker-server";
 
 /** What a worker may ask of its organization's server, by the token it calls with and the runs its machine took. */
 signAsServer();
-const NOT_ALLOWED = { data: { tag: "WorkerRefused", message: "This worker's token doesn't allow this." } };
-const refusal = (tag: string, message: string) => ({ data: { tag, message: expect.stringContaining(message) } });
+const NOT_ALLOWED = {
+  data: {
+    tag: "WorkerRefused",
+    message: "This worker's credential doesn't allow this.",
+  },
+};
+const refusal = (tag: string, message: string) => ({
+  data: { tag, message: expect.stringContaining(message) },
+});
 const tooLarge = (what: string) => refusal("WorkerRequestTooLarge", `${what} is too large`);
 const ofRun = { workflow: "review", run: "r1" };
 const offered = { steps: [{ workflow: "review", step: "write" }], leaseMs: 60_000 };
@@ -36,9 +44,41 @@ describe("a worker's token", () => {
   const WRONG = [
     { name: "no token", maybeIdentity: Option.none() },
     { name: "a token to add feedback", maybeIdentity: Option.some(intake) },
-    { name: "another organization's token", maybeIdentity: Option.some({ ...machine, organization: "other" }) },
-    { name: "another issuer's token", maybeIdentity: Option.some({ ...machine, issuer: "https://evil.test" }) },
-    { name: "a machine that says it is a compute worker", maybeIdentity: Option.some({ ...managed, device: "compute:pool/w1" }) },
+    {
+      name: "another organization's token",
+      maybeIdentity: Option.some({ ...machine, organization: "other" }),
+    },
+    {
+      name: "a legacy Jive worker JWT",
+      maybeIdentity: Option.some({
+        issuer: "https://api.jive.sh",
+        subject: "account-1",
+        organization: "acme",
+        purpose: "work",
+        device: "d1",
+        deviceName: "laptop",
+        workflows: ["review"],
+      }),
+    },
+    {
+      name: "another issuer's token",
+      maybeIdentity: Option.some({
+        issuer: "https://evil.test",
+        subject: "account-1",
+        organization: "acme",
+        purpose: "work",
+        device: "d1",
+        deviceName: "laptop",
+        workflows: ["review"],
+      }),
+    },
+    {
+      name: "a machine that says it is a compute worker",
+      maybeIdentity: Option.some({
+        ...machine,
+        maybeDeviceId: Option.some("compute:pool/w1"),
+      }),
+    },
   ];
   test.each(CALLS.flatMap((call) => WRONG.map((wrong) => ({ call: call.name, args: call.args, ...wrong }))))(
     "is asked for by $call, which refuses $name",
@@ -60,6 +100,23 @@ describe("a worker's token", () => {
     await expect(as(Option.some(compute)).call("budgets", {})).rejects.toMatchObject(NOT_ALLOWED);
   });
 
+  test("rejects tampering and replay against a replacement launch for the same worker", async () => {
+    const launch = launchOf({});
+    const { app } = await start({ ...SERVER, computeLaunches: [launch] });
+    const sessionToken = await getWorkerSessionToken({ organization: "acme", worker: launch.worker, workflow: launch.workflow, expiresAt: launch.deadline });
+    const budgets = makeFunctionReference<"query">("workers:budgets");
+    await expect(app.query(budgets, { sessionToken: sessionToken + "x" })).rejects.toMatchObject(NOT_ALLOWED);
+    await app.query(budgets, { sessionToken });
+    await app.run(async ({ db }) => {
+      const row = await db
+        .query("computeLaunches")
+        .withIndex("by_worker", (q) => q.eq("worker", launch.worker))
+        .unique();
+      if (row) await db.patch(row._id, { deadline: launch.deadline + 1 });
+    });
+    await expect(app.query(budgets, { sessionToken })).rejects.toMatchObject(NOT_ALLOWED);
+  });
+
   test("is good for a compute worker while it runs", async () => {
     for (const launch of [launchOf({}), launchOf({ receipt: { organization: "acme", pool: "pool", getBound: "a", removeBound: "b" } })]) {
       const { as } = await start({ ...SERVER, computeLaunches: [launch] });
@@ -76,9 +133,18 @@ describe("a run", () => {
     expect(calls).toEqual([]);
   });
 
-  test.each([...OF_RUN])("of a workflow the token no longer names is refused by $name", async ({ name, args }) => {
-    const { as, calls } = await start(SERVER);
-    await expect(as(Option.some({ ...machine, workflows: ["tally"] })).call(name, args)).rejects.toMatchObject(NOT_ALLOWED);
+  test.each([...OF_RUN])("of a workflow the allowlist no longer names is refused by $name", async ({ name, args }) => {
+    const { as, calls } = await start({
+      ...SERVER,
+      settings: {
+        ...SERVER.settings,
+        maybeWorkerWorkflows: Option.some({
+          work: ["tally"],
+          intake: ["tally"],
+        }),
+      },
+    });
+    await expect(as(Option.some(machine)).call(name, args)).rejects.toMatchObject(NOT_ALLOWED);
     expect(calls).toEqual([]);
   });
 
@@ -148,9 +214,16 @@ describe("taking a task", () => {
   });
 
   test.each([
-    { name: "of another pool", server: inPool(Option.some("other")), identity: compute },
-    { name: "of a pool whose name starts the same", server: live, identity: { ...compute, device: "compute:pools/w1" } },
-    { name: "whose token this server didn't sign", server: live, identity: { ...machine, device: "compute:pool/w1", workflows: ["review"] } },
+    {
+      name: "of another pool",
+      server: inPool(Option.some("other")),
+      identity: compute,
+    },
+    {
+      name: "of a pool whose name starts the same",
+      server: live,
+      identity: { ...compute, device: "compute:pools/w1" },
+    },
   ])("is for no compute worker $name", async ({ server, identity }) => {
     const { as, calls } = await start(server);
     expect(await as(Option.some(identity)).call("take", offered)).toEqual(NULL);
@@ -178,28 +251,39 @@ describe("the models of a worker's own machine", () => {
   const plain = { steps: offered.steps, leaseMs: offered.leaseMs, worker: "d1" };
 
   test("are reported for the resources that the organization lets its workers provide, and no other", async () => {
-    expect(await passedOn(managed, asking)).toEqual(
-      Option.some({ ...plain, modelGroups: true, managed: true, modelReports: [{ ...report, offers: [offer("review", "opus")] }] }),
+    expect(await passedOn(machine, asking)).toEqual(
+      Option.some({
+        ...plain,
+        modelGroups: true,
+        managed: true,
+        modelReports: [{ ...report, offers: [offer("review", "opus")] }],
+      }),
     );
   });
 
-  test("are left out for a machine that didn't ask by group, or whose token Jive's server signed", async () => {
-    expect(await passedOn(managed, { ...asking, modelGroups: false })).toEqual(
-      Option.some({ ...plain, managed: true, modelReports: [{ ...report, offers: [] }] }),
+  test("are left out for a machine that didn't ask by group", async () => {
+    expect(await passedOn(machine, { ...asking, modelGroups: false })).toEqual(
+      Option.some({
+        ...plain,
+        managed: true,
+        modelReports: [{ ...report, offers: [] }],
+      }),
     );
-    expect(await passedOn(machine, asking)).toEqual(Option.some({ ...plain, modelGroups: true, modelReports: [{ ...report, offers: [] }] }));
   });
 
   test("are never reported for a compute worker, or for an account without a name", async () => {
     expect(await passedOn(compute, asking)).toEqual(Option.some({ ...plain, worker: "compute:pool/w1", modelGroups: true }));
-    expect(await passedOn({ ...managed, subject: "" }, asking)).toEqual(Option.some({ ...plain, modelGroups: true }));
+    await expect(passedOn({ ...machine, accountId: "" }, asking)).rejects.toMatchObject(NOT_ALLOWED);
   });
 
   test("count only with the version of the package that is registered", async () => {
     for (const packageVersions of [{}, { review: "" }, { review: "0.9.0" }])
-      expect(await passedOn(managed, { ...asking, packageVersions })).toEqual(Option.none());
-    const { as, findAsked } = await start({ ...provided, registered: { graph: { steps: [] } } });
-    expect(await as(Option.some(managed)).call("take", asking)).toEqual(NULL);
+      expect(await passedOn(machine, { ...asking, packageVersions })).toEqual(Option.none());
+    const { as, findAsked } = await start({
+      ...provided,
+      registered: { graph: { steps: [] } },
+    });
+    expect(await as(Option.some(machine)).call("take", asking)).toEqual(NULL);
     expect(findAsked("take")).toEqual(Option.none());
   });
 });

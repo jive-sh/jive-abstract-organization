@@ -35,15 +35,8 @@ export interface TeamActionReader {
 
 export type TeamAuthCtx = TeamDbReader | TeamActionReader;
 
-/**
- * Authenticated person identity.
- *
- * Synced sessions (`syncedSessions`) carry strictly `account` with zero central `role`. Legacy ES256 person JWTs
- * (Phase 1 fallback when `sessionToken` is omitted) may still carry `role` for bootstrap compatibility.
- */
 export interface PersonIdentity {
   readonly account: string;
-  readonly maybeRole: Option.Option<"owner" | "member">;
 }
 
 export interface AccountTeamsLookup {
@@ -97,7 +90,7 @@ export const lookupAccountTeams = async (
         hasAdmins: Option.isSome(maybeFirstAdmin),
       };
     } catch {
-      // Schema without `teamTables` installed falls back to bootstrap mode.
+      // Schema without `teamTables` installed grants no team permissions.
       return EMPTY_LOOKUP;
     }
   }
@@ -108,7 +101,7 @@ export const lookupAccountTeams = async (
       () => EMPTY_LOOKUP,
     );
   } catch {
-    // Deployments without the `teams` module exported yet fall back to bootstrap mode.
+    // Deployments without the `teams` module exported yet grant no team permissions.
     return EMPTY_LOOKUP;
   }
 };
@@ -117,10 +110,6 @@ export const lookupAccountTeams = async (
  * Resolves a person's effective IaC team names for `organization`.
  *
  * - Only teams currently declared in `policy` count (stale DB rows for removed teams grant nothing).
- * - Bootstrap safety: while zero `admin` memberships exist in `organizationTeamMemberships`, a caller whose Jive JWT
- *   carries `role === "owner"` is treated as belonging to `admin` so newly created or newly upgraded organizations are
- *   never locked out. Once at least one `admin` row exists in the org Convex database, DB team memberships are
- *   authoritative.
  */
 export const resolvePersonTeams = async (
   ctx: TeamAuthCtx,
@@ -139,9 +128,6 @@ export const resolvePersonTeams = async (
   const effective = new Set<string>();
   for (const name of lookup.teams) {
     if (Option.isSome(Record.get(input.policy.teamsByName, name))) effective.add(name);
-  }
-  if (!lookup.hasAdmins && Option.contains(input.person.maybeRole, "owner") && Option.isSome(Record.get(input.policy.teamsByName, ADMIN_TEAM))) {
-    effective.add(ADMIN_TEAM);
   }
   return [...effective].sort();
 };
@@ -171,9 +157,7 @@ export const hasPasskeyPermission = (policy: TeamPolicy, teamNames: ReadonlyArra
 /**
  * Checks whether `person` is authorized for `capability`.
  *
- * When `maybeTeams` is none (organizations that have not adopted teams yet), preserves the legacy `ownerOnlyFallback`
- * check (`role === "owner"` vs any org member). When `maybeTeams` is some, checks the person's effective teams in the
- * org Convex database.
+ * Without a declared policy, privileged operations require local admin membership.
  */
 export const authorizePersonCapability = async (
   ctx: TeamAuthCtx,
@@ -187,9 +171,6 @@ export const authorizePersonCapability = async (
 ): Promise<boolean> => {
   if (Option.isNone(input.teams.maybeTeams)) {
     if (!input.ownerOnlyFallback) return true;
-    if (Option.isSome(input.person.maybeRole)) {
-      return input.person.maybeRole.value === "owner";
-    }
     const lookup = await lookupAccountTeams(ctx, {
       organization: input.organization,
       account: input.person.account,

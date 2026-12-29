@@ -6,7 +6,6 @@ import {
   makeFunctionReference,
   queryGeneric,
   type ActionBuilder,
-  type Auth,
   type GenericQueryCtx,
   type MutationBuilder,
   type QueryBuilder,
@@ -99,15 +98,15 @@ export const dependencyFunctions = (input: DependencyInput) => {
   const commitOnce = dependencyCommitter({ module, tracksLock, maybeSourceHead, maybeResolveBunLock });
 
   /** The person of this organization a call is from, or none for a call without a valid session/token, with another organization's, a worker's or a job's. */
-  const findPerson = async (ctx: SessionSyncAuthCtx & { readonly auth: Auth }, maybeSessionToken: Option.Option<string>) => {
+  const findPerson = async (ctx: SessionSyncAuthCtx, sessionToken: string) => {
     const who = await resolvePersonCaller(ctx, {
       organization,
-      maybeSessionToken,
+      sessionToken,
     });
     return who.status === "allowed" ? Option.some(who.caller) : Option.none();
   };
-  const findManager = async (ctx: TeamAuthCtx & SessionSyncAuthCtx & { readonly auth: Auth }, maybeSessionToken: Option.Option<string>) => {
-    const maybePerson = await findPerson(ctx, maybeSessionToken);
+  const findManager = async (ctx: TeamAuthCtx & SessionSyncAuthCtx, sessionToken: string) => {
+    const maybePerson = await findPerson(ctx, sessionToken);
     if (Option.isNone(maybePerson)) return Option.none();
     const canManage = await authorizePersonCapability(ctx, {
       organization,
@@ -148,11 +147,11 @@ export const dependencyFunctions = (input: DependencyInput) => {
      * commit, or why nothing was committed.
      */
     add: action({
-      args: { package: v.string(), sessionToken: v.optional(v.string()) },
+      args: { package: v.string(), sessionToken: v.string() },
       returns: answer,
       handler: async (ctx, args): Promise<Answer> => {
         const { package: name } = args;
-        const maybeOwner = await findManager(ctx, Option.fromUndefinedOr(args.sessionToken));
+        const maybeOwner = await findManager(ctx, args.sessionToken);
         if (Option.isNone(maybeOwner)) return refused("Only an owner of the organization adds a connector or a workflow.");
         const maybeKind = findKind(name);
         if (Option.isNone(maybeKind)) return refused(`${name} is neither a connector nor a workflow package`);
@@ -191,10 +190,10 @@ export const dependencyFunctions = (input: DependencyInput) => {
       },
     }),
     installAvailability: action({
-      args: { sessionToken: v.optional(v.string()) },
+      args: { sessionToken: v.string() },
       handler: async (ctx, args) => {
         const unavailable = (reason: string) => ({ available: false, reason });
-        if (Option.isNone(await findManager(ctx, Option.fromUndefinedOr(args.sessionToken)))) return unavailable("Owners only");
+        if (Option.isNone(await findManager(ctx, args.sessionToken))) return unavailable("Owners only");
         const source = sourceRepositoryOf(process.env);
         if (Result.isFailure(source)) return unavailable("The organization’s deployment repository is unavailable.");
         if ((await writersOf(ctx, source.success)).length !== 1) return unavailable(needsWriter(source.success).reason);
@@ -231,10 +230,14 @@ export const dependencyFunctions = (input: DependencyInput) => {
      * version (`dependencies`), and deploying until then. A member of the organization may read it.
      */
     additions: query({
-      args: { sessionToken: v.optional(v.string()) },
+      args: { sessionToken: v.string() },
       handler: async (ctx, args) => {
-        const maybePerson = await findPerson(ctx, Option.fromUndefinedOr(args.sessionToken));
-        if (Option.isNone(maybePerson)) return { status: "refused" as const, reason: "Only a member of the organization reads its additions." };
+        const maybePerson = await findPerson(ctx, args.sessionToken);
+        if (Option.isNone(maybePerson))
+          return {
+            status: "refused" as const,
+            reason: "Only a member of the organization reads its additions.",
+          };
         const canRead = await authorizePersonCapability(ctx, {
           organization,
           person: maybePerson.value,

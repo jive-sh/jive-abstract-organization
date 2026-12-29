@@ -1,3 +1,6 @@
+import { getWorkerSessionToken } from "../app/session-sync/crypto";
+import { sessionSyncFunctions } from "../app/session-sync/functions";
+import { authorizeWorkerSession } from "../app/workflows/person";
 import {
   AgentRunner,
   TaskSchema,
@@ -6,7 +9,6 @@ import {
   computeLauncherTables,
   findLiveLaunch,
   machineLaunchUses,
-  newWorkerSigningKey,
   resourceTables,
   spendingLimitTables,
   workerFunctions,
@@ -237,18 +239,29 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
   const workflows = workflowFunctions({ ...input, workflowNames: ["build"], workerModelResources: {}, otherUses: [] });
   const workers = workerFunctions({
     ...WORKER_ACCESS_DEFAULTS,
+    maybeAuthorizeSession: Option.some(authorizeWorkerSession()),
     organization,
     module: "workers",
     maybeWorkerScopedPool: input.maybeWorkerScopedPool,
     requirePackageVersionFor: [],
     workflows: workflowReferences,
   });
-  const app = convexTest(defineSchema({ ...computeLauncherTables, ...resourceTables, ...workerTables, ...spendingLimitTables, ...workflowAdmissionTables }), {
-    "./convex/workers.ts": async () => workers,
-    "./convex/_generated/api.ts": async () => ({}),
-    "./convex/computeLauncher.ts": async () => launcher,
-    "./convex/workflows.ts": async () => workflows,
-  });
+  const app = convexTest(
+    defineSchema({
+      ...computeLauncherTables,
+      ...resourceTables,
+      ...workerTables,
+      ...spendingLimitTables,
+      ...workflowAdmissionTables,
+    }),
+    {
+      "./convex/workers.ts": async () => workers,
+      "./convex/sessionSync.ts": async () => sessionSyncFunctions({ organization }),
+      "./convex/_generated/api.ts": async () => ({}),
+      "./convex/computeLauncher.ts": async () => launcher,
+      "./convex/workflows.ts": async () => workflows,
+    },
+  );
   const account = {
     connection: "owned",
     account: { id: "account", name: "Team" },
@@ -323,9 +336,16 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
       types: queryGeneric({
         args: {},
         handler: () =>
-          ["worker", "filesystem"].map((type) => ({ provider: "compute", type, permissions: type === "worker" ? permissions.worker : permissions.filesystem })),
+          ["worker", "filesystem"].map((type) => ({
+            provider: "compute",
+            type,
+            permissions: type === "worker" ? permissions.worker : permissions.filesystem,
+          })),
       }),
-      forOrganization: queryGeneric({ args: { organization: v.string() }, handler: (_, args) => (args.organization === organization ? accounts : []) }),
+      forOrganization: queryGeneric({
+        args: { organization: v.string() },
+        handler: (_, args) => (args.organization === organization ? accounts : []),
+      }),
       exportSealed: queryGeneric({
         args: { connection: v.string(), organization: v.string() },
         handler: () => ({ system: "digitalocean", organization: migration.owner, uses: [{ organization }], sealed: "fixture-secret" }),
@@ -772,7 +792,7 @@ test("legacy workers finish their own run, drain before replacement and cannot t
   const environment = {
     CONVEX_SITE_URL: "https://fixture.convex.site",
     CONVEX_CLOUD_URL: "https://fixture.convex.cloud",
-    WORKER_SIGNING_KEY: await newWorkerSigningKey(),
+    JIVE_SESSION_SYNC_SECRET: crypto.randomUUID(),
   };
   const restore = setEnvironment(environment);
   try {
@@ -781,20 +801,27 @@ test("legacy workers finish their own run, drain before replacement and cannot t
     await app.mutation(bind, direct);
     await app.mutation(bind, { ...project, connection, instance: share.instance });
     await app.mutation(component.workflows.register, { graph: workflow.graph });
-    const enqueue = (event: string) => app.mutation(component.tasks.create, { workflow: "build", event, fields: { item: event } });
-    const identity = (device: string) =>
-      app.withIdentity({
-        issuer: environment.CONVEX_SITE_URL,
-        subject: device,
-        device,
-        deviceName: device,
-        organization,
-        purpose: "work",
-        workflows: ["build"],
+    const enqueue = (event: string) =>
+      app.mutation(component.tasks.create, {
+        workflow: "build",
+        event,
+        fields: { item: event },
       });
+    const identity = async (worker: string, expiresAt: number) => {
+      const sessionToken = await getWorkerSessionToken({
+        organization,
+        worker,
+        workflow: "build",
+        expiresAt,
+      });
+      return {
+        mutation: (ref: ReturnType<typeof makeFunctionReference<"mutation">>, args: object) => app.mutation(ref, { ...args, sessionToken }),
+      };
+    };
     const old = "jive-compute-test/legacy";
     const device = "compute:" + old;
-    const legacy = identity(device);
+    const deadline = Date.now() + 600_000;
+    const legacy = await identity(old, deadline);
     const take = makeFunctionReference<"mutation">("workers:take");
     const offer = (step: string) => ({ steps: [{ workflow: "build", step }], leaseMs: 60_000 });
     await enqueue("previous");
@@ -808,7 +835,13 @@ test("legacy workers finish their own run, drain before replacement and cannot t
         resource: "machines",
         state: "running",
         startedAt: Date.now(),
-        deadline: Date.now() + 600_000,
+        deadline,
+        receipt: {
+          organization,
+          pool: direct.instance,
+          getBound: "fixture-get",
+          removeBound: "fixture-remove",
+        },
         connection: "owned",
       });
     });
@@ -847,12 +880,12 @@ test("legacy workers finish their own run, drain before replacement and cannot t
     const active = await app.run(async (ctx) =>
       (await ctx.db.query("computeLaunches").withIndex("by_creation_time").take(256)).filter((row) => row.state !== "ended"),
     );
-    const [launched] = Schema.decodeUnknownSync(Schema.Tuple([Schema.Struct({ worker: Schema.String })]))(active);
+    const [launched] = Schema.decodeUnknownSync(Schema.Tuple([Schema.Struct({ worker: Schema.String, deadline: Schema.Number })]))(active);
     expect(calls).toContain("create:owned:workflow:build");
     expect(grants).toEqual(beforeLaunch);
     expect(grantsOn("owned")).toEqual(Option.some([poolGrant, mountGrant]));
     expect(active).toMatchObject([{ step: "compile", workflow: "build", resource: "machines" }]);
-    const current = identity(`compute:${launched.worker}`);
+    const current = await identity(launched.worker, launched.deadline);
     await enqueue("previous");
     expect(await current.mutation(take, { ...offer("prior"), worker: device })).toBeNull();
     await app.mutation(bind, { ...project, provider: "compute", type: "filesystem", connection, instance: "jive-compute-test/rebound" });
@@ -1008,9 +1041,19 @@ test("a worker binding never keeps a revoked filesystem grant alive on the same 
       ...row,
       state: "running",
       draining: true,
-      receipt: { organization, pool: direct.instance, getBound: "fixture-get", removeBound: "fixture-remove" },
+      receipt: {
+        organization,
+        pool: direct.instance,
+        getBound: "fixture-get",
+        removeBound: "fixture-remove",
+      },
     });
-    await ctx.db.insert("computeLaunches", { ...row, worker: "jive-compute-test/recent", state: "ended", result: "succeeded" });
+    await ctx.db.insert("computeLaunches", {
+      ...row,
+      worker: "jive-compute-test/recent",
+      state: "ended",
+      result: "succeeded",
+    });
   });
   const current = () => grantsOn("owned");
   const instance = "jive-compute-test/rebound";
@@ -1044,7 +1087,7 @@ for (const change of ["activation", "model", "filesystem", "share pin"] as const
     const environment = {
       CONVEX_SITE_URL: "https://fixture.convex.site",
       CONVEX_CLOUD_URL: "https://fixture.convex.cloud",
-      WORKER_SIGNING_KEY: await newWorkerSigningKey(),
+      JIVE_SESSION_SYNC_SECRET: crypto.randomUUID(),
     };
     const restore = setEnvironment(environment);
     try {

@@ -5,9 +5,7 @@ import {
   mutationGeneric,
   queryGeneric,
   type ActionBuilder,
-  type Auth,
   type GenericDatabaseReader,
-  type GenericDatabaseWriter,
   type MutationBuilder,
   type QueryBuilder,
 } from "convex/server";
@@ -101,10 +99,10 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
       : { organization: input.organization.name, policy: input.organization.policy, connectors: input.organization.connectors };
   const { components } = input;
 
-  const requirePerson = async (ctx: SessionSyncAuthCtx & { readonly auth: Auth }, maybeSessionToken: Option.Option<string>) => {
+  const requirePerson = async (ctx: SessionSyncAuthCtx, sessionToken: string) => {
     const answer = await resolvePersonCaller(ctx, {
       organization,
-      maybeSessionToken,
+      sessionToken,
     });
     if (answer.status !== "allowed") {
       return refuse("TeamAccessRefused", "Only a member of this organization may access its teams.");
@@ -127,33 +125,6 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
       byAccount.set(row.account, set);
     }
     return [...byAccount.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([account, teams]) => ({ account, teams: [...teams].sort() }));
-  };
-
-  /**
-   * Phase 1 bootstrap safety for legacy JWT owners: if zero `admin` rows exist yet and a caller authenticated via
-   * legacy JWT (`role === "owner"`), seeds them into `admin` first so an org can never lose admin access on its first
-   * write. Synced sessions carry no `role`, so this is a no-op for them (`teams:bootstrapAdmin` seeds the first admin).
-   */
-  const ensureBootstrapAdmin = async (
-    db: GenericDatabaseWriter<TeamAndSessionModel>,
-    caller: { readonly account: string; readonly maybeRole: Option.Option<"owner" | "member"> },
-  ) => {
-    if (!Option.contains(caller.maybeRole, "owner")) return;
-    const maybeExistingAdmin = Option.fromNullOr(
-      await db
-        .query("organizationTeamMemberships")
-        .withIndex("by_organization_team", (q) => q.eq("organization", organization).eq("team", ADMIN_TEAM))
-        .first(),
-    );
-    if (Option.isNone(maybeExistingAdmin)) {
-      await db.insert("organizationTeamMemberships", {
-        organization,
-        account: caller.account,
-        team: ADMIN_TEAM,
-        addedBy: caller.account,
-        addedAt: Date.now(),
-      });
-    }
   };
 
   const refuseRemovingLastAdmin = async (db: GenericDatabaseReader<TeamAndSessionModel>, targetAccount: string, keepingAdmin: boolean) => {
@@ -204,15 +175,20 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
 
     /** Lists all teams defined in the organization's IaC and the caller's own effective teams. */
     listTeams: query({
-      args: { sessionToken: v.optional(v.string()) },
+      args: { sessionToken: v.string() },
       returns: v.object({
         teams: v.array(teamSummaryValidator),
         callerTeams: v.array(v.string()),
         canManage: v.boolean(),
       }),
       handler: async (ctx, args) => {
-        const caller = await requirePerson(ctx, Option.fromUndefinedOr(args.sessionToken));
-        const callerTeams = await resolvePersonTeams(ctx, { organization, person: caller, policy, teamsModule: DEFAULT_TEAMS_MODULE });
+        const caller = await requirePerson(ctx, args.sessionToken);
+        const callerTeams = await resolvePersonTeams(ctx, {
+          organization,
+          person: caller,
+          policy,
+          teamsModule: DEFAULT_TEAMS_MODULE,
+        });
         return {
           teams: summaries,
           callerTeams: [...callerTeams],
@@ -223,7 +199,7 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
 
     /** Lists declared teams alongside every user's assigned teams in this organization's Convex database. */
     listMemberships: query({
-      args: { sessionToken: v.optional(v.string()) },
+      args: { sessionToken: v.string() },
       returns: v.object({
         teams: v.array(teamSummaryValidator),
         memberships: v.array(teamMembershipEntryValidator),
@@ -231,8 +207,13 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
         canManage: v.boolean(),
       }),
       handler: async (ctx, args) => {
-        const caller = await requirePerson(ctx, Option.fromUndefinedOr(args.sessionToken));
-        const callerTeams = await resolvePersonTeams(ctx, { organization, person: caller, policy, teamsModule: DEFAULT_TEAMS_MODULE });
+        const caller = await requirePerson(ctx, args.sessionToken);
+        const callerTeams = await resolvePersonTeams(ctx, {
+          organization,
+          person: caller,
+          policy,
+          teamsModule: DEFAULT_TEAMS_MODULE,
+        });
         const memberships = await readAllMemberships(ctx.db);
         return {
           teams: summaries,
@@ -245,7 +226,7 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
 
     /** Returns the calling user's own effective teams and combined permissions. */
     myTeams: query({
-      args: { sessionToken: v.optional(v.string()) },
+      args: { sessionToken: v.string() },
       returns: v.object({
         account: v.string(),
         teams: v.array(v.string()),
@@ -254,8 +235,13 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
         resourceGrants: v.array(resourceGrantPermissionValidator),
       }),
       handler: async (ctx, args) => {
-        const caller = await requirePerson(ctx, Option.fromUndefinedOr(args.sessionToken));
-        const callerTeams = await resolvePersonTeams(ctx, { organization, person: caller, policy, teamsModule: DEFAULT_TEAMS_MODULE });
+        const caller = await requirePerson(ctx, args.sessionToken);
+        const callerTeams = await resolvePersonTeams(ctx, {
+          organization,
+          person: caller,
+          policy,
+          teamsModule: DEFAULT_TEAMS_MODULE,
+        });
         const capabilities = new Set<OrgCapability>();
         const passkeys: Array<{ kind: "passkey"; rpId: string; action: "read" | "sign" }> = [];
         const resourceGrants: Array<ReturnType<typeof summarizeTeam>["resourceGrants"][number]> = [];
@@ -282,11 +268,20 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
      * Requires `teams:manage`. Refuses unknown team names and refuses removing the last `admin`.
      */
     setMemberTeams: mutation({
-      args: { account: v.string(), teams: v.array(v.string()), sessionToken: v.optional(v.string()) },
+      args: {
+        account: v.string(),
+        teams: v.array(v.string()),
+        sessionToken: v.string(),
+      },
       returns: v.object({ account: v.string(), teams: v.array(v.string()) }),
       handler: async (ctx, args) => {
-        const caller = await requirePerson(ctx, Option.fromUndefinedOr(args.sessionToken));
-        const callerTeams = await resolvePersonTeams(ctx, { organization, person: caller, policy, teamsModule: DEFAULT_TEAMS_MODULE });
+        const caller = await requirePerson(ctx, args.sessionToken);
+        const callerTeams = await resolvePersonTeams(ctx, {
+          organization,
+          person: caller,
+          policy,
+          teamsModule: DEFAULT_TEAMS_MODULE,
+        });
         if (!hasOrgCapability(policy, callerTeams, "teams:manage")) {
           return refuse("TeamAccessRefused", "Only a member with team management permission may change team memberships.");
         }
@@ -300,7 +295,6 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
             return refuse("TeamNotFound", `Team ${JSON.stringify(name)} is not declared in this organization.`);
           }
         }
-        await ensureBootstrapAdmin(ctx.db, caller);
         await refuseRemovingLastAdmin(ctx.db, account, desired.includes(ADMIN_TEAM));
 
         const existing = await ctx.db
@@ -333,11 +327,16 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
      * Requires `teams:manage`. Refuses removing the last `admin`.
      */
     removeMember: mutation({
-      args: { account: v.string(), sessionToken: v.optional(v.string()) },
+      args: { account: v.string(), sessionToken: v.string() },
       returns: v.null(),
       handler: async (ctx, args) => {
-        const caller = await requirePerson(ctx, Option.fromUndefinedOr(args.sessionToken));
-        const callerTeams = await resolvePersonTeams(ctx, { organization, person: caller, policy, teamsModule: DEFAULT_TEAMS_MODULE });
+        const caller = await requirePerson(ctx, args.sessionToken);
+        const callerTeams = await resolvePersonTeams(ctx, {
+          organization,
+          person: caller,
+          policy,
+          teamsModule: DEFAULT_TEAMS_MODULE,
+        });
         if (!hasOrgCapability(policy, callerTeams, "teams:manage")) {
           return refuse("TeamAccessRefused", "Only a member with team management permission may remove team memberships.");
         }
@@ -345,7 +344,6 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
         if (account.length === 0 || account.length > 200) {
           return refuse("TeamInputRefused", "An account identifier must be 1 to 200 characters.");
         }
-        await ensureBootstrapAdmin(ctx.db, caller);
         await refuseRemovingLastAdmin(ctx.db, account, false);
         const existing = await ctx.db
           .query("organizationTeamMemberships")

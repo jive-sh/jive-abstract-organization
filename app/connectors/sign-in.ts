@@ -3,7 +3,6 @@ import {
   actionGeneric,
   queryGeneric,
   type ActionBuilder,
-  type Auth,
   type DataModelFromSchemaDefinition,
   type GenericDataModel,
   type GenericQueryCtx,
@@ -242,14 +241,11 @@ export const signInFunctions = (
   const findInstalled = (mount: string) => Array.findFirst(input.installed, (one) => one.mount === mount);
 
   /** The account of the authorized connector manager signing in, as their session/token names it; anyone else is refused. */
-  const ownerOf = async (
-    ctx: TeamAuthCtx & SessionSyncAuthCtx & { readonly auth: Auth },
-    maybeSessionToken: Option.Option<string>,
-  ): Promise<Result.Result<string, SignInRefused>> => {
+  const ownerOf = async (ctx: TeamAuthCtx & SessionSyncAuthCtx, sessionToken: string): Promise<Result.Result<string, SignInRefused>> => {
     const who = await callerOfCall(ctx, {
       organization,
       pipelineIdentities,
-      maybeSessionToken,
+      credential: { sessionToken },
     });
     if (who.status !== "allowed") return Result.fail(refused(who.reason));
     if (who.caller.kind !== "person") return Result.fail(NOT_AN_OWNER);
@@ -279,11 +275,11 @@ export const signInFunctions = (
     if (Option.isNone(maybeStart) || Option.isNone(maybeFound)) return Result.fail(UNAVAILABLE);
     return signsInHere(maybeFound.value.declaration) ? Result.succeed(maybeFound.value) : Result.fail(AWAITS_REDIRECT);
   };
-  const refuseAnyoneButMembers = async (ctx: TeamAuthCtx & SessionSyncAuthCtx & { readonly auth: Auth }, maybeSessionToken: Option.Option<string>) => {
+  const refuseAnyoneButMembers = async (ctx: TeamAuthCtx & SessionSyncAuthCtx, sessionToken: string) => {
     const who = await callerOfCall(ctx, {
       organization,
       pipelineIdentities,
-      maybeSessionToken,
+      credential: { sessionToken },
     });
     if (who.status !== "allowed" || who.caller.kind !== "person") throw new Error("Only a member of this organization may read its connectors.");
     const canRead = await authorizePersonCapability(ctx, {
@@ -341,10 +337,10 @@ export const signInFunctions = (
   return {
     /** The organization's connectors, grouped by the provider each implements, with their connections; any member reads it. */
     groups: query({
-      args: { sessionToken: v.optional(v.string()) },
+      args: { sessionToken: v.string() },
       returns: connectorGroupsValidator,
       handler: async (ctx, args) => {
-        const caller = await refuseAnyoneButMembers(ctx, Option.fromUndefinedOr(args.sessionToken));
+        const caller = await refuseAnyoneButMembers(ctx, args.sessionToken);
         const state = await readStoredCliState(ctx.db, organization);
         const neededForOf = neededForByResource({
           workflows: input.workflows,
@@ -482,11 +478,15 @@ export const signInFunctions = (
     }),
     /** The connector's warning for a new credential before its sign-in starts. */
     request: query({
-      args: { mount: v.string(), requested: v.array(requestedResource), sessionToken: v.optional(v.string()) },
+      args: {
+        mount: v.string(),
+        requested: v.array(requestedResource),
+        sessionToken: v.string(),
+      },
       returns: v.object({ warning: v.string() }),
       handler: async (ctx, args) => {
         const { mount, requested } = args;
-        await refuseAnyoneButMembers(ctx, Option.fromUndefinedOr(args.sessionToken));
+        await refuseAnyoneButMembers(ctx, args.sessionToken);
         if (!Option.exists(findInstalled(mount), ({ requestedResources }) => requestedResources))
           throw new Error("This connector does not support resource selection.");
         const answer = Schema.decodeUnknownSync(RequestAnswer)(await ctx.runQuery(connection(mount, "request"), { requested }));
@@ -500,12 +500,12 @@ export const signInFunctions = (
         mount: v.string(),
         inputs: v.record(v.string(), v.string()),
         requested: v.optional(v.array(requestedResource)),
-        sessionToken: v.optional(v.string()),
+        sessionToken: v.string(),
       },
       returns: signInResultValidator,
       handler: async (ctx, args): Promise<SignInResult> => {
         const { mount, inputs } = args;
-        const owner = await ownerOf(ctx, Option.fromUndefinedOr(args.sessionToken));
+        const owner = await ownerOf(ctx, args.sessionToken);
         if (Result.isFailure(owner)) return owner.failure;
         const found = deviceConnector(mount);
         if (Result.isFailure(found)) return found.failure;
@@ -543,11 +543,15 @@ export const signInFunctions = (
     }),
     /** Where an owner's sign-in is: still waiting on the device code, connected, or ended. */
     pollSignIn: action({
-      args: { mount: v.string(), requestId: v.string(), sessionToken: v.optional(v.string()) },
+      args: {
+        mount: v.string(),
+        requestId: v.string(),
+        sessionToken: v.string(),
+      },
       returns: signInResultValidator,
       handler: async (ctx, args): Promise<SignInResult> => {
         const { mount, requestId } = args;
-        const owner = await ownerOf(ctx, Option.fromUndefinedOr(args.sessionToken));
+        const owner = await ownerOf(ctx, args.sessionToken);
         if (Result.isFailure(owner)) return owner.failure;
         const found = deviceConnector(mount);
         if (Result.isFailure(found)) return found.failure;

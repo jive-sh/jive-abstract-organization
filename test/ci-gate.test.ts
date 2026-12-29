@@ -1,10 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { Option, Struct } from "effect";
-import { organizationAuthConfig, organizationAuthConfigWithKeys, publishedKeys, JIVE_JWKS_URL } from "../app/auth-config";
 import { callerOf } from "../app/callers";
 import { JOB_TOKEN_MAX_AGE_MS, pipelineCiJobOf, pipelineIdentitiesOf, pipelineJobOf, type GateExpectation } from "../app/ci-gate/claims";
 import { NULL } from "./callers";
-import { GITHUB_ACTIONS_ISSUER, GITHUB_ACTIONS_JWKS_URL, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./github-pipeline";
+import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./github-pipeline";
 
 /**
  * The CI gate's checks, each one Jive's server makes before it hands a deploy job a credential, over the identity
@@ -170,19 +169,8 @@ describe("the narrower gate for the pipeline's other jobs", () => {
 describe("callers who are people", () => {
   const person = { issuer: "https://api.jive.sh", subject: "account-7", organization: "jive-sh", role: "owner" };
 
-  test("a token Jive signed for this organization names the account and its role", () => {
-    expect(caller(person)).toEqual({
-      status: "allowed",
-      caller: {
-        kind: "person",
-        holder: "account:account-7",
-        account: "account-7",
-        maybeRole: Option.some("owner"),
-        maybeSessionId: Option.none(),
-        maybeDeviceId: Option.none(),
-      },
-    });
-    expect(caller({ ...person, role: "member" })).toMatchObject({ status: "allowed", caller: { maybeRole: Option.some("member") } });
+  test("a person identity cannot pass the pipeline gate", () => {
+    expect(caller(person).status).toBe("refused");
   });
 
   const work = { purpose: "work", device: "d", deviceName: "box", workflows: ["flow"] };
@@ -202,29 +190,6 @@ describe("callers who are people", () => {
     const claiming = { ...job, role: "owner", organization: "jive-sh" };
     expect(caller(claiming)).toMatchObject({ caller: { kind: "job" } });
     expect(caller({ ...claiming, ref: "refs/heads/x" }).status).toBe("refused");
-  });
-});
-
-describe("the organization's auth config", () => {
-  test("trusts GitHub Actions jobs and Jive's workers for this organization's audience, and Jive's access tokens for its own", () => {
-    expect(organizationAuthConfig({ organization: "jive-sh", installed: WITH_GITHUB }).providers).toEqual([
-      { type: "customJwt", issuer: GITHUB_ACTIONS_ISSUER, jwks: GITHUB_ACTIONS_JWKS_URL, algorithm: "RS256", applicationID: "jive-organization:jive-sh" },
-      { type: "customJwt", issuer: "https://api.jive.sh", jwks: JIVE_JWKS_URL, algorithm: "ES256", applicationID: "jive-organization:jive-sh" },
-      { type: "customJwt", issuer: "https://api.jive.sh", jwks: JIVE_JWKS_URL, algorithm: "ES256", applicationID: "jive-organization-access:jive-sh" },
-    ]);
-    expect(JIVE_JWKS_URL).toBe("https://adventurous-viper-740.convex.site/.well-known/jwks.json");
-  });
-
-  test("takes other key sets in place of GitHub's and Jive's, each its own", () => {
-    const providers = organizationAuthConfigWithKeys({
-      ...publishedKeys(),
-      organization: "o",
-      installed: WITH_GITHUB,
-      pipelineJwksOf: () => "data:github",
-      jiveJwks: "data:jive",
-      jiveAccessJwks: "data:access",
-    }).providers;
-    expect(providers.map(({ jwks }) => jwks)).toEqual(["data:github", "data:jive", "data:access"]);
   });
 });
 
@@ -251,9 +216,6 @@ describe("the issuers and claim names come from the organization's installed git
   ])("a git host connector that gives $given is refused, never passed over", ({ pipelineIdentity }) => {
     const installed = installing(Object.assign({ pipelineIdentity }, connector));
     expect(() => pipelineIdentitiesOf(installed)).toThrow("the connector host declares a pipelineIdentity this organization can't read");
-    expect(() => organizationAuthConfig({ organization: "jive-sh", installed })).toThrow(
-      "the connector host declares a pipelineIdentity this organization can't read",
-    );
   });
 
   test("an organization that installs no git host connector lets no job in", () => {
@@ -261,7 +223,6 @@ describe("the issuers and claim names come from the organization's installed git
       status: "refused",
       reason: "the call's token comes from no git host connector this organization installs",
     });
-    expect(organizationAuthConfig({ organization: "o", installed: [] }).providers.some(({ issuer }) => issuer === GITHUB_ACTIONS_ISSUER)).toBe(false);
   });
 
   test("a connector naming its claims differently is read under its own names, with every check kept", () => {

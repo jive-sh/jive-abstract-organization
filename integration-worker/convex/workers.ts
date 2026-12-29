@@ -1,10 +1,16 @@
+import { policy } from "./teams";
 import { Option } from "effect";
-import { WORKER_ACCESS_DEFAULTS, workerFunctions, type WorkerAccessInput } from "../../app/index";
+import { authorizeWorkerSession, teamAuth, WORKER_ACCESS_DEFAULTS, workerFunctions, type WorkerAccessInput } from "../../app/index";
 import { workflowReferences } from "../../test/workflow-references";
 
 /** The organization the tests' tokens are for. */
 export const access: WorkerAccessInput = {
   ...WORKER_ACCESS_DEFAULTS,
+  maybeAuthorizeSession: Option.some(authorizeWorkerSession(teamAuth(policy))),
+  maybeWorkerWorkflows: Option.some({
+    work: ["skillRefinement"],
+    intake: ["skillRefinement"],
+  }),
   maybeWorkerScopedPool: Option.none(),
   requirePackageVersionFor: [],
   organization: "fixture",

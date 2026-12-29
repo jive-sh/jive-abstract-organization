@@ -1,17 +1,14 @@
+import { getWorkerSessionToken, SESSION_SYNC_SECRET_VARIABLE } from "../app/session-sync/crypto";
+import { authorizeWorkerSession } from "../app/workflows/person";
 import { afterAll, beforeAll } from "bun:test";
-import {
-  WORKER_ACCESS_DEFAULTS,
-  WORKER_ISSUER,
-  computeLauncherTables,
-  workerFunctions,
-  workerHttp,
-  workerTables,
-  type WorkerAccessInput,
-} from "@jive-sh/workflow-platform";
+import { WORKER_ACCESS_DEFAULTS, computeLauncherTables, workerFunctions, workerHttp, workerTables, type WorkerAccessInput } from "@jive-sh/workflow-platform";
 import { defineSchema, httpRouter, internalActionGeneric, internalMutationGeneric, internalQueryGeneric, makeFunctionReference } from "convex/server";
 import { convexTest } from "convex-test";
 import { Array, Option } from "effect";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, defineTeam, orgPermissions, TEAM_DEFAULTS, teamAuth, teamFunctions, teamTables } from "../app/teams/index";
 import { NULL } from "./callers";
+import { SYNCED_CALLER_DEFAULTS, isTestSyncedCaller, seedSyncedCallerToken, syncedCaller } from "./synced-session-fixture";
 import { workflowReferences } from "./workflow-references";
 
 /**
@@ -19,14 +16,25 @@ import { workflowReferences } from "./workflow-references";
  * functions that are made here, which answer what a test says and record what they are asked.
  */
 const ORGANIZATION = "acme";
-const OWN_ISSUER = "https://acme.convex.site";
 
-/** Has the server sign tokens as `OWN_ISSUER` while a file's tests run. */
+export const workerPolicy = createTeamPolicy(ORGANIZATION, [
+  defineTeam({
+    ...TEAM_DEFAULTS,
+    name: "workers",
+    permissions: [orgPermissions.workflows.work],
+  }),
+  defineTeam({
+    ...TEAM_DEFAULTS,
+    name: "intakers",
+    permissions: [orgPermissions.workflows.intake],
+  }),
+]);
+
 export const signAsServer = (): void => {
-  const variable = "CONVEX_SITE_URL";
+  const variable = SESSION_SYNC_SECRET_VARIABLE;
   const maybeBefore = Option.fromUndefinedOr(process.env[variable]);
   beforeAll(() => {
-    process.env[variable] = OWN_ISSUER;
+    process.env[variable] = crypto.randomUUID();
   });
   afterAll(() => {
     if (Option.isSome(maybeBefore)) process.env[variable] = maybeBefore.value;
@@ -34,32 +42,34 @@ export const signAsServer = (): void => {
   });
 };
 
-/** A person's machine, by the token Jive's server signs for it: to work, and to add feedback. */
-export const machine = {
-  issuer: WORKER_ISSUER,
-  subject: "account-1",
+/** A local worker proxied through `jive-daemon` using a push-synced session: to work, and to add feedback. */
+export const machine = syncedCaller({
+  ...SYNCED_CALLER_DEFAULTS,
+  accountId: "account-1",
   organization: ORGANIZATION,
-  purpose: "work",
-  device: "d1",
-  deviceName: "laptop",
-  workflows: ["review", "tally"],
-};
-export const intake = { ...machine, purpose: "intake" };
-/** The same machine by a token the organization's own server signed. */
-export const managed = { ...machine, issuer: OWN_ISSUER, workerKind: "managed" };
-/** A machine the launcher started, for one workflow. */
-export const compute = {
-  ...machine,
-  issuer: OWN_ISSUER,
-  subject: "compute:pool/w1",
-  device: "compute:pool/w1",
-  deviceName: "compute worker pool/w1",
-  workflows: ["review"],
-};
+  isAdmin: false,
+  maybeDeviceId: Option.some("d1"),
+  teams: ["workers"],
+});
+export const intake = syncedCaller({
+  ...SYNCED_CALLER_DEFAULTS,
+  accountId: "account-intake",
+  organization: ORGANIZATION,
+  isAdmin: false,
+  maybeDeviceId: Option.some("d1"),
+  teams: ["intakers"],
+});
+export const compute = { device: "compute:pool/w1" };
 export const launchOf = (more: object) => ({
   worker: "pool/w1",
   workflow: "review",
   holder: "workflow:review",
+  receipt: {
+    organization: ORGANIZATION,
+    pool: "pool",
+    getBound: "a",
+    removeBound: "b",
+  },
   connection: "c1",
   resource: "machines",
   step: "write",
@@ -104,6 +114,11 @@ export const TAKEN = {
 export const SERVER: Server = {
   settings: {
     ...WORKER_ACCESS_DEFAULTS,
+    maybeAuthorizeSession: Option.some(authorizeWorkerSession(teamAuth(workerPolicy))),
+    maybeWorkerWorkflows: Option.some({
+      work: ["review", "tally"],
+      intake: ["review", "tally"],
+    }),
     maybeWorkerScopedPool: Option.some("pool"),
     requirePackageVersionFor: [],
     maybeFeedback: Option.some({
@@ -153,35 +168,69 @@ export const start = async (server: Server) => {
   const functions = workerFunctions(access);
   const routes = workerHttp(access, functions.references);
   const router = httpRouter();
-  router.route({ path: "/worker/files", method: "POST", handler: routes.storeFile });
-  router.route({ path: "/worker/files", method: "GET", handler: routes.readFile });
-  router.route({ path: "/worker/feedback", method: "POST", handler: routes.addFeedback });
-  router.route({ path: "/worker/feedback/retract", method: "POST", handler: routes.retractFeedback });
-  const app = convexTest(defineSchema({ ...workerTables, ...computeLauncherTables }), {
-    "./convex/_generated/api.ts": () => Promise.resolve({}),
-    "./convex/http.ts": () => Promise.resolve({ default: router }),
-    "./convex/workers.ts": () => Promise.resolve(functions),
-    "./convex/workflows.ts": () =>
-      Promise.resolve({
-        take: internalMutationGeneric(answering("take", server.taken)),
-        complete: internalMutationGeneric(answering("complete", NULL)),
-        fail: internalMutationGeneric(answering("fail", NULL)),
-        heartbeat: internalMutationGeneric(answering("heartbeat", NULL)),
-        createTask: internalMutationGeneric(answering("createTask", "made")),
-        findTasks: internalQueryGeneric(answering("findTasks", [{ id: "found" }])),
-        budgets: internalQueryGeneric(
-          answering("budgets", [
-            { workflow: "review", budgets: { agents: 1, cpu: 1 } },
-            { workflow: "secret", budgets: { agents: 9, cpu: 9 } },
-            { workflow: "tally", budgets: NULL },
-          ]),
-        ),
-        workflow: internalQueryGeneric(answering("workflow", server.registered)),
-        task: internalQueryGeneric(answering("task", server.taskRead)),
-        withdrawTask: internalMutationGeneric(answering("withdrawTask", server.withdrawAnswer)),
-        callResource: internalActionGeneric(answering("callResource", server.resourceAnswer)),
-      }),
+  router.route({
+    path: "/worker/files",
+    method: "POST",
+    handler: routes.storeFile,
   });
+  router.route({
+    path: "/worker/files",
+    method: "GET",
+    handler: routes.readFile,
+  });
+  router.route({
+    path: "/worker/feedback",
+    method: "POST",
+    handler: routes.addFeedback,
+  });
+  router.route({
+    path: "/worker/feedback/retract",
+    method: "POST",
+    handler: routes.retractFeedback,
+  });
+  const app = convexTest(
+    defineSchema({
+      ...workerTables,
+      ...computeLauncherTables,
+      ...sessionSyncTables,
+      ...teamTables,
+    }),
+    {
+      "./convex/_generated/api.ts": () => Promise.resolve({}),
+      "./convex/http.ts": () => Promise.resolve({ default: router }),
+      "./convex/workers.ts": () => Promise.resolve(functions),
+      "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+      "./convex/teams.ts": () =>
+        Promise.resolve(
+          teamFunctions({
+            organization: ORGANIZATION,
+            policy: workerPolicy,
+            connectors: [],
+            components: {},
+          }),
+        ),
+      "./convex/workflows.ts": () =>
+        Promise.resolve({
+          take: internalMutationGeneric(answering("take", server.taken)),
+          complete: internalMutationGeneric(answering("complete", NULL)),
+          fail: internalMutationGeneric(answering("fail", NULL)),
+          heartbeat: internalMutationGeneric(answering("heartbeat", NULL)),
+          createTask: internalMutationGeneric(answering("createTask", "made")),
+          findTasks: internalQueryGeneric(answering("findTasks", [{ id: "found" }])),
+          budgets: internalQueryGeneric(
+            answering("budgets", [
+              { workflow: "review", budgets: { agents: 1, cpu: 1 } },
+              { workflow: "secret", budgets: { agents: 9, cpu: 9 } },
+              { workflow: "tally", budgets: NULL },
+            ]),
+          ),
+          workflow: internalQueryGeneric(answering("workflow", server.registered)),
+          task: internalQueryGeneric(answering("task", server.taskRead)),
+          withdrawTask: internalMutationGeneric(answering("withdrawTask", server.withdrawAnswer)),
+          callResource: internalActionGeneric(answering("callResource", server.resourceAnswer)),
+        }),
+    },
+  );
   await app.run(async ({ db }) => {
     for (const row of server.workerRuns) await db.insert("workerRuns", { ...run(), ...row });
     for (const row of server.feedbackItems)
@@ -189,17 +238,41 @@ export const start = async (server: Server) => {
     for (const row of server.computeLaunches) await db.insert("computeLaunches", { ...launchOf({}), ...row });
   });
 
-  /** The functions and routes as one caller reaches them: with their token, or with none. */
   const as = (maybeIdentity: Option.Option<object>) => {
-    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
+    const token = async () => {
+      if (Option.isNone(maybeIdentity)) return "";
+      const identity = maybeIdentity.value;
+      if (isTestSyncedCaller(identity)) return seedSyncedCallerToken(app.run, identity, ORGANIZATION);
+      if (!("device" in identity) || typeof identity.device !== "string" || !identity.device.startsWith("compute:")) return "invalid";
+      const worker = identity.device.slice("compute:".length);
+      const maybeLaunch = Option.fromNullOr(
+        await app.run(({ db }) =>
+          db
+            .query("computeLaunches")
+            .withIndex("by_worker", (q) => q.eq("worker", worker))
+            .unique(),
+        ),
+      );
+      return getWorkerSessionToken({
+        organization: ORGANIZATION,
+        worker,
+        workflow: "review",
+        expiresAt: Option.match(maybeLaunch, { onNone: () => Date.now() + 60000, onSome: (launch) => launch.deadline }),
+      });
+    };
     return {
-      call: (name: string, args: object): Promise<unknown> => {
-        if (name === "resourceCall") return caller.action(makeFunctionReference<"action">("workers:resourceCall"), { ...args });
+      call: async (name: string, args: object): Promise<unknown> => {
+        const withAuth = { ...args, sessionToken: await token() };
+        if (name === "resourceCall") return app.action(makeFunctionReference<"action">("workers:resourceCall"), withAuth);
         return name === "findTasks" || name === "budgets"
-          ? caller.query(makeFunctionReference<"query">(`workers:${name}`), { ...args })
-          : caller.mutation(makeFunctionReference<"mutation">(`workers:${name}`), { ...args });
+          ? app.query(makeFunctionReference<"query">(`workers:${name}`), withAuth)
+          : app.mutation(makeFunctionReference<"mutation">(`workers:${name}`), withAuth);
       },
-      fetch: (path: string, init: RequestInit): Promise<Response> => caller.fetch(path, init),
+      fetch: async (path: string, init: RequestInit): Promise<Response> => {
+        const headers = new Headers(init.headers);
+        if (Option.isSome(maybeIdentity)) headers.set("authorization", `Bearer ${await token()}`);
+        return app.fetch(path, { ...init, headers });
+      },
     };
   };
   /** The rows of one table, without what Convex adds and when they were written. */

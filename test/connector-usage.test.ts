@@ -1,3 +1,4 @@
+import { seedSyncedCallerToken } from "./synced-session-fixture";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { TaskSchema, Workflow, type OrganizationWorkflow } from "@jive-sh/workflow-platform";
 import { makeFunctionReference } from "convex/server";
@@ -177,7 +178,9 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
     };
 
     const running = await start(server);
-    const groups = await running.app.withIdentity(owner).query(makeFunctionReference<"query">("connectors:groups"), {});
+    const groups = await running.app.query(makeFunctionReference<"query">("connectors:groups"), {
+      sessionToken: await seedSyncedCallerToken(running.app.run, owner, owner.organization),
+    });
     const discovered = await running.owner.discover();
 
     // Confirm zero `offers` fields anywhere in either response.
@@ -316,7 +319,11 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
       },
     };
     const running = await start(server);
-    expect(await running.app.withIdentity(owner).query(makeFunctionReference<"query">("connectors:groups"), {})).toMatchObject({
+    expect(
+      await running.app.query(makeFunctionReference<"query">("connectors:groups"), {
+        sessionToken: await seedSyncedCallerToken(running.app.run, owner, owner.organization),
+      }),
+    ).toMatchObject({
       categories: [
         {
           connectors: [
@@ -393,7 +400,11 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
       connectors: { ...SERVER.connectors, github: multiProviderGithub },
     };
     const running = await start(server);
-    expect(await running.app.withIdentity(owner).query(makeFunctionReference<"query">("connectors:groups"), {})).toMatchObject({
+    expect(
+      await running.app.query(makeFunctionReference<"query">("connectors:groups"), {
+        sessionToken: await seedSyncedCallerToken(running.app.run, owner, owner.organization),
+      }),
+    ).toMatchObject({
       categories: [
         {
           kind: "git-host",
@@ -424,7 +435,11 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
       },
     };
     const running = await start(server);
-    expect(await running.app.withIdentity(owner).query(makeFunctionReference<"query">("connectors:groups"), {})).toMatchObject({
+    expect(
+      await running.app.query(makeFunctionReference<"query">("connectors:groups"), {
+        sessionToken: await seedSyncedCallerToken(running.app.run, owner, owner.organization),
+      }),
+    ).toMatchObject({
       categories: [
         {
           kind: "git-host",

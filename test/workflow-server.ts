@@ -15,9 +15,12 @@ import { convexTest } from "convex-test";
 import { ConvexError } from "convex/values";
 import { Array, Option, Record, Schema } from "effect";
 import type { InstalledConnector } from "../app/connectors/inventory";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
 import { workflowFunctions } from "../app/workflows/functions";
 import { NULL, ORGANIZATION, owner } from "./callers";
 import { PLAIN } from "./github-pipeline";
+import { isTestSyncedCaller, seedSyncedCallerToken } from "./synced-session-fixture";
 
 /**
  * An organization's server over two workflows and three connectors that are made here: they answer what a test says, and
@@ -213,10 +216,30 @@ export const start = async (server: Server) => {
     return answer(args);
   };
   const graph = graphOf(server);
-  const app = convexTest(defineSchema({ ...resourceTables, ...computeLauncherTables, ...spendingLimitTables, ...workflowAdmissionTables }), {
-    "./convex/_generated/api.ts": nothing,
-    "./convex/workflows.ts": () => Promise.resolve(functionsOf(server)),
-  });
+  const app = convexTest(
+    defineSchema({
+      ...resourceTables,
+      ...computeLauncherTables,
+      ...spendingLimitTables,
+      ...workflowAdmissionTables,
+      ...sessionSyncTables,
+      ...teamTables,
+    }),
+    {
+      "./convex/_generated/api.ts": nothing,
+      "./convex/workflows.ts": () => Promise.resolve(functionsOf(server)),
+      "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+      "./convex/teams.ts": () =>
+        Promise.resolve(
+          teamFunctions({
+            organization: ORGANIZATION,
+            policy: createTeamPolicy(ORGANIZATION, []),
+            connectors: [],
+            components: {},
+          }),
+        ),
+    },
+  );
   /** The platform's component of one workflow. */
   const register = (name: string, registered: () => unknown) =>
     app.registerComponent(name, defineSchema({}), {
@@ -366,13 +389,35 @@ export const start = async (server: Server) => {
     for (const row of server.spending) await db.insert("spendingLimit", { ...row });
   });
 
-  /** The functions as one caller reaches them: with their token, or with none. The server's own code calls the internal ones. */
-  const as = (maybeIdentity: Option.Option<object>) => {
-    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
+  /** The functions as one caller reaches them: with their synced session or pipeline token, or with none. */
+  const as = (maybeIdentity: Option.Option<object>, internal = false) => {
+    const resolveCall = async (args: object) => {
+      if (internal) return { caller: app, args: { ...args } };
+      if (Option.isSome(maybeIdentity) && isTestSyncedCaller(maybeIdentity.value)) {
+        const sessionToken = await seedSyncedCallerToken(app.run.bind(app), maybeIdentity.value, ORGANIZATION);
+        return { caller: app, args: { ...args, sessionToken } };
+      }
+      return {
+        caller: Option.match(maybeIdentity, {
+          onNone: () => app,
+          onSome: (identity) => app.withIdentity(identity),
+        }),
+        args: { ...args, sessionToken: "invalid" },
+      };
+    };
     return {
-      read: (name: string, args: object = {}): Promise<unknown> => caller.query(makeFunctionReference<"query">(`workflows:${name}`), { ...args }),
-      change: (name: string, args: object = {}): Promise<unknown> => caller.mutation(makeFunctionReference<"mutation">(`workflows:${name}`), { ...args }),
-      act: (name: string, args: object = {}): Promise<unknown> => caller.action(makeFunctionReference<"action">(`workflows:${name}`), { ...args }),
+      read: async (name: string, args: object = {}): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.query(makeFunctionReference<"query">(`workflows:${name}`), withAuth);
+      },
+      change: async (name: string, args: object = {}): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.mutation(makeFunctionReference<"mutation">(`workflows:${name}`), withAuth);
+      },
+      act: async (name: string, args: object = {}): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.action(makeFunctionReference<"action">(`workflows:${name}`), withAuth);
+      },
     };
   };
   const rows = async () =>
@@ -384,7 +429,17 @@ export const start = async (server: Server) => {
       Array.findLast(calls, ({ name, args }) => name === "allow" && isOn(connection, args)),
       ({ args }) => args,
     );
-  return { app, calls, oldestTakeableCalls, asked, rows, grantsOn, as, ...as(Option.none()), owner: as(Option.some(owner)) };
+  return {
+    app,
+    calls,
+    oldestTakeableCalls,
+    asked,
+    rows,
+    grantsOn,
+    as,
+    ...as(Option.none(), true),
+    owner: as(Option.some(owner)),
+  };
 };
 const isOn = (connection: string, args: unknown): boolean =>
   Option.exists(Schema.decodeUnknownOption(Schema.Struct({ connection: Schema.String }))(args), (one) => one.connection === connection);

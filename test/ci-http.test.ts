@@ -3,7 +3,16 @@ import { defineSchema, httpRouter } from "convex/server";
 import { convexTest } from "convex-test";
 import { Option, Struct } from "effect";
 import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims";
-import { CI_CALLER_PATH, CI_HTTP_DEFAULTS, ciArguments, ciOperation, ciPipelineOperation, installCiHttp, type CiHttpInput } from "../app/ci-gate/http";
+import {
+  CI_CALLER_PATH,
+  CI_HTTP_DEFAULTS,
+  ciArguments,
+  ciOperation,
+  ciPipelineOperation,
+  installCiHttp,
+  verifiedPipelineIdentity,
+  type CiHttpInput,
+} from "../app/ci-gate/http";
 import { PREPARATION_CALLBACK } from "../app/dependencies/lock-preparation";
 import { buildJob, deployJob, GITHUB_OWNER_ID, NULL, ORGANIZATION, pullRequestJob } from "./callers";
 import { GITHUB_ACTIONS_JWKS_URL, WITH_GITHUB } from "./github-pipeline";
@@ -41,9 +50,17 @@ const ANY = "/ci/any";
 const start = (change: (usual: CiHttpInput) => CiHttpInput = (usual) => usual) => {
   const calls: Array<object> = [];
   const http = httpRouter();
-  const checks = { name: ciArguments.string, note: ciArguments.optionalString, value: ciArguments.any, extra: ciArguments.optional };
-  const answer = async (ctx: { readonly auth: { readonly getUserIdentity: () => Promise<unknown> } }, args: { readonly name: string }): Promise<unknown> => {
-    calls.push({ args, identity: await ctx.auth.getUserIdentity() });
+  const checks = {
+    name: ciArguments.string,
+    note: ciArguments.optionalString,
+    value: ciArguments.any,
+    extra: ciArguments.optional,
+  };
+  const answer = async (ctx: Parameters<typeof verifiedPipelineIdentity>[0], args: { readonly name: string }): Promise<unknown> => {
+    calls.push({
+      args,
+      identity: Option.getOrThrow(verifiedPipelineIdentity(ctx)),
+    });
     if (args.name === "nothing") return;
     return args.name === "null" ? NULL : { name: args.name };
   };

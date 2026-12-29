@@ -1,9 +1,12 @@
+import { CI_HTTP_DEFAULTS, installCiHttp, sessionSyncFunctions, sessionSyncTables, teamTables, teamFunctions, createTeamPolicy } from "../app/index";
+import { seedSyncedCallerToken } from "./synced-session-fixture";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   actionGeneric,
   componentsGeneric,
   defineSchema,
   defineTable,
+  httpRouter,
   makeFunctionReference,
   mutationGeneric,
   queryGeneric,
@@ -34,6 +37,7 @@ import {
   SERVER,
   start,
   tokenOf,
+  PIPELINE_KEYS,
   type Connector,
   type Server,
 } from "./connector-server";
@@ -707,10 +711,35 @@ describe("CI telemetry single-call grant on observability.metric ingestBatch (id
       installed: [GITHUB, MAPLE],
       components: componentsGeneric(),
     });
-    const app = convexTest(defineSchema({ ...connectorCliTables, ...resourceTables }), {
-      "./convex/_generated/api.ts": () => Promise.resolve({}),
-      "./convex/connectors.ts": () => Promise.resolve(functions),
+    const routes = httpRouter();
+    installCiHttp(routes, {
+      ...CI_HTTP_DEFAULTS,
+      organization: ORGANIZATION,
+      installed: [GITHUB, MAPLE],
+      operations: functions.ci,
+      maybePipelineJwks: Option.some(PIPELINE_KEYS),
     });
+    const app = convexTest(
+      defineSchema({
+        ...connectorCliTables,
+        ...resourceTables,
+        ...teamTables,
+        ...sessionSyncTables,
+      }),
+      {
+        "./convex/http.ts": async () => ({ default: routes }),
+        "./convex/sessionSync.ts": async () => sessionSyncFunctions({ organization: ORGANIZATION }),
+        "./convex/teams.ts": async () =>
+          teamFunctions({
+            organization: ORGANIZATION,
+            policy: createTeamPolicy(ORGANIZATION, []),
+            connectors: [],
+            components: {},
+          }),
+        "./convex/_generated/api.ts": () => Promise.resolve({}),
+        "./convex/connectors.ts": () => Promise.resolve(functions),
+      },
+    );
     const encodeNullExpiry = Schema.encodeSync(Schema.Struct({ expiresAt: Schema.OptionFromNullOr(Schema.Number) }));
     app.registerComponent("github", defineSchema({}), {
       "./github/_generated/api.ts": () => Promise.resolve({}),
@@ -833,14 +862,32 @@ describe("CI telemetry single-call grant on observability.metric ingestBatch (id
     const allowRef = makeFunctionReference<"action">("connectors:allow");
 
     // 1. Verified CI deploy job and build job ingest cicd metrics with zero manual grants and leave zero grants behind.
-    const deployResult = await app.withIdentity(deployJob).action(onRef, CICD_INGEST);
-    expect(deployResult).toMatchObject({ status: "answered", result: { status: "ingested", id: "cicd" } });
-    const buildResult = await app.withIdentity(buildJob).action(onRef, CICD_INGEST);
-    expect(buildResult).toMatchObject({ status: "answered", result: { status: "ingested", id: "cicd" } });
+    const ciOn = async (job: typeof buildJob, args: object) => {
+      const response = await app.fetch(CI_ON_PATH, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${await tokenOf(job)}` },
+        body: JSON.stringify(args),
+      });
+      return response.json();
+    };
+    const sessionToken = await seedSyncedCallerToken(app.run, owner, ORGANIZATION);
+    const deployResult = await ciOn(deployJob, CICD_INGEST);
+    expect(deployResult).toMatchObject({
+      status: "answered",
+      result: { status: "ingested", id: "cicd" },
+    });
+    const buildResult = await ciOn(buildJob, CICD_INGEST);
+    expect(buildResult).toMatchObject({
+      status: "answered",
+      result: { status: "ingested", id: "cicd" },
+    });
     // Even if ingestBatch throws mid-flight, the ephemeral grant is still revoked in finally.
-    await expect(app.withIdentity(deployJob).action(onRef, { ...CICD_INGEST, args: { id: "cicd", shouldThrow: true } })).rejects.toThrow(
-      /upstream ingest exploded/,
-    );
+    await expect(
+      ciOn(deployJob, {
+        ...CICD_INGEST,
+        args: { id: "cicd", shouldThrow: true },
+      }),
+    ).rejects.toThrow(/upstream ingest exploded/);
     const remainingAfterCi = await app.run(
       async (ctx) =>
         await ctx.runQuery(componentFunction<"query">(componentsGeneric(), { mount: "observabilityMaple", module: "connection", name: "allGrants" }), {}),
@@ -848,13 +895,21 @@ describe("CI telemetry single-call grant on observability.metric ingestBatch (id
     expect(remainingAfterCi).toEqual([]);
 
     // 2. Non-cicd metric ingestBatch and metric list remain refused for CI jobs without explicit grants.
-    const nonCicd = await app.withIdentity(deployJob).action(onRef, { ...CICD_INGEST, args: { id: "prod" } });
+    const nonCicd = await ciOn(deployJob, {
+      ...CICD_INGEST,
+      args: { id: "prod" },
+    });
     expect(nonCicd).toMatchObject(refusal('repository:42 has no grant of "ingest" on the metric "prod"'));
-    const ciList = await app.withIdentity(deployJob).action(onRef, { provider: "observability", resource: "metric", action: "list" });
+    const ciList = await ciOn(deployJob, {
+      provider: "observability",
+      resource: "metric",
+      action: "list",
+    });
     expect(ciList).toMatchObject(refusal('repository:42 has no grant of "read" on the metric "*"'));
 
     // 3. Organization owner still needs an explicit grant (or team grant) to list metrics, and succeeds once granted via connectors:allow.
-    const ownerBeforeGrant = await app.withIdentity(owner).action(onRef, {
+    const ownerBeforeGrant = await app.action(onRef, {
+      sessionToken,
       provider: "observability",
       resource: "metric",
       action: "list",
@@ -862,12 +917,14 @@ describe("CI telemetry single-call grant on observability.metric ingestBatch (id
     });
     expect(ownerBeforeGrant).toMatchObject(refusal('account:account-owner has no grant of "read" on the metric "*"'));
 
-    await app.withIdentity(owner).action(allowRef, {
+    await app.action(allowRef, {
+      sessionToken,
       connection: "observabilityMaple:m-1",
       holder: { account: "self" },
       grants: [{ resourceType: "metric", instance: "*", permission: "read" }],
     });
-    const ownerAfterGrant = await app.withIdentity(owner).action(onRef, {
+    const ownerAfterGrant = await app.action(onRef, {
+      sessionToken,
       provider: "observability",
       resource: "metric",
       action: "list",

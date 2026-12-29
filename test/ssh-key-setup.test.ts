@@ -13,7 +13,8 @@ import {
   type ConnectorSystem,
 } from "jive-abstract-connector";
 import { v } from "convex/values";
-import { WORKER_ISSUER } from "@jive-sh/workflow-platform";
+import { sessionSyncFunctions, createTeamPolicy, teamFunctions } from "../app/index";
+import { seedSyncedSession, SEED_SYNCED_SESSION_DEFAULTS } from "./synced-session-fixture";
 import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims";
 import { findComponentFunction } from "../app/connectors/component-function";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
@@ -64,7 +65,6 @@ const identity: ConnectorIdentity = {
 };
 const GITHUB: InstalledConnector = { ...PLAIN, mount: "github", identity };
 
-const person = (role: string, organization = ORGANIZATION) => ({ issuer: WORKER_ISSUER, subject: `account-${role}`, organization, role });
 const action = (name: string) => makeFunctionReference<"action", Record<string, unknown>, unknown>(name);
 const query = (name: string) => makeFunctionReference<"query", Record<string, unknown>, unknown>(name);
 const componentAction = (mount: string, module: string, name: string) =>
@@ -121,6 +121,14 @@ const start = async (input: { readonly initializeKeys: boolean; readonly proves:
   const connector = defineConnector({ providers: [boxProvider], system, requireAccountActivation: () => false });
   const app = convexTest(schema, {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
+    "./convex/sessionSync.ts": async () => sessionSyncFunctions({ organization: ORGANIZATION }),
+    "./convex/teams.ts": async () =>
+      teamFunctions({
+        organization: ORGANIZATION,
+        policy: createTeamPolicy(ORGANIZATION, []),
+        connectors: [],
+        components: {},
+      }),
     "./convex/schema.ts": () => import("./keys/convex/schema"),
     "./convex/keys.ts": () => import("./keys/convex/keys"),
     "./convex/connectors.ts": () =>
@@ -150,13 +158,25 @@ const start = async (input: { readonly initializeKeys: boolean; readonly proves:
     return `github:${connection}`;
   };
 
+  const owner = await seedSyncedSession(app.run, {
+    ...SEED_SYNCED_SESSION_DEFAULTS,
+    organization: ORGANIZATION,
+    accountId: "owner",
+    isAdmin: true,
+  });
+  const member = await seedSyncedSession(app.run, {
+    ...SEED_SYNCED_SESSION_DEFAULTS,
+    organization: ORGANIZATION,
+    accountId: "member",
+  });
   const accounts = async (): Promise<ReadonlyArray<unknown>> => {
-    const { categories } = Schema.decodeUnknownSync(Groups)(await app.withIdentity(person("member")).query(query("connectors:groups"), {}));
+    const { categories } = Schema.decodeUnknownSync(Groups)(await app.query(query("connectors:groups"), { sessionToken: member }));
     return categories.flatMap(({ connectors }) => connectors).flatMap(({ connections }) => connections);
   };
 
-  const completeAs = (maybeIdentity: Option.Option<object>, connectionId: string) =>
-    Option.match(maybeIdentity, { onNone: () => app, onSome: (who) => app.withIdentity(who) }).action(action("connectors:completeSetupStep"), {
+  const completeAs = (role: "member" | "owner", connectionId: string) =>
+    app.action(action("connectors:completeSetupStep"), {
+      sessionToken: role === "owner" ? owner : member,
       connectionId,
       step: SSH_STEP,
     });
@@ -203,14 +223,14 @@ describe("OrganizationSshKey setup step wiring", () => {
     for (const row of before) expect(row).not.toHaveProperty("passkeySetup");
 
     // Non-owner is refused before connector runs.
-    expect(await completeAs(Option.some(person("member")), connectionId)).toEqual({
+    expect(await completeAs("member", connectionId)).toEqual({
       status: "refused",
       reason: "Only an owner of this organization may complete an account's setup.",
     });
     expect(receivedKeys).toEqual([]);
 
     // Owner gets connector's refusal when GitHub is missing a key.
-    expect(await completeAs(Option.some(person("owner")), connectionId)).toEqual({
+    expect(await completeAs("owner", connectionId)).toEqual({
       status: "refused",
       reason: "Missing Signing Key on GitHub",
     });
@@ -218,7 +238,9 @@ describe("OrganizationSshKey setup step wiring", () => {
 
     // Once GitHub has both keys, owner completes the step.
     allow = true;
-    expect(await completeAs(Option.some(person("owner")), connectionId)).toEqual({ status: "completed" });
+    expect(await completeAs("owner", connectionId)).toEqual({
+      status: "completed",
+    });
     expect(await accounts()).toMatchObject([
       {
         connectionId,
@@ -234,7 +256,7 @@ describe("OrganizationSshKey setup step wiring", () => {
     const listed = await accounts();
     expect(listed).toMatchObject([{ status: { _tag: "SetupIncomplete", missing: [SSH_STEP] }, setup: [{ _tag: "OrganizationSshKey", step: SSH_STEP }] }]);
     expect(JSON.stringify(listed)).not.toContain("sshPublicKey");
-    expect(await completeAs(Option.some(person("owner")), connectionId)).toEqual({
+    expect(await completeAs("owner", connectionId)).toEqual({
       status: "refused",
       reason: "This organization has no SSH key yet.",
     });

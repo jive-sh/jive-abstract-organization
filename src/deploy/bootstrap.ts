@@ -4,7 +4,6 @@ import { ChildProcessSpawner } from "effect/process";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared/organization-ci";
 import { SESSION_SYNC_SECRET_VARIABLE } from "../shared/session-sync";
 import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE } from "../shared/source-repository";
-import { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../shared/worker-signing-key";
 import { writeBootstrapTemplate } from "./bootstrap-template";
 import { runCommand } from "./command";
 import { adminClient, CONNECTION_KEY_VARIABLE, convexCommand, newConnectionKey, pushConvex, type DeploymentTarget } from "./convex-deployer";
@@ -139,13 +138,6 @@ export const bootstrapOrganization = Effect.fn(function* (input: BootstrapOrgani
 
   if (!variables.has(CONNECTION_KEY_VARIABLE)) {
     yield* command(["env", "set", CONNECTION_KEY_VARIABLE], "Could not initialize the Convex connection key.", Option.some(newConnectionKey()));
-  }
-  if (!variables.has(WORKER_SIGNING_KEY_VARIABLE)) {
-    yield* command(
-      ["env", "set", WORKER_SIGNING_KEY_VARIABLE],
-      "Could not initialize the Convex worker signing key.",
-      Option.some(Redacted.make(yield* Effect.promise(newWorkerSigningKey))),
-    );
   }
   const maybeSyncSecret = "maybeSessionSyncSecret" in input ? input.maybeSessionSyncSecret : Option.none<Redacted.Redacted<string>>();
   if (Option.isSome(maybeSyncSecret)) {

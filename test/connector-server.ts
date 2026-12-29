@@ -8,17 +8,21 @@ import {
   queryGeneric,
   type GenericSchema,
 } from "convex/server";
+import { v } from "convex/values";
 import { convexTest } from "convex-test";
 import { Array, Option, Predicate, Record } from "effect";
 import type { ConnectorConnectDeclaration } from "jive-abstract-connector";
 import { githubIdentity } from "jive-connector-github";
 import { CI_HTTP_DEFAULTS, installCiHttp } from "../app/ci-gate/http";
-import { connectorCliTables } from "../app/connectors/cli-tables";
+import { CI_DISCOVER_PATH, CI_ON_PATH, connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import type { InstalledConnector } from "../app/connectors/inventory";
 import { resourceTables } from "@jive-sh/workflow-platform";
-import { ORGANIZATION, NULL, owner, member, buildJob } from "./callers";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
+import { ORGANIZATION, NULL, owner, member } from "./callers";
 import { PLAIN } from "./github-pipeline";
+import { isTestSyncedCaller, seedSyncedCallerToken } from "./synced-session-fixture";
 
 /**
  * An organization's server as the command line and CI jobs reach it: the organization's own functions over its tables,
@@ -27,10 +31,10 @@ import { PLAIN } from "./github-pipeline";
 const RSA = { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" };
 const keys = await crypto.subtle.generateKey(RSA, true, ["sign", "verify"]);
 const KEY = { alg: "RS256", kid: "ci-key-1" };
-const PIPELINE_KEYS = `data:application/json,${encodeURIComponent(JSON.stringify({ keys: [{ ...(await crypto.subtle.exportKey("jwk", keys.publicKey)), ...KEY, use: "sig" }] }))}`;
+export const PIPELINE_KEYS = `data:application/json,${encodeURIComponent(JSON.stringify({ keys: [{ ...(await crypto.subtle.exportKey("jwk", keys.publicKey)), ...KEY, use: "sig" }] }))}`;
 const encoded = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
 /** A job's token as GitHub Actions signs it for this organization. */
-export const tokenOf = async ({ issuer, subject, ...claims }: typeof buildJob): Promise<string> => {
+export const tokenOf = async ({ issuer, subject, ...claims }: Record<string, unknown> & { issuer: string; subject: string }): Promise<string> => {
   const unsigned = `${encoded({ ...KEY, typ: "JWT" })}.${encoded({ ...claims, iss: issuer, sub: subject, aud: `jive-organization:${ORGANIZATION}`, exp: Math.floor(Date.now() / 1000) + 300 })}`;
   return `${unsigned}.${Buffer.from(await crypto.subtle.sign(RSA.name, keys.privateKey, new TextEncoder().encode(unsigned))).toString("base64url")}`;
 };
@@ -80,7 +84,12 @@ const provided = (provider: string, resourceTypes: ReadonlyArray<ReturnType<type
 
 export interface Connector {
   readonly types: ReadonlyArray<
-    { readonly provider: string; readonly type: string } | { readonly provider: string; readonly type: string; readonly permissions: ReadonlyArray<string> }
+    | { readonly provider: string; readonly type: string }
+    | {
+        readonly provider: string;
+        readonly type: string;
+        readonly permissions: ReadonlyArray<string>;
+      }
   >;
   /** What it answers to `connection.schema`: none for a connector that has no such function. */
   readonly maybeSchema: Option.Option<() => unknown>;
@@ -188,10 +197,24 @@ export const start = async (server: Server) => {
     operations: functions.ci,
     maybePipelineJwks: Option.some(PIPELINE_KEYS),
   });
-  const tables: GenericSchema = Option.isSome(server.maybeRows) ? { ...connectorCliTables, ...resourceTables } : {};
+  const tables: GenericSchema = {
+    ...sessionSyncTables,
+    ...teamTables,
+    ...(Option.isSome(server.maybeRows) ? { ...connectorCliTables, ...resourceTables } : {}),
+  };
   const app = convexTest(defineSchema(tables), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
     "./convex/connectors.ts": () => Promise.resolve(functions),
+    "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+    "./convex/teams.ts": () =>
+      Promise.resolve(
+        teamFunctions({
+          organization: ORGANIZATION,
+          policy: createTeamPolicy(ORGANIZATION, []),
+          connectors: [],
+          components: {},
+        }),
+      ),
     "./convex/http.ts": () => Promise.resolve({ default: routes }),
     ...Record.getSomes({
       "./convex/dependencies.ts": Option.map(
@@ -199,9 +222,16 @@ export const start = async (server: Server) => {
         ({ additions, add }) =>
           () =>
             Promise.resolve({
-              additions: queryGeneric({ args: {}, handler: () => additions }),
+              additions: queryGeneric({
+                args: { sessionToken: v.string() },
+                handler: () => additions,
+              }),
               add: actionGeneric((_ctx, args: Readonly<Record<string, unknown>>) => {
-                calls.push({ mount: "dependencies", name: "add", args });
+                calls.push({
+                  mount: "dependencies",
+                  name: "add",
+                  args: { package: args["package"] },
+                });
                 return add;
               }),
             }),
@@ -286,15 +316,53 @@ export const start = async (server: Server) => {
       for (const table of Object.keys(rows).filter(isTable)) for (const row of rows[table]) await db.insert(table, { ...row });
     });
   }
-  /** The functions as one caller reaches them: with their token, or with none. */
+  /** The functions as one caller reaches them: with their synced session or pipeline token, or with none. */
   const as = (maybeIdentity: Option.Option<object>) => {
-    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
+    const ci = async (path: string, args: object) => {
+      const identity = Option.getOrThrow(maybeIdentity);
+      if (!("issuer" in identity && typeof identity.issuer === "string" && "subject" in identity && typeof identity.subject === "string"))
+        return refusal("No pipeline job.");
+      const token = await tokenOf({
+        ...identity,
+        issuer: identity.issuer,
+        subject: identity.subject,
+      });
+      const response = await app.fetch(path, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        body: JSON.stringify(args),
+      });
+      return response.json();
+    };
+    const isJob = Option.exists(maybeIdentity, (one) => "repository_id" in one);
+    const resolveCall = async (args: object) => {
+      if (Option.isSome(maybeIdentity) && isTestSyncedCaller(maybeIdentity.value)) {
+        const sessionToken = await seedSyncedCallerToken(app.run.bind(app), maybeIdentity.value, ORGANIZATION);
+        return { caller: app, args: { ...args, sessionToken } };
+      }
+      return {
+        caller: Option.match(maybeIdentity, {
+          onNone: () => app,
+          onSome: (identity) => app.withIdentity(identity),
+        }),
+        args: { ...args, sessionToken: "invalid" },
+      };
+    };
     return {
-      discover: (): Promise<unknown> => caller.query(makeFunctionReference<"query">("connectors:discover"), {}),
-      change: (name: "setProviderDefault" | "clearProviderDefault" | "setBinding" | "removeBinding", args: object): Promise<unknown> =>
-        caller.mutation(makeFunctionReference<"mutation">(`connectors:${name}`), { ...args }),
-      act: (name: "connect" | "pollConnect" | "disconnect" | "allow" | "on", args: object): Promise<unknown> =>
-        caller.action(makeFunctionReference<"action">(`connectors:${name}`), { ...args }),
+      discover: async (): Promise<unknown> => {
+        if (isJob) return ci(CI_DISCOVER_PATH, {});
+        const { caller, args } = await resolveCall({});
+        return caller.query(makeFunctionReference<"query">("connectors:discover"), args);
+      },
+      change: async (name: "setProviderDefault" | "clearProviderDefault" | "setBinding" | "removeBinding", args: object): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.mutation(makeFunctionReference<"mutation">(`connectors:${name}`), withAuth);
+      },
+      act: async (name: "connect" | "pollConnect" | "disconnect" | "allow" | "on", args: object): Promise<unknown> => {
+        if (isJob && name === "on") return ci(CI_ON_PATH, args);
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.action(makeFunctionReference<"action">(`connectors:${name}`), withAuth);
+      },
     };
   };
   /** The rows of one table, without what Convex adds and when they were written. */

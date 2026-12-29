@@ -175,9 +175,16 @@ describe("the callback a pipeline returns its answer to", () => {
   const identity = { issuer: GITHUB_ACTIONS_ISSUER, subject: "fixture dispatch", tokenIdentifier: "x", iat: 1, ...CLAIMS };
   const returned = async (maybeIdentity: Option.Option<object>, answer: object) => {
     const { app, change, answers } = start(SERVER);
-    await change("bindLockRun", { ...Struct.omit(RUN, ["expiresAt"]), expiresAt: Date.now() + 60_000 });
-    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (one) => app.withIdentity(one) });
-    const said: unknown = await caller.action(makeFunctionReference<"action">("callback:take"), { ...answer });
+    await change("bindLockRun", {
+      ...Struct.omit(RUN, ["expiresAt"]),
+      expiresAt: Date.now() + 60_000,
+    });
+    const claims = Option.getOrElse(maybeIdentity, () => ({
+      issuer: "",
+      subject: "",
+      tokenIdentifier: "",
+    }));
+    const said: unknown = await app.action(makeFunctionReference<"action">("callback:take"), { identity: claims, answer });
     return { said, kept: Array.getSomes(await answers()).length };
   };
 

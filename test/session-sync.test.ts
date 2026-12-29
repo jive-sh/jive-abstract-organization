@@ -1,13 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { WORKER_ACCESS_DEFAULTS, WORKER_ISSUER, computeLauncherTables, workerFunctions, workerHttp, workerOf, workerTables } from "@jive-sh/workflow-platform";
+import { WORKER_ACCESS_DEFAULTS, computeLauncherTables, workerFunctions, workerHttp, workerTables } from "@jive-sh/workflow-platform";
 import { defineSchema, httpRouter, internalMutationGeneric, internalQueryGeneric, makeFunctionReference } from "convex/server";
 import { v } from "convex/values";
 import { convexTest } from "convex-test";
 import { Option } from "effect";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { organizationAuthConfig } from "../app/auth-config";
-import { callerOf, resolvePersonCaller } from "../app/callers";
+import { resolvePersonCaller } from "../app/callers";
 import {
   DEFAULT_SESSION_SYNC_MODULE,
   SESSION_SYNC_PATH,
@@ -111,38 +110,13 @@ interface ListTeamsResult {
 const listTeamsRef = makeFunctionReference<"query", Record<string, unknown>, ListTeamsResult>("teams:listTeams");
 
 describe("Phase 1 dual-accept push-synced sessions and local authorization", () => {
-  test("Phase 1 keeps Jive legacy JWT providers in organizationAuthConfig and falls back only when sessionToken is omitted", async () => {
-    const config = organizationAuthConfig({ organization: ORG, installed: [] });
-    expect(config.providers.some((p) => p.issuer === WORKER_ISSUER)).toBe(true);
-
+  test("Convex identity cannot substitute for a missing, invalid or revoked session", async () => {
     const legacyOwner = {
-      issuer: WORKER_ISSUER,
+      issuer: "https://api.jive.sh",
       subject: "acc_legacy_owner",
       organization: ORG,
-      role: "owner" as const,
+      role: "owner",
     };
-    const callerAnswer = callerOf(Option.some(legacyOwner), {
-      organization: ORG,
-      maybeGithubOwnerId: Option.none(),
-      now: Date.now(),
-      pipelineIdentities: [],
-    });
-    expect(callerAnswer.status).toBe("allowed");
-
-    const maybeLegacyWorker = Option.some({
-      issuer: WORKER_ISSUER,
-      organization: ORG,
-      purpose: "work",
-      device: "dev_1",
-      deviceName: "laptop",
-      workflows: ["flow"],
-    });
-    expect(workerOf(maybeLegacyWorker, { organization: ORG, purpose: "work", maybeOwnIssuer: Option.none() }).device).toBe("dev_1");
-
-    // CRITICAL Phase 1 invariant:
-    // - Omitting sessionToken falls back cleanly to legacy ES256 person JWT.
-    // - Supplying an explicit invalid/revoked/expired sessionToken REFUSES immediately and NEVER falls back to JWT,
-    //   even when a valid legacy ES256 owner JWT is ALSO present on ctx.auth!
     const nowRef = { value: Date.now() };
     const t = setupConvex(nowRef);
     const validToken = await seedSyncedSession(t.run, {
@@ -155,12 +129,10 @@ describe("Phase 1 dual-accept push-synced sessions and local authorization", () 
 
     const asLegacyOwner = t.withIdentity(legacyOwner);
 
-    // 1. Omitted sessionToken -> falls back to legacy JWT
-    const fallbackResult = await asLegacyOwner.query(listTeamsRef, {});
-    expect(fallbackResult.canManage).toBe(false); // acc_synced is already admin in DB, so legacy owner has no DB team
-
-    // 2. Valid sessionToken -> uses synced session (even when a different legacy JWT is attached)
-    const syncedResult = await asLegacyOwner.query(listTeamsRef, { sessionToken: validToken });
+    await expect(asLegacyOwner.query(listTeamsRef, {})).rejects.toThrow();
+    const syncedResult = await asLegacyOwner.query(listTeamsRef, {
+      sessionToken: validToken,
+    });
     expect(syncedResult.callerTeams).toEqual([ADMIN_TEAM]);
     expect(syncedResult.canManage).toBe(true);
 
@@ -193,8 +165,11 @@ describe("Phase 1 dual-accept push-synced sessions and local authorization", () 
       t.run((ctx) =>
         resolveSyncedSession(
           ctx,
-          { organization: ORG, maybeSessionToken: Option.some(token) },
-          { sessionSyncModule: DEFAULT_SESSION_SYNC_MODULE, maybeNow: Option.some(at) },
+          { organization: ORG, sessionToken: token },
+          {
+            sessionSyncModule: DEFAULT_SESSION_SYNC_MODULE,
+            maybeNow: Option.some(at),
+          },
         ),
       );
 
@@ -460,8 +435,11 @@ describe("Phase 1 dual-accept push-synced sessions and local authorization", () 
     const viewerCaller = await t.run((ctx) =>
       resolvePersonCaller(
         ctx,
-        { organization: ORG, maybeSessionToken: Option.some(viewerToken) },
-        { sessionSyncModule: DEFAULT_SESSION_SYNC_MODULE, maybeNow: Option.some(nowRef.value) },
+        { organization: ORG, sessionToken: viewerToken },
+        {
+          sessionSyncModule: DEFAULT_SESSION_SYNC_MODULE,
+          maybeNow: Option.some(nowRef.value),
+        },
       ),
     );
     expect(viewerCaller.status).toBe("refused");
@@ -608,10 +586,8 @@ describe("Phase 1 dual-accept push-synced sessions and local authorization", () 
     });
     expect(viewerFeedback.status).toBe(403);
 
-    // Phase 1 dual-accept for workers: omitted sessionToken still accepts legacy worker JWT,
-    // while explicit invalid sessionToken NEVER falls back to legacy worker JWT!
     const asLegacyWorker = t.withIdentity({
-      issuer: WORKER_ISSUER,
+      issuer: "https://api.jive.sh",
       subject: "acc_legacy",
       organization: ORG,
       purpose: "work",
@@ -619,10 +595,12 @@ describe("Phase 1 dual-accept push-synced sessions and local authorization", () 
       deviceName: "legacy-laptop",
       workflows: ["skillRefinement"],
     });
-    expect(await asLegacyWorker.query(makeFunctionReference<"query">("workers:budgets"), {})).toEqual([
-      { workflow: "skillRefinement", budgets: { agents: 2, cpu: 2 } },
-    ]);
-    await expect(asLegacyWorker.query(makeFunctionReference<"query">("workers:budgets"), { sessionToken: "jive_org_invalid_no_fallback" })).rejects.toThrow();
+    await expect(asLegacyWorker.query(makeFunctionReference<"query">("workers:budgets"), {})).rejects.toThrow();
+    await expect(
+      asLegacyWorker.query(makeFunctionReference<"query">("workers:budgets"), {
+        sessionToken: "jive_org_invalid_no_fallback",
+      }),
+    ).rejects.toThrow();
 
     // Revoking builder's session immediately cuts off both workers:budgets and /worker/feedback
     await t.fetch(

@@ -1,9 +1,12 @@
+import { getWorkerSessionToken, SESSION_SYNC_SECRET_VARIABLE } from "../app/session-sync/crypto";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   defineSchema,
   getFunctionName,
   makeFunctionReference,
   type DefaultFunctionArgs,
+  type FunctionReference,
+  type FunctionReturnType,
   type FunctionVisibility,
   type RegisteredAction,
   type RegisteredMutation,
@@ -25,11 +28,14 @@ import {
   SSH_KEY_COMMENT,
   sshKeyBinding,
 } from "../app/keys/index";
-import { WORKER_ISSUER, workflowHolder } from "@jive-sh/workflow-platform";
+import { workflowHolder } from "@jive-sh/workflow-platform";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
 import { GITHUB_ACTIONS_ISSUER } from "./github-pipeline";
 import * as keys from "./keys/convex/keys";
 import * as keysNoWorkers from "./keys/convex/keysNoWorkers";
 import schema from "./keys/convex/schema";
+import { SYNCED_CALLER_DEFAULTS, isTestSyncedCaller, seedSyncedCallerToken, syncedCaller } from "./synced-session-fixture";
 
 const ORGANIZATION = "acme";
 const OWN_ISSUER = "https://acme.convex.site";
@@ -41,6 +47,14 @@ const appModules: Readonly<Record<string, () => Promise<unknown>>> = {
   "./convex/schema.ts": async () => ({ default: schema }),
   "./convex/keys.ts": async () => keys,
   "./convex/keysNoWorkers.ts": async () => keysNoWorkers,
+  "./convex/sessionSync.ts": async () => sessionSyncFunctions({ organization: ORGANIZATION }),
+  "./convex/teams.ts": async () =>
+    teamFunctions({
+      organization: ORGANIZATION,
+      policy: createTeamPolicy(ORGANIZATION, []),
+      connectors: [],
+      components: {},
+    }),
 };
 
 const actionOf = <Args extends DefaultFunctionArgs, Answer>(name: string, _fn: RegisteredAction<FunctionVisibility, Args, Promise<Answer>>) =>
@@ -69,15 +83,16 @@ const fnNoWorkers = {
   signPasskeyAssertion: actionOf("keysNoWorkers:signPasskeyAssertion", keysNoWorkers.signPasskeyAssertion),
 };
 
-const person = (account: string, role: string, organization = ORGANIZATION) => ({
-  issuer: WORKER_ISSUER,
-  subject: account,
-  organization,
-  role,
-});
+const person = (account: string, role: string, organization = ORGANIZATION) =>
+  syncedCaller({
+    ...SYNCED_CALLER_DEFAULTS,
+    accountId: account,
+    organization,
+    isAdmin: role === "owner",
+  });
 
-const jiveWorker = (workflows: Array<string>, purpose = "work", organization = ORGANIZATION, device = "device-1") => ({
-  issuer: WORKER_ISSUER,
+const legacyJiveWorker = (workflows: Array<string>, purpose = "work", organization = ORGANIZATION, device = "device-1") => ({
+  issuer: "https://api.jive.sh",
   subject: device,
   organization,
   purpose,
@@ -86,7 +101,7 @@ const jiveWorker = (workflows: Array<string>, purpose = "work", organization = O
   workflows,
 });
 
-const managedWorker = (workflows: Array<string>, organization = ORGANIZATION, device = "device-1") => ({
+const legacyManagedWorker = (workflows: Array<string>, organization = ORGANIZATION, device = "device-1") => ({
   issuer: OWN_ISSUER,
   subject: device,
   organization,
@@ -97,14 +112,11 @@ const managedWorker = (workflows: Array<string>, organization = ORGANIZATION, de
   workflows,
 });
 
-const computeWorker = (workflow: string, workerId = "pool/w1", organization = ORGANIZATION) => ({
-  issuer: OWN_ISSUER,
-  subject: `compute:${workerId}`,
-  organization,
-  purpose: "work",
-  device: `compute:${workerId}`,
-  deviceName: `compute worker ${workerId}`,
-  workflows: [workflow],
+const computeWorker = (workflow: string, worker = "pool/w1", organization = ORGANIZATION) => ({ worker, workflow, organization });
+const ComputeScope = Schema.Struct({
+  worker: Schema.String,
+  workflow: Schema.String,
+  organization: Schema.String,
 });
 
 const githubJob = {
@@ -169,8 +181,34 @@ const verifySshSignature = async (publicKeyLine: string, data: ArrayBuffer, wire
 const start = () => convexTest(schema, { ...appModules });
 let t = start();
 
-const owner = () => t.withIdentity(person("account-owner", "owner"));
-const member = () => t.withIdentity(person("account-member", "member"));
+const asCaller = (app: ReturnType<typeof start>, identity: object) => {
+  const token = async () => {
+    if (isTestSyncedCaller(identity)) return seedSyncedCallerToken(app.run, identity, ORGANIZATION);
+    const maybeScope = Schema.decodeUnknownOption(ComputeScope)(identity);
+    if (Option.isNone(maybeScope)) return "invalid";
+    const maybeLaunch = Option.fromNullOr(
+      await app.run(({ db }) =>
+        db
+          .query("computeLaunches")
+          .withIndex("by_worker", (q) => q.eq("worker", maybeScope.value.worker))
+          .unique(),
+      ),
+    );
+    return getWorkerSessionToken({
+      ...maybeScope.value,
+      expiresAt: Option.match(maybeLaunch, { onNone: () => Date.now() + 60000, onSome: (launch) => launch.deadline }),
+    });
+  };
+  return {
+    query: async <F extends FunctionReference<"query", FunctionVisibility>>(ref: F, args: Omit<F["_args"], "sessionToken">): Promise<FunctionReturnType<F>> =>
+      app.query(makeFunctionReference<"query", DefaultFunctionArgs, FunctionReturnType<F>>(getFunctionName(ref)), { ...args, sessionToken: await token() }),
+    action: async <F extends FunctionReference<"action", FunctionVisibility>>(ref: F, args: Omit<F["_args"], "sessionToken">): Promise<FunctionReturnType<F>> =>
+      app.action(makeFunctionReference<"action", DefaultFunctionArgs, FunctionReturnType<F>>(getFunctionName(ref)), { ...args, sessionToken: await token() }),
+  };
+};
+
+const owner = () => asCaller(t, person("account-owner", "owner"));
+const member = () => asCaller(t, person("account-member", "member"));
 
 /** A launch as the platform records one for a machine of the publishing workflow that runs now. */
 const runningLaunch = (worker: string) => ({
@@ -187,13 +225,13 @@ const runningLaunch = (worker: string) => ({
 
 beforeEach(() => {
   process.env["CONNECTION_KEY"] = makeConnectionKey(1);
-  process.env["CONVEX_SITE_URL"] = OWN_ISSUER;
+  process.env[SESSION_SYNC_SECRET_VARIABLE] = crypto.randomUUID();
   t = start();
 });
 
 afterEach(() => {
   delete process.env["CONNECTION_KEY"];
-  delete process.env["CONVEX_SITE_URL"];
+  delete process.env[SESSION_SYNC_SECRET_VARIABLE];
 });
 
 describe("visibility and configuration", () => {
@@ -478,15 +516,24 @@ describe("SSH public key and signing", () => {
 describe("authentication and role/scope enforcement", () => {
   test("unauthenticated caller is refused on every public API", async () => {
     await t.action(fn.initialize, {});
-    const npm = await owner().action(fn.createPasskey, { rpId: "www.npmjs.com" });
-    expect(await tagOf(t.action(fn.createPasskey, { rpId: "github.com" }))).toBe("KeyAccessRefused");
-    expect(await tagOf(t.query(fn.lookupPasskey, { rpId: "www.npmjs.com" }))).toBe("KeyAccessRefused");
-    expect(await tagOf(t.query(fn.listPasskeys, {}))).toBe("KeyAccessRefused");
-    expect(await tagOf(t.action(fn.signPasskeyAssertion, { rpId: "www.npmjs.com", credentialId: npm.credentialId, signedBytes: bytes("a") }))).toBe(
-      "KeyAccessRefused",
-    );
-    expect(await tagOf(t.query(fn.sshPublicKey, {}))).toBe("KeyAccessRefused");
-    expect(await tagOf(t.action(fn.signWithSshKey, { data: bytes("a") }))).toBe("KeyAccessRefused");
+    const npm = await owner().action(fn.createPasskey, {
+      rpId: "www.npmjs.com",
+    });
+    expect(await tagOf(t.action(fn.createPasskey, { sessionToken: "", rpId: "github.com" }))).toBe("KeyAccessRefused");
+    expect(await tagOf(t.query(fn.lookupPasskey, { sessionToken: "", rpId: "www.npmjs.com" }))).toBe("KeyAccessRefused");
+    expect(await tagOf(t.query(fn.listPasskeys, { sessionToken: "" }))).toBe("KeyAccessRefused");
+    expect(
+      await tagOf(
+        t.action(fn.signPasskeyAssertion, {
+          sessionToken: "",
+          rpId: "www.npmjs.com",
+          credentialId: npm.credentialId,
+          signedBytes: bytes("a"),
+        }),
+      ),
+    ).toBe("KeyAccessRefused");
+    expect(await tagOf(t.query(fn.sshPublicKey, { sessionToken: "" }))).toBe("KeyAccessRefused");
+    expect(await tagOf(t.action(fn.signWithSshKey, { sessionToken: "", data: bytes("a") }))).toBe("KeyAccessRefused");
   });
 
   test("wrong organization is refused on every public API (person and worker tokens)", async () => {
@@ -494,11 +541,11 @@ describe("authentication and role/scope enforcement", () => {
     const npm = await owner().action(fn.createPasskey, { rpId: "www.npmjs.com" });
     for (const identity of [
       person("account-other", "owner", "other-org"),
-      jiveWorker(["publishing"], "work", "other-org"),
-      managedWorker(["publishing"], "other-org"),
+      legacyJiveWorker(["publishing"], "work", "other-org"),
+      legacyManagedWorker(["publishing"], "other-org"),
       computeWorker("publishing", "pool/w1", "other-org"),
     ]) {
-      const caller = t.withIdentity(identity);
+      const caller = asCaller(t, identity);
       expect(await tagOf(caller.action(fn.createPasskey, { rpId: "github.com" }))).toBe("KeyAccessRefused");
       expect(await tagOf(caller.query(fn.lookupPasskey, { rpId: "www.npmjs.com" }))).toBe("KeyAccessRefused");
       expect(await tagOf(caller.query(fn.listPasskeys, {}))).toBe("KeyAccessRefused");
@@ -526,14 +573,20 @@ describe("authentication and role/scope enforcement", () => {
     );
     expect(await tagOf(member().action(fn.signWithSshKey, { data: bytes("a") }))).toBe("KeyAccessRefused");
 
-    // Unknown role, GitHub Actions CI job, intake worker, and hybrid worker-with-role token are refused everywhere.
+    // Legacy Jive JWT, GitHub Actions CI job, legacy Jive/managed worker tokens are refused everywhere.
     for (const identity of [
-      person("account-viewer", "viewer"),
+      {
+        issuer: "https://api.jive.sh",
+        subject: "account-owner",
+        organization: ORGANIZATION,
+        role: "owner",
+      },
       githubJob,
-      jiveWorker(["publishing"], "intake"),
-      { ...person("account-owner", "owner"), purpose: "work", device: "d1", deviceName: "x", workflows: ["reviewing"] },
+      legacyJiveWorker(["publishing"], "work"),
+      legacyJiveWorker(["publishing"], "intake"),
+      legacyManagedWorker(["publishing"]),
     ]) {
-      const caller = t.withIdentity(identity);
+      const caller = asCaller(t, identity);
       expect(await tagOf(caller.action(fn.createPasskey, { rpId: "github.com" }))).toBe("KeyAccessRefused");
       expect(await tagOf(caller.query(fn.lookupPasskey, { rpId: "www.npmjs.com" }))).toBe("KeyAccessRefused");
       expect(await tagOf(caller.query(fn.listPasskeys, {}))).toBe("KeyAccessRefused");
@@ -545,7 +598,7 @@ describe("authentication and role/scope enforcement", () => {
     }
   });
 
-  test("scoped automated workers may look up and sign assertions only for authorized rpIds and live compute launches", async () => {
+  test("scoped automated compute workers may look up and sign assertions only for authorized rpIds and live compute launches", async () => {
     await t.action(fn.initialize, {});
     const npm = await owner().action(fn.createPasskey, { rpId: "www.npmjs.com" });
     const gh = await owner().action(fn.createPasskey, { rpId: "github.com" });
@@ -561,15 +614,9 @@ describe("authentication and role/scope enforcement", () => {
       await ctx.db.insert("computeLaunches", { ...otherOrganization, receipt: { ...otherOrganization.receipt, organization: "other-org" } });
     });
 
-    // Authorized Jive worker, managed worker, and live compute worker succeed on www.npmjs.com.
-    for (const identity of [
-      jiveWorker(["publishing"]),
-      managedWorker(["publishing"]),
-      computeWorker("publishing", "pool/w1"),
-      // A launch from before receipts, which named no organization.
-      computeWorker("publishing", "pool/no-receipt"),
-    ]) {
-      const worker = t.withIdentity(identity);
+    // Authorized live compute workers succeed on www.npmjs.com.
+    for (const identity of [computeWorker("publishing")]) {
+      const worker = asCaller(t, identity);
       expect(await worker.query(fn.lookupPasskey, { rpId: "www.npmjs.com" })).toEqual(npm);
       const payload = assertionFor("www.npmjs.com", "worker");
       const signed = await worker.action(fn.signPasskeyAssertion, {
@@ -591,15 +638,24 @@ describe("authentication and role/scope enforcement", () => {
     }
 
     // Worker for another workflow is refused on www.npmjs.com.
-    const otherWorkflow = t.withIdentity(jiveWorker(["reviewing"]));
+    const otherWorkflow = asCaller(t, computeWorker("reviewing", "pool/other-holder"));
     expect(await tagOf(otherWorkflow.query(fn.lookupPasskey, { rpId: "www.npmjs.com" }))).toBe("KeyAccessRefused");
     expect(await tagOf(otherWorkflow.action(fn.signPasskeyAssertion, { rpId: "www.npmjs.com", credentialId: npm.credentialId, signedBytes: bytes("a") }))).toBe(
       "KeyAccessRefused",
     );
 
     // Ended, expired, wrong-org-receipt, or missing compute worker launches are refused even with a valid token.
-    for (const workerId of ["pool/ended", "pool/removed", "pool/failing", "pool/expired", "pool/other-holder", "pool/other-org", "pool/missing"]) {
-      const deadCompute = t.withIdentity(computeWorker("publishing", workerId));
+    for (const workerId of [
+      "pool/no-receipt",
+      "pool/ended",
+      "pool/removed",
+      "pool/failing",
+      "pool/expired",
+      "pool/other-holder",
+      "pool/other-org",
+      "pool/missing",
+    ]) {
+      const deadCompute = asCaller(t, computeWorker("publishing", workerId));
       expect(await tagOf(deadCompute.query(fn.lookupPasskey, { rpId: "www.npmjs.com" }))).toBe("KeyAccessRefused");
       expect(await tagOf(deadCompute.action(fn.signPasskeyAssertion, { rpId: "www.npmjs.com", credentialId: npm.credentialId, signedBytes: bytes("a") }))).toBe(
         "KeyAccessRefused",
@@ -607,26 +663,65 @@ describe("authentication and role/scope enforcement", () => {
     }
 
     // Default module without workerPasskeyRpIds refuses every worker.
-    const workerOnDefault = t.withIdentity(jiveWorker(["publishing"]));
-    expect(await tagOf(workerOnDefault.query(fnNoWorkers.lookupPasskey, { rpId: "www.npmjs.com" }))).toBe("KeyAccessRefused");
+    const workerOnDefault = asCaller(t, computeWorker("publishing", "pool/w1"));
+    expect(
+      await tagOf(
+        workerOnDefault.query(fnNoWorkers.lookupPasskey, {
+          rpId: "www.npmjs.com",
+        }),
+      ),
+    ).toBe("KeyAccessRefused");
     expect(
       await tagOf(workerOnDefault.action(fnNoWorkers.signPasskeyAssertion, { rpId: "www.npmjs.com", credentialId: npm.credentialId, signedBytes: bytes("a") })),
     ).toBe("KeyAccessRefused");
   });
 
   test("compute worker fails closed when computeLauncherTables is absent from the organization schema", async () => {
-    const minimalSchema = defineSchema({ ...keyTables });
+    const minimalSchema = defineSchema({
+      ...keyTables,
+      ...sessionSyncTables,
+      ...teamTables,
+    });
     const minimal = convexTest(minimalSchema, {
       "./convex/_generated/api.ts": async () => ({}),
       "./convex/schema.ts": async () => ({ default: minimalSchema }),
       "./convex/keys.ts": async () => keys,
+      "./convex/sessionSync.ts": async () => sessionSyncFunctions({ organization: ORGANIZATION }),
+      "./convex/teams.ts": async () =>
+        teamFunctions({
+          organization: ORGANIZATION,
+          policy: createTeamPolicy(ORGANIZATION, []),
+          connectors: [],
+          components: {},
+        }),
     });
-    const npm = await minimal.withIdentity(person("account-owner", "owner")).action(fn.createPasskey, { rpId: "www.npmjs.com" });
-    const compute = minimal.withIdentity(computeWorker("publishing", "pool/w1"));
-    expect(await tagOf(compute.query(fn.lookupPasskey, { rpId: "www.npmjs.com" }))).toBe("KeyAccessRefused");
-    expect(await tagOf(compute.action(fn.signPasskeyAssertion, { rpId: "www.npmjs.com", credentialId: npm.credentialId, signedBytes: bytes("a") }))).toBe(
-      "KeyAccessRefused",
-    );
+    const sessionToken = await seedSyncedCallerToken(minimal.run, person("account-owner", "owner"), ORGANIZATION);
+    const npm = await minimal.action(fn.createPasskey, {
+      rpId: "www.npmjs.com",
+      sessionToken,
+    });
+    const compute = await getWorkerSessionToken({
+      ...computeWorker("publishing"),
+      expiresAt: Date.now() + 60000,
+    });
+    expect(
+      await tagOf(
+        minimal.query(fn.lookupPasskey, {
+          rpId: npm.rpId,
+          sessionToken: compute,
+        }),
+      ),
+    ).toBe("KeyAccessRefused");
+    expect(
+      await tagOf(
+        minimal.action(fn.signPasskeyAssertion, {
+          rpId: npm.rpId,
+          credentialId: npm.credentialId,
+          signedBytes: bytes("a"),
+          sessionToken: compute,
+        }),
+      ),
+    ).toBe("KeyAccessRefused");
   });
 });
 

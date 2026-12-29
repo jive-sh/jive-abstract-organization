@@ -407,7 +407,7 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
               calls.push({ args });
               let answer = "";
               if (first === "env" && second === "list") {
-                answer = "CONNECTION_KEY\nWORKER_SIGNING_KEY\n";
+                answer = "CONNECTION_KEY\n";
               }
               if (second === "connectors:serverEnvironment") answer = "[]";
               if (first === "function-spec") {
@@ -445,9 +445,18 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
       dependsOn: [],
       setup: {
         resources: {
-          repository: { provider: "git-host", resourceType: "repository", id: "jive-sh/jive", connector: "github.default" },
+          repository: {
+            provider: "git-host",
+            resourceType: "repository",
+            id: "jive-sh/jive",
+            connector: "github.default",
+          },
         },
-        args: { access: "public", workflowFile: "pipeline.yml", environment: "latest" },
+        args: {
+          access: "public",
+          workflowFile: "pipeline.yml",
+          environment: "latest",
+        },
       },
     },
   ];

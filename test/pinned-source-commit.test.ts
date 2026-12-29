@@ -1,3 +1,5 @@
+import { sessionSyncTables, teamTables, authorizeWorkerSession } from "../app/index";
+import { seedSyncedCallerToken } from "./synced-session-fixture";
 import { describe, expect, test } from "bun:test";
 import { computeLauncherTables, resourceTables, spendingLimitTables, workerFunctions, workerTables, workflowAdmissionTables } from "@jive-sh/workflow-platform";
 import { actionGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
@@ -56,15 +58,27 @@ const start = async () => {
 
   const access = {
     ...WORKER_SERVER.settings,
+    maybeAuthorizeSession: Option.some(authorizeWorkerSession()),
     organization: ORGANIZATION,
     module: "workers",
     workflows: workflowReferences,
   };
-  const app = convexTest(defineSchema({ ...resourceTables, ...computeLauncherTables, ...spendingLimitTables, ...workflowAdmissionTables, ...workerTables }), {
-    "./convex/_generated/api.ts": () => Promise.resolve({}),
-    "./convex/workflows.ts": () => Promise.resolve(functionsOf(declaresCode)),
-    "./convex/workers.ts": () => Promise.resolve(workerFunctions(access)),
-  });
+  const app = convexTest(
+    defineSchema({
+      ...resourceTables,
+      ...computeLauncherTables,
+      ...spendingLimitTables,
+      ...workflowAdmissionTables,
+      ...workerTables,
+      ...sessionSyncTables,
+      ...teamTables,
+    }),
+    {
+      "./convex/_generated/api.ts": () => Promise.resolve({}),
+      "./convex/workflows.ts": () => Promise.resolve(functionsOf(declaresCode)),
+      "./convex/workers.ts": () => Promise.resolve(workerFunctions(access)),
+    },
+  );
   for (const name of ["review", "tally"]) {
     app.registerComponent(name, defineSchema({}), {
       [`./${name}/_generated/api.ts`]: () => Promise.resolve({}),
@@ -112,13 +126,26 @@ const start = async () => {
       }),
   });
   await app.run(async ({ db }) => {
-    await db.insert("workerRuns", run({ device: worker.device }));
+    await db.insert("workerRuns", run({ device: Option.getOrThrow(worker.maybeDeviceId) }));
   });
 
-  const act = (name: string, args: object): Promise<unknown> => app.action(makeFunctionReference<"action">(`workflows:${name}`), { ...args });
-  const bind = (args: object): Promise<unknown> => app.mutation(makeFunctionReference<"mutation">("workflows:bindResource"), { ...args });
+  const act = (name: string, args: object): Promise<unknown> =>
+    app.action(makeFunctionReference<"action">(`workflows:${name}`), {
+      ...args,
+    });
+  const bind = (args: object): Promise<unknown> =>
+    app.mutation(makeFunctionReference<"mutation">("workflows:bindResource"), {
+      ...args,
+    });
+  const sessionToken = await seedSyncedCallerToken(app.run, { ...worker, isAdmin: true }, ORGANIZATION);
   const call = (args: object): Promise<unknown> =>
-    app.withIdentity(worker).action(makeFunctionReference<"action">("workers:resourceCall"), { run: "r1", resource: "code", module: "repositories", ...args });
+    app.action(makeFunctionReference<"action">("workers:resourceCall"), {
+      sessionToken,
+      run: "r1",
+      resource: "code",
+      module: "repositories",
+      ...args,
+    });
   return { github, act, bind, call };
 };
 

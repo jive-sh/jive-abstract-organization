@@ -3,7 +3,6 @@
  * workflows, the functions over them, resource binding, the CI gate and worker access. Kept apart from the package's
  * main entry, which holds the CLI's deploy code and `jive create`'s hook, neither of which Convex can bundle.
  */
-export { organizationAuthConfig, organizationAuthConfigWithKeys, publishedKeys, JIVE_JWKS_URL, type TrustedKeys } from "./auth-config";
 export {
   RESOLVE_CALLER_DEFAULTS,
   callerOf,
@@ -91,35 +90,21 @@ export { computeFunctions } from "./compute/functions";
 export { computeLauncherFunctions } from "./compute/integration";
 export {
   COMPUTE_PROVIDER,
-  MANAGED_ISSUER_DEFAULTS,
   ORG_SESSION_TOKEN_HEADER,
-  ORGANIZATION_WORKER_JWKS_PATH,
   WORKER_ACCESS_DEFAULTS,
-  WORKER_ISSUER,
-  WORKER_SIGNING_KEY_VARIABLE,
   computeDevice,
   computeLauncherTables,
   encodedTaskFields,
   installWorkflows,
   machineLaunchUses,
-  managedWorkerIssuer,
-  managedWorkerTokenHttp,
-  newWorkerSigningKey,
-  organizationAccessAudience,
-  organizationAudience,
-  organizationWorkerAudience,
-  organizationWorkerJwks,
   proposalTables,
   readSpendingLimit,
   recordSpendingReading,
   resourceTables,
   resourceUseValidator,
-  signWorkerToken,
   spendingLimitTables,
   workerFunctions,
   workerHttp,
-  workerJwksOf,
-  workerOf,
   workerReportPath,
   workerTables,
   workflowAdmissionTables,
@@ -132,8 +117,6 @@ export {
   type FeedbackRetraction,
   type FeedbackSettings,
   type InstalledWorkflow,
-  type ManagedWorkerAuthority,
-  type ManagedWorkerAuthorization,
   type OrganizationWorkflow,
   type ResourceUse,
   type ResourceUseRecords,

@@ -217,7 +217,7 @@ interface CliRun {
   readonly fails: (command: { readonly words: string; readonly call: number }) => boolean;
 }
 const CLI_RUN: CliRun = {
-  names: "CONNECTION_KEY\nWORKER_SIGNING_KEY",
+  names: "CONNECTION_KEY",
   serverEnvironment: "[]",
   functionSpec: JSON.stringify({ functions: [] }),
   componentData: "",
@@ -277,13 +277,6 @@ const cliRun = async (input: CliRun) => {
   return { calls, exit };
 };
 
-/** The worker signing key as the deploy makes it: a private key, and nothing else in it. */
-const decodeSigningKey = Schema.decodeSync(
-  Schema.fromJsonString(
-    Schema.Struct({ kty: Schema.Literal("EC"), crv: Schema.Literal("P-256"), x: Schema.String, y: Schema.String, d: Schema.NonEmptyString }),
-  ),
-  { onExcessProperty: "error" },
-);
 /** The function a request to the server names. */
 const functionCalled = async (request: Request) => Schema.decodeUnknownSync(Schema.Struct({ path: Schema.String }))(await request.json()).path;
 const reportUrl = JSON.stringify([{ name: "WORKER_REPORT_URL", value: "https://configured.convex.site/connectors/compute/digitalocean/worker-report" }]);
@@ -349,7 +342,6 @@ describe("the Convex CLI deploy", () => {
     expect(calls.map(({ args }) => args)).toEqual([
       ["env", "list", "--names-only"],
       ["env", "set", "CONNECTION_KEY"],
-      ["env", "set", "WORKER_SIGNING_KEY"],
       ["env", "set", "ORGANIZATION_GITHUB_OWNER_ID"],
       ["env", "set", "ORGANIZATION_GITHUB_OWNER_LOGIN"],
       ["deploy", "--yes", "--typecheck", "disable"],
@@ -367,18 +359,18 @@ describe("the Convex CLI deploy", () => {
     const key = stdinOf("CONNECTION_KEY");
     expect(key).toMatch(/^1:[A-Za-z0-9+/]{43}=$/);
     expect(Buffer.from(key.slice(2), "base64").byteLength).toBe(32);
-    const signing = decodeSigningKey(stdinOf("WORKER_SIGNING_KEY"));
     expect(stdinOf("ORGANIZATION_GITHUB_OWNER_ID")).toBe("1001");
     expect(stdinOf("ORGANIZATION_GITHUB_OWNER_LOGIN")).toBe("acme-gh");
     expect(stdinOf("WORKER_REPORT_URL")).toBe("https://configured.convex.site/connectors/compute/digitalocean/worker-report");
     expect(calls.flatMap(({ args }) => args).join(" ")).not.toContain(key);
-    expect(calls.flatMap(({ args }) => args).join(" ")).not.toContain(signing.d);
   });
 
   test("never replaces a server's CONNECTION_KEY, which seals every connection it holds", async () => {
-    const { calls } = await cliRun({ ...CLI_RUN, names: "CONNECTION_KEY\nWORKER_SIGNING_KEY\nORGANIZATION_GITHUB_OWNER_ID\n" });
+    const { calls } = await cliRun({
+      ...CLI_RUN,
+      names: "CONNECTION_KEY\nORGANIZATION_GITHUB_OWNER_ID\n",
+    });
     expect(calls.map(({ args }) => args.join(" "))).not.toContain("env set CONNECTION_KEY");
-    expect(calls.map(({ args }) => args.join(" "))).not.toContain("env set WORKER_SIGNING_KEY");
     expect(calls.map(({ args }) => args.join(" "))).toContain("env set ORGANIZATION_GITHUB_OWNER_ID");
   });
 

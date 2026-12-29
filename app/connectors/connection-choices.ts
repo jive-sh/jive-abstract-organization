@@ -56,11 +56,26 @@ export const connectionChoiceFunctions = (
   return {
     /** Owner-only: configures the organization's default connection (`<connector>.<id>` or `<mount>:<id>`) for `<provider>`. */
     setProviderDefault: mutation({
-      args: { provider: v.string(), connection: v.string(), sessionToken: v.optional(v.string()) },
-      returns: v.union(v.object({ status: v.literal("updated"), provider: v.string(), ref: v.string(), connectionId: v.string() }), refusal),
+      args: {
+        provider: v.string(),
+        connection: v.string(),
+        sessionToken: v.string(),
+      },
+      returns: v.union(
+        v.object({
+          status: v.literal("updated"),
+          provider: v.string(),
+          ref: v.string(),
+          connectionId: v.string(),
+        }),
+        refusal,
+      ),
       handler: async (ctx, args) => {
         const { provider, connection } = args;
-        const owner = await ownerOf(ctx, { ...caller, maybeSessionToken: Option.fromUndefinedOr(args.sessionToken) });
+        const owner = await ownerOf(ctx, {
+          ...caller,
+          sessionToken: args.sessionToken,
+        });
         if (Result.isFailure(owner)) return owner.failure;
         if (!isValidProviderName(provider)) return INVALID_PROVIDER;
         const chosen = await findChosen(ctx, { connection, provider, maybeResource: Option.none() });
@@ -81,11 +96,14 @@ export const connectionChoiceFunctions = (
 
     /** Owner-only: clears an explicit default for `<provider>`, reverting to the first connected connector implementing it. */
     clearProviderDefault: mutation({
-      args: { provider: v.string(), sessionToken: v.optional(v.string()) },
+      args: { provider: v.string(), sessionToken: v.string() },
       returns: v.union(v.object({ status: v.literal("cleared"), provider: v.string() }), refusal),
       handler: async (ctx, args) => {
         const { provider } = args;
-        const owner = await ownerOf(ctx, { ...caller, maybeSessionToken: Option.fromUndefinedOr(args.sessionToken) });
+        const owner = await ownerOf(ctx, {
+          ...caller,
+          sessionToken: args.sessionToken,
+        });
         if (Result.isFailure(owner)) return owner.failure;
         if (!isValidProviderName(provider)) return INVALID_PROVIDER;
         const maybeExisting = Option.fromNullOr(
@@ -101,11 +119,22 @@ export const connectionChoiceFunctions = (
 
     /** Owner-only: declares a generic binding mapping a repository or workflow + `<provider>` (optional `<resource>`) to a connection. */
     setBinding: mutation({
-      args: { ...scope, connection: v.string(), sessionToken: v.optional(v.string()) },
-      returns: v.union(v.object({ status: v.literal("bound"), ...scope, ref: v.string(), connectionId: v.string() }), refusal),
+      args: { ...scope, connection: v.string(), sessionToken: v.string() },
+      returns: v.union(
+        v.object({
+          status: v.literal("bound"),
+          ...scope,
+          ref: v.string(),
+          connectionId: v.string(),
+        }),
+        refusal,
+      ),
       handler: async (ctx, args) => {
         const { scopeKind, scopeId, provider, connection } = args;
-        const owner = await ownerOf(ctx, { ...caller, maybeSessionToken: Option.fromUndefinedOr(args.sessionToken) });
+        const owner = await ownerOf(ctx, {
+          ...caller,
+          sessionToken: args.sessionToken,
+        });
         if (Result.isFailure(owner)) return owner.failure;
         const maybeResource = Option.fromUndefinedOr(args.resource);
         if (scopeId.trim().length === 0 || scopeId.length > 200) return refused("Expected a valid repository or workflow identifier.");
@@ -131,11 +160,14 @@ export const connectionChoiceFunctions = (
 
     /** Owner-only: removes a repository or workflow binding for `<provider>` (and optional `<resource>`). */
     removeBinding: mutation({
-      args: { ...scope, sessionToken: v.optional(v.string()) },
+      args: { ...scope, sessionToken: v.string() },
       returns: v.union(v.object({ status: v.literal("removed") }), refusal),
       handler: async (ctx, args) => {
         const { scopeKind, scopeId, provider } = args;
-        const owner = await ownerOf(ctx, { ...caller, maybeSessionToken: Option.fromUndefinedOr(args.sessionToken) });
+        const owner = await ownerOf(ctx, {
+          ...caller,
+          sessionToken: args.sessionToken,
+        });
         if (Result.isFailure(owner)) return owner.failure;
         const maybeResource = Option.fromUndefinedOr(args.resource);
         const rows = await ctx.db

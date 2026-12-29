@@ -1,5 +1,5 @@
 import { makeFunctionReference, type DefaultFunctionArgs, type GenericActionCtx, type GenericDataModel } from "convex/server";
-import { Array, Option, Record, Schema } from "effect";
+import { Array, Option, Schema } from "effect";
 import { Refused } from "./connection-answers";
 
 export type InstallConnectorOutcome =
@@ -42,10 +42,10 @@ export const installMissing = async (
     readonly maybeInstallConnector: Option.Option<InstallConnector>;
     /** The Convex module that exports `dependencyFunctions`. An organization may have none. */
     readonly dependenciesModule: string;
-    readonly maybeSessionToken: Option.Option<string>;
+    readonly sessionToken: string;
   },
 ) => {
-  const sessionArgs = Record.getSomes({ sessionToken: input.maybeSessionToken });
+  const sessionArgs = { sessionToken: input.sessionToken };
   const installing = ({ package: name, version, commit, repository }: typeof Addition.Type, alreadyPending: boolean) => ({
     status: "installing" as const,
     connector: input.connector,

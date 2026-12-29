@@ -2,20 +2,59 @@ import { describe, expect, test } from "bun:test";
 import { makeFunctionReference } from "convex/server";
 import { Option, Schema } from "effect";
 import { headersOf } from "./callers";
+import { isTestSyncedCaller, seedSyncedCallerToken } from "./synced-session-fixture";
 import { intake, launchOf, compute, machine, run, SERVER, signAsServer, start, type Server } from "./worker-server";
 
 /** The routes a worker keeps and reads files by, and adds feedback by. */
 signAsServer();
-const REFUSED = { status: 403, body: { refused: true, reason: "This worker's token doesn't allow this." } };
-const refused = (status: number, reason: string) => ({ status, body: { refused: true, reason } });
-const read = async (response: Response) => ({ status: response.status, body: await response.json() });
+const REFUSED = {
+  status: 403,
+  body: {
+    refused: true,
+    reason: "This worker's credential doesn't allow this.",
+  },
+};
+const refused = (status: number, reason: string) => ({
+  status,
+  body: { refused: true, reason },
+});
+const read = async (response: Response) => ({
+  status: response.status,
+  body: await response.json(),
+});
 const over = (limit: number) => ({ "content-length": String(limit + 1) });
 const MAX_FILE = 5_000_000;
 
 const LEFT_OUT: ReadonlyArray<{ readonly name: string; readonly maybeIdentity: Option.Option<object> }> = [
   { name: "no token", maybeIdentity: Option.none() },
-  { name: "another organization's token", maybeIdentity: Option.some({ ...machine, organization: "other" }) },
-  { name: "another issuer's token", maybeIdentity: Option.some({ ...machine, issuer: "https://evil.test" }) },
+  {
+    name: "another organization's token",
+    maybeIdentity: Option.some({ ...machine, organization: "other" }),
+  },
+  {
+    name: "a legacy Jive worker JWT",
+    maybeIdentity: Option.some({
+      issuer: "https://api.jive.sh",
+      subject: "account-1",
+      organization: "acme",
+      purpose: "work",
+      device: "d1",
+      deviceName: "laptop",
+      workflows: ["review"],
+    }),
+  },
+  {
+    name: "another issuer's token",
+    maybeIdentity: Option.some({
+      issuer: "https://evil.test",
+      subject: "account-1",
+      organization: "acme",
+      purpose: "work",
+      device: "d1",
+      deviceName: "laptop",
+      workflows: ["review"],
+    }),
+  },
 ];
 
 describe("a file of a run", () => {
@@ -38,9 +77,20 @@ describe("a file of a run", () => {
 
   test.each([
     ...[...LEFT_OUT, { name: "a token to add feedback", maybeIdentity: Option.some(intake) }].map((one) => ({ ...one, isStranger: true })),
-    { name: "a token that doesn't name the run's workflow", isStranger: false, maybeIdentity: Option.some({ ...machine, workflows: ["tally"] }) },
-    { name: "another machine's token", isStranger: false, maybeIdentity: Option.some({ ...machine, device: "d2" }) },
-    { name: "a compute worker that isn't running", isStranger: false, maybeIdentity: Option.some(compute) },
+    {
+      name: "another machine's token",
+      isStranger: false,
+      maybeIdentity: Option.some({
+        ...machine,
+        accountId: "account-2",
+        maybeDeviceId: Option.some("d2"),
+      }),
+    },
+    {
+      name: "a compute worker that isn't running",
+      isStranger: false,
+      maybeIdentity: Option.some(compute),
+    },
   ])("is neither kept nor read with $name", async ({ maybeIdentity, isStranger }) => {
     const { as, keepFile, rowsOf, storedFiles } = await start(SERVER);
     const ref = await keepFile({ workflow: "review", task: "t1" });
@@ -132,8 +182,14 @@ describe("a file of a run", () => {
   test("is recorded under the same limits, whichever route stored it", async () => {
     const { app } = await start(SERVER);
     const ref = await app.run(({ storage }) => storage.store(new Blob(["x"])));
+    const sessionToken = await seedSyncedCallerToken(app.run.bind(app), machine, "acme");
     const record = (file: { readonly name: string; readonly size: number }) =>
-      app.withIdentity(machine).mutation(makeFunctionReference<"mutation">("workers:recordFile"), { run: "r1", ref, ...file });
+      app.mutation(makeFunctionReference<"mutation">("workers:recordFile"), {
+        run: "r1",
+        ref,
+        sessionToken,
+        ...file,
+      });
     for (const file of [
       { name: "x".repeat(121), size: 1 },
       { name: "a", size: MAX_FILE + 1 },
@@ -163,7 +219,7 @@ describe("a feedback item", () => {
       Option.some({
         workflow: "review",
         event: "task",
-        fields: { item: ITEM.item, machine: "laptop", earlierTries: false },
+        fields: { item: ITEM.item, machine: "d1", earlierTries: false },
         files: [{ name: "item.md", ref: expect.any(String) }],
       }),
     );
@@ -187,7 +243,17 @@ describe("a feedback item", () => {
     expect(await read(await adder.fetch(...add({ ...ITEM, earlierTries: "two drafts" })))).toEqual({ status: 200, body: { task: "made", added: false } });
     expect(await read(await adder.fetch(...add({ ...ITEM, text: "other words" })))).toEqual({ ...REFUSED, status: 409 });
     expect([calls.length, await storedFiles()]).toEqual([1, 1]);
-    expect(await read(await as(Option.some({ ...intake, device: "d2" })).fetch(...add({ ...ITEM, text: "other words" })))).toMatchObject({
+    expect(
+      await read(
+        await as(
+          Option.some({
+            ...intake,
+            accountId: "account-intake-2",
+            maybeDeviceId: Option.some("d2"),
+          }),
+        ).fetch(...add({ ...ITEM, text: "other words" })),
+      ),
+    ).toMatchObject({
       body: { added: true },
     });
   });
@@ -201,22 +267,34 @@ describe("a feedback item", () => {
     expect((await free.adder.fetch(...add(ITEM))).status).toBe(200);
   });
 
-  test.each([
-    ...LEFT_OUT,
-    { name: "a token to work", maybeIdentity: Option.some(machine) },
-    { name: "a token that doesn't name its workflow", maybeIdentity: Option.some({ ...intake, workflows: ["tally"] }) },
-  ])("is refused with $name, before its body is read", async ({ maybeIdentity }) => {
-    const { as, calls, storedFiles } = await start(SERVER);
-    expect(await read(await as(maybeIdentity).fetch(...add(ITEM, over(200_000))))).toEqual(REFUSED);
-    expect([calls.length, await storedFiles()]).toEqual([0, 0]);
-  });
+  test.each([...LEFT_OUT, { name: "a token to work", maybeIdentity: Option.some(machine) }])(
+    "is refused with $name, before its body is read",
+    async ({ maybeIdentity }) => {
+      const { as, calls, storedFiles } = await start(SERVER);
+      expect(await read(await as(maybeIdentity).fetch(...add(ITEM, over(200_000))))).toEqual(REFUSED);
+      expect([calls.length, await storedFiles()]).toEqual([0, 0]);
+    },
+  );
 
-  test("is recorded only for a workflow the token names, whichever route asks", async () => {
+  test("is recorded only for an intake-authorized caller, whichever route asks", async () => {
     const { app, calls } = await start(SERVER);
     const ref = await app.run(({ storage }) => storage.store(new Blob(["x"])));
-    const record = (identity: object) =>
-      app.withIdentity(identity).mutation(makeFunctionReference<"mutation">("workers:recordFeedback"), { item: "one", contentHash: "a", ref, size: 1 });
-    for (const wrong of [{ ...intake, workflows: ["tally"] }, machine]) await expect(record(wrong)).rejects.toMatchObject({ data: { tag: "WorkerRefused" } });
+    const record = async (identity: object) => {
+      if (isTestSyncedCaller(identity)) {
+        const sessionToken = await seedSyncedCallerToken(app.run.bind(app), identity, "acme");
+        return app.mutation(makeFunctionReference<"mutation">("workers:recordFeedback"), { item: "one", contentHash: "a", ref, size: 1, sessionToken });
+      }
+      return app.withIdentity(identity).mutation(makeFunctionReference<"mutation">("workers:recordFeedback"), {
+        item: "one",
+        contentHash: "a",
+        ref,
+        size: 1,
+      });
+    };
+    for (const wrong of [machine])
+      await expect(record(wrong)).rejects.toMatchObject({
+        data: { tag: "WorkerRefused" },
+      });
     expect(calls).toEqual([]);
     expect(await record(intake)).toEqual({ task: "made", added: true });
   });

@@ -13,7 +13,10 @@ import { componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric
 import { convexTest } from "convex-test";
 import { Array, Option, Record, Schema } from "effect";
 import { proposalFunctions, workflowViewFunctions } from "../app/workflows/functions";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
 import { JOBS, member, NULL, ORGANIZATION, owner, STRANGERS } from "./callers";
+import { isTestSyncedCaller, seedSyncedCallerToken } from "./synced-session-fixture";
 
 /** What a member sees of the organization's workflows, and what an owner sets, over components that record what they are asked. */
 const define = (name: string) =>
@@ -87,23 +90,49 @@ interface Call {
 const start = (changed: Readonly<Record<string, unknown>> = {}, workflows = [review, plain, writing]) => {
   const calls: Array<Call> = [];
   const answers = { ...ANSWERS, ...changed };
-  const app = convexTest(defineSchema({ ...workflowAdmissionTables, ...spendingLimitTables, ...proposalTables }), {
-    "./convex/_generated/api.ts": () => Promise.resolve({}),
-    "./convex/workflowView.ts": () => Promise.resolve(workflowViewFunctions({ organization: ORGANIZATION, workflows, components: componentsGeneric() })),
-    "./convex/proposals.ts": () => Promise.resolve(proposalFunctions({ organization: ORGANIZATION })),
-    "./convex/workflows.ts": () =>
-      Promise.resolve(
-        Object.fromEntries(
-          ["counts", "modelGroups"].map((name) => [
-            name,
-            queryGeneric((_ctx, args) => {
-              calls.push({ workflow: "the organization", name, args });
-              return Option.getOrElse(Record.get(answers, `own.${name}`), () => NULL);
-            }),
-          ]),
+  const app = convexTest(
+    defineSchema({
+      ...workflowAdmissionTables,
+      ...spendingLimitTables,
+      ...proposalTables,
+      ...sessionSyncTables,
+      ...teamTables,
+    }),
+    {
+      "./convex/_generated/api.ts": () => Promise.resolve({}),
+      "./convex/workflowView.ts": () =>
+        Promise.resolve(
+          workflowViewFunctions({
+            organization: ORGANIZATION,
+            workflows,
+            components: componentsGeneric(),
+          }),
         ),
-      ),
-  });
+      "./convex/proposals.ts": () => Promise.resolve(proposalFunctions({ organization: ORGANIZATION })),
+      "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+      "./convex/teams.ts": () =>
+        Promise.resolve(
+          teamFunctions({
+            organization: ORGANIZATION,
+            policy: createTeamPolicy(ORGANIZATION, []),
+            connectors: [],
+            components: {},
+          }),
+        ),
+      "./convex/workflows.ts": () =>
+        Promise.resolve(
+          Object.fromEntries(
+            ["counts", "modelGroups"].map((name) => [
+              name,
+              queryGeneric((_ctx, args) => {
+                calls.push({ workflow: "the organization", name, args });
+                return Option.getOrElse(Record.get(answers, `own.${name}`), () => NULL);
+              }),
+            ]),
+          ),
+        ),
+    },
+  );
   for (const { name: workflow } of workflows) {
     const answering = (module: string, name: string) => (_ctx: unknown, args: Readonly<Record<string, unknown>>) => {
       calls.push({ workflow, name: `${module}.${name}`, args });
@@ -121,13 +150,30 @@ const start = (changed: Readonly<Record<string, unknown>> = {}, workflows = [rev
       [`./${workflow}/tasks.ts`]: () => Promise.resolve(reads("tasks", "get")),
     });
   }
-  const as = (maybeIdentity: Option.Option<object>) => {
-    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
+  const as = (maybeIdentity: Option.Option<object>, internal = false) => {
+    const resolveCall = async (args: object) => {
+      if (internal) return { caller: app, args: { ...args } };
+      if (Option.isSome(maybeIdentity) && isTestSyncedCaller(maybeIdentity.value)) {
+        const sessionToken = await seedSyncedCallerToken(app.run.bind(app), maybeIdentity.value, ORGANIZATION);
+        return { caller: app, args: { ...args, sessionToken } };
+      }
+      return {
+        caller: Option.match(maybeIdentity, {
+          onNone: () => app,
+          onSome: (identity) => app.withIdentity(identity),
+        }),
+        args: { ...args, sessionToken: "invalid" },
+      };
+    };
     return {
-      read: (name: string, args: object = {}): Promise<unknown> =>
-        caller.query(makeFunctionReference<"query">(name.includes(":") ? name : `workflowView:${name}`), { ...args }),
-      set: (name: string, args: object): Promise<unknown> =>
-        caller.mutation(makeFunctionReference<"mutation">(name.includes(":") ? name : `workflowView:${name}`), { ...args }),
+      read: async (name: string, args: object = {}): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.query(makeFunctionReference<"query">(name.includes(":") ? name : `workflowView:${name}`), withAuth);
+      },
+      set: async (name: string, args: object): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.mutation(makeFunctionReference<"mutation">(name.includes(":") ? name : `workflowView:${name}`), withAuth);
+      },
     };
   };
   return { app, calls, as, member: as(Option.some(member)), owner: as(Option.some(owner)) };
@@ -366,9 +412,18 @@ describe("what the organization has spent", () => {
 });
 
 describe("a proposed version of a workflow", () => {
-  const graph = { ...review.graph, endStates: [...review.graph.endStates, "skipped"] };
-  const proposal = { workflow: "review", ref: "pull/12", title: "Skip some", source: "https://github.com/acme/review/pull/12", graph };
-  const asDeployment = (server: ReturnType<typeof start>) => server.as(Option.none());
+  const graph = {
+    ...review.graph,
+    endStates: [...review.graph.endStates, "skipped"],
+  };
+  const proposal = {
+    workflow: "review",
+    ref: "pull/12",
+    title: "Skip some",
+    source: "https://github.com/acme/review/pull/12",
+    graph,
+  };
+  const asDeployment = (server: ReturnType<typeof start>) => server.as(Option.none(), true);
 
   test("is put by the deployment, and replaced under the same ref", async () => {
     const server = start();

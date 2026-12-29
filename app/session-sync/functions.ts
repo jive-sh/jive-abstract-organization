@@ -1,3 +1,4 @@
+import { resolveWorkerSessionQuery } from "./worker";
 import {
   internalMutationGeneric,
   internalQueryGeneric,
@@ -294,6 +295,7 @@ export const sessionSyncFunctions = (input: { readonly organization: string }, o
     }),
 
     /** O(1) internal lookup used by org actions and HTTP actions to authenticate a hashed per-organization session token. */
+    _resolveWorkerSession: resolveWorkerSessionQuery(organization),
     _resolveSession: internalQuery({
       args: { orgTokenHash: v.string(), now: v.optional(v.number()) },
       returns: resolvedSessionValidator,

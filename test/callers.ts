@@ -1,8 +1,9 @@
 import { Option, Schema, Struct } from "effect";
 import { JOB_TOKEN_MAX_AGE_MS } from "../app/ci-gate/claims";
 import { GITHUB_ACTIONS_ISSUER } from "./github-pipeline";
+import { SYNCED_CALLER_DEFAULTS, syncedCaller } from "./synced-session-fixture";
 
-/** Who may call an organization's server, and everyone who may not, each as the identity Convex verified. */
+/** Who may call an organization's server, and everyone who may not. */
 export const ORGANIZATION = "jive-sh";
 export const GITHUB_OWNER_ID = "1001";
 /** What Convex and JSON send for nothing. */
@@ -11,11 +12,26 @@ export const NULL = Schema.decodeSync(Schema.fromJsonString(Schema.Unknown))("nu
 export const headersOf = (response: Response, ...names: ReadonlyArray<string>) =>
   names.map((name) => Option.getOrElse(Option.fromNullOr(response.headers.get(name)), () => ""));
 
-export const owner = { issuer: "https://api.jive.sh", subject: "account-owner", organization: ORGANIZATION, role: "owner" };
-export const otherOwner = { ...owner, subject: "account-owner-2" };
-export const member = { ...owner, subject: "account-member", role: "member" };
-const worker = {
-  issuer: owner.issuer,
+export const owner = syncedCaller({
+  ...SYNCED_CALLER_DEFAULTS,
+  accountId: "account-owner",
+  organization: ORGANIZATION,
+  isAdmin: true,
+});
+export const otherOwner = syncedCaller({
+  ...SYNCED_CALLER_DEFAULTS,
+  accountId: "account-owner-2",
+  organization: ORGANIZATION,
+  isAdmin: true,
+});
+export const member = syncedCaller({
+  ...SYNCED_CALLER_DEFAULTS,
+  accountId: "account-member",
+  organization: ORGANIZATION,
+  isAdmin: false,
+});
+const legacyWorker = {
+  issuer: "https://api.jive.sh",
   subject: "device-1",
   organization: ORGANIZATION,
   purpose: "work",
@@ -57,18 +73,72 @@ export const JOBS: ReadonlyArray<{ readonly name: string; readonly maybeIdentity
 export const STRANGERS: ReadonlyArray<{ readonly name: string; readonly maybeIdentity: Option.Option<object> }> = [
   { name: "a call with no token", maybeIdentity: Option.none() },
   ...[
-    { name: "an owner of another organization", identity: { ...owner, organization: "other-org" } },
-    { name: "a worker", identity: worker },
-    { name: "a job of another owner's repository", identity: { ...buildJob, repository_owner_id: "9999", repository: "evil/repo" } },
-    { name: "a pull_request_target job", identity: { ...buildJob, event_name: "pull_request_target" } },
-    { name: "a scheduled job", identity: { ...buildJob, event_name: "schedule" } },
-    { name: "a job on a runner of its own", identity: { ...buildJob, runner_environment: "self-hosted" } },
+    {
+      name: "an owner of another organization",
+      identity: syncedCaller({
+        ...SYNCED_CALLER_DEFAULTS,
+        accountId: "account-owner",
+        organization: "other-org",
+        isAdmin: true,
+      }),
+    },
+    {
+      name: "a legacy Jive JWT",
+      identity: {
+        issuer: "https://api.jive.sh",
+        subject: "account-owner",
+        organization: ORGANIZATION,
+        role: "owner",
+      },
+    },
+    { name: "a worker", identity: legacyWorker },
+    {
+      name: "a job of another owner's repository",
+      identity: {
+        ...buildJob,
+        repository_owner_id: "9999",
+        repository: "evil/repo",
+      },
+    },
+    {
+      name: "a pull_request_target job",
+      identity: { ...buildJob, event_name: "pull_request_target" },
+    },
+    {
+      name: "a scheduled job",
+      identity: { ...buildJob, event_name: "schedule" },
+    },
+    {
+      name: "a job on a runner of its own",
+      identity: { ...buildJob, runner_environment: "self-hosted" },
+    },
     {
       name: "a job of another shared workflow",
-      identity: { ...buildJob, job_workflow_ref: "jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/evil" },
+      identity: {
+        ...buildJob,
+        job_workflow_ref: "jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/evil",
+      },
     },
-    { name: "a job of another workflow file", identity: { ...buildJob, workflow_ref: "jive-sh/jive/.github/workflows/other.yml@refs/heads/main" } },
-    { name: "a job whose token is over an hour old", identity: { ...buildJob, iat: nowInSeconds() - JOB_TOKEN_MAX_AGE_MS / 1000 - 10 } },
-    { name: "a pull request's job on a branch", identity: { ...pullRequestJob, ref: "refs/heads/main" } },
-  ].map(({ name, identity }) => ({ name, maybeIdentity: Option.some(identity) })),
+    {
+      name: "a job of another workflow file",
+      identity: {
+        ...buildJob,
+        workflow_ref: "jive-sh/jive/.github/workflows/other.yml@refs/heads/main",
+      },
+    },
+    {
+      name: "a job whose token is over an hour old",
+      identity: {
+        ...buildJob,
+        iat: nowInSeconds() - JOB_TOKEN_MAX_AGE_MS / 1000 - 10,
+      },
+    },
+    {
+      name: "a pull request's job on a branch",
+      identity: { ...pullRequestJob, ref: "refs/heads/main" },
+    },
+  ].map(({ name, identity }) => ({
+    name,
+    maybeIdentity: Option.some(identity),
+  })),
 ];

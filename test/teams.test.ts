@@ -31,7 +31,6 @@ import {
   ORGANIZATION_DEFAULTS,
   RESOURCE_METADATA_DEFAULTS,
   TEAM_DEFAULTS,
-  WORKER_ISSUER,
   commentTables,
   computeFunctions,
   connector,
@@ -48,6 +47,8 @@ import {
   resourceProvider,
   resourceTables,
   spendingLimitTables,
+  sessionSyncFunctions,
+  sessionSyncTables,
   teamAuth,
   teamFunctions,
   teamHolder,
@@ -60,6 +61,7 @@ import {
 } from "../app/index";
 import { componentFunction } from "../app/connectors/component-function";
 import { workflowReferences } from "./workflow-references";
+import { SEED_SYNCED_SESSION_DEFAULTS, seedSyncedSession } from "./synced-session-fixture";
 
 const ORGANIZATION = "acme";
 
@@ -70,15 +72,20 @@ const assertionFor = (rpId: string, text = "challenge"): ArrayBuffer => {
   return new Uint8Array([...sha256(rpId), 0x05, 0, 0, 0, 0, ...sha256(text)]).buffer;
 };
 
-const person = (account: string, role: "owner" | "member", organization = ORGANIZATION) => ({
-  issuer: WORKER_ISSUER,
-  subject: account,
-  organization,
-  role,
+const github = connector({
+  mount: "github",
+  identity: githubIdentity,
+  requestedResources: true,
+  modelGroups: false,
+  movesFrom: [],
 });
-
-const github = connector({ mount: "github", identity: githubIdentity, requestedResources: true, modelGroups: false, movesFrom: [] });
-const doCompute = connector({ mount: "computeDigitalOcean", identity: digitalOceanIdentity, requestedResources: true, modelGroups: false, movesFrom: [] });
+const doCompute = connector({
+  mount: "computeDigitalOcean",
+  identity: digitalOceanIdentity,
+  requestedResources: true,
+  modelGroups: false,
+  movesFrom: [],
+});
 
 const git = resourceProvider(gitHost);
 const computeProvider = resourceProvider(compute);
@@ -165,7 +172,11 @@ const readGrantsRef = makeFunctionReference<
 
 const encodeNullExpiresAt = Schema.encodeSync(Schema.Struct({ expiresAt: Schema.OptionFromNullOr(Schema.Number) }));
 
-const teamsApi = teamFunctions({ organization: orgDef, components: componentsGeneric() });
+const teamsApi = teamFunctions({
+  organization: orgDef,
+  components: componentsGeneric(),
+});
+const sessionSyncApi = sessionSyncFunctions({ organization: ORGANIZATION });
 const keysApi = keyFunctions({ organization: ORGANIZATION }, teamAuth(orgDef.policy));
 const connectorsApi = connectorFunctions({
   ...CONNECTOR_DEFAULTS,
@@ -209,6 +220,7 @@ const computeApi = computeFunctions(
 
 const fns = {
   teams: {
+    bootstrapAdmin: mutationOf("teams:bootstrapAdmin", teamsApi.bootstrapAdmin),
     listTeams: queryOf("teams:listTeams", teamsApi.listTeams),
     myTeams: queryOf("teams:myTeams", teamsApi.myTeams),
     setMemberTeams: mutationOf("teams:setMemberTeams", teamsApi.setMemberTeams),
@@ -444,6 +456,7 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
     const schema = defineSchema({
       ...keyTables,
       ...teamTables,
+      ...sessionSyncTables,
       ...connectorCliTables,
       ...resourceTables,
       ...spendingLimitTables,
@@ -454,6 +467,7 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
     const t = convexTest(schema, {
       "./convex/_generated/api.ts": async () => ({}),
       "./convex/schema.ts": async () => ({ default: schema }),
+      "./convex/sessionSync.ts": async () => sessionSyncApi,
       "./convex/teams.ts": async () => teamsApi,
       "./convex/keys.ts": async () => keysApi,
       "./convex/connectors.ts": async () => connectorsApi,
@@ -468,86 +482,123 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
     return t;
   }
 
-  test("bootstraps owner as admin, assigns users to N teams, enforces last-admin invariant, and enforces team permissions across keys and connectors", async () => {
+  test("bootstraps admin via bootstrapAdmin, assigns users to N teams, enforces last-admin invariant, and enforces team permissions across keys and connectors", async () => {
     const t = makeTestServer();
-    const owner = t.withIdentity(person("acct-owner", "owner"));
-    const alice = t.withIdentity(person("acct-alice", "member"));
-    const bob = t.withIdentity(person("acct-bob", "member"));
+    const ownerToken = await seedSyncedSession(t.run.bind(t), {
+      ...SEED_SYNCED_SESSION_DEFAULTS,
+      organization: ORGANIZATION,
+      accountId: "acct-owner",
+    });
+    const aliceToken = await seedSyncedSession(t.run.bind(t), {
+      ...SEED_SYNCED_SESSION_DEFAULTS,
+      organization: ORGANIZATION,
+      accountId: "acct-alice",
+    });
+    const bobToken = await seedSyncedSession(t.run.bind(t), {
+      ...SEED_SYNCED_SESSION_DEFAULTS,
+      organization: ORGANIZATION,
+      accountId: "acct-bob",
+    });
 
-    // Before any DB memberships exist, owner bootstraps as admin; member has no teams yet.
-    const initialOwnerTeams = await owner.query(fns.teams.listTeams, {});
+    // Seed initial admin during org bootstrap (no central `role` claim exists).
+    expect(await t.mutation(fns.teams.bootstrapAdmin, { account: "acct-owner" })).toEqual({ bootstrapped: true });
+
+    const initialOwnerTeams = await t.query(fns.teams.listTeams, {
+      sessionToken: ownerToken,
+    });
     expect(initialOwnerTeams.callerTeams).toEqual([ADMIN_TEAM]);
     expect(initialOwnerTeams.canManage).toBe(true);
 
-    const initialAliceTeams = await alice.query(fns.teams.myTeams, {});
+    const initialAliceTeams = await t.query(fns.teams.myTeams, {
+      sessionToken: aliceToken,
+    });
     expect(initialAliceTeams.teams).toEqual([]);
 
     // Alice (no teams yet) cannot read keys or connectors or manage teams.
-    await expect(alice.query(fns.keys.listPasskeys, {})).rejects.toThrow(/KeyAccessRefused/);
-    await expect(alice.query(fns.connectors.groups, {})).rejects.toThrow(/Only a member/);
-    expect((await alice.query(fns.connectors.discover, {})).status).toBe("refused");
+    await expect(t.query(fns.keys.listPasskeys, { sessionToken: aliceToken })).rejects.toThrow(/KeyAccessRefused/);
+    await expect(t.query(fns.connectors.groups, { sessionToken: aliceToken })).rejects.toThrow(/Only a member/);
+    expect((await t.query(fns.connectors.discover, { sessionToken: aliceToken })).status).toBe("refused");
     await expect(
-      alice.mutation(fns.teams.setMemberTeams, {
+      t.mutation(fns.teams.setMemberTeams, {
         account: "acct-alice",
         teams: ["admin"],
+        sessionToken: aliceToken,
       }),
     ).rejects.toThrow(/TeamAccessRefused/);
 
-    // Owner assigns Alice to N teams: ["engineering", "release"].
-    // Auto-seeds owner into `admin` so last-admin protection is immediately active.
-    const assigned = await owner.mutation(fns.teams.setMemberTeams, {
+    // Admin assigns Alice to N teams: ["engineering", "release"].
+    const assigned = await t.mutation(fns.teams.setMemberTeams, {
       account: "acct-alice",
       teams: ["release", "engineering"],
+      sessionToken: ownerToken,
     });
-    expect(assigned).toEqual({ account: "acct-alice", teams: ["engineering", "release"] });
+    expect(assigned).toEqual({
+      account: "acct-alice",
+      teams: ["engineering", "release"],
+    });
 
-    // Owner cannot remove themselves while they are the last admin.
+    // Admin cannot remove themselves while they are the last admin.
     await expect(
-      owner.mutation(fns.teams.setMemberTeams, {
+      t.mutation(fns.teams.setMemberTeams, {
         account: "acct-owner",
         teams: ["engineering"],
+        sessionToken: ownerToken,
       }),
     ).rejects.toThrow(/LastAdminRefused/);
 
     // Unknown team name is refused.
     await expect(
-      owner.mutation(fns.teams.setMemberTeams, {
+      t.mutation(fns.teams.setMemberTeams, {
         account: "acct-bob",
         teams: ["nonexistent"],
+        sessionToken: ownerToken,
       }),
     ).rejects.toThrow(/TeamNotFound/);
 
     // Initialize keys and create two passkeys (www.npmjs.com and github.com) as admin.
     await t.action(fns.keys.initialize, {});
-    const npmPasskey = await owner.action(fns.keys.createPasskey, { rpId: "www.npmjs.com" });
-    const ghPasskey = await owner.action(fns.keys.createPasskey, { rpId: "github.com" });
+    const npmPasskey = await t.action(fns.keys.createPasskey, {
+      rpId: "www.npmjs.com",
+      sessionToken: ownerToken,
+    });
+    const ghPasskey = await t.action(fns.keys.createPasskey, {
+      rpId: "github.com",
+      sessionToken: ownerToken,
+    });
 
     // Alice (engineering + release):
     // - CAN read keys and connectors (from engineering)
-    expect((await alice.query(fns.keys.listPasskeys, {})).length).toBe(2);
-    const groups = await alice.query(fns.connectors.groups, {});
+    expect((await t.query(fns.keys.listPasskeys, { sessionToken: aliceToken })).length).toBe(2);
+    const groups = await t.query(fns.connectors.groups, {
+      sessionToken: aliceToken,
+    });
     expect(groups.canConnect).toBe(false);
-    const discovered = await alice.query(fns.connectors.discover, {});
+    const discovered = await t.query(fns.connectors.discover, {
+      sessionToken: aliceToken,
+    });
     expect(discovered.status).toBe("discovered");
     if (discovered.status === "discovered") expect(discovered.canManage).toBe(false);
     // - CAN sign www.npmjs.com passkey assertions (from release's scoped passkey permission)
-    const signed = await alice.action(fns.keys.signPasskeyAssertion, {
+    const signed = await t.action(fns.keys.signPasskeyAssertion, {
       rpId: "www.npmjs.com",
       credentialId: npmPasskey.credentialId,
       signedBytes: assertionFor("www.npmjs.com"),
+      sessionToken: aliceToken,
     });
     expect(new Uint8Array(signed.signature).length).toBe(64);
     // - CANNOT sign github.com passkey assertions, create passkeys, or sign SSH!
     await expect(
-      alice.action(fns.keys.signPasskeyAssertion, {
+      t.action(fns.keys.signPasskeyAssertion, {
         rpId: "github.com",
         credentialId: ghPasskey.credentialId,
         signedBytes: assertionFor("github.com"),
+        sessionToken: aliceToken,
       }),
     ).rejects.toThrow(/KeyAccessRefused/);
     await expect(
-      alice.action(fns.keys.signWithSshKey, {
+      t.action(fns.keys.signWithSshKey, {
         data: new Uint8Array([9, 8, 7]).buffer,
+        sessionToken: aliceToken,
       }),
     ).rejects.toThrow(/KeyAccessRefused/);
 
@@ -566,11 +617,12 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
     expect(synced.synced).toEqual([{ team: "engineering", mount: "github", connection: connectionId, grants: 2 }]);
 
     // Alice (in engineering) calls connectors:call on acme/api -> succeeds via holder `team:engineering`!
-    const allowedRepo = await alice.action(fns.connectors.call, {
+    const allowedRepo = await t.action(fns.connectors.call, {
       connection: `github:${connectionId}`,
       module: "repositories",
       function: "get",
       args: { id: "acme/api" },
+      sessionToken: aliceToken,
     });
     expect(allowedRepo).toEqual({
       status: "found",
@@ -578,11 +630,12 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
     });
 
     // Alice calls connectors:on on acme/api -> also succeeds via holder `team:engineering`!
-    const onAllowed = await alice.action(fns.connectors.on, {
+    const onAllowed = await t.action(fns.connectors.on, {
       provider: "git-host",
       resource: "repository",
       action: "get",
       args: { id: "acme/api" },
+      sessionToken: aliceToken,
     });
     expect(onAllowed.status).toBe("answered");
     if (onAllowed.status === "answered") {
@@ -593,34 +646,49 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
     }
 
     // Alice calls connectors:call on acme/secret (not in coreRepos) -> refused!
-    const refusedRepo = await alice.action(fns.connectors.call, {
+    const refusedRepo = await t.action(fns.connectors.call, {
       connection: `github:${connectionId}`,
       module: "repositories",
       function: "get",
       args: { id: "acme/secret" },
+      sessionToken: aliceToken,
     });
     expect(Schema.is(Schema.Struct({ status: Schema.Literal("refused") }))(refusedRepo)).toBe(true);
 
     // Assign Bob to `security` (which has `teams:manage` and `keys:signSsh`, NOT `admin`):
-    await owner.mutation(fns.teams.setMemberTeams, {
+    await t.mutation(fns.teams.setMemberTeams, {
       account: "acct-bob",
       teams: ["security"],
+      sessionToken: ownerToken,
     });
-    // Bob CAN sign SSH and manage teams, even though Bob's JWT has role="member"!
-    const sshSig = await bob.action(fns.keys.signWithSshKey, {
+    // Bob CAN sign SSH and manage teams via local org team membership!
+    const sshSig = await t.action(fns.keys.signWithSshKey, {
       data: new Uint8Array([1, 2, 3]).buffer,
+      sessionToken: bobToken,
     });
     expect(new Uint8Array(sshSig.signature).length).toBeGreaterThan(64);
 
     // Bob removes Alice from all teams -> Alice immediately loses access!
-    await bob.mutation(fns.teams.removeMember, { account: "acct-alice" });
-    await expect(alice.query(fns.keys.listPasskeys, {})).rejects.toThrow(/KeyAccessRefused/);
+    await t.mutation(fns.teams.removeMember, {
+      account: "acct-alice",
+      sessionToken: bobToken,
+    });
+    await expect(t.query(fns.keys.listPasskeys, { sessionToken: aliceToken })).rejects.toThrow(/KeyAccessRefused/);
   });
 
   test("enforces team permissions across workflowFunctions, workflowViewFunctions, proposalFunctions, workflowCommentFunctions, and computeFunctions", async () => {
     const t = makeTestServer();
-    const owner = t.withIdentity(person("acct-owner", "owner"));
-    const alice = t.withIdentity(person("acct-alice", "member"));
+    const ownerToken = await seedSyncedSession(t.run, {
+      ...SEED_SYNCED_SESSION_DEFAULTS,
+      organization: ORGANIZATION,
+      accountId: "acct-owner",
+      isAdmin: true,
+    });
+    const aliceToken = await seedSyncedSession(t.run, {
+      ...SEED_SYNCED_SESSION_DEFAULTS,
+      organization: ORGANIZATION,
+      accountId: "acct-alice",
+    });
     await t.run(
       async (ctx) =>
         await ctx.runMutation(componentFunction<"mutation">(componentsGeneric(), { mount: "computeDigitalOcean", module: "connection", name: "seed" }), {
@@ -631,31 +699,89 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
     );
 
     // Before assignment, Alice has no teams and is refused on workflows, views, proposals, comments, and compute grants.
-    await expect(alice.query(fns.workflows.list, {})).rejects.toThrow(/WorkflowAccessRefused/);
-    await expect(alice.query(fns.workflowView.list, {})).rejects.toThrow(/WorkflowAccessRefused/);
-    await expect(alice.query(fns.proposals.list, { workflow: "review" })).rejects.toThrow(/WorkflowAccessRefused/);
-    await expect(alice.query(fns.comments.list, { workflow: "review", version: { kind: "current" } })).rejects.toThrow(/CommentAccessRefused/);
-    expect(await alice.action(fns.compute.allow, { holder: { account: "self" }, grants: [] })).toEqual({
+    await expect(t.query(fns.workflows.list, { sessionToken: aliceToken })).rejects.toThrow(/WorkflowAccessRefused/);
+    await expect(t.query(fns.workflowView.list, { sessionToken: aliceToken })).rejects.toThrow(/WorkflowAccessRefused/);
+    await expect(
+      t.query(fns.proposals.list, {
+        sessionToken: aliceToken,
+        workflow: "review",
+      }),
+    ).rejects.toThrow(/WorkflowAccessRefused/);
+    await expect(
+      t.query(fns.comments.list, {
+        sessionToken: aliceToken,
+        workflow: "review",
+        version: { kind: "current" },
+      }),
+    ).rejects.toThrow(/CommentAccessRefused/);
+    expect(
+      await t.action(fns.compute.allow, {
+        sessionToken: aliceToken,
+        holder: { account: "self" },
+        grants: [],
+      }),
+    ).toEqual({
       status: "refused",
       reason: "Only an owner of this organization may grant compute.",
     });
 
     // Assigning Alice to `engineering` grants workflows:read and workflows:comment, but NOT workflows:manage or compute:grant.
-    await owner.mutation(fns.teams.setMemberTeams, { account: "acct-alice", teams: ["engineering"] });
-    expect(await alice.query(fns.workflows.list, {})).toEqual([]);
-    expect(await alice.query(fns.workflowView.list, {})).toEqual([]);
-    expect(await alice.query(fns.proposals.list, { workflow: "review" })).toEqual([]);
-    expect(await alice.query(fns.comments.list, { workflow: "review", version: { kind: "current" } })).toEqual([]);
-    await expect(alice.mutation(fns.workflows.unbind, { workflow: "review", resource: "code" })).rejects.toThrow(/WorkflowAccessRefused/);
-    await expect(alice.mutation(fns.workflowView.setWorkflowPause, { paused: true })).rejects.toThrow(/WorkflowAccessRefused/);
-    expect(await alice.action(fns.compute.allow, { holder: { account: "self" }, grants: [] })).toEqual({
+    await t.mutation(fns.teams.setMemberTeams, {
+      sessionToken: ownerToken,
+      account: "acct-alice",
+      teams: ["engineering"],
+    });
+    expect(await t.query(fns.workflows.list, { sessionToken: aliceToken })).toEqual([]);
+    expect(await t.query(fns.workflowView.list, { sessionToken: aliceToken })).toEqual([]);
+    expect(
+      await t.query(fns.proposals.list, {
+        sessionToken: aliceToken,
+        workflow: "review",
+      }),
+    ).toEqual([]);
+    expect(
+      await t.query(fns.comments.list, {
+        sessionToken: aliceToken,
+        workflow: "review",
+        version: { kind: "current" },
+      }),
+    ).toEqual([]);
+    await expect(
+      t.mutation(fns.workflows.unbind, {
+        sessionToken: aliceToken,
+        workflow: "review",
+        resource: "code",
+      }),
+    ).rejects.toThrow(/WorkflowAccessRefused/);
+    await expect(
+      t.mutation(fns.workflowView.setWorkflowPause, {
+        sessionToken: aliceToken,
+        paused: true,
+      }),
+    ).rejects.toThrow(/WorkflowAccessRefused/);
+    expect(
+      await t.action(fns.compute.allow, {
+        sessionToken: aliceToken,
+        holder: { account: "self" },
+        grants: [],
+      }),
+    ).toEqual({
       status: "refused",
       reason: "Only an owner of this organization may grant compute.",
     });
 
     // Owner (in admin team) can pause workflows and grant compute.
-    await owner.mutation(fns.workflowView.setWorkflowPause, { paused: true });
-    expect(await owner.action(fns.compute.allow, { holder: { account: "self" }, grants: [] })).toEqual({
+    await t.mutation(fns.workflowView.setWorkflowPause, {
+      sessionToken: ownerToken,
+      paused: true,
+    });
+    expect(
+      await t.action(fns.compute.allow, {
+        sessionToken: ownerToken,
+        holder: { account: "self" },
+        grants: [],
+      }),
+    ).toEqual({
       status: "allowed",
       holder: "account:acct-owner",
     });

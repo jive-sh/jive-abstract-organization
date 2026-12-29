@@ -1,25 +1,20 @@
-import type { Auth } from "convex/server";
-import { Option } from "effect";
+import type { CallerCredential } from "../callers";
 import { resolveCaller, type Caller, type CallerAnswer } from "../callers";
 import { githubOwnerIdOfServer, type PipelineIdentity } from "../ci-gate/claims";
 import type { SessionSyncAuthCtx } from "../session-sync/index";
 
-/**
- * The caller of a public function: prefers a person via synced session (`maybeSessionToken`) with zero JWT fallback on
- * failure, falling back to legacy ES256 person JWT or CI pipeline OIDC (`ctx.auth`) only when `maybeSessionToken` is omitted.
- */
 export const callerOfCall = async (
-  ctx: SessionSyncAuthCtx & { readonly auth: Auth },
+  ctx: SessionSyncAuthCtx,
   input: {
     readonly organization: string;
     readonly pipelineIdentities: ReadonlyArray<PipelineIdentity>;
-    readonly maybeSessionToken: Option.Option<string>;
+    readonly credential: CallerCredential;
   },
 ): Promise<CallerAnswer> =>
   resolveCaller(ctx, {
     organization: input.organization,
     pipelineIdentities: input.pipelineIdentities,
-    maybeSessionToken: input.maybeSessionToken,
+    credential: input.credential,
     maybeGithubOwnerId: githubOwnerIdOfServer(),
     now: Date.now(),
   });

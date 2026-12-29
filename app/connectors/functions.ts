@@ -1,3 +1,4 @@
+import type { CallerCredential } from "../callers";
 import {
   actionGeneric,
   internalActionGeneric,
@@ -150,13 +151,13 @@ export const connectorFunctions = (
       readonly module: string;
       readonly function: string;
       readonly args: unknown;
-      readonly maybeSessionToken: Option.Option<string>;
+      readonly credential: CallerCredential;
     },
   ): Promise<unknown> => {
     const who = await callerOfCall(ctx, {
       organization,
       pipelineIdentities,
-      maybeSessionToken: args.maybeSessionToken,
+      credential: args.credential,
     });
     if (who.status !== "allowed") return refused(who.reason);
     const target = await resourceFunctionOf({
@@ -197,13 +198,13 @@ export const connectorFunctions = (
       readonly connection: string;
       readonly grant: Grant;
       readonly maybeIdToken: Option.Option<string>;
-      readonly maybeSessionToken: Option.Option<string>;
+      readonly credential: CallerCredential;
     },
   ): Promise<unknown> => {
     const who = await callerOfCall(ctx, {
       organization,
       pipelineIdentities,
-      maybeSessionToken: args.maybeSessionToken,
+      credential: args.credential,
     });
     if (who.status !== "allowed") return refused(who.reason);
     if (who.caller.kind !== "job") return refused("a credential is made for a job of the CI gate, never a person");
@@ -251,13 +252,13 @@ export const connectorFunctions = (
         connectionId: v.optional(v.string()),
         connection: v.optional(v.string()),
         forgetUnreadable: v.optional(v.boolean()),
-        sessionToken: v.optional(v.string()),
+        sessionToken: v.string(),
       },
       handler: async (ctx, args) => {
         const who = await callerOfCall(ctx, {
           organization,
           pipelineIdentities,
-          maybeSessionToken: Option.fromUndefinedOr(args.sessionToken),
+          credential: { sessionToken: args.sessionToken },
         });
         if (who.status !== "allowed") return refused(who.reason);
         if (who.caller.kind !== "person") return refused("Only an owner can disconnect an account.");
@@ -324,14 +325,21 @@ export const connectorFunctions = (
       args: {
         connection: v.string(),
         holder: v.union(v.object({ repository: v.string() }), v.object({ ciRepository: v.string() }), v.object({ account: v.literal("self") })),
-        grants: v.array(v.object({ resourceType: v.string(), instance: v.string(), permission: v.string(), immutableId: v.optional(v.string()) })),
-        sessionToken: v.optional(v.string()),
+        grants: v.array(
+          v.object({
+            resourceType: v.string(),
+            instance: v.string(),
+            permission: v.string(),
+            immutableId: v.optional(v.string()),
+          }),
+        ),
+        sessionToken: v.string(),
       },
       handler: async (ctx, args): Promise<unknown> => {
         const who = await callerOfCall(ctx, {
           organization,
           pipelineIdentities,
-          maybeSessionToken: Option.fromUndefinedOr(args.sessionToken),
+          credential: { sessionToken: args.sessionToken },
         });
         if (who.status !== "allowed") return refused(who.reason);
         if (who.caller.kind !== "person") return refused("Only an owner of this organization may grant.");
@@ -455,12 +463,12 @@ export const connectorFunctions = (
      * organization's own deploy job fails the deploy. It says nothing a caller doesn't already hold.
      */
     caller: query({
-      args: { sessionToken: v.optional(v.string()) },
+      args: { sessionToken: v.string() },
       handler: async (ctx, args) => {
         const who = await callerOfCall(ctx, {
           organization,
           pipelineIdentities,
-          maybeSessionToken: Option.fromUndefinedOr(args.sessionToken),
+          credential: { sessionToken: args.sessionToken },
         });
         if (who.status !== "allowed") return refused(who.reason);
         return { status: "allowed" as const, kind: who.caller.kind, holder: who.caller.holder };
@@ -473,14 +481,20 @@ export const connectorFunctions = (
      * the call touches before it opens the credential; the credential itself never leaves the connector.
      */
     call: action({
-      args: { connection: v.string(), module: v.string(), function: v.string(), args: v.optional(v.any()), sessionToken: v.optional(v.string()) },
+      args: {
+        connection: v.string(),
+        module: v.string(),
+        function: v.string(),
+        args: v.optional(v.any()),
+        sessionToken: v.string(),
+      },
       handler: async (ctx, asked) =>
         await call(ctx, {
           connection: asked.connection,
           module: asked.module,
           function: asked.function,
           args: asked.args,
-          maybeSessionToken: Option.fromUndefinedOr(asked.sessionToken),
+          credential: { sessionToken: asked.sessionToken },
         }),
     }),
     /**
@@ -493,14 +507,14 @@ export const connectorFunctions = (
         connection: v.string(),
         grant: v.object({ resourceType: v.string(), instance: v.string(), permission: v.string() }),
         idToken: v.optional(v.string()),
-        sessionToken: v.optional(v.string()),
+        sessionToken: v.string(),
       },
       handler: async (ctx, args) =>
         await issue(ctx, {
           connection: args.connection,
           grant: args.grant,
           maybeIdToken: Option.fromUndefinedOr(args.idToken),
-          maybeSessionToken: Option.fromUndefinedOr(args.sessionToken),
+          credential: { sessionToken: args.sessionToken },
         }),
     }),
   };
@@ -509,8 +523,15 @@ export const connectorFunctions = (
     ...functions,
     ci: {
       "/ci/connectors/call": ciOperation(
-        (ctx, asked: { readonly connection: string; readonly module: string; readonly function: string; readonly args: unknown }) =>
-          call(ctx, { ...asked, maybeSessionToken: Option.none() }),
+        (
+          ctx,
+          asked: {
+            readonly connection: string;
+            readonly module: string;
+            readonly function: string;
+            readonly args: unknown;
+          },
+        ) => call(ctx, { ...asked, credential: { ci: true } }),
         {
           connection: ciArguments.string,
           module: ciArguments.string,
@@ -519,9 +540,27 @@ export const connectorFunctions = (
         },
       ),
       "/ci/connectors/issue": ciOperation(
-        (ctx, { idToken, ...asked }: { readonly connection: string; readonly grant: Grant; readonly idToken: unknown }) =>
-          issue(ctx, { ...asked, maybeIdToken: maybeText(idToken), maybeSessionToken: Option.none() }),
-        { connection: ciArguments.string, idToken: ciArguments.optionalString, grant: isGrant },
+        (
+          ctx,
+          {
+            idToken,
+            ...asked
+          }: {
+            readonly connection: string;
+            readonly grant: Grant;
+            readonly idToken: unknown;
+          },
+        ) =>
+          issue(ctx, {
+            ...asked,
+            maybeIdToken: maybeText(idToken),
+            credential: { ci: true },
+          }),
+        {
+          connection: ciArguments.string,
+          idToken: ciArguments.optionalString,
+          grant: isGrant,
+        },
       ),
       [cli.ciPaths.discover]: ciPipelineOperation((ctx) => cli.discoverAction(ctx), {}),
       [cli.ciPaths.on]: ciPipelineOperation(
@@ -530,8 +569,20 @@ export const connectorFunctions = (
           {
             connector,
             ...asked
-          }: { readonly provider: string; readonly resource: string; readonly action: string; readonly connector: unknown; readonly args: unknown },
-        ) => cli.dispatchOn(ctx, { ...asked, maybeConnector: maybeText(connector), maybeWorkflow: Option.none(), maybeSessionToken: Option.none() }),
+          }: {
+            readonly provider: string;
+            readonly resource: string;
+            readonly action: string;
+            readonly connector: unknown;
+            readonly args: unknown;
+          },
+        ) =>
+          cli.dispatchOn(ctx, {
+            ...asked,
+            maybeConnector: maybeText(connector),
+            maybeWorkflow: Option.none(),
+            credential: { ci: true },
+          }),
         {
           provider: ciArguments.string,
           resource: ciArguments.string,

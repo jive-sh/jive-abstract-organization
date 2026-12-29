@@ -209,7 +209,7 @@ else process.exit(5)
       expect(String(failed)).toContain("Could not push the default organization template to Convex.");
       expect(String(failed)).not.toContain(adminKey);
       const afterFailure = yield* readState();
-      expect(afterFailure.variables).toEqual(["CONNECTION_KEY", "WORKER_SIGNING_KEY"]);
+      expect(afterFailure.variables).toEqual(["CONNECTION_KEY"]);
       expect(afterFailure.pushes).toBe(0);
 
       yield* writeState({ ...initial, variables: afterFailure.variables });

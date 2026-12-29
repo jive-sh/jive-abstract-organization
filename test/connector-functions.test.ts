@@ -6,6 +6,7 @@ import {
   defineComponent,
   defineSchema,
   httpRouter,
+  getFunctionName,
   makeFunctionReference,
   mutationGeneric,
   queryGeneric,
@@ -23,8 +24,11 @@ import { connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import { connectorAppEnv, installConnectors, type ConnectorEnvManifest } from "../app/connectors/install";
 import type { InstalledConnector } from "../app/connectors/inventory";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
 import { NULL } from "./callers";
 import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./github-pipeline";
+import { SYNCED_CALLER_DEFAULTS, isTestSyncedCaller, seedSyncedCallerToken, syncedCaller } from "./synced-session-fixture";
 
 /**
  * The organization's connector functions as Convex runs them, over registered connector components that record each
@@ -47,8 +51,18 @@ const job = {
   environment: "Production",
   iat: Math.floor(Date.now() / 1000),
 };
-const owner = { issuer: "https://api.jive.sh", subject: "account-7", organization: ORGANIZATION, role: "owner" };
-const member = { ...owner, role: "member" };
+const owner = syncedCaller({
+  ...SYNCED_CALLER_DEFAULTS,
+  accountId: "account-7",
+  organization: ORGANIZATION,
+  isAdmin: true,
+});
+const member = syncedCaller({
+  ...SYNCED_CALLER_DEFAULTS,
+  accountId: "account-member",
+  organization: ORGANIZATION,
+  isAdmin: false,
+});
 
 const isKeyPair = (value: unknown): value is CryptoKeyPair => Predicate.isObject(value) && "publicKey" in value && "privateKey" in value;
 
@@ -245,14 +259,65 @@ const startServer = (input: {
     operations: { ...connectors.ci, ...compute.ci },
     maybePipelineJwks: Option.some(githubJwks),
   });
-  const app = convexTest(defineSchema(connectorCliTables), {
-    "./convex/_generated/api.ts": () => Promise.resolve({}),
-    "./convex/connectors.ts": () => Promise.resolve(connectors),
-    "./convex/compute.ts": () => Promise.resolve(compute),
-    "./convex/http.ts": () => Promise.resolve({ default: http }),
-  });
+  const app = convexTest(
+    defineSchema({
+      ...connectorCliTables,
+      ...sessionSyncTables,
+      ...teamTables,
+    }),
+    {
+      "./convex/_generated/api.ts": () => Promise.resolve({}),
+      "./convex/connectors.ts": () => Promise.resolve(connectors),
+      "./convex/compute.ts": () => Promise.resolve(compute),
+      "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+      "./convex/teams.ts": () =>
+        Promise.resolve(
+          teamFunctions({
+            organization: ORGANIZATION,
+            policy: createTeamPolicy(ORGANIZATION, []),
+            connectors: [],
+            components: {},
+          }),
+        ),
+      "./convex/http.ts": () => Promise.resolve({ default: http }),
+    },
+  );
   for (const connector of input.connectorsList) registerFakeComponent(app, connector.mount);
-  const as = (maybeIdentity: Option.Option<object>) => Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
+  const as = (maybeIdentity: Option.Option<object>) => {
+    const resolveCall = async (args: Record<string, unknown>) => {
+      if (Option.isSome(maybeIdentity) && isTestSyncedCaller(maybeIdentity.value)) {
+        const sessionToken = await seedSyncedCallerToken(app.run.bind(app), maybeIdentity.value, ORGANIZATION);
+        return { caller: app, args: { ...args, sessionToken } };
+      }
+      return {
+        caller: Option.match(maybeIdentity, {
+          onNone: () => app,
+          onSome: (identity) => app.withIdentity(identity),
+        }),
+        args: { ...args, sessionToken: "invalid" },
+      };
+    };
+    return {
+      query: async (ref: Parameters<typeof app.query>[0], args: Record<string, unknown>) => {
+        const resolved = await resolveCall(args);
+        return resolved.caller.query(ref, resolved.args);
+      },
+      mutation: async (ref: Parameters<typeof app.mutation>[0], args: Record<string, unknown>) => {
+        const resolved = await resolveCall(args);
+        return resolved.caller.mutation(ref, resolved.args);
+      },
+      action: async (ref: Parameters<typeof app.action>[0], args: Record<string, unknown>) => {
+        if (Option.isSome(maybeIdentity) && "repository_id" in maybeIdentity.value && typeof ref !== "function") {
+          const name = getFunctionName(ref);
+          if (["connectors:call", "connectors:issue", "compute:run", "compute:get", "compute:remove"].includes(name)) {
+            return (await ciPost("/ci/" + name.replace(":", "/"), args, await signJobToken({ ...maybeIdentity.value }))).body;
+          }
+        }
+        const resolved = await resolveCall(args);
+        return resolved.caller.action(ref, resolved.args);
+      },
+    };
+  };
   const ciPost = async (path: string, body: Record<string, unknown>, bearer: string) => {
     const response = await app.fetch(path, {
       method: "POST",
@@ -652,7 +717,10 @@ describe("calling a connector through the CI gate", () => {
     const server = startServer({ connectorsList: installed, signInOf: {} });
     await callAs(server, Option.some(member), {});
     const first = Option.getOrThrow(Arr.head(toComponents()));
-    expect(first.args["caller"]).toEqual({ holder: "account:account-7", organization: ORGANIZATION });
+    expect(first.args["caller"]).toEqual({
+      holder: "account:account-member",
+      organization: ORGANIZATION,
+    });
   });
 
   test.each([
@@ -743,9 +811,21 @@ describe("calling a connector through the CI gate", () => {
       },
       {
         function: "gitHostGithub.sites.publication",
-        args: { id: "jive-sh/site", revision: "rev-1", connection: "g1", caller: { holder: "repository:42", organization: ORGANIZATION } },
+        args: {
+          id: "jive-sh/site",
+          revision: "rev-1",
+          connection: "g1",
+          caller: { holder: "repository:42", organization: ORGANIZATION },
+        },
       },
-      { function: "gitHostGithub.sites.get", args: { id: "jive-sh/site", connection: "g1", caller: { holder: "repository:42", organization: ORGANIZATION } } },
+      {
+        function: "gitHostGithub.sites.get",
+        args: {
+          id: "jive-sh/site",
+          connection: "g1",
+          caller: { holder: "repository:42", organization: ORGANIZATION },
+        },
+      },
     ]);
     calls = [];
     expect(
@@ -918,12 +998,20 @@ describe("a job's credential", () => {
     ).toContain("never a person");
     expect(
       decodeRefused(
-        await server.as(Option.some({ ...job, repository_owner_id: "2002" })).action(actionRef("connectors:issue"), { connection: "gitHostGithub:g1", grant }),
+        await server.as(Option.some({ ...job, repository_owner_id: "2002" })).action(actionRef("connectors:issue"), {
+          connection: "gitHostGithub:g1",
+          grant,
+        }),
       ).status,
     ).toBe("refused");
-    expect(decodeRefused(await server.as(Option.some(job)).action(actionRef("connectors:issue"), { connection: "gitHostGithub:g9", grant })).status).toBe(
-      "refused",
-    );
+    expect(
+      decodeRefused(
+        await server.as(Option.some(job)).action(actionRef("connectors:issue"), {
+          connection: "gitHostGithub:g9",
+          grant,
+        }),
+      ).status,
+    ).toBe("refused");
     expect(toComponents()).toEqual([]);
   });
 });
@@ -1052,14 +1140,29 @@ describe("compute", () => {
       { function: "computeDigitalOcean.connection.allow", args: { connection: "d1", organization: ORGANIZATION, holder: "account:account-7", grants } },
     ]);
     calls = [];
-    expect(decodeRefused(await server.as(Option.some(member)).action(actionRef("compute:allow"), { holder: { repository: "42" }, grants })).reason).toBe(
-      "Only an owner of this organization may grant compute.",
-    );
-    expect(decodeRefused(await server.as(Option.some(job)).action(actionRef("compute:allow"), { holder: { repository: "42" }, grants })).reason).toBe(
-      "Only an owner of this organization may grant compute.",
-    );
     expect(
-      decodeRefused(await server.as(Option.some(owner)).action(actionRef("compute:allow"), { holder: { repository: "jive-sh/site" }, grants })).status,
+      decodeRefused(
+        await server.as(Option.some(member)).action(actionRef("compute:allow"), {
+          holder: { repository: "42" },
+          grants,
+        }),
+      ).reason,
+    ).toBe("Only an owner of this organization may grant compute.");
+    expect(
+      decodeRefused(
+        await server.as(Option.some(job)).action(actionRef("compute:allow"), {
+          holder: { repository: "42" },
+          grants,
+        }),
+      ).status,
+    ).toBe("refused");
+    expect(
+      decodeRefused(
+        await server.as(Option.some(owner)).action(actionRef("compute:allow"), {
+          holder: { repository: "jive-sh/site" },
+          grants,
+        }),
+      ).status,
     ).toBe("refused");
     const firstGrant = Option.getOrThrow(Arr.head(grants));
     expect(

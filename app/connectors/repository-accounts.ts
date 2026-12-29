@@ -186,14 +186,19 @@ export const repositoryAccountFunctions = (
     }),
     /** An owner gives a known repository another account of a connector, one the organization has connected. */
     reassign: mutation({
-      args: { mount: v.string(), repositoryId: v.string(), connectionId: v.string(), sessionToken: v.optional(v.string()) },
+      args: {
+        mount: v.string(),
+        repositoryId: v.string(),
+        connectionId: v.string(),
+        sessionToken: v.string(),
+      },
       returns: v.boolean(),
       handler: async (ctx, args) => {
         const { mount, repositoryId, connectionId } = args;
         const who = await callerOfCall(ctx, {
           organization,
           pipelineIdentities,
-          maybeSessionToken: Option.fromUndefinedOr(args.sessionToken),
+          credential: { sessionToken: args.sessionToken },
         });
         if (who.status !== "allowed" || who.caller.kind !== "person") return false;
         const canManage = await authorizePersonCapability(ctx, {

@@ -1,41 +1,34 @@
-import { describe, expect, test } from "bun:test";
+import { beforeAll, describe, expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
-import { Array, Option, Schema, Struct } from "effect";
+import { Array, Option, Schema, Record } from "effect";
 import { localBackend } from "../integration/local-backend";
 import { NULL } from "../test/callers";
-import { makeKeys, signedWith } from "./keys";
+import { fixtureSessions } from "../integration/sessions";
 
-/**
- * What a worker's token opens, on a real Convex backend. The tokens are made here with a key pair of this run's own, so
- * nothing but this test can make one the backend trusts.
- */
-const keys = await makeKeys();
 const { url, site, asAdmin } = localBackend({
   name: "worker",
   app: resolve(import.meta.dir, "convex"),
   port: 3262,
-  prepare: async () => {
-    await Bun.write(resolve(import.meta.dir, "convex/keys.ts"), keys.module);
-  },
+  prepare: async () => {},
+});
+const { seed, bootstrap } = fixtureSessions(asAdmin);
+beforeAll(async () => {
+  const sessionToken = await bootstrap();
+  for (const account of ["workers", "intake"])
+    await asAdmin("teams:setMemberTeams", {
+      sessionToken,
+      account,
+      teams: [account],
+    });
 });
 
-const now = () => Math.floor(Date.now() / 1000);
-const claims = (change: object = {}) => ({
-  iss: "https://api.jive.sh",
-  aud: "jive-organization:fixture",
-  sub: "account1",
-  organization: "fixture",
-  device: "device-1",
-  deviceName: "testbox",
-  purpose: "work",
-  workflows: ["skillRefinement"],
-  iat: now(),
-  exp: now() + 600,
-  ...change,
-});
-const tokenOf = async (change: object = {}) => Option.some(await signedWith(keys.own, claims(change)));
+const tokenOf = async ({ device = "device-1", purpose = "work", organization = "fixture", expired = false } = {}) => {
+  if (organization !== "fixture") return Option.some("jive_org_unknown");
+  const account = purpose === "work" ? "workers" : purpose;
+  return Option.some(await seed(account, device, Date.now() + (expired ? -1000 : 600000)));
+};
 type MaybeToken = Option.Option<string>;
 
 type Kind = "query" | "mutation" | "action";
@@ -46,11 +39,14 @@ interface Call {
 }
 const ask = (maybeToken: MaybeToken, { name, kind, args }: Call): Promise<unknown> => {
   const client = new ConvexHttpClient(url);
-  if (Option.isSome(maybeToken)) client.setAuth(maybeToken.value);
-  if (kind === "query") return client.query(makeFunctionReference<"query">(`workers:${name}`), { ...args });
+  const authenticated = {
+    ...args,
+    ...Record.getSomes({ sessionToken: maybeToken }),
+  };
+  if (kind === "query") return client.query(makeFunctionReference<"query">(`workers:${name}`), authenticated);
   return kind === "mutation"
-    ? client.mutation(makeFunctionReference<"mutation">(`workers:${name}`), { ...args })
-    : client.action(makeFunctionReference<"action">(`workers:${name}`), { ...args });
+    ? client.mutation(makeFunctionReference<"mutation">(`workers:${name}`), authenticated)
+    : client.action(makeFunctionReference<"action">(`workers:${name}`), authenticated);
 };
 const change = async (maybeToken: MaybeToken, name: string, args: object) => ask(maybeToken, { name, kind: "mutation", args });
 const flow = { workflow: "skillRefinement" };
@@ -76,27 +72,24 @@ const reached = async (name: string) =>
 describe("nothing opens", () => {
   test.each([
     { name: "no token", token: () => Promise.resolve(Option.none()) },
-    { name: "another organization's audience", token: () => tokenOf({ aud: "jive-organization:other" }) },
-    { name: "another issuer", token: () => tokenOf({ iss: "https://evil.test" }) },
-    { name: "a token that has ended", token: () => tokenOf({ iat: now() - 1200, exp: now() - 600 }) },
-    { name: "a token another key signed", token: async () => Option.some(await signedWith(keys.other, claims())) },
-    { name: "the intake purpose", token: () => tokenOf({ purpose: "intake" }) },
-    { name: "a purpose Jive adds later", token: () => tokenOf({ purpose: "reader" }) },
-    { name: "no purpose", token: async () => Option.some(await signedWith(keys.own, Struct.omit(claims(), ["purpose"]))) },
-    { name: "another organization in the claim", token: () => tokenOf({ organization: "other" }) },
-    { name: "no device", token: async () => Option.some(await signedWith(keys.own, Struct.omit(claims(), ["device"]))) },
-    { name: "an empty device", token: () => tokenOf({ device: "" }) },
-    { name: "no workflows", token: () => tokenOf({ workflows: [] }) },
-    { name: "workflows that aren't a list", token: () => tokenOf({ workflows: "skillRefinement" }) },
+    {
+      name: "unknown session",
+      token: () => tokenOf({ organization: "other" }),
+    },
+    { name: "expired session", token: () => tokenOf({ expired: true }) },
+    { name: "intake only", token: () => tokenOf({ purpose: "intake" }) },
+    {
+      name: "no local permission",
+      token: () => tokenOf({ purpose: "reader" }),
+    },
+    {
+      name: "reserved device name",
+      token: () => tokenOf({ device: "compute:forged" }),
+    },
+    { name: "invalid token", token: async () => Option.some("invalid") },
   ])("for $name", async ({ token }) => {
     const maybeToken = await token();
     for (const call of CALLS) await expect(ask(maybeToken, call)).rejects.toThrow();
-  });
-
-  test("for a token of another workflow, but the budgets of its own, which are none here", async () => {
-    const maybeToken = await tokenOf({ workflows: ["otherFlow"] });
-    for (const call of CALLS.filter(({ name }) => name !== "budgets")) await expect(ask(maybeToken, call)).rejects.toThrow();
-    expect(await ask(maybeToken, { name: "budgets", kind: "query", args: {} })).toEqual([]);
   });
 });
 
@@ -149,7 +142,10 @@ const send = (maybeToken: MaybeToken, path: string, init: RequestInit = {}) =>
   fetch(`${site}${path}`, {
     ...init,
     redirect: "error",
-    headers: Option.match(maybeToken, { onNone: () => ({}), onSome: (token) => ({ authorization: `Bearer ${token}` }) }),
+    headers: Option.match(maybeToken, {
+      onNone: () => ({}),
+      onSome: (token) => ({ "x-jive-session-token": token }),
+    }),
   });
 
 describe("a file", () => {
@@ -173,9 +169,24 @@ describe("a file", () => {
     for (const { who, through, maybeToken } of [
       { who: "no token", through: run, maybeToken: Option.none() },
       { who: "another device", through: run, maybeToken: maybeAnothers },
-      { who: "another device's own run", through: another, maybeToken: maybeAnothers },
-      { who: "the intake purpose", through: run, maybeToken: await tokenOf({ device: "device-d", purpose: "intake" }) },
-      { who: "another organization", through: run, maybeToken: await tokenOf({ device: "device-d", aud: "jive-organization:other" }) },
+      {
+        who: "another device's own run",
+        through: another,
+        maybeToken: maybeAnothers,
+      },
+      {
+        who: "the intake purpose",
+        through: run,
+        maybeToken: await tokenOf({ device: "device-d", purpose: "intake" }),
+      },
+      {
+        who: "another organization",
+        through: run,
+        maybeToken: await tokenOf({
+          device: "device-d",
+          organization: "other",
+        }),
+      },
       { who: "an unknown run", through: "r-unknown", maybeToken: maybeOwn },
     ])
       expect({ who, status: (await read(maybeToken, through)).status }).toEqual({ who, status: 403 });
@@ -209,8 +220,15 @@ describe("a feedback item", () => {
     const item = "2026-11-30T10-00-00-first";
     const first = await added({ item, text: "some words" }, "device-g");
     expect(first.added).toBe(true);
-    expect(await lastTask()).toEqual({ ...flow, fields: { item, machine: "testbox", earlierTries: false }, files: ["item.md"] });
-    expect(await added({ item, text: "some words" }, "device-g")).toEqual({ task: first.task, added: false });
+    expect(await lastTask()).toEqual({
+      ...flow,
+      fields: { item, machine: "device-g", earlierTries: false },
+      files: ["item.md"],
+    });
+    expect(await added({ item, text: "some words" }, "device-g")).toEqual({
+      task: first.task,
+      added: false,
+    });
     expect((await add({ item, text: "other words" }, { device: "device-g" })).status).toBe(409);
     // Another machine's item of the same name is its own.
     expect((await added({ item, text: "other words" }, "device-h")).added).toBe(true);
@@ -218,14 +236,28 @@ describe("a feedback item", () => {
 
   test("that is imported keeps its earlier tries as a file of its own", async () => {
     const item = "2026-11-20T07-12-20-imported";
-    expect((await added({ item, text: "some words", earlierTries: "after 2 drafts, no candidate wins" }, "device-i")).added).toBe(true);
-    expect(await lastTask()).toEqual({ ...flow, fields: { item, machine: "testbox", earlierTries: true }, files: ["item.md", "earlier-tries.md"] });
+    expect(
+      (
+        await added(
+          {
+            item,
+            text: "some words",
+            earlierTries: "after 2 drafts, no candidate wins",
+          },
+          "device-i",
+        )
+      ).added,
+    ).toBe(true);
+    expect(await lastTask()).toEqual({
+      ...flow,
+      fields: { item, machine: "device-i", earlierTries: true },
+      files: ["item.md", "earlier-tries.md"],
+    });
   });
 
   test("is refused when it isn't well formed or too large, or its token is for something else", async () => {
     const good = { item: "2026-11-30T10-00-00-x", text: "x" };
-    for (const wrong of [{ purpose: "work" }, { purpose: "reader" }, { aud: "jive-organization:other" }, { workflows: ["otherFlow"] }])
-      expect((await add(good, wrong)).status).toBe(403);
+    for (const wrong of [{ purpose: "work" }, { purpose: "reader" }, { organization: "other" }]) expect((await add(good, wrong)).status).toBe(403);
     expect((await addAs(Option.none(), good)).status).toBe(403);
     expect((await add({ ...good, item: "../../x" })).status).toBe(403);
     for (const body of [{ text: "x" }, { item: good.item }, "not an object"]) expect((await add(body)).status).toBe(400);

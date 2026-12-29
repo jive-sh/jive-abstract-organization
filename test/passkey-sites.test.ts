@@ -6,11 +6,13 @@ import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims";
 import { findComponentFunction } from "../app/connectors/component-function";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import type { InstalledConnector } from "../app/connectors/inventory";
-import { WORKER_ISSUER } from "@jive-sh/workflow-platform";
+import { sessionSyncFunctions } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions } from "../app/teams/index";
 import { NULL } from "./callers";
 import { GITHUB_ACTIONS_ISSUER, older, PLAIN, WITH_GITHUB } from "./github-pipeline";
 import schema from "./keys/convex/schema";
 import { assertionFor, BOX, passkeyConnector } from "./passkey-connectors";
+import { SEED_SYNCED_SESSION_DEFAULTS, seedSyncedSession } from "./synced-session-fixture";
 
 /**
  * What each installed connector may have the organization's passkey sign, and who may complete a setup step: this
@@ -34,7 +36,6 @@ const SIGNS_ELSEWHERE: InstalledConnector = { ...PLAIN, mount: "signsElsewhere",
 const NEVER_SIGNS: InstalledConnector = { ...PLAIN, mount: "neverSigns", identity: identityOf("never-signs", []) };
 const INSTALLED = [SIGNS, SIGNS_ELSEWHERE, NEVER_SIGNS];
 
-const person = (role: string, organization = ORGANIZATION) => ({ issuer: WORKER_ISSUER, subject: `account-${role}`, organization, role });
 const job = {
   issuer: GITHUB_ACTIONS_ISSUER,
   subject: "repo:acme/app",
@@ -70,6 +71,16 @@ const start = async (server: { readonly installed: ReadonlyArray<InstalledConnec
     "./convex/_generated/api.ts": () => Promise.resolve({}),
     "./convex/schema.ts": () => import("./keys/convex/schema"),
     "./convex/keys.ts": () => import("./keys/convex/keys"),
+    "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+    "./convex/teams.ts": () =>
+      Promise.resolve(
+        teamFunctions({
+          organization: ORGANIZATION,
+          policy: createTeamPolicy(ORGANIZATION, []),
+          connectors: [],
+          components: {},
+        }),
+      ),
     "./convex/connectors.ts": () =>
       Promise.resolve(connectorFunctions({ ...CONNECTOR_DEFAULTS, organization: ORGANIZATION, installed: server.installed, components: componentsGeneric() })),
   });
@@ -77,8 +88,29 @@ const start = async (server: { readonly installed: ReadonlyArray<InstalledConnec
     const made = passkeyConnector({ identity, proves: server.proves });
     app.registerComponent(mount, made.schema, made.modules);
   }
-  const owner = app.withIdentity(person("owner"));
-  for (const rpId of [SITE, OTHER_SITE, UNDECLARED_SITE]) await owner.action(action("keys:createPasskey"), { rpId });
+  const ownerToken = await seedSyncedSession(app.run.bind(app), {
+    ...SEED_SYNCED_SESSION_DEFAULTS,
+    organization: ORGANIZATION,
+    accountId: "account-owner",
+    isAdmin: true,
+  });
+  const memberToken = await seedSyncedSession(app.run.bind(app), {
+    ...SEED_SYNCED_SESSION_DEFAULTS,
+    organization: ORGANIZATION,
+    accountId: "account-member",
+    isAdmin: false,
+  });
+  const otherOrgToken = await seedSyncedSession(app.run.bind(app), {
+    ...SEED_SYNCED_SESSION_DEFAULTS,
+    organization: "other",
+    accountId: "account-other",
+    isAdmin: true,
+  });
+  for (const rpId of [SITE, OTHER_SITE, UNDECLARED_SITE])
+    await app.action(action("keys:createPasskey"), {
+      rpId,
+      sessionToken: ownerToken,
+    });
 
   const configure = () => app.action(action("connectors:configurePasskeySigners"), {});
   /** Has a connector ask for a signature for one site, over the bytes of an assertion for `signedFor`. */
@@ -105,7 +137,11 @@ const start = async (server: { readonly installed: ReadonlyArray<InstalledConnec
     return await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, signature, await assertionFor(rpId));
   };
   const accountsOf = async (mount: string): Promise<ReadonlyArray<unknown>> => {
-    const { categories } = Schema.decodeUnknownSync(Groups)(await app.withIdentity(person("member")).query(query("connectors:groups"), {}));
+    const { categories } = Schema.decodeUnknownSync(Groups)(
+      await app.query(query("connectors:groups"), {
+        sessionToken: memberToken,
+      }),
+    );
     return categories
       .flatMap(({ connectors }) => connectors)
       .filter((one) => one.mount === mount)
@@ -121,9 +157,49 @@ const start = async (server: { readonly installed: ReadonlyArray<InstalledConnec
     const { connection } = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String }))(answer);
     return `${mount}:${connection}`;
   };
-  const completeAs = (maybeIdentity: Option.Option<object>, asked: { readonly connectionId: string; readonly step: string }): Promise<unknown> =>
-    Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) }).action(action("connectors:completeSetupStep"), asked);
-  return { app, configure, ask, askFor, signWith, storedSigner, signerOf, verifies, accountsOf, connect, completeAs };
+  const completeAs = (
+    who: "owner" | "member" | "otherOrg" | "job" | "none",
+    asked: { readonly connectionId: string; readonly step: string },
+  ): Promise<unknown> => {
+    if (who === "owner")
+      return app.action(action("connectors:completeSetupStep"), {
+        ...asked,
+        sessionToken: ownerToken,
+      });
+    if (who === "member")
+      return app.action(action("connectors:completeSetupStep"), {
+        ...asked,
+        sessionToken: memberToken,
+      });
+    if (who === "otherOrg")
+      return app.action(action("connectors:completeSetupStep"), {
+        ...asked,
+        sessionToken: otherOrgToken,
+      });
+    if (who === "job")
+      return app.withIdentity(job).action(action("connectors:completeSetupStep"), {
+        ...asked,
+        sessionToken: "invalid",
+      });
+    return app.action(action("connectors:completeSetupStep"), {
+      ...asked,
+      sessionToken: "invalid",
+    });
+  };
+  return {
+    app,
+    ownerToken,
+    configure,
+    ask,
+    askFor,
+    signWith,
+    storedSigner,
+    signerOf,
+    verifies,
+    accountsOf,
+    connect,
+    completeAs,
+  };
 };
 const SERVER = { installed: INSTALLED, proves: () => true };
 const refusal = (reason: string) => ({ status: "refused", reason });
@@ -176,9 +252,19 @@ describe("a signature from the organization's passkey", () => {
   test("reaches the other connectors when one takes no signer", async () => {
     const { configure, verifies, ask } = await start({
       ...SERVER,
-      installed: [{ ...PLAIN, mount: "takesNone", identity: identityOf("takes-none", [SITE]) }, ...INSTALLED],
+      installed: [
+        {
+          ...PLAIN,
+          mount: "takesNone",
+          identity: identityOf("takes-none", [SITE]),
+        },
+        ...INSTALLED,
+      ],
     });
-    expect(await configure()).toEqual({ configured: ["signs", "signsElsewhere"], skipped: ["takesNone"] });
+    expect(await configure()).toEqual({
+      configured: ["signs", "signsElsewhere"],
+      skipped: ["takesNone"],
+    });
     expect(await verifies(SITE, (await ask("signs", SITE)).signature)).toBe(true);
   });
 
@@ -236,8 +322,9 @@ describe("a signature from the organization's passkey", () => {
 });
 
 describe("completing an account's setup step", () => {
-  const INCOMPLETE = { status: { _tag: "SetupIncomplete", missing: ["passkey"] } };
-  const maybeOwner = Option.some<object>(person("owner"));
+  const INCOMPLETE = {
+    status: { _tag: "SetupIncomplete", missing: ["passkey"] },
+  };
   const NOT_CONNECTED = refusal("That account is not connected.");
   /** A server with its signers configured and one account whose step is still to do. */
   const connected = async (server: Parameters<typeof start>[0]) => {
@@ -256,7 +343,7 @@ describe("completing an account's setup step", () => {
         passkeySetup: { rpId: SITE, tfaSetupUrl: `https://${SITE}/keys`, signerConfigured: true, verified: false, verifiedAt: NULL },
       },
     ]);
-    expect(await completeAs(maybeOwner, asked)).toEqual({ status: "completed" });
+    expect(await completeAs("owner", asked)).toEqual({ status: "completed" });
     const accounts = await accountsOf("signs");
     const completed = Schema.decodeUnknownSync(Schema.Array(Account))(accounts).flatMap(({ setup }) =>
       Option.getOrElse(setup, () => []).map((step) => Option.getOrThrow(step.completedAt)),
@@ -265,33 +352,45 @@ describe("completing an account's setup step", () => {
   });
 
   test("the owner's word alone completes nothing", async () => {
-    const { accountsOf, completeAs, asked } = await connected({ ...SERVER, proves: () => false });
-    expect(await completeAs(maybeOwner, asked)).toMatchObject({ status: "refused", reason: expect.stringContaining("doesn't know that key") });
+    const { accountsOf, completeAs, asked } = await connected({
+      ...SERVER,
+      proves: () => false,
+    });
+    expect(await completeAs("owner", asked)).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("doesn't know that key"),
+    });
     expect(await accountsOf("signs")).toMatchObject([INCOMPLETE]);
   });
 
   test.each([
-    { name: "a member", maybeIdentity: Option.some<object>(person("member")) },
-    { name: "an owner of another organization", maybeIdentity: Option.some<object>(person("owner", "other")) },
-    { name: "a job of a git host the organization doesn't install", maybeIdentity: Option.some<object>(job) },
-    { name: "nobody signed in", maybeIdentity: Option.none<object>() },
-  ])("is refused to $name", async ({ maybeIdentity }) => {
+    { name: "a member", who: "member" as const },
+    { name: "an owner of another organization", who: "otherOrg" as const },
+    {
+      name: "a job of a git host the organization doesn't install",
+      who: "job" as const,
+    },
+    { name: "nobody signed in", who: "none" as const },
+  ])("is refused to $name", async ({ who }) => {
     const { accountsOf, completeAs, asked } = await connected(SERVER);
-    expect(await completeAs(maybeIdentity, asked)).toMatchObject({ status: "refused" });
+    expect(await completeAs(who, asked)).toMatchObject({ status: "refused" });
     expect(await accountsOf("signs")).toMatchObject([INCOMPLETE]);
   });
 
   test("is refused to a job the gate lets in", async () => {
-    const { completeAs, asked } = await connected({ ...SERVER, installed: [...INSTALLED, ...WITH_GITHUB] });
-    expect(await completeAs(Option.some(job), asked)).toEqual(refusal("Only an owner of this organization may complete an account's setup."));
+    const { completeAs, asked } = await connected({
+      ...SERVER,
+      installed: [...INSTALLED, ...WITH_GITHUB],
+    });
+    expect(await completeAs("job", asked)).toEqual(refusal("Only an owner of this organization may complete an account's setup."));
   });
 
   test("reaches only this organization's accounts, and only the steps they have", async () => {
     const { connect, accountsOf, completeAs, asked } = await connected(SERVER);
     const others = await connect("signs", "other");
     for (const connectionId of [others, "signs:unknown", "notInstalled:1", ""])
-      expect(await completeAs(maybeOwner, { ...asked, connectionId })).toEqual(NOT_CONNECTED);
-    expect(await completeAs(maybeOwner, { ...asked, step: "another" })).toEqual(refusal("That account has no such setup step."));
+      expect(await completeAs("owner", { ...asked, connectionId })).toEqual(NOT_CONNECTED);
+    expect(await completeAs("owner", { ...asked, step: "another" })).toEqual(refusal("That account has no such setup step."));
     expect(await accountsOf("signs")).toMatchObject([INCOMPLETE]);
   });
 
@@ -300,7 +399,7 @@ describe("completing an account's setup step", () => {
     await app.run(async ({ db }) => {
       for (const row of await db.query("organizationPasskeys").withIndex("by_creation_time").take(256)) if (row.rpId === SITE) await db.delete(row._id);
     });
-    expect(await completeAs(maybeOwner, asked)).toEqual(refusal(`This organization has no passkey for ${SITE} yet.`));
+    expect(await completeAs("owner", asked)).toEqual(refusal(`This organization has no passkey for ${SITE} yet.`));
   });
 
   test("says that an account is gone when it ended before its connector was asked", async () => {
@@ -315,16 +414,17 @@ describe("completing an account's setup step", () => {
           completeSetupStep: actionGeneric(() => ({ status: "missing" })),
         }),
     });
-    expect(await completeAs(maybeOwner, { connectionId: "ending:1", step: "passkey" })).toEqual(NOT_CONNECTED);
+    expect(await completeAs("owner", { connectionId: "ending:1", step: "passkey" })).toEqual(NOT_CONNECTED);
   });
 
   test("the call an older app makes completes nothing, and says what to do", async () => {
     const {
       app,
+      ownerToken,
       accountsOf,
       asked: { connectionId },
     } = await connected(SERVER);
-    expect(await app.withIdentity(person("owner")).mutation(makeFunctionReference<"mutation">("connectors:markPasskeyVerified"), { connectionId })).toEqual(
+    expect(await app.mutation(makeFunctionReference<"mutation">("connectors:markPasskeyVerified"), { connectionId, sessionToken: ownerToken })).toEqual(
       refusal("Update Jive to finish this account's setup."),
     );
     expect(await accountsOf("signs")).toMatchObject([INCOMPLETE]);

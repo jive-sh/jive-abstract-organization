@@ -658,7 +658,7 @@ describe("deploy-time pending git-host handoff orchestration", () => {
               convexInvocations.push(args);
               const [first = "", second = ""] = args;
               let answer = "";
-              if (first === "env" && second === "list") answer = "CONNECTION_KEY\nWORKER_SIGNING_KEY";
+              if (first === "env" && second === "list") answer = "CONNECTION_KEY";
               if (second === "connectors:serverEnvironment") answer = "[]";
               if (first === "function-spec") answer = functionSpec;
               return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]));

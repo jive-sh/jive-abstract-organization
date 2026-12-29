@@ -1,6 +1,6 @@
 import { makeFunctionReference } from "convex/server";
 import { Option, Schema } from "effect";
-import { bearerTokenFromRequest, ORG_SESSION_TOKEN_PREFIX, sha256Hex, STALE_SYNC_CUTOFF_MS } from "./crypto";
+import { COMPUTE_SESSION_PREFIX, bearerTokenFromRequest, ORG_SESSION_TOKEN_PREFIX, sha256Hex, STALE_SYNC_CUTOFF_MS } from "./crypto";
 import { DEFAULT_SESSION_SYNC_MODULE, type SessionSyncAuthCtx, type SessionSyncDbReader } from "./tables";
 
 /**
@@ -124,16 +124,22 @@ export const resolveSyncedSession = async (
   ctx: SessionSyncAuthCtx,
   input: {
     readonly organization: string;
-    readonly maybeSessionToken: Option.Option<string>;
+    readonly sessionToken: string;
   },
   options: ResolveSyncedSessionOptions = RESOLVE_SYNCED_SESSION_DEFAULTS,
 ): Promise<SyncedSessionResolution> => {
-  if (Option.isNone(input.maybeSessionToken)) {
-    return { status: "unauthenticated", reason: "the call carries no session token for this organization" };
-  }
-  const token = input.maybeSessionToken.value.trim();
-  if (!token.startsWith(ORG_SESSION_TOKEN_PREFIX) || token.length <= ORG_SESSION_TOKEN_PREFIX.length) {
-    return { status: "unauthenticated", reason: "That session token is not valid for this organization." };
+  const token = input.sessionToken;
+  if (
+    typeof token !== "string" ||
+    /\s/.test(token) ||
+    token.startsWith(COMPUTE_SESSION_PREFIX) ||
+    !token.startsWith(ORG_SESSION_TOKEN_PREFIX) ||
+    token.length <= ORG_SESSION_TOKEN_PREFIX.length
+  ) {
+    return {
+      status: "unauthenticated",
+      reason: "That session token is not valid for this organization.",
+    };
   }
   const orgTokenHash = await sha256Hex(token);
   const now = Option.getOrElse(options.maybeNow, () => Date.now());
@@ -174,7 +180,7 @@ export const resolveBearerSyncedSession = async (
     ctx,
     {
       organization: input.organization,
-      maybeSessionToken: bearerTokenFromRequest(request),
+      sessionToken: Option.getOrElse(bearerTokenFromRequest(request), () => ""),
     },
     options,
   );

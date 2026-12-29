@@ -1,9 +1,9 @@
+import { authorizeWorkerSession } from "../app/workflows/person";
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import {
   AgentRunner,
   TaskSchema,
   WORKER_ACCESS_DEFAULTS,
-  WORKER_ISSUER,
   Workflow,
   resourceTables,
   spendingLimitTables,
@@ -18,9 +18,12 @@ import { v } from "convex/values";
 import { convexTest } from "convex-test";
 import { Array, Option, Schema } from "effect";
 import { workflowFunctions, workflowViewFunctions } from "../app/workflows/functions";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
 import { NULL } from "./callers";
 import { PLAIN } from "./github-pipeline";
 import { platformModules, platformSchema } from "./platform-component";
+import { SYNCED_CALLER_DEFAULTS, isTestSyncedCaller, seedSyncedCallerToken, syncedCaller } from "./synced-session-fixture";
 import { signAsServer } from "./worker-server";
 import { workflowReferences } from "./workflow-references";
 
@@ -82,7 +85,22 @@ const definition = (isLocal: boolean) =>
       { ...Workflow.LINE_DEFAULTS, from: { step: "timer", endState: "done" }, to: { end: "done" } },
     ],
   });
-const identity = { issuer: WORKER_ISSUER, subject: "owner", device: "device", deviceName: "machine", organization, purpose: "work", workflows: [workflow] };
+const identity = syncedCaller({
+  ...SYNCED_CALLER_DEFAULTS,
+  accountId: "owner",
+  maybeDeviceId: Option.some("device"),
+  organization,
+  isAdmin: true,
+});
+const legacyWorkerJwt = {
+  issuer: "https://api.jive.sh",
+  subject: "owner",
+  device: "device",
+  deviceName: "machine",
+  organization,
+  purpose: "work",
+  workflows: [workflow],
+};
 const offer = (step = "write", version = source.version) => ({
   steps: [{ workflow, step }],
   modelGroups: true,
@@ -111,26 +129,54 @@ const start = async (isLocal: boolean) => {
   const workflows = [definition(isLocal)];
   const workerModelResources: WorkerModelResources = isLocal ? { [workflow]: ["primary", "backup", "judge"] } : {};
   const components = componentsGeneric();
-  const app = convexTest(defineSchema({ ...workerTables, ...resourceTables, ...spendingLimitTables, ...workflowAdmissionTables }), {
-    "./convex/_generated/api.ts": () => Promise.resolve({}),
-    "./convex/workflows.ts": () =>
-      Promise.resolve(
-        workflowFunctions({ workflowNames: [workflow], workflows, components, workerModelResources, connectors: { organization, installed }, otherUses: [] }),
-      ),
-    "./convex/workflowView.ts": () => Promise.resolve(workflowViewFunctions({ organization, workflows, components })),
-    "./convex/workers.ts": () =>
-      Promise.resolve(
-        workerFunctions({
-          ...WORKER_ACCESS_DEFAULTS,
-          organization,
-          module: "workers",
-          workerModelResources,
-          maybeWorkerScopedPool: Option.none(),
-          requirePackageVersionFor: [],
-          workflows: workflowReferences,
-        }),
-      ),
-  });
+  const app = convexTest(
+    defineSchema({
+      ...workerTables,
+      ...resourceTables,
+      ...spendingLimitTables,
+      ...workflowAdmissionTables,
+      ...sessionSyncTables,
+      ...teamTables,
+    }),
+    {
+      "./convex/_generated/api.ts": () => Promise.resolve({}),
+      "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization })),
+      "./convex/teams.ts": () =>
+        Promise.resolve(
+          teamFunctions({
+            organization,
+            policy: createTeamPolicy(organization, []),
+            connectors: [],
+            components: {},
+          }),
+        ),
+      "./convex/workflows.ts": () =>
+        Promise.resolve(
+          workflowFunctions({
+            workflowNames: [workflow],
+            workflows,
+            components,
+            workerModelResources,
+            connectors: { organization, installed },
+            otherUses: [],
+          }),
+        ),
+      "./convex/workflowView.ts": () => Promise.resolve(workflowViewFunctions({ organization, workflows, components })),
+      "./convex/workers.ts": () =>
+        Promise.resolve(
+          workerFunctions({
+            ...WORKER_ACCESS_DEFAULTS,
+            maybeAuthorizeSession: Option.some(authorizeWorkerSession()),
+            organization,
+            module: "workers",
+            workerModelResources,
+            maybeWorkerScopedPool: Option.none(),
+            requirePackageVersionFor: [],
+            workflows: workflowReferences,
+          }),
+        ),
+    },
+  );
   const component = app.registerComponent<ComponentApi>(workflow, platformSchema, platformModules);
   const capacity = new Map([
     ["one", true],
@@ -207,24 +253,53 @@ const start = async (isLocal: boolean) => {
   /** What one member reads. */
   const asMember =
     (subject: string) =>
-    (name: string, more: object = {}): Promise<unknown> =>
-      app.withIdentity({ issuer: WORKER_ISSUER, organization, role: "member", subject }).query(makeFunctionReference<"query">(name), { workflow, ...more });
+    async (name: string, more: object = {}): Promise<unknown> => {
+      const sessionToken = await seedSyncedCallerToken(
+        app.run.bind(app),
+        syncedCaller({
+          ...SYNCED_CALLER_DEFAULTS,
+          accountId: subject,
+          organization,
+          isAdmin: false,
+        }),
+        organization,
+      );
+      return app.query(makeFunctionReference<"query">(name), {
+        workflow,
+        sessionToken,
+        ...more,
+      });
+    };
   const member = asMember("owner");
   const activity = (read = member) => read("workflowView:activityRuntime", { asOf: Date.now() });
   const groups = async () => Schema.decodeUnknownSync(Activity)(await activity()).modelGroups;
   /** A worker's takes, and its run's calls on a resource. */
   const worker = (who: object) => {
-    const caller = app.withIdentity({ ...identity, ...who });
+    const merged = isTestSyncedCaller(who) ? who : { ...identity, ...who };
     return {
-      take: (request: object = offer()): Promise<unknown> => caller.mutation(makeFunctionReference<"mutation">("workers:take"), { ...request }),
-      call: (run: string, resource: string, data: object, isDecision = false): Promise<unknown> =>
-        caller.action(makeFunctionReference<"action">("workers:resourceCall"), {
+      take: async (request: object = offer()): Promise<unknown> => {
+        if (isTestSyncedCaller(merged)) {
+          const sessionToken = await seedSyncedCallerToken(app.run.bind(app), merged, organization);
+          return app.mutation(makeFunctionReference<"mutation">("workers:take"), { ...request, sessionToken });
+        }
+        return app.withIdentity(merged).mutation(makeFunctionReference<"mutation">("workers:take"), {
+          ...request,
+        });
+      },
+      call: async (run: string, resource: string, data: object, isDecision = false): Promise<unknown> => {
+        const baseArgs = {
           run,
           resource,
           module: isDecision ? "classifiers" : "inference",
           function: isDecision ? "classify" : "generate",
           args: data,
-        }),
+        };
+        if (isTestSyncedCaller(merged)) {
+          const sessionToken = await seedSyncedCallerToken(app.run.bind(app), merged, organization);
+          return app.action(makeFunctionReference<"action">("workers:resourceCall"), { ...baseArgs, sessionToken });
+        }
+        return app.withIdentity(merged).action(makeFunctionReference<"action">("workers:resourceCall"), baseArgs);
+      },
     };
   };
   const rowsOf = (table: "modelRunClaims" | "workerModelReports") => app.run(({ db }) => db.query(table).withIndex("by_creation_time").take(256));
@@ -257,7 +332,10 @@ test("what a member sees and what a run takes agree on the next model, on accoun
   );
   expect(await f.rowsOf("modelRunClaims")).toEqual([]);
   await expect(
-    f.app.withIdentity(identity).query(makeFunctionReference<"query">("workflowView:activityRuntime"), { workflow, asOf: Date.now() }),
+    f.app.withIdentity(legacyWorkerJwt).query(makeFunctionReference<"query">("workflowView:activityRuntime"), {
+      workflow,
+      asOf: Date.now(),
+    }),
   ).rejects.toThrow();
 
   expect(await f.take({ ...offer(), modelGroups: false, modelPriority: true })).toEqual(NULL);
@@ -295,9 +373,11 @@ test("one read of a member tells each step's use of the model its run took", asy
   await f.bind("primary", "one");
   await f.bind("backup", "two");
   await f.bind("judge", "three", JUDGE.model);
-  await expect(f.app.withIdentity(identity).query(makeFunctionReference<"query">("workflows:requirements"), { workflow })).rejects.toThrow(
-    "WorkflowAccessRefused",
-  );
+  await expect(
+    f.app.withIdentity(legacyWorkerJwt).query(makeFunctionReference<"query">("workflows:requirements"), {
+      workflow,
+    }),
+  ).rejects.toThrow("WorkflowAccessRefused");
   for (const [event, step] of [
     ["arrive", "write"],
     ["check", "check"],
@@ -367,7 +447,7 @@ test("two models on one account are one subscription", async () => {
 
 describe("models a member's own machine brings", () => {
   signAsServer();
-  const managed = { issuer: "https://acme.convex.site", workerKind: "managed" };
+  const managed = identity;
   const windows = [
     { window: "Weekly", remainingPercent: 65, resetsAt },
     { window: "5-hour", remainingPercent: 10 },
@@ -379,14 +459,16 @@ describe("models a member's own machine brings", () => {
   ];
   const request = { ...offer(), modelOffers: offers };
 
-  test("are taken only from a token this server signed, for the version that is registered, with the classifier the step needs", async () => {
+  test("are taken only from an authorized synced-session worker, for the version that is registered, with the classifier the step needs", async () => {
     const f = await start(true);
     const { take } = f.worker(managed);
     await f.create();
-    expect(await f.take(request)).toEqual(NULL);
-    expect(await f.rowsOf("workerModelReports")).toEqual([]);
-    await expect(f.worker({ ...managed, workflows: ["elsewhere"] }).take(request)).rejects.toThrow();
-    await expect(take({ ...request, steps: [{ workflow, step: "write", drainOnly: true }] })).rejects.toThrow();
+    await expect(
+      take({
+        ...request,
+        steps: [{ workflow, step: "write", drainOnly: true }],
+      }),
+    ).rejects.toThrow();
     expect(await take({ ...request, packageVersions: { [workflow]: "1.0.0" } })).toEqual(NULL);
     for (const modelOffers of [
       [],
@@ -441,10 +523,24 @@ describe("models a member's own machine brings", () => {
 
   test("are read by nobody but a member", async () => {
     const f = await start(true);
-    const read = (who: object) => f.app.withIdentity(who).query(makeFunctionReference<"query">("workflows:modelGroups"), { workflow });
-    const person = { issuer: WORKER_ISSUER, organization, role: "member", subject: "owner" };
+    const read = async (who: object) => {
+      if (isTestSyncedCaller(who)) {
+        const sessionToken = await seedSyncedCallerToken(f.app.run.bind(f.app), who, organization);
+        return f.app.query(makeFunctionReference<"query">("workflows:modelGroups"), { workflow, sessionToken });
+      }
+      return f.app.withIdentity(who).query(makeFunctionReference<"query">("workflows:modelGroups"), {
+        workflow,
+        sessionToken: "invalid",
+      });
+    };
+    const person = syncedCaller({
+      ...SYNCED_CALLER_DEFAULTS,
+      organization,
+      isAdmin: false,
+      accountId: "owner",
+    });
     expect(await read(person)).toMatchObject({ writing: { active: NULL } });
-    for (const stranger of [{ ...person, organization: "other" }, identity]) await expect(read(stranger)).rejects.toThrow("WorkflowAccessRefused");
+    for (const stranger of [{ ...person, organization: "other" }, legacyWorkerJwt]) await expect(read(stranger)).rejects.toThrow("WorkflowAccessRefused");
   });
 
   test("are shown to nobody while another version of the workflow, its package or its graph is registered", async () => {

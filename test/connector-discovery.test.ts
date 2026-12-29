@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { makeFunctionReference } from "convex/server";
 import { Option } from "effect";
 import { gitHost } from "jive-resource-provider-git-host";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims";
 import { connector, RESOURCE_METADATA_DEFAULTS, resourceProvider } from "../app/teams/index";
-import { buildJob, deployJob, GITHUB_OWNER_ID, JOBS, member, NULL, ORGANIZATION, owner, pullRequestJob, STRANGERS } from "./callers";
+import { buildJob, deployJob, GITHUB_OWNER_ID, JOBS, member, NULL, ORGANIZATION, pullRequestJob, STRANGERS } from "./callers";
 import {
   account,
   alias,
@@ -140,9 +139,9 @@ describe("what a person is told", () => {
 
 describe("a connection's name", () => {
   const refs = async (server: Server) => {
-    const { app, functions } = await start(server);
+    const { owner: ownerCaller, functions } = await start(server);
     expect(functions).toHaveProperty("_cliState");
-    return await app.withIdentity(owner).query(makeFunctionReference<"query">("connectors:discover"), {});
+    return await ownerCaller.discover();
   };
 
   test("is the one the organization gave it, or its connector's own id", async () => {

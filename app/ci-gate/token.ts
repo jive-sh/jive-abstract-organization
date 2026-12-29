@@ -1,4 +1,4 @@
-import { organizationAudience } from "@jive-sh/workflow-platform";
+import { organizationAudience } from "../../src/shared/organization-ci";
 import type { UserIdentity } from "convex/server";
 import { Array, Option, Schema } from "effect";
 import type { PipelineIdentity } from "./claims";

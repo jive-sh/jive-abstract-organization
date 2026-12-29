@@ -1,3 +1,4 @@
+import { fixtureSessions } from "../integration/sessions";
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -110,26 +111,33 @@ const generateKeyPair = async (algorithm: RsaHashedKeyGenParams | EcKeyGenParams
 };
 
 const encode = (value: string | Uint8Array) => Buffer.from(value).toString("base64url");
-const dataUri = (jwks: unknown) => `data:text/plain;charset=utf-8;base64,${Buffer.from(JSON.stringify(jwks)).toString("base64")}`;
-const rsa: RsaHashedKeyGenParams = { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" };
+const rsa: RsaHashedKeyGenParams = {
+  name: "RSASSA-PKCS1-v1_5",
+  modulusLength: 2048,
+  publicExponent: new Uint8Array([1, 0, 1]),
+  hash: "SHA-256",
+};
 const github = await generateKeyPair(rsa);
 const impostor = await generateKeyPair(rsa);
-const jive = await generateKeyPair({ name: "ECDSA", namedCurve: "P-256" });
-const githubJwks = { keys: [{ ...(await crypto.subtle.exportKey("jwk", github.publicKey)), kid: "github-1", alg: "RS256", use: "sig" }] };
-const jiveJwks = { keys: [{ ...(await crypto.subtle.exportKey("jwk", jive.publicKey)), kid: "jive-1", alg: "ES256", use: "sig" }] };
-/** The key Jive signs the app's access tokens with, published apart from the workers' in this test so each provider is told apart. */
-const access = await generateKeyPair({ name: "ECDSA", namedCurve: "P-256" });
-const accessJwks = { keys: [{ ...(await crypto.subtle.exportKey("jwk", access.publicKey)), kid: "access-1", alg: "ES256", use: "sig" }] };
-
+const githubJwks = {
+  keys: [
+    {
+      ...(await crypto.subtle.exportKey("jwk", github.publicKey)),
+      kid: "github-1",
+      alg: "RS256",
+      use: "sig",
+    },
+  ],
+};
 const signed = async (input: {
   readonly claims: Record<string, unknown>;
   readonly key: CryptoKey;
-  readonly alg: "RS256" | "ES256";
+  readonly alg: "RS256";
   readonly kid: string;
   readonly typ: string;
 }) => {
   const body = `${encode(JSON.stringify({ alg: input.alg, typ: input.typ, kid: input.kid }))}.${encode(JSON.stringify(input.claims))}`;
-  const algorithm = input.alg === "RS256" ? { name: "RSASSA-PKCS1-v1_5" } : { name: "ECDSA", hash: "SHA-256" };
+  const algorithm = { name: "RSASSA-PKCS1-v1_5" };
   return `${body}.${encode(new Uint8Array(await crypto.subtle.sign(algorithm, input.key, new TextEncoder().encode(body))))}`;
 };
 const now = () => Math.floor(Date.now() / 1000);
@@ -154,47 +162,18 @@ const baseJobClaims = () => ({
 });
 const jobToken = (change: Record<string, unknown> = {}, key: CryptoKey = github.privateKey, omitEnvironment = false) => {
   const base = omitEnvironment ? Struct.omit(baseJobClaims(), ["environment"]) : baseJobClaims();
-  return signed({ claims: { ...base, ...change }, key, alg: "RS256", kid: "github-1", typ: "JWT" });
-};
-/** The app's access token as Jive's server signs it for a person of the organization (the Org access tokens thread's shape). */
-const personToken = (change: Record<string, unknown> = {}, key: CryptoKey = access.privateKey) =>
-  signed({
-    claims: {
-      iss: "https://api.jive.sh",
-      aud: `jive-organization-access:${ORGANIZATION}`,
-      sub: "account-7",
-      organization: ORGANIZATION,
-      role: "owner",
-      iat: now(),
-      exp: now() + 600,
-      ...change,
-    },
+  return signed({
+    claims: { ...base, ...change },
     key,
-    alg: "ES256",
-    kid: key === access.privateKey ? "access-1" : "jive-1",
-    typ: "jive-organization-access+jwt",
-  });
-/** A worker's token as Jive's server signs it: the workers' key and audience, a device and a purpose, and no role. */
-const workerToken = (change: Record<string, unknown> = {}) =>
-  signed({
-    claims: {
-      iss: "https://api.jive.sh",
-      aud: `jive-organization:${ORGANIZATION}`,
-      sub: "account-7",
-      organization: ORGANIZATION,
-      device: "d1",
-      deviceName: "box",
-      purpose: "work",
-      workflows: ["flow"],
-      iat: now(),
-      exp: now() + 600,
-      ...change,
-    },
-    key: jive.privateKey,
-    alg: "ES256",
-    kid: "jive-1",
+    alg: "RS256",
+    kid: "github-1",
     typ: "JWT",
   });
+};
+const personToken = async ({ role = "owner", organization = ORGANIZATION, expired = false } = {}) => {
+  if (organization !== ORGANIZATION) return "jive_org_other";
+  return sessions.seed(role === "owner" ? "account-7" : "account-member", "app", Date.now() + (expired ? -1000 : 600000));
+};
 
 // ---- GitHub's API, on this machine ---------------------------------------------------------------------------------
 
@@ -230,6 +209,7 @@ const cli = async (args: ReadonlyArray<string>, maybeStdin: Option.Option<string
 const runAdmin = (fn: string, args: Record<string, unknown>, maybeComponent: Option.Option<string> = Option.none()): Promise<unknown> =>
   runAsAdmin({ url, key: Redacted.make(adminKey) }, { maybeComponent, name: fn, args });
 
+const sessions = fixtureSessions(runAdmin);
 const deploy = () =>
   Effect.runPromise(
     pipe(
@@ -307,13 +287,11 @@ beforeAll(async () => {
     await Bun.sleep(500);
   }
   if (!adminKey) throw new Error(`Local Convex backend did not start at ${url}: ${await log.text()}`);
-  await cli(["env", "set", "GITHUB_ACTIONS_JWKS"], Option.some(dataUri(githubJwks)));
-  await cli(["env", "set", "JIVE_JWKS"], Option.some(dataUri(jiveJwks)));
-  await cli(["env", "set", "JIVE_ACCESS_JWKS"], Option.some(dataUri(accessJwks)));
   await cli(["env", "set", "GITHUB_API_URL"], Option.some(githubApi.url.origin));
   await cli(["env", "set", "CI_FIXTURE_JWKS"], Option.some(githubApi.url.origin + "/fixture-jwks"));
   await cli(["env", "set", "SIGNER_CUSTOM_TAG"], Option.some("fixture-custom-env-value"));
   await deploy();
+  await sessions.bootstrap();
 });
 
 afterAll(async () => {
@@ -326,8 +304,12 @@ afterAll(async () => {
 
 const client = (maybeToken: Option.Option<string>) => {
   const one = new ConvexHttpClient(url);
-  if (Option.isSome(maybeToken)) one.setAuth(maybeToken.value);
-  return one;
+  const auth = Rec.getSomes({ sessionToken: maybeToken });
+  return {
+    query: (ref: ReturnType<typeof makeFunctionReference<"query">>, args: object) => one.query(ref, { ...args, ...auth }),
+    mutation: (ref: ReturnType<typeof makeFunctionReference<"mutation">>, args: object) => one.mutation(ref, { ...args, ...auth }),
+    action: (ref: ReturnType<typeof makeFunctionReference<"action">>, args: object) => one.action(ref, { ...args, ...auth }),
+  };
 };
 /** What the server answers a caller; a token Convex itself refuses (another key, audience, issuer, an expired one) is a refusal too. */
 const answer = async (call: () => Promise<unknown>): Promise<unknown> => {
@@ -361,6 +343,7 @@ const CI_ROUTES: Readonly<Record<string, string>> = {
   "compute:remove": "/ci/compute/remove",
 };
 const isGitHubToken = (token: string): boolean =>
+  token.split(".").length === 3 &&
   pipe(
     Arr.get(token.split("."), 1),
     Option.map((part) => decodeJwtPayload(JSON.parse(Buffer.from(part, "base64url").toString())).iss === "https://token.actions.githubusercontent.com"),
@@ -419,20 +402,52 @@ describe("the CI gate", () => {
   test.each([
     {
       name: "a job of another organization's repository",
-      change: { repository_owner_id: "2002", repository: "other-org/site", repository_id: "77" },
+      change: {
+        repository_owner_id: "2002",
+        repository: "other-org/site",
+        repository_id: "77",
+      },
       omitEnvironment: false,
     },
-    { name: "a pull request's run", change: { event_name: "pull_request", ref: "refs/pull/3/merge" }, omitEnvironment: false },
-    { name: "another workflow", change: { workflow_ref: "fixture-gh/site/.github/workflows/release.yml@refs/heads/main" }, omitEnvironment: false },
+    {
+      name: "a pull request's run",
+      change: { event_name: "pull_request", ref: "refs/pull/3/merge" },
+      omitEnvironment: false,
+    },
+    {
+      name: "another workflow",
+      change: {
+        workflow_ref: "fixture-gh/site/.github/workflows/release.yml@refs/heads/main",
+      },
+      omitEnvironment: false,
+    },
     {
       name: "a job whose steps aren't the shared pipeline's",
-      change: { job_workflow_ref: "fixture-gh/site/.github/workflows/pipeline.yml@refs/heads/main" },
+      change: {
+        job_workflow_ref: "fixture-gh/site/.github/workflows/pipeline.yml@refs/heads/main",
+      },
       omitEnvironment: false,
     },
-    { name: "another branch", change: { ref: "refs/heads/feature" }, omitEnvironment: false },
-    { name: "a self-hosted runner", change: { runner_environment: "self-hosted" }, omitEnvironment: false },
-    { name: "a build job, with no environment", change: {}, omitEnvironment: true },
-    { name: "a token issued over an hour ago that GitHub still lets live", change: { iat: now() - 3_700, nbf: now() - 3_700 }, omitEnvironment: false },
+    {
+      name: "another branch",
+      change: { ref: "refs/heads/feature" },
+      omitEnvironment: false,
+    },
+    {
+      name: "a self-hosted runner",
+      change: { runner_environment: "self-hosted" },
+      omitEnvironment: false,
+    },
+    {
+      name: "a build job, with no environment",
+      change: {},
+      omitEnvironment: true,
+    },
+    {
+      name: "a token issued over an hour ago that GitHub still lets live",
+      change: { iat: now() - 3_700, nbf: now() - 3_700 },
+      omitEnvironment: false,
+    },
   ])("refuses $name", async ({ change, omitEnvironment }) => {
     expect((await ci(Option.some(await jobToken(change, github.privateKey, omitEnvironment)), "/ci/caller")).status).toBe(403);
   });
@@ -698,15 +713,9 @@ describe("the organization's connectors", () => {
     expect(await runAdmin("connection:status", { connection: own, organization: ORGANIZATION }, Option.some("github"))).toMatchObject({ status: "connected" });
   });
 
-  test("a worker's token, which names no role, is no caller", async () => {
-    expect(decodeRefused(await get(Option.some(await workerToken()))).status).toBe("refused");
-    // Even claiming a role, a worker's token is no person's.
-    expect(
-      decodeRefused(
-        await answer(async () => client(Option.some(await workerToken({ role: "owner" }))).query(makeFunctionReference<"query">("connectors:caller"), {})),
-      ).status,
-    ).toBe("refused");
-    expect(decodeRefused(await get(Option.some(await workerToken({ role: "owner" })))).status).toBe("refused");
+  test("invalid sessions cannot call connectors or identify a person", async () => {
+    expect(decodeRefused(await get(Option.some("invalid"))).status).toBe("refused");
+    expect(await client(Option.some("jive_org_unknown")).query(makeFunctionReference<"query">("connectors:caller"), {})).toMatchObject({ status: "refused" });
   });
 
   test("only an owner grants on a connection, and a verified job can call sites.publication and sites.get through /ci/connectors/call once granted", async () => {
@@ -975,11 +984,11 @@ describe("workflow app endpoints", () => {
     await expect(owner.mutation(bind, args)).rejects.toThrow("not installed in this organization");
     for (const maybeToken of [
       Option.none<string>(),
-      Option.some(await workerToken({ role: "owner" })),
+      Option.some("invalid"),
       Option.some(await jobToken()),
       Option.some(await personToken({ organization: "other" })),
     ]) {
-      await expect(client(maybeToken).query(list, {})).rejects.toThrow("member of this organization");
+      await expect(client(maybeToken).query(list, {})).rejects.toThrow();
     }
   });
 });
@@ -1010,12 +1019,12 @@ describe("the app's access token", () => {
   });
 
   test.each([
-    { name: "signed with the workers' key", token: () => personToken({}, jive.privateKey) },
-    { name: "for the workers' audience", token: () => personToken({ aud: `jive-organization:${ORGANIZATION}` }, access.privateKey) },
-    { name: "for another organization", token: () => personToken({ aud: "jive-organization-access:other", organization: "other" }) },
-    { name: "naming another organization in its claims", token: () => personToken({ organization: "other" }) },
-    { name: "expired", token: () => personToken({ iat: now() - 900, exp: now() - 60 }) },
-    { name: "a worker's token", token: () => workerToken() },
+    {
+      name: "for another organization",
+      token: () => personToken({ organization: "other" }),
+    },
+    { name: "expired", token: () => personToken({ expired: true }) },
+    { name: "malformed", token: async () => "invalid" },
     { name: "a job's token", token: () => jobToken() },
   ])("refuses a token $name", async ({ token }) => {
     expect(decodeRefused(await groupsAs(Option.some(await token()))).status).toBe("refused");

@@ -12,9 +12,17 @@ import { ConnectorInventory, type InstalledConnector } from "./inventory";
 const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric;
 
 type Context = GenericActionCtx<GenericDataModel>;
-type ChoiceInput = { readonly resource: string; readonly connection: string; readonly maybeSessionToken: Option.Option<string> };
+type ChoiceInput = {
+  readonly resource: string;
+  readonly connection: string;
+  readonly sessionToken: string;
+};
 
-const choiceArgs = { resource: v.string(), connection: v.string(), sessionToken: v.optional(v.string()) };
+const choiceArgs = {
+  resource: v.string(),
+  connection: v.string(),
+  sessionToken: v.string(),
+};
 const refusal = v.object({ status: v.literal("refused"), reason: v.string() });
 const repository = v.object({ id: v.string(), immutableId: v.string(), ownerImmutableId: v.string(), owner: v.string(), name: v.string() });
 
@@ -70,7 +78,7 @@ export const requiredRepositoryFunctions = (
     const who = await callerOfCall(ctx, {
       organization,
       pipelineIdentities,
-      maybeSessionToken: args.maybeSessionToken,
+      credential: { sessionToken: args.sessionToken },
     });
     if (who.status !== "allowed" || who.caller.kind !== "person") {
       return Result.fail(refused("Only an owner of this organization may choose a repository."));
@@ -142,7 +150,7 @@ export const requiredRepositoryFunctions = (
         const target = await connectionOf(ctx, {
           resource: args.resource,
           connection: args.connection,
-          maybeSessionToken: Option.fromUndefinedOr(args.sessionToken),
+          sessionToken: args.sessionToken,
         });
         if (Result.isFailure(target)) return target.failure;
         const { mount, account, connection } = target.success;
@@ -171,7 +179,7 @@ export const requiredRepositoryFunctions = (
         const target = await connectionOf(ctx, {
           resource: args.resource,
           connection: args.connection,
-          maybeSessionToken: Option.fromUndefinedOr(args.sessionToken),
+          sessionToken: args.sessionToken,
         });
         if (Result.isFailure(target)) return target.failure;
         const { mount, account, connection } = target.success;

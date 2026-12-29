@@ -1,21 +1,19 @@
+import { COMPUTE_SESSION_PREFIX } from "../session-sync/crypto";
+import { findWorkerSession } from "../session-sync/worker";
 import type { AuthorizeWorkerSession, AuthorizeWorkflowAccount, AuthorizeWorkflowPerson } from "@jive-sh/workflow-platform";
 import { Option } from "effect";
 import { resolvePersonCaller } from "../callers";
 import { DEFAULT_SESSION_SYNC_MODULE, resolveSyncedSession } from "../session-sync/index";
 import { TEAM_AUTH_DEFAULTS, authorizePersonCapability, type TeamAuthSettings } from "../teams/index";
 
-/**
- * Authorizes a person calling workflow, workflow-view, or proposal functions for `organization`:
- * - Prefers `maybeSessionToken` (`jive_org_...`) via `syncedSessions` (failing closed with zero JWT fallback on error).
- * - Falls back to legacy ES256 person JWT (`ctx.auth.getUserIdentity()`) only when `maybeSessionToken` is omitted.
- * - Authorizes via local `organizationTeamMemberships` + IaC `TeamPolicy` and returns `account` so `activityRuntime`
- *   and `modelGroups` attribute per-account model reports without reading `ctx.auth.getUserIdentity()`.
- */
 export const authorizeWorkflowPerson =
   (organization: string, teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS): AuthorizeWorkflowPerson =>
-  async (ctx, { ownerOnly, maybeSessionToken }) => {
+  async (ctx, { ownerOnly, sessionToken }) => {
     const reason = ownerOnly ? "Only an owner of this organization may change its workflows." : "Only a member of this organization may read its workflows.";
-    const answer = await resolvePersonCaller(ctx, { organization, maybeSessionToken });
+    const answer = await resolvePersonCaller(ctx, {
+      organization,
+      sessionToken,
+    });
     if (answer.status !== "allowed") return { status: "refused", reason };
     const allowed = await authorizePersonCapability(ctx, {
       organization,
@@ -33,8 +31,11 @@ export const authorizeWorkflowPerson =
  */
 export const authorizeWorkflowCommentAccount =
   (organization: string, teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS): AuthorizeWorkflowAccount =>
-  async (ctx, { maybeSessionToken }) => {
-    const answer = await resolvePersonCaller(ctx, { organization, maybeSessionToken });
+  async (ctx, { sessionToken }) => {
+    const answer = await resolvePersonCaller(ctx, {
+      organization,
+      sessionToken,
+    });
     if (answer.status !== "allowed") {
       return {
         status: "refused",
@@ -56,22 +57,19 @@ export const authorizeWorkflowCommentAccount =
         };
   };
 
-/**
- * Authorizes a local worker's derived per-organization `sessionToken` (`jive_org_...`) for `@jive-sh/workflow-platform`'s
- * `workerFunctions`, `workerHttp`, and `workflowCommentFunctions`.
- *
- * Strictly resolves the session via `syncedSessions` (zero central `role` claim, zero JWT fallback) and checks local
- * `organizationTeamMemberships` for `workflows:work` or `workflows:intake` (requiring `admin` when no IaC `TeamPolicy`
- * is configured).
- */
+/** Local workers need team permission. Compute sessions authorize only the workflow of a live launch. */
 export const authorizeWorkerSession =
   (teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS, sessionSyncModule: string = DEFAULT_SESSION_SYNC_MODULE): AuthorizeWorkerSession =>
   async (ctx, { organization, purpose, sessionToken }) => {
+    if (sessionToken.startsWith(COMPUTE_SESSION_PREFIX)) {
+      const maybeLaunch = purpose === "work" ? await findWorkerSession(ctx, organization, sessionToken, sessionSyncModule) : Option.none();
+      return Option.isSome(maybeLaunch) ? { status: "allowed", session: maybeLaunch.value } : { status: "refused", reason: "Invalid compute session." };
+    }
     const resolved = await resolveSyncedSession(
       ctx,
       {
         organization,
-        maybeSessionToken: Option.some(sessionToken),
+        sessionToken,
       },
       { sessionSyncModule, maybeNow: Option.none() },
     );
@@ -81,7 +79,7 @@ export const authorizeWorkerSession =
     const { accountId, maybeDeviceId } = resolved.session;
     const allowed = await authorizePersonCapability(ctx, {
       organization,
-      person: { account: accountId, maybeRole: Option.none() },
+      person: { account: accountId },
       teams,
       capability: purpose === "work" ? "workflows:work" : "workflows:intake",
       ownerOnlyFallback: true,

@@ -1,3 +1,4 @@
+import { pipelineContext } from "../app/ci-gate/http";
 import { afterAll, afterEach, beforeEach } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -19,8 +20,11 @@ import { lockCallback } from "../app/dependencies/lock-callback";
 import type { PackageCatalog } from "../app/dependencies/package-catalog";
 import { SOURCE_OWNER_ID_VARIABLE, SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE } from "../app/dependencies/source-repository";
 import { dependencyTables } from "../app/dependencies/tables";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
 import { NULL, ORGANIZATION, owner } from "./callers";
 import { PUBLISHED_CONNECTORS, publishedConnector, TEMPLATE_FILES } from "./connector-versions";
+import { isTestSyncedCaller, seedSyncedCallerToken } from "./synced-session-fixture";
 
 /**
  * An organization's server that adds packages, over a git host made here: a real git repository in a scratch folder,
@@ -177,7 +181,11 @@ const Commit = Schema.Struct({
   ownerImmutableId: Schema.String,
   files: Schema.Array(Schema.Struct({ path: Schema.String, contents: Schema.String })),
 });
-const Tables = defineSchema(dependencyTables);
+const Tables = defineSchema({
+  ...dependencyTables,
+  ...sessionSyncTables,
+  ...teamTables,
+});
 
 /** The archives a test's server may download, by address. */
 const archives = new Map<string, () => Uint8Array<ArrayBuffer>>();
@@ -237,10 +245,31 @@ export const start = (server: Server) => {
   const app = convexTest(Tables, {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
     "./convex/dependencies.ts": () => Promise.resolve(functions),
+    "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+    "./convex/teams.ts": () =>
+      Promise.resolve(
+        teamFunctions({
+          organization: ORGANIZATION,
+          policy: createTeamPolicy(ORGANIZATION, []),
+          connectors: [],
+          components: {},
+        }),
+      ),
     "./convex/callback.ts": () =>
       Promise.resolve({
-        take: actionGeneric(async (ctx: GenericActionCtx<GenericDataModel>, args: Readonly<Record<string, unknown>>) =>
-          Option.getOrElse(Option.fromUndefinedOr(await lockCallback("dependencies")(ctx, args)), () => "not taken"),
+        take: actionGeneric(
+          async (
+            ctx: GenericActionCtx<GenericDataModel>,
+            args: {
+              identity: Record<string, string> & {
+                issuer: string;
+                subject: string;
+                tokenIdentifier: string;
+              };
+              answer: Record<string, unknown>;
+            },
+          ) =>
+            Option.getOrElse(Option.fromUndefinedOr(await lockCallback("dependencies")(pipelineContext(ctx, args.identity), args.answer)), () => "not taken"),
         ),
       }),
   });
@@ -327,12 +356,34 @@ export const start = (server: Server) => {
     });
 
   /** The functions as one caller reaches them, or the server's own code where they are internal. */
-  const as = (maybeIdentity: Option.Option<object>) => {
-    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
+  const as = (maybeIdentity: Option.Option<object>, internal = false) => {
+    const resolveCall = async (args: object) => {
+      if (internal) return { caller: app, args: { ...args } };
+      if (Option.isSome(maybeIdentity) && isTestSyncedCaller(maybeIdentity.value)) {
+        const sessionToken = await seedSyncedCallerToken(app.run.bind(app), maybeIdentity.value, ORGANIZATION);
+        return { caller: app, args: { ...args, sessionToken } };
+      }
+      return {
+        caller: Option.match(maybeIdentity, {
+          onNone: () => app,
+          onSome: (identity) => app.withIdentity(identity),
+        }),
+        args: { ...args, sessionToken: "invalid" },
+      };
+    };
     return {
-      act: (name: string, args: object = {}): Promise<unknown> => caller.action(makeFunctionReference<"action">(`dependencies:${name}`), { ...args }),
-      read: (name: string, args: object = {}): Promise<unknown> => caller.query(makeFunctionReference<"query">(`dependencies:${name}`), { ...args }),
-      change: (name: string, args: object = {}): Promise<unknown> => caller.mutation(makeFunctionReference<"mutation">(`dependencies:${name}`), { ...args }),
+      act: async (name: string, args: object = {}): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.action(makeFunctionReference<"action">(`dependencies:${name}`), withAuth);
+      },
+      read: async (name: string, args: object = {}): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.query(makeFunctionReference<"query">(`dependencies:${name}`), withAuth);
+      },
+      change: async (name: string, args: object = {}): Promise<unknown> => {
+        const { caller, args: withAuth } = await resolveCall(args);
+        return caller.mutation(makeFunctionReference<"mutation">(`dependencies:${name}`), withAuth);
+      },
     };
   };
   const add = (name: string, who: object = owner): Promise<unknown> => as(Option.some(who)).act("add", { package: name });
@@ -342,7 +393,19 @@ export const start = (server: Server) => {
   const answers = async () =>
     (await app.run(({ db }) => db.query("dependencyLockRuns").withIndex("by_creation_time").take(256))).map((run) => Option.fromUndefinedOr(run.result));
   const asked = (name: string): ReadonlyArray<unknown> => calls.filter((one) => one.name === name).map(({ args }) => args);
-  return { app, functions, repository, calls, asked, grants, as, add, rowsOf, answers, ...as(Option.none()) };
+  return {
+    app,
+    functions,
+    repository,
+    calls,
+    asked,
+    grants,
+    as,
+    add,
+    rowsOf,
+    answers,
+    ...as(Option.none(), true),
+  };
 };
 export const VERSION_OF = Object.fromEntries(PUBLISHED_CONNECTORS.map(({ name, version }) => [name, version]));
 /** `text` with `from`, which it must hold exactly once, replaced by `to`. */

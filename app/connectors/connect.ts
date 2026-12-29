@@ -259,12 +259,12 @@ export const connectFunctions = (
         requested: v.optional(v.array(requestedResourceValidator)),
         blob: v.optional(v.string()),
         reach: v.optional(v.array(v.string())),
-        sessionToken: v.optional(v.string()),
+        sessionToken: v.string(),
       },
       returns: connectResultValidator,
       handler: async (ctx, args): Promise<ConnectResult> => {
-        const maybeSessionToken = Option.fromUndefinedOr(args.sessionToken);
-        const owner = await ownerOf(ctx, { ...caller, maybeSessionToken });
+        const sessionToken = args.sessionToken;
+        const owner = await ownerOf(ctx, { ...caller, sessionToken });
         if (Result.isFailure(owner)) return owner.failure;
         const maybeName = Option.fromUndefinedOr(args.id);
         const alias = Option.getOrElse(maybeName, () => "default");
@@ -279,7 +279,7 @@ export const connectFunctions = (
             package: `${CONNECTOR_PACKAGE_PREFIX}${system}`,
             maybeInstallConnector,
             dependenciesModule,
-            maybeSessionToken,
+            sessionToken,
           });
         }
         const connector = maybeConnector.value;
@@ -328,12 +328,15 @@ export const connectFunctions = (
         connector: v.string(),
         requestId: v.string(),
         id: v.optional(v.string()),
-        sessionToken: v.optional(v.string()),
+        sessionToken: v.string(),
       },
       returns: connectResultValidator,
       handler: async (ctx, args): Promise<ConnectResult> => {
         const { requestId } = args;
-        const owner = await ownerOf(ctx, { ...caller, maybeSessionToken: Option.fromUndefinedOr(args.sessionToken) });
+        const owner = await ownerOf(ctx, {
+          ...caller,
+          sessionToken: args.sessionToken,
+        });
         if (Result.isFailure(owner)) return owner.failure;
         const maybeConnector = findConnector(args.connector);
         if (Option.isNone(maybeConnector)) return UNAVAILABLE;

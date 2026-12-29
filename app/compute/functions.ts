@@ -38,8 +38,12 @@ export const computeFunctions = (
     mount,
     system,
     components,
-    authorizeCaller: async (ctx, { maybeSessionToken }) => {
-      const who = await callerOfCall(ctx, { organization, pipelineIdentities, maybeSessionToken });
+    authorizeCaller: async (ctx, credential) => {
+      const who = await callerOfCall(ctx, {
+        organization,
+        pipelineIdentities,
+        credential,
+      });
       if (who.status !== "allowed") return who;
       if (who.caller.kind === "job")
         return {
@@ -68,13 +72,12 @@ export const computeFunctions = (
 
   const asTeamOrCaller =
     (module: "workers" | "filesystems", name: "create" | "get" | "remove") =>
-    async (
-      ctx: Context,
-      maybeNamed: Option.Option<string>,
-      own: Readonly<Record<string, unknown>>,
-      maybeSessionToken: Option.Option<string> = Option.none(),
-    ): Promise<unknown> => {
-      const who = await callerOfCall(ctx, { organization, pipelineIdentities, maybeSessionToken });
+    async (ctx: Context, maybeNamed: Option.Option<string>, own: Readonly<Record<string, unknown>>, sessionToken: string): Promise<unknown> => {
+      const who = await callerOfCall(ctx, {
+        organization,
+        pipelineIdentities,
+        credential: { sessionToken },
+      });
       if (who.status !== "allowed") return refused(who.reason);
       const connections = Schema.decodeUnknownSync(Connections)(
         await ctx.runQuery(
@@ -123,31 +126,29 @@ export const computeFunctions = (
       });
     };
 
-  const identity = { connection: v.optional(v.string()), sessionToken: v.optional(v.string()) };
+  const identity = {
+    connection: v.optional(v.string()),
+    sessionToken: v.string(),
+  };
   const run = action({
     args: { ...identity, spec: v.any() },
-    handler: (ctx, args) =>
-      asTeamOrCaller("workers", "create")(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }, Option.fromUndefinedOr(args.sessionToken)),
+    handler: (ctx, args) => asTeamOrCaller("workers", "create")(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }, args.sessionToken),
   });
   const get = action({
     args: { ...identity, id: v.string() },
-    handler: (ctx, args) =>
-      asTeamOrCaller("workers", "get")(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, Option.fromUndefinedOr(args.sessionToken)),
+    handler: (ctx, args) => asTeamOrCaller("workers", "get")(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, args.sessionToken),
   });
   const remove = action({
     args: { ...identity, id: v.string() },
-    handler: (ctx, args) =>
-      asTeamOrCaller("workers", "remove")(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, Option.fromUndefinedOr(args.sessionToken)),
+    handler: (ctx, args) => asTeamOrCaller("workers", "remove")(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, args.sessionToken),
   });
   const createFilesystem = action({
     args: { ...identity, spec: v.any() },
-    handler: (ctx, args) =>
-      asTeamOrCaller("filesystems", "create")(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }, Option.fromUndefinedOr(args.sessionToken)),
+    handler: (ctx, args) => asTeamOrCaller("filesystems", "create")(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }, args.sessionToken),
   });
   const removeFilesystem = action({
     args: { ...identity, id: v.string() },
-    handler: (ctx, args) =>
-      asTeamOrCaller("filesystems", "remove")(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, Option.fromUndefinedOr(args.sessionToken)),
+    handler: (ctx, args) => asTeamOrCaller("filesystems", "remove")(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, args.sessionToken),
   });
 
   return {

@@ -18,6 +18,16 @@ import { findVerifiedIdentity } from "./token";
 export { CI_CALLER_PATH, namedHttpBase, organizationHttpBase } from "../../src/shared/organization-ci";
 
 type CiContext = GenericActionCtx<GenericDataModel>;
+// Only the HTTP gate can attach a verified job to an invocation. RPC arguments cannot set this symbol.
+const pipelineIdentity = Symbol("verified pipeline identity");
+export const pipelineContext = (ctx: CiContext, identity: UserIdentity) => ({
+  ...ctx,
+  [pipelineIdentity]: identity,
+});
+export const verifiedPipelineIdentity = (ctx: Pick<CiContext, "runQuery">) =>
+  isPipelineContext(ctx) ? Option.some(ctx[pipelineIdentity]) : Option.none<UserIdentity>();
+const isPipelineContext = (ctx: object): ctx is ReturnType<typeof pipelineContext> => pipelineIdentity in ctx;
+
 type Arguments = Readonly<Record<string, unknown>>;
 type Answers<Args> = (ctx: CiContext, args: Args) => Promise<unknown>;
 type Checks<Args> = { readonly [Name in keyof Args]: (value: unknown) => boolean };
@@ -116,7 +126,7 @@ export const installCiHttp = (http: HttpRouter, input: CiHttpInput): void => {
         if (admitted.status === "refused") return refused(403, admitted.reason);
         const maybeArgs = await readArguments(request);
         if (Option.isNone(maybeArgs)) return refused(400, "Expected a JSON object.");
-        const acting = { ...ctx, auth: { getUserIdentity: () => Promise.resolve(maybeIdentity.value) } };
+        const acting = pipelineContext(ctx, maybeIdentity.value);
         return Option.match(Option.fromUndefinedOr(await admitted.run(acting, maybeArgs.value)), {
           onNone: () => refused(400, "Invalid arguments."),
           onSome: (answer) => Response.json(answer, { headers: NO_STORE }),

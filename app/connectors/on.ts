@@ -1,3 +1,4 @@
+import type { CallerCredential } from "../callers";
 import { OBSERVABILITY_INGEST_BATCH_ACTION, OBSERVABILITY_METRIC_RESOURCE, OBSERVABILITY_PROVIDER } from "@jive-sh/workflow-platform";
 import { actionGeneric, type ActionBuilder, type GenericActionCtx, type GenericDataModel } from "convex/server";
 import { v, type Infer } from "convex/values";
@@ -76,7 +77,7 @@ export interface OnRequest {
   /** The workflow a person asks for, whose bindings then count. */
   readonly maybeWorkflow: Option.Option<string>;
   /** Optional derived per-organization session token (`jive_org_...`). */
-  readonly maybeSessionToken: Option.Option<string>;
+  readonly credential: CallerCredential;
   /** The action's own arguments, or nothing. */
   readonly args: unknown;
 }
@@ -224,7 +225,7 @@ export const onFunction = (
       organization,
       pipelineIdentities,
       allowNarrowCiJob: true,
-      maybeSessionToken: request.maybeSessionToken,
+      credential: request.credential,
     });
     if (who.status !== "allowed") return refused(who.reason);
     const { provider, resource, maybeWorkflow } = request;
@@ -331,7 +332,7 @@ export const onFunction = (
         connector: v.optional(v.string()),
         workflow: v.optional(v.string()),
         args: v.optional(v.any()),
-        sessionToken: v.optional(v.string()),
+        sessionToken: v.string(),
       },
       returns: onResultValidator,
       handler: async (ctx, asked): Promise<OnResult> =>
@@ -341,7 +342,7 @@ export const onFunction = (
           action: asked.action,
           maybeConnector: Option.fromUndefinedOr(asked.connector),
           maybeWorkflow: Option.fromUndefinedOr(asked.workflow),
-          maybeSessionToken: Option.fromUndefinedOr(asked.sessionToken),
+          credential: { sessionToken: asked.sessionToken },
           args: asked.args,
         }),
     }),

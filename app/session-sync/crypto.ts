@@ -46,7 +46,7 @@ const hmacSha256 = async (keyBytes: Uint8Array<ArrayBuffer>, message: string): P
   return new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(message)));
 };
 
-const constantTimeEqual = (a: string, b: string): boolean => {
+export const constantTimeEqual = (a: string, b: string): boolean => {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let index = 0; index < a.length; index += 1) {
@@ -97,3 +97,24 @@ export const bearerTokenFromRequest = (request: Request): Option.Option<string> 
   Option.flatMap(Option.fromNullOr(request.headers.get("authorization")), (header) =>
     Option.flatMap(Option.fromNullOr(/^Bearer\s+(\S+)$/i.exec(header.trim())), (match) => Option.fromUndefinedOr(match[1])),
   );
+
+/** A compute credential has a separate domain from both sync pushes and account sessions. */
+export const COMPUTE_SESSION_PREFIX = ORG_SESSION_TOKEN_PREFIX + "compute.";
+
+export const getWorkerSessionToken = async (input: {
+  readonly organization: string;
+  readonly worker: string;
+  readonly workflow: string;
+  readonly expiresAt: number;
+}): Promise<string> => {
+  const secret = Option.getOrThrowWith(
+    Option.filter(Option.fromUndefinedOr(process.env[SESSION_SYNC_SECRET_VARIABLE]), (value) => value.length > 0),
+    () => new Error("Session sync secret is not configured."),
+  );
+  const { organization, worker, workflow, expiresAt } = input;
+  const message = "jive-compute-session-v1:" + JSON.stringify([organization, worker, workflow, expiresAt]);
+  const mac = await hmacSha256(encoder.encode(secret), message);
+  return COMPUTE_SESSION_PREFIX + toBase64Url(encoder.encode(JSON.stringify([worker, workflow]))) + "." + toBase64Url(mac);
+};
+
+export const decodeWorkerScope = (encoded: string): unknown => JSON.parse(new TextDecoder().decode(fromBase64Url(encoded)));

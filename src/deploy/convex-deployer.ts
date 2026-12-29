@@ -13,7 +13,6 @@ import { Array, Context, Data, Effect, Option, pipe, Predicate, Redacted, Result
 import type { ChildProcessSpawner } from "effect/process";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared/organization-ci";
 import { SESSION_SYNC_SECRET_VARIABLE } from "../shared/session-sync";
-import { newWorkerSigningKey, WORKER_SIGNING_KEY_VARIABLE } from "../shared/worker-signing-key";
 import { WORKFLOW_FUNCTIONS_MODULE } from "../shared/organization-workflows";
 import { runCommand } from "./command";
 import { type DeploymentAccess, moveConnections } from "./connection-moves";
@@ -345,7 +344,7 @@ export const pushConvex = (convex: ReturnType<typeof convexCommand>) => convex([
 /**
  * Deploys with the package's own `convex` CLI. The CLI gets only the variables naming the target, plus `PATH` and
  * `HOME`, so a `CONVEX_*` variable of the job never redirects it. Before the push it gives the server its own
- * `CONNECTION_KEY` and `WORKER_SIGNING_KEY` when it has none (piped in, so no log or failure repeats it) and the organization's GitHub owner;
+ * `CONNECTION_KEY` when it has none (piped in, so no log or failure repeats it) and the organization's GitHub owner;
  * after it, the variables the connectors need from the server's own address, the manifest's bindings, then the
  * workflows' registration.
  */
@@ -428,8 +427,6 @@ export class ConvexCliDeployer implements IConvexDeployer {
       const names = (yield* readVariableNames()).stdout.split(/\s+/);
       if (!names.includes(CONNECTION_KEY_VARIABLE)) yield* setVariable(CONNECTION_KEY_VARIABLE, newConnectionKey());
       // The key the server signs its compute workers' tokens with: made once, never replaced, so workers running keep theirs.
-      if (!names.includes(WORKER_SIGNING_KEY_VARIABLE))
-        yield* setVariable(WORKER_SIGNING_KEY_VARIABLE, Redacted.make(yield* Effect.promise(newWorkerSigningKey)));
       let maybeCreatorAccountId = Option.none<string>();
       if (!names.includes(SESSION_SYNC_SECRET_VARIABLE)) {
         const maybeSessionSyncSetup = yield* Effect.gen(() => pendingHandoff.claimSessionSyncSetup({ organization: setup.organization }));

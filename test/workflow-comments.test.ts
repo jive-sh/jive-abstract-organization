@@ -1,14 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { WORKER_ISSUER, commentTables, computeLauncherTables, proposalTables, workerTables, type WorkflowVersion } from "@jive-sh/workflow-platform";
+import { commentTables, computeLauncherTables, proposalTables, workerTables, type WorkflowVersion } from "@jive-sh/workflow-platform";
 import { defineSchema, internalMutationGeneric, internalQueryGeneric, makeFunctionReference, type GenericSchema } from "convex/server";
 import { ConvexError, type GenericId } from "convex/values";
 import { convexTest } from "convex-test";
 import { Option, Record, Schema } from "effect";
 import { workflowCommentFunctions } from "../app/comments/index";
+import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
 import { NULL } from "./callers";
 import endToEndSchema from "./comments/convex/schema";
 import { reviewing } from "./comments/definitions";
 import { platformModules, platformSchema } from "./platform-component";
+import { SYNCED_CALLER_DEFAULTS, isTestSyncedCaller, seedSyncedCallerToken, syncedCaller } from "./synced-session-fixture";
 import { workflowReferences } from "./workflow-references";
 
 /**
@@ -16,10 +19,27 @@ import { workflowReferences } from "./workflow-references";
  * workflow functions that are made here and record what they are asked. The last test goes through the platform's real component.
  */
 const ORGANIZATION = "acme";
-const author = { issuer: WORKER_ISSUER, subject: "account-author", organization: ORGANIZATION, role: "member" };
-const reader = { ...author, subject: "account-reader", role: "owner" };
-const worker = {
-  issuer: WORKER_ISSUER,
+const author = syncedCaller({
+  ...SYNCED_CALLER_DEFAULTS,
+  accountId: "account-author",
+  organization: ORGANIZATION,
+  isAdmin: false,
+});
+const reader = syncedCaller({
+  ...SYNCED_CALLER_DEFAULTS,
+  accountId: "account-reader",
+  organization: ORGANIZATION,
+  isAdmin: true,
+});
+const worker = syncedCaller({
+  ...SYNCED_CALLER_DEFAULTS,
+  accountId: "account-worker",
+  organization: ORGANIZATION,
+  isAdmin: true,
+  maybeDeviceId: Option.some("d1"),
+});
+const legacyWorker = {
+  issuer: "https://api.jive.sh",
   subject: "account-author",
   organization: ORGANIZATION,
   purpose: "work",
@@ -69,10 +89,27 @@ const start = async (server: Server) => {
     linkOf: ({ organization, workflow, version, element, comment }) =>
       [organization, workflow, version.kind === "current" ? "current" : version.ref, element, comment].join(" "),
   });
-  const tables: GenericSchema = { ...commentTables, ...workerTables, ...computeLauncherTables, ...(server.keepsProposals ? proposalTables : {}) };
+  const tables: GenericSchema = {
+    ...commentTables,
+    ...workerTables,
+    ...computeLauncherTables,
+    ...sessionSyncTables,
+    ...teamTables,
+    ...(server.keepsProposals ? proposalTables : {}),
+  };
   const app = convexTest(defineSchema(tables), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
     "./convex/comments.ts": () => Promise.resolve(functions),
+    "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+    "./convex/teams.ts": () =>
+      Promise.resolve(
+        teamFunctions({
+          organization: ORGANIZATION,
+          policy: createTeamPolicy(ORGANIZATION, []),
+          connectors: [],
+          components: {},
+        }),
+      ),
     "./convex/workflows.ts": () =>
       Promise.resolve({
         createTask: internalMutationGeneric((_ctx, args: Readonly<Record<string, unknown>>) => {
@@ -90,13 +127,27 @@ const start = async (server: Server) => {
   await app.run(async ({ db }) => {
     for (const [run, row] of Object.entries(RUNS)) await db.insert("workerRuns", { run, task: "t1", takenAt: 0, ...row });
   });
-  /** The functions as one caller reaches them: with their token, or with none. */
+  /** The functions as one caller reaches them: with their synced session or JWT, or with none. */
   const as = (maybeIdentity: Option.Option<object>) => {
-    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
-    return (name: string, args: object): Promise<unknown> =>
-      name === "list" || name === "commentGet"
-        ? caller.query(makeFunctionReference<"query">(`comments:${name}`), { ...args })
-        : caller.mutation(makeFunctionReference<"mutation">(`comments:${name}`), { ...args });
+    return async (name: string, args: object): Promise<unknown> => {
+      if (Option.isSome(maybeIdentity) && isTestSyncedCaller(maybeIdentity.value)) {
+        const sessionToken = await seedSyncedCallerToken(app.run.bind(app), maybeIdentity.value, ORGANIZATION);
+        const withAuth = { ...args, sessionToken };
+        return name === "list" || name === "commentGet"
+          ? app.query(makeFunctionReference<"query">(`comments:${name}`), withAuth)
+          : app.mutation(makeFunctionReference<"mutation">(`comments:${name}`), withAuth);
+      }
+      const caller = Option.match(maybeIdentity, {
+        onNone: () => app,
+        onSome: (identity) => app.withIdentity(identity),
+      });
+      return name === "list" || name === "commentGet"
+        ? caller.query(makeFunctionReference<"query">(`comments:${name}`), {
+            ...args,
+            sessionToken: "invalid",
+          })
+        : caller.mutation(makeFunctionReference<"mutation">(`comments:${name}`), { ...args, sessionToken: "invalid" });
+    };
   };
   const byAuthor = as(Option.some(author));
   /** Adds the author's comment on one step, and answers its id. */
@@ -130,10 +181,29 @@ describe("a member's functions", () => {
   ];
   const STRANGERS = [
     { caller: "no token", maybeIdentity: Option.none() },
-    { caller: "a worker's token", maybeIdentity: Option.some(worker) },
-    { caller: "another organization's member", maybeIdentity: Option.some({ ...author, organization: "other" }) },
-    { caller: "a person with no role here", maybeIdentity: Option.some({ ...author, role: "viewer" }) },
-    { caller: "another issuer", maybeIdentity: Option.some({ ...author, issuer: "https://evil.test" }) },
+    { caller: "a legacy worker JWT", maybeIdentity: Option.some(legacyWorker) },
+    {
+      caller: "another organization's member",
+      maybeIdentity: Option.some({ ...author, organization: "other" }),
+    },
+    {
+      caller: "a legacy Jive JWT",
+      maybeIdentity: Option.some({
+        issuer: "https://api.jive.sh",
+        subject: "account-author",
+        organization: ORGANIZATION,
+        role: "owner",
+      }),
+    },
+    {
+      caller: "another issuer",
+      maybeIdentity: Option.some({
+        issuer: "https://evil.test",
+        subject: "account-author",
+        organization: ORGANIZATION,
+        role: "member",
+      }),
+    },
   ];
   test.each(CALLS.flatMap((call) => STRANGERS.map((stranger) => ({ ...call, ...stranger }))))(
     "$name refuses $caller",
@@ -153,9 +223,21 @@ describe("adding a comment", () => {
     const { add, rowsOf, tasks } = await start(SERVER);
     const comment = await add("Should verify run before drafting?");
     expect(await rowsOf("workflowComments")).toEqual([
-      { ...PLACE, conversation: NULL, author: byAuthorKind, text: "Should verify run before drafting?", createdAt: AT },
+      {
+        ...PLACE,
+        conversation: NULL,
+        author: byAuthorKind,
+        text: "Should verify run before drafting?",
+        createdAt: AT,
+      },
     ]);
-    expect(tasks).toEqual([{ workflow: "answering", event: "task", fields: { source: "workflow-diagram", comment, event: "comment" } }]);
+    expect(tasks).toEqual([
+      {
+        workflow: "answering",
+        event: "task",
+        fields: { source: "workflow-diagram", comment, event: "comment" },
+      },
+    ]);
   });
 
   test("stores nothing when its task can't be made", async () => {
@@ -250,10 +332,21 @@ test("a member lists each element's conversations on one version, each with its 
             view(later, "account-author", "changed", { editedAt: AT }),
           ],
         },
-        { conversation: second, comments: [view(second, "account-author", "second")] },
+        {
+          conversation: second,
+          comments: [view(second, "account-author", "second")],
+        },
       ],
     },
-    { element: "line:verify-done", conversations: [{ conversation: onLine, comments: [view(onLine, "account-author", "on a line")] }] },
+    {
+      element: "line:verify-done",
+      conversations: [
+        {
+          conversation: onLine,
+          comments: [view(onLine, "account-author", "on a line")],
+        },
+      ],
+    },
   ]);
   expect(await byReader("list", { workflow: "drawn", version: PROPOSED })).toMatchObject([{ conversations: [{ comments: [{ text: "on the proposal" }] }] }]);
   expect(await byReader("list", { workflow: "drawn", version: { kind: "proposal", ref: "pull/13" } })).toEqual([]);
@@ -364,13 +457,17 @@ describe("a run that answers comments", () => {
     },
   );
 
-  test.each(CALLS)("is asked for by a worker's token to work, which $name checks", async ({ name, args }) => {
+  test.each(CALLS)("is asked for by an authorized worker session, which $name checks", async ({ name, args }) => {
     const { add, as } = await start(SERVER);
     const comment = await add("x");
-    for (const identity of [{ ...worker, purpose: "intake" }, { ...worker, organization: "other" }, author]) {
-      await expect(as(Option.some(identity))(name, { ...args, ...target(name, comment), run: "answering" })).rejects.toMatchObject(
-        refusal("WorkerRefused", "This worker's token doesn't allow this."),
-      );
+    for (const identity of [{ ...legacyWorker, purpose: "intake" }, { ...worker, organization: "other" }, author]) {
+      await expect(
+        as(Option.some(identity))(name, {
+          ...args,
+          ...target(name, comment),
+          run: "answering",
+        }),
+      ).rejects.toMatchObject(refusal("WorkerRefused", "This worker's credential doesn't allow this."));
     }
   });
 
@@ -530,34 +627,53 @@ test("over the platform's real component, a worker takes a comment's task, and t
     "./convex/workflows.ts": () => import("./comments/convex/workflows"),
     "./convex/workers.ts": () => import("./comments/convex/workers"),
     "./convex/workflowComments.ts": () => import("./comments/convex/workflowComments"),
+    "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+    "./convex/teams.ts": () =>
+      Promise.resolve(
+        teamFunctions({
+          organization: ORGANIZATION,
+          policy: createTeamPolicy(ORGANIZATION, []),
+          connectors: [],
+          components: {},
+        }),
+      ),
   });
   for (const name of ["commentAnswering", "reviewing"]) app.registerComponent(name, platformSchema, platformModules);
   await app.action(makeFunctionReference<"action">("workflows:register"), {});
   await app.finishAllScheduledFunctions(() => {});
+  const authorToken = await seedSyncedCallerToken(app.run.bind(app), author, ORGANIZATION);
+  const workerToken = await seedSyncedCallerToken(app.run.bind(app), worker, ORGANIZATION);
   const comment = idOf(
-    await app
-      .withIdentity(author)
-      .mutation(makeFunctionReference<"mutation">("workflowComments:add"), { ...PLACE, workflow: "commentAnswering", text: "Why this step?" }),
+    await app.mutation(makeFunctionReference<"mutation">("workflowComments:add"), {
+      ...PLACE,
+      workflow: "commentAnswering",
+      text: "Why this step?",
+      sessionToken: authorToken,
+    }),
   );
-  const machine = app.withIdentity({ ...worker, workflows: ["commentAnswering"] });
   const take = async (): Promise<unknown> =>
-    await machine.mutation(makeFunctionReference<"mutation">("workers:take"), { steps: [{ workflow: "commentAnswering", step: "answer" }], leaseMs: 60_000 });
+    await app.mutation(makeFunctionReference<"mutation">("workers:take"), {
+      steps: [{ workflow: "commentAnswering", step: "answer" }],
+      leaseMs: 60_000,
+      sessionToken: workerToken,
+    });
   const taken = await take();
   expect(taken).toMatchObject({ task: { fields: { source: "workflow-diagram", comment, event: "comment" } } });
   const { run } = Schema.decodeUnknownSync(Schema.Struct({ run: Schema.String }))(taken);
   const registered: unknown = await app.query(makeFunctionReference<"query">("workflows:workflow"), { workflow: "commentAnswering" });
   const { graph } = Schema.decodeUnknownSync(Schema.Struct({ graph: Schema.Unknown }))(registered);
-  expect(await machine.query(makeFunctionReference<"query">("workflowComments:commentGet"), { run, comment })).toMatchObject({
+  expect(await app.query(makeFunctionReference<"query">("workflowComments:commentGet"), { run, comment, sessionToken: workerToken })).toMatchObject({
     comment: { id: comment, text: "Why this step?" },
     place: { graph },
   });
   expect(
-    await machine.mutation(makeFunctionReference<"mutation">("workflowComments:commentReply"), {
+    await app.mutation(makeFunctionReference<"mutation">("workflowComments:commentReply"), {
       run,
       conversation: comment,
       agent: "helper",
       text: "Because.",
       key: "k",
+      sessionToken: workerToken,
     }),
   ).toMatchObject({ created: true });
   expect(await take()).toEqual(NULL);
