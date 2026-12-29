@@ -481,29 +481,33 @@ export class ConvexCliDeployer implements IConvexDeployer {
         if (requiredMoveExports.every(exportsInternal)) yield* moveConnections({ organization: setup.organization, access: deploymentAccess });
         yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:register`, "{}"]);
       });
-      if (!prepares) return yield* Effect.asVoid(heldSteps);
-      const activate = convex(["run", "computeLauncher:prepare", JSON.stringify({ organization: setup.organization, activate: true })]);
-      // A failure reopens starts unless the bindings may be mixed. Before the first bind and after the last one returns,
-      // a machine can reach only what it could before this deploy or after it succeeds: the migration commits whole, each
-      // bind grants in its own transaction, and the platform starts no machine for a workflow whose registration
-      // differs from its code.
-      yield* pipe(
-        heldSteps,
-        Effect.onError(() =>
-          bindingsMayBeMixed
-            ? Effect.void
-            : pipe(
-                activate,
-                Effect.catch(() =>
-                  Effect.logError(
-                    "This deploy failed after holding compute starts, and switching them back on failed too; the next deploy that completes switches them on",
+      if (!prepares) {
+        yield* Effect.asVoid(heldSteps);
+      } else {
+        const activate = convex(["run", "computeLauncher:prepare", JSON.stringify({ organization: setup.organization, activate: true })]);
+        // A failure reopens starts unless the bindings may be mixed. Before the first bind and after the last one returns,
+        // a machine can reach only what it could before this deploy or after it succeeds: the migration commits whole, each
+        // bind grants in its own transaction, and the platform starts no machine for a workflow whose registration
+        // differs from its code.
+        yield* pipe(
+          heldSteps,
+          Effect.onError(() =>
+            bindingsMayBeMixed
+              ? Effect.void
+              : pipe(
+                  activate,
+                  Effect.catch(() =>
+                    Effect.logError(
+                      "This deploy failed after holding compute starts, and switching them back on failed too; the next deploy that completes switches them on",
+                    ),
                   ),
                 ),
-              ),
-        ),
-        Effect.mapError((cause) => (bindingsMayBeMixed ? new ComputeStartsHeld({ cause }) : cause)),
-      );
-      yield* activate;
+          ),
+          Effect.mapError((cause) => (bindingsMayBeMixed ? new ComputeStartsHeld({ cause }) : cause)),
+        );
+        yield* activate;
+      }
+      yield* Effect.gen(() => pendingHandoff.markOrganizationDeployed({ organization: setup.organization }));
     });
     yield* pipe(
       deploy,

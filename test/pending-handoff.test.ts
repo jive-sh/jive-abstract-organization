@@ -14,6 +14,7 @@ import {
   CLAIM_GIT_HOST_HANDOFF_ACTION,
   importPendingGitHostHandoff,
   JiveServerPendingConnectorHandoff,
+  MARK_DEPLOYED_ACTION,
   type ClaimedConnectorHandoff,
   type IPendingConnectorHandoff,
 } from "../src/deploy/pending-handoff";
@@ -309,6 +310,7 @@ describe("organization server pending git-host handoff functions", () => {
 
 describe("deploy-time pending git-host handoff orchestration", () => {
   const claimed: ClaimedConnectorHandoff = {
+    maybeMount: Option.some("github"),
     system: "github",
     account: { id: "acc-1", name: "acme-owner" },
     maybeBlob: Option.some(Redacted.make(SECRET_BLOB)),
@@ -320,7 +322,7 @@ describe("deploy-time pending git-host handoff orchestration", () => {
     resources: [{ provider: "git-host", resourceType: "repository" }],
   };
 
-  test("claims and imports when git-host connector has no connection yet", async () => {
+  test("claims and imports when git-host connector has no connection yet, matching mount first then system", async () => {
     const serverCalls: Array<{
       readonly name: string;
       readonly args: Readonly<Record<string, unknown>>;
@@ -329,7 +331,55 @@ describe("deploy-time pending git-host handoff orchestration", () => {
     const handoff: IPendingConnectorHandoff = {
       *claimGitHostHandoff(input) {
         claimRequests.push(input);
-        return Option.some(claimed);
+        return Option.some({ ...claimed, maybeMount: Option.some("githubSecondary") });
+      },
+      *markOrganizationDeployed() {
+        return;
+      },
+    };
+    const maybeResult = await Effect.runPromise(
+      Effect.gen(() =>
+        importPendingGitHostHandoff({
+          organization: "acme",
+          access: {
+            *call(call) {
+              serverCalls.push(call);
+              if (call.name === "connectors:pendingGitHostHandoffTarget") {
+                return {
+                  status: "ready",
+                  connectors: [
+                    { mount: "githubPrimary", system: "github" },
+                    { mount: "githubSecondary", system: "github" },
+                  ],
+                };
+              }
+              if (call.name === "connectors:importPendingHandoff") {
+                return { status: "imported", connectionId: "githubSecondary:gh-1" };
+              }
+              return yield* Effect.fail(new Error(`unexpected ${call.name}`));
+            },
+          },
+          handoff,
+        }),
+      ),
+    );
+    expect(maybeResult).toEqual(Option.some("githubSecondary:gh-1"));
+    expect(claimRequests).toEqual([{ organization: "acme" }]);
+    expect(serverCalls.map(({ name }) => name)).toEqual(["connectors:pendingGitHostHandoffTarget", "connectors:importPendingHandoff"]);
+    expect(Option.getOrThrow(Array.get(serverCalls, 1)).args).toMatchObject({ mount: "githubSecondary", system: "github", blob: SECRET_BLOB });
+  });
+
+  test("falls back to matching by system when claimed mount is absent from ready connectors", async () => {
+    const serverCalls: Array<{
+      readonly name: string;
+      readonly args: Readonly<Record<string, unknown>>;
+    }> = [];
+    const handoff: IPendingConnectorHandoff = {
+      *claimGitHostHandoff() {
+        return Option.some({ ...claimed, maybeMount: Option.some("otherMount") });
+      },
+      *markOrganizationDeployed() {
+        return;
       },
     };
     const maybeResult = await Effect.runPromise(
@@ -346,7 +396,7 @@ describe("deploy-time pending git-host handoff orchestration", () => {
                 };
               }
               if (call.name === "connectors:importPendingHandoff") {
-                return { status: "imported", connectionId: "github:gh-1" };
+                return { status: "imported", connectionId: "github:gh-fallback" };
               }
               return yield* Effect.fail(new Error(`unexpected ${call.name}`));
             },
@@ -355,9 +405,8 @@ describe("deploy-time pending git-host handoff orchestration", () => {
         }),
       ),
     );
-    expect(maybeResult).toEqual(Option.some("github:gh-1"));
-    expect(claimRequests).toEqual([{ organization: "acme", systems: ["github"] }]);
-    expect(serverCalls.map(({ name }) => name)).toEqual(["connectors:pendingGitHostHandoffTarget", "connectors:importPendingHandoff"]);
+    expect(maybeResult).toEqual(Option.some("github:gh-fallback"));
+    expect(Option.getOrThrow(Array.get(serverCalls, 1)).args).toMatchObject({ mount: "github", system: "github" });
   });
 
   test("never contacts @jive-sh/server when git-host connector is already connected", async () => {
@@ -366,6 +415,9 @@ describe("deploy-time pending git-host handoff orchestration", () => {
       *claimGitHostHandoff() {
         claimedCount += 1;
         return Option.some(claimed);
+      },
+      *markOrganizationDeployed() {
+        return;
       },
     };
     const maybeResult = await Effect.runPromise(
@@ -385,9 +437,11 @@ describe("deploy-time pending git-host handoff orchestration", () => {
     expect(claimedCount).toBe(0);
   });
 
-  test("JiveServerPendingConnectorHandoff signs in with pipeline OIDC, claims handoff, and fails soft when endpoint is absent or returns none", async () => {
+  test("JiveServerPendingConnectorHandoff signs in with pipeline OIDC, claims connection, marks deployed, and fails soft when endpoints are absent or refuse", async () => {
+    let idTokenCalls = 0;
     const idTokens: IGitHubActionsIdTokens = {
       *idToken(audience) {
+        idTokenCalls += 1;
         return Redacted.make(`oidc-for-${audience}`);
       },
     };
@@ -400,6 +454,10 @@ describe("deploy-time pending git-host handoff orchestration", () => {
     let claimResponse: object = {
       status: "error",
       errorMessage: `Could not find public function for '${CLAIM_GIT_HOST_HANDOFF_ACTION}'.`,
+    };
+    let markDeployedResponse: object = {
+      status: "error",
+      errorMessage: `Could not find public function for '${MARK_DEPLOYED_ACTION}'.`,
     };
 
     const RequestBody = Schema.Struct({
@@ -426,6 +484,9 @@ describe("deploy-time pending git-host handoff orchestration", () => {
             },
           });
         }
+        if (body.path === MARK_DEPLOYED_ACTION) {
+          return Response.json(markDeployedResponse);
+        }
         return Response.json(claimResponse);
       },
     });
@@ -435,67 +496,68 @@ describe("deploy-time pending git-host handoff orchestration", () => {
         idTokens,
       });
 
-      // 1. Missing endpoint -> fails soft with Option.none()
-      expect(
-        await Effect.runPromise(
-          Effect.gen(() =>
-            client.claimGitHostHandoff({
-              organization: "acme",
-              systems: ["github"],
-            }),
-          ),
-        ),
-      ).toEqual(Option.none());
+      // 1. Missing claim endpoint -> fails soft with Option.none()
+      expect(await Effect.runPromise(Effect.gen(() => client.claimGitHostHandoff({ organization: "acme" })))).toEqual(Option.none());
 
-      // 2. Endpoint returns { status: "none" } -> fails soft with Option.none()
-      claimResponse = { status: "success", value: { status: "none" } };
-      expect(
-        await Effect.runPromise(
-          Effect.gen(() =>
-            client.claimGitHostHandoff({
-              organization: "acme",
-              systems: ["github"],
-            }),
-          ),
-        ),
-      ).toEqual(Option.none());
+      // 2. Claim endpoint returns { status: "refused", reason } -> fails soft with Option.none()
+      claimResponse = { status: "success", value: { status: "refused", reason: "No pending git-host connection is attached to acme." } };
+      expect(await Effect.runPromise(Effect.gen(() => client.claimGitHostHandoff({ organization: "acme" })))).toEqual(Option.none());
 
-      // 3. Endpoint returns claimed handoff -> returns redacted ClaimedConnectorHandoff
+      // 3. Claim endpoint returns exact @jive-sh/server claimed connection shape -> maps credential to redacted maybeBlob and mount to maybeMount
       claimResponse = {
         status: "success",
         value: {
           status: "claimed",
-          handoff: {
+          connection: {
+            organization: "acme",
             system: "github",
-            account: { id: "acc-1", name: "acme-owner" },
-            blob: SECRET_BLOB,
+            mount: "github",
+            packageName: "jive-connector-github",
+            credential: SECRET_BLOB,
             expiresAt: NULL,
             refreshable: false,
+            account: { id: "acc-1", name: "acme-owner" },
             reach: ["acme-org"],
             resources: [{ provider: "git-host", resourceType: "repository" }],
           },
         },
       };
-      const maybeClaimed = await Effect.runPromise(
-        Effect.gen(() =>
-          client.claimGitHostHandoff({
-            organization: "acme",
-            systems: ["github"],
-          }),
-        ),
-      );
+      const maybeClaimed = await Effect.runPromise(Effect.gen(() => client.claimGitHostHandoff({ organization: "acme" })));
       expect(Option.isSome(maybeClaimed)).toBe(true);
       if (Option.isSome(maybeClaimed)) {
+        expect(maybeClaimed.value.maybeMount).toEqual(Option.some("github"));
         expect(maybeClaimed.value.system).toBe("github");
         expect(Option.map(maybeClaimed.value.maybeBlob, Redacted.value)).toEqual(Option.some(SECRET_BLOB));
       }
 
+      // 4. markOrganizationDeployed fails soft when endpoint is absent or refuses, and succeeds when recorded, reusing pipeline session
+      await Effect.runPromise(Effect.gen(() => client.markOrganizationDeployed({ organization: "acme" })));
+      markDeployedResponse = { status: "success", value: { status: "refused", reason: "not authorized" } };
+      await Effect.runPromise(Effect.gen(() => client.markOrganizationDeployed({ organization: "acme" })));
+      markDeployedResponse = {
+        status: "success",
+        value: {
+          status: "recorded",
+          organization: "acme",
+          awaitingFirstDeploy: false,
+          firstDeployedAt: 1_700_000_000_000,
+        },
+      };
+      await Effect.runPromise(Effect.gen(() => client.markOrganizationDeployed({ organization: "acme" })));
+
+      // Single pipelineSessions:signIn reused across all claim + markDeployed calls
+      expect(idTokenCalls).toBe(1);
+      expect(requests.filter(({ path }) => path === "pipelineSessions:signIn")).toHaveLength(1);
       expect(Option.getOrThrow(Array.head(requests.filter(({ path }) => path === CLAIM_GIT_HOST_HANDOFF_ACTION))).args).toEqual([
         {
           sessionToken: "sess_pipeline_123",
           organization: "acme",
-          provider: "git-host",
-          systems: ["github"],
+        },
+      ]);
+      expect(Option.getOrThrow(Array.head(requests.filter(({ path }) => path === MARK_DEPLOYED_ACTION))).args).toEqual([
+        {
+          sessionToken: "sess_pipeline_123",
+          organization: "acme",
         },
       ]);
     } finally {
@@ -503,8 +565,9 @@ describe("deploy-time pending git-host handoff orchestration", () => {
     }
   });
 
-  test("ConvexCliDeployer runs pending git-host handoff import when exported as internal Query + Action", async () => {
+  test("ConvexCliDeployer runs pending git-host handoff import and calls markOrganizationDeployed after deploy succeeds", async () => {
     const adminPaths: Array<string> = [];
+    const markedOrganizations: Array<string> = [];
     const realFetch = globalThis.fetch;
     globalThis.fetch = Object.assign(
       async (...args: Parameters<typeof fetch>) => {
@@ -567,6 +630,9 @@ describe("deploy-time pending git-host handoff orchestration", () => {
               *claimGitHostHandoff() {
                 return Option.some(claimed);
               },
+              *markOrganizationDeployed({ organization }) {
+                markedOrganizations.push(organization);
+              },
             },
           );
           yield* Effect.gen(() =>
@@ -586,6 +652,7 @@ describe("deploy-time pending git-host handoff orchestration", () => {
         }).pipe(Effect.provide(BunServices.layer)),
       );
       expect(adminPaths).toEqual(["connectors:pendingGitHostHandoffTarget", "connectors:importPendingHandoff"]);
+      expect(markedOrganizations).toEqual(["acme"]);
     } finally {
       globalThis.fetch = realFetch;
     }

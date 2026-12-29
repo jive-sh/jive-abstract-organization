@@ -4,11 +4,15 @@ import { Array, Context, Effect, Option, pipe, Record, Redacted, Schema } from "
 import type { IGitHubActionsIdTokens } from "./github-actions-id-token";
 import { JIVE_API_AUDIENCE } from "./organization-directory";
 
-/** Action on `@jive-sh/server` that claims a newly created organization's pending connector handoff. */
-export const CLAIM_GIT_HOST_HANDOFF_ACTION = "organizationHandoffs:claim";
+/** Action on `@jive-sh/server` that claims a newly created organization's pending `git-host` connector handoff. */
+export const CLAIM_GIT_HOST_HANDOFF_ACTION = "organizationHandoff:claimPendingConnection";
+
+/** Action on `@jive-sh/server` that flips `awaitingFirstDeploy` to `false` once the organization's deploy completes. */
+export const MARK_DEPLOYED_ACTION = "organizationHandoff:markDeployed";
 
 /** A pending connector handoff claimed from `@jive-sh/server`, with credential material kept redacted. */
 export interface ClaimedConnectorHandoff {
+  readonly maybeMount: Option.Option<string>;
   readonly system: string;
   readonly account: { readonly id: string; readonly name: string };
   readonly maybeBlob: Option.Option<Redacted.Redacted<string>>;
@@ -27,12 +31,13 @@ export interface ClaimedConnectorHandoff {
   }>;
 }
 
-/** Claims an organization's pending `git-host` connector handoff from `@jive-sh/server`. Always fails soft (`never`). */
+/**
+ * Claims an organization's pending `git-host` connector handoff from `@jive-sh/server` and marks first deploy
+ * complete. Both operations always fail soft (`never`) so existing organizations and older servers are unaffected.
+ */
 export interface IPendingConnectorHandoff {
-  claimGitHostHandoff(input: {
-    readonly organization: string;
-    readonly systems: ReadonlyArray<string>;
-  }): Effect.fn.Return<Option.Option<ClaimedConnectorHandoff>, never>;
+  claimGitHostHandoff(input: { readonly organization: string }): Effect.fn.Return<Option.Option<ClaimedConnectorHandoff>, never>;
+  markOrganizationDeployed(input: { readonly organization: string }): Effect.fn.Return<void, never>;
 }
 
 export class PendingConnectorHandoff extends Context.Service<PendingConnectorHandoff, IPendingConnectorHandoff>()("PendingConnectorHandoff") {}
@@ -40,6 +45,9 @@ export class PendingConnectorHandoff extends Context.Service<PendingConnectorHan
 export const NO_PENDING_HANDOFF: IPendingConnectorHandoff = {
   *claimGitHostHandoff() {
     return Option.none();
+  },
+  *markOrganizationDeployed() {
+    return;
   },
 };
 
@@ -56,55 +64,53 @@ const RequestedResourceSchema = Schema.Struct({
   provider: Schema.NonEmptyString,
   resourceType: Schema.NonEmptyString,
 });
-const RawHandoffPayload = Schema.Struct({
+
+const HandoffConnectionPayload = Schema.Struct({
+  organization: Schema.NonEmptyString,
   system: Schema.NonEmptyString,
+  mount: Schema.NonEmptyString,
+  packageName: Schema.NonEmptyString,
+  credential: Schema.NonEmptyString,
+  expiresAt: Schema.OptionFromNullOr(Schema.Number),
+  refreshable: Schema.Boolean,
   account: Schema.Struct({
     id: Schema.NonEmptyString,
     name: Schema.NonEmptyString,
   }),
-  blob: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
-  sealed: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
-  keyVersion: Schema.OptionFromOptionalKey(Schema.Number),
-  fromSystem: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
-  expiresAt: Schema.OptionFromOptionalNullOr(Schema.Number),
-  refreshable: Schema.OptionFromOptionalKey(Schema.Boolean),
-  reach: Schema.OptionFromOptionalKey(Schema.Array(Schema.NonEmptyString)),
-  owner: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
-  resources: Schema.OptionFromOptionalKey(Schema.Array(RequestedResourceSchema)),
+  reach: Schema.Array(Schema.NonEmptyString),
+  resources: Schema.Array(RequestedResourceSchema),
 });
 
-const ClaimAnswer = Schema.OptionFromNullOr(
-  Schema.Union([
-    Schema.Struct({ status: Schema.Literal("none") }),
-    Schema.Struct({ status: Schema.Literal("refused") }),
-    Schema.Struct({
-      status: Schema.Literal("claimed"),
-      handoff: RawHandoffPayload,
-    }),
-    RawHandoffPayload,
-  ]),
-);
+const ClaimAnswer = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("refused"), reason: Schema.String }),
+  Schema.Struct({
+    status: Schema.Literal("claimed"),
+    connection: HandoffConnectionPayload,
+  }),
+]);
 
-const toClaimedHandoff = (raw: typeof RawHandoffPayload.Type): Option.Option<ClaimedConnectorHandoff> => {
-  const maybeBlob = Option.map(raw.blob, Redacted.make);
-  const maybeSealed = Option.map(Option.all({ sealed: raw.sealed, keyVersion: raw.keyVersion }), ({ sealed, keyVersion }) => ({
-    sealed: Redacted.make(sealed),
-    keyVersion,
-    fromSystem: Option.getOrElse(raw.fromSystem, () => raw.system),
-  }));
-  if (Option.isNone(maybeBlob) && Option.isNone(maybeSealed)) return Option.none();
-  return Option.some({
-    system: raw.system,
-    account: raw.account,
-    maybeBlob,
-    maybeSealed,
-    maybeExpiresAt: raw.expiresAt,
-    refreshable: Option.getOrElse(raw.refreshable, () => false),
-    reach: Option.getOrElse(raw.reach, () => []),
-    maybeOwner: raw.owner,
-    resources: Option.getOrElse(raw.resources, () => []),
-  });
-};
+const MarkDeployedAnswer = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("recorded"),
+    organization: Schema.NonEmptyString,
+    awaitingFirstDeploy: Schema.Literal(false),
+    firstDeployedAt: Schema.Number,
+  }),
+  Schema.Struct({ status: Schema.Literal("refused"), reason: Schema.String }),
+]);
+
+const toClaimedHandoff = (connection: typeof HandoffConnectionPayload.Type): ClaimedConnectorHandoff => ({
+  maybeMount: Option.some(connection.mount),
+  system: connection.system,
+  account: connection.account,
+  maybeBlob: Option.some(Redacted.make(connection.credential)),
+  maybeSealed: Option.none(),
+  maybeExpiresAt: connection.expiresAt,
+  refreshable: connection.refreshable,
+  reach: connection.reach,
+  maybeOwner: Option.none(),
+  resources: connection.resources,
+});
 
 const noRedirectClient = (serverUrl: string): ConvexHttpClient =>
   new ConvexHttpClient(serverUrl, {
@@ -123,12 +129,20 @@ const noRedirectClient = (serverUrl: string): ConvexHttpClient =>
     ),
   });
 
+const SESSION_REUSE_BUFFER_MS = 5_000;
+
 /**
- * Claims a pending `git-host` connector handoff from `@jive-sh/server` using the deploy job's pipeline OIDC session
- * token (`pipelineSessions:signIn` -> `organizationHandoffs:claim`). Fails soft whenever `@jive-sh/server` does not
- * expose the claim endpoint, returns none, or rejects the request, so existing organizations are unaffected.
+ * Claims a pending `git-host` connector handoff and records deploy completion on `@jive-sh/server` using the deploy
+ * job's pipeline OIDC session token (`pipelineSessions:signIn` -> `organizationHandoff:claimPendingConnection` and
+ * `organizationHandoff:markDeployed`). Fails soft whenever `@jive-sh/server` does not expose either endpoint, returns
+ * refused, or OIDC is unavailable, so existing organizations and older servers are unaffected.
  */
 export class JiveServerPendingConnectorHandoff implements IPendingConnectorHandoff {
+  private maybeCachedSession: Option.Option<{
+    readonly token: Redacted.Redacted<string>;
+    readonly expiresAt: number;
+  }> = Option.none();
+
   constructor(
     private readonly input: {
       readonly serverUrl: string;
@@ -136,14 +150,17 @@ export class JiveServerPendingConnectorHandoff implements IPendingConnectorHando
     },
   ) {}
 
-  *claimGitHostHandoff(asked: { readonly organization: string; readonly systems: ReadonlyArray<string> }) {
+  private *pipelineSessionToken(): Effect.fn.Return<Option.Option<Redacted.Redacted<string>>, never> {
+    if (Option.isSome(this.maybeCachedSession) && Date.now() + SESSION_REUSE_BUFFER_MS < this.maybeCachedSession.value.expiresAt) {
+      return Option.some(this.maybeCachedSession.value.token);
+    }
     const maybeIdToken = yield* pipe(
       Effect.gen(() => this.input.idTokens.idToken(JIVE_API_AUDIENCE)),
       Effect.option,
     );
     if (Option.isNone(maybeIdToken)) return Option.none();
 
-    const maybeSession = yield* pipe(
+    const maybeSignedIn = yield* pipe(
       Effect.tryPromise({
         try: async () => {
           const client = noRedirectClient(this.input.serverUrl);
@@ -158,33 +175,32 @@ export class JiveServerPendingConnectorHandoff implements IPendingConnectorHando
           Effect.mapError(() => "unreadable sign-in reply"),
         ),
       ),
-      Effect.map((decoded) => (decoded.status === "signedIn" ? Option.some(Redacted.make(decoded.sessionToken)) : Option.none())),
+      Effect.map((decoded) =>
+        decoded.status === "signedIn"
+          ? Option.some({
+              token: Redacted.make(decoded.sessionToken),
+              expiresAt: decoded.expiresAt,
+            })
+          : Option.none(),
+      ),
       Effect.catch(() => Effect.succeed(Option.none())),
     );
+    this.maybeCachedSession = maybeSignedIn;
+    return Option.map(maybeSignedIn, ({ token }) => token);
+  }
+
+  *claimGitHostHandoff(asked: { readonly organization: string }) {
+    const maybeSession = yield* Effect.gen(() => this.pipelineSessionToken());
     if (Option.isNone(maybeSession)) return Option.none();
 
-    const maybeClaimed = yield* pipe(
+    return yield* pipe(
       Effect.tryPromise({
         try: async () => {
           const client = noRedirectClient(this.input.serverUrl);
-          return await client.action(
-            makeFunctionReference<
-              "action",
-              {
-                sessionToken: string;
-                organization: string;
-                provider: string;
-                systems: Array<string>;
-              },
-              unknown
-            >(CLAIM_GIT_HOST_HANDOFF_ACTION),
-            {
-              sessionToken: Redacted.value(maybeSession.value),
-              organization: asked.organization,
-              provider: "git-host",
-              systems: [...asked.systems],
-            },
-          );
+          return await client.action(makeFunctionReference<"action", { sessionToken: string; organization: string }, unknown>(CLAIM_GIT_HOST_HANDOFF_ACTION), {
+            sessionToken: Redacted.value(maybeSession.value),
+            organization: asked.organization,
+          });
         },
         catch: () => "claim unavailable",
       }),
@@ -194,15 +210,37 @@ export class JiveServerPendingConnectorHandoff implements IPendingConnectorHando
           Effect.mapError(() => "unreadable claim reply"),
         ),
       ),
-      Effect.map((maybeDecoded) =>
-        Option.flatMap(maybeDecoded, (decoded) => {
-          if ("status" in decoded) return decoded.status === "claimed" ? toClaimedHandoff(decoded.handoff) : Option.none<ClaimedConnectorHandoff>();
-          return toClaimedHandoff(decoded);
-        }),
-      ),
+      Effect.map((decoded) => (decoded.status === "claimed" ? Option.some(toClaimedHandoff(decoded.connection)) : Option.none<ClaimedConnectorHandoff>())),
       Effect.catch(() => Effect.succeed(Option.none<ClaimedConnectorHandoff>())),
     );
-    return maybeClaimed;
+  }
+
+  *markOrganizationDeployed(asked: { readonly organization: string }) {
+    const maybeSession = yield* Effect.gen(() => this.pipelineSessionToken());
+    if (Option.isNone(maybeSession)) return;
+
+    const maybeRecorded = yield* pipe(
+      Effect.tryPromise({
+        try: async () => {
+          const client = noRedirectClient(this.input.serverUrl);
+          return await client.action(makeFunctionReference<"action", { sessionToken: string; organization: string }, unknown>(MARK_DEPLOYED_ACTION), {
+            sessionToken: Redacted.value(maybeSession.value),
+            organization: asked.organization,
+          });
+        },
+        catch: () => "markDeployed unavailable",
+      }),
+      Effect.flatMap((answer) =>
+        pipe(
+          Schema.decodeUnknownEffect(MarkDeployedAnswer)(answer),
+          Effect.mapError(() => "unreadable markDeployed reply"),
+        ),
+      ),
+      Effect.option,
+    );
+    if (Option.isSome(maybeRecorded) && maybeRecorded.value.status === "recorded") {
+      yield* Effect.logInfo(`Recorded deploy completion for ${maybeRecorded.value.organization} on @jive-sh/server.`);
+    }
   }
 }
 
@@ -260,12 +298,14 @@ export const importPendingGitHostHandoff = function* (input: {
   const maybeClaimed = yield* Effect.gen(() =>
     input.handoff.claimGitHostHandoff({
       organization: input.organization,
-      systems: connectors.map(({ system }) => system),
     }),
   );
   if (Option.isNone(maybeClaimed)) return Option.none();
   const claimed = maybeClaimed.value;
-  const maybeMatch = Array.findFirst(connectors, ({ system }) => system === claimed.system);
+  const maybeMatch = Option.orElse(
+    Option.flatMap(claimed.maybeMount, (wantedMount) => Array.findFirst(connectors, ({ mount, system }) => mount === wantedMount && system === claimed.system)),
+    () => Array.findFirst(connectors, ({ system }) => system === claimed.system),
+  );
   if (Option.isNone(maybeMatch)) {
     yield* Effect.logWarning(`Skipped pending git-host handoff for system "${claimed.system}": no unconnected installed connector matches that system.`);
     return Option.none();

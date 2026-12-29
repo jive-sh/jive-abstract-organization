@@ -1084,10 +1084,10 @@ An organization package names its Jive organization in `jive.organization.name`,
      organization's sealed P-256 passkey root key and Ed25519 SSH key, and then runs
      `connectors:configurePasskeySigners` if exported, which gives each connector that declares a passkey site its
      signer; if `connectors:pendingGitHostHandoffTarget` and `connectors:importPendingHandoff` are exported and the
-     organization's `git-host` connector has no connection yet, it claims any pending sealed handoff from
-     `@jive-sh/server` (`organizationHandoffs:claim`) using the deploy's pipeline OIDC session token and imports it
-     into the installed `git-host` connector (failing soft when `@jive-sh/server` does not expose the claim endpoint
-     or has no pending handoff);
+     organization's `git-host` connector has no connection yet, it claims any pending handoff from `@jive-sh/server`
+     (`organizationHandoff:claimPendingConnection`) using the deploy's pipeline OIDC session token and imports it into
+     the installed `git-host` connector (failing soft when `@jive-sh/server` does not expose the claim endpoint or has
+     no pending handoff);
   7. if `jive.organization.namedResources` declares any generic resources with a `setup` block, it runs
      `connectors:runDeploySetup` (internal Action) with those resources in topological dependency order (fast no-op with
      zero extra Convex calls when none are declared). Each resource's `setup` is dispatched generically from the bound
@@ -1095,8 +1095,9 @@ An organization package names its Jive organization in `jive.organization.name`,
      warning on stderr with its reason/URL and proceeds, and `refused` (or a missing internal `connectors:runDeploySetup`
      export) fails the deploy closed with per-resource diagnostics;
   8. it prepares compute if installed, provisions only explicit creation requests, applies the direct and named
-     bindings, moves any replaced connections, registers the workflows and activates compute, activating it as well
-     when any of those steps fails, except while two or more bindings are being applied;
+     bindings, moves any replaced connections, registers the workflows, activates compute (activating it as well when
+     any of those steps fails, except while two or more bindings are being applied), and marks the organization
+     deployed on `@jive-sh/server` (`organizationHandoff:markDeployed`, failing soft when unavailable or refused);
   9. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
      unless the gate lets it in.
 - `get-config` prints the package's `jive` block, and `build` and `upload-artifacts` have nothing to do, since the
