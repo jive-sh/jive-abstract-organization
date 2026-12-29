@@ -2,7 +2,7 @@ import { BunFileSystem } from "@effect/platform-bun";
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Effect, pipe, Record, Schema } from "effect";
 import { encodeTemplate, renderTemplate, type TemplateFile } from "jive-abstract-abstraction";
-import { currentEnvironment } from "jive-abstract-library";
+import { CI_STEP_TIMINGS_ENV, CI_TELEMETRY_ACTIVE_ENV, CI_TELEMETRY_DISABLED_ENV, currentEnvironment } from "jive-abstract-library";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -23,8 +23,21 @@ afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 const NAMES = { name: "a-rather-long-organization-package", organization: "a-rather-long-organization-name" };
 const created = join(scratch, "created");
 
-/** This process's environment without a Convex credential. In a pipeline, an audit would look up this repository's runs to choose which tests to run. */
-const env = Record.filter(currentEnvironment(), (_value, name) => !name.startsWith("CONVEX_") && name !== "GITHUB_ACTIONS");
+const ISOLATED_CI_ENV_VARS = new Set([
+  "CI",
+  "GITHUB_ACTIONS",
+  "GITHUB_TOKEN",
+  "ACTIONS_ID_TOKEN_REQUEST_URL",
+  "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+  CI_STEP_TIMINGS_ENV,
+  CI_TELEMETRY_ACTIVE_ENV,
+]);
+
+/** This process's environment without a Convex credential or outer CI/telemetry vars. */
+const env = {
+  ...Record.filter(currentEnvironment(), (_value, name) => !name.startsWith("CONVEX_") && !ISOLATED_CI_ENV_VARS.has(name)),
+  [CI_TELEMETRY_DISABLED_ENV]: "1",
+};
 const run = async (command: ReadonlyArray<string>, cwd: string) => {
   const child = Bun.spawn([...command], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [exitCode, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
@@ -166,6 +179,7 @@ test("audit validates exported organizationDefinition and rejects mismatched org
     JSON.stringify({ name: NAMES.name, type: "module", jive: { organization: { name: NAMES.organization } } }),
   );
   await Bun.write(join(missingExport, "tsconfig.json"), JSON.stringify({ extends: "jive-abstract-organization/tsconfig.package.json" }));
+  await Bun.write(join(missingExport, "renovate.json"), await Bun.file(join(checkout, "src/template/renovate.json")).text());
   await Bun.write(join(missingExport, "src/convex/organizationDefinition.ts"), `export const somethingElse = 1;\n`);
   await install(missingExport);
   expect(await run(["git", "init", "--quiet", "."], missingExport)).toEqual({ exitCode: 0, output: "" });

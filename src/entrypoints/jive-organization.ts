@@ -5,8 +5,9 @@ import { Array, Cause, Effect, FileSystem, Layer, Logger, Option, Path, pipe, Re
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { convexUrl } from "@jive-sh/server-client";
 import { auditConvexScans } from "jive-abstract-backend-convex";
-import { runLibraryHook, withCiStepTiming } from "jive-abstract-library";
+import { runLibraryHook, withCiCommandTelemetry, withCiStepTiming } from "jive-abstract-library";
 import { ChildProcessSpawner } from "effect/process";
+import { name as PACKAGE_NAME } from "../../package.json";
 import { auditOrganizationDefinition } from "../deploy/audit-organization";
 import { ConvexCliDeployer, ConvexDeployer } from "../deploy/convex-deployer";
 import { DeploymentProvisioner, JiveCliDeploymentProvisioner } from "../deploy/deployment-provisioner";
@@ -31,11 +32,150 @@ const maybeVariable = (name: string): Option.Option<string> => Option.fromUndefi
 const given = (maybeWord: Option.Option<string>): string => Option.getOrElse(maybeWord, () => "nothing");
 
 const JiveBlock = Schema.fromJsonString(Schema.Struct({ jive: Schema.Unknown }));
+const CICD_HOOKS: ReadonlySet<string> = new Set(["get-config", "build", "audit", "deploy-plan", "upload-artifacts", "deploy"]);
+const isSet = (value: string) => value !== "";
+
+const runCicdHook = (hook: string) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const root = process.cwd();
+    const base = { PATH: Option.getOrElse(maybeVariable("PATH"), () => ""), HOME: Option.getOrElse(maybeVariable("HOME"), () => "") };
+    const manifestText = yield* fileSystem.readFileString(path.join(root, "package.json"));
+    // The jive CLI also gets the variables GitHub Actions sets for requesting the job's ID token, which `jive login --cicd` exchanges.
+    const maybeRequestUrl = maybeVariable("ACTIONS_ID_TOKEN_REQUEST_URL");
+    const maybeRequestToken = maybeVariable("ACTIONS_ID_TOKEN_REQUEST_TOKEN");
+    const idTokenRequest = Record.getSomes({ ACTIONS_ID_TOKEN_REQUEST_URL: maybeRequestUrl, ACTIONS_ID_TOKEN_REQUEST_TOKEN: maybeRequestToken });
+
+    const organization = Effect.map(decodeOrganizationManifest(manifestText), (manifest) => manifest.jive.organization);
+    const services = pipe(
+      Layer.mergeAll(
+        Layer.succeed(
+          DeploymentProvisioner,
+          new JiveCliDeploymentProvisioner({
+            spawner,
+            cwd: root,
+            env: { ...base, ...idTokenRequest },
+            inGitHubActions: Option.contains(maybeVariable("GITHUB_ACTIONS"), "true"),
+          }),
+        ),
+        Layer.effect(
+          ConvexDeployer,
+          Effect.gen(function* () {
+            return new ConvexCliDeployer(
+              { spawner, convex: path.join(root, "node_modules", ".bin", "convex"), cwd: root, base },
+              new JiveServerPendingConnectorHandoff({ serverUrl: convexUrl, idTokens: yield* GitHubActionsIdTokens }),
+            );
+          }),
+        ),
+        Layer.succeed(OrganizationServer, new ConvexOrganizationServer()),
+        Layer.effect(
+          OrganizationDirectory,
+          Effect.gen(function* () {
+            return new JiveServerOrganizationDirectory({ serverUrl: convexUrl, idTokens: yield* GitHubActionsIdTokens });
+          }),
+        ),
+      ),
+      Layer.provideMerge(
+        Layer.effect(
+          GitHubActionsIdTokens,
+          Effect.gen(function* () {
+            return new GitHubActionsIdTokenRequester({
+              client: yield* HttpClient.HttpClient,
+              maybeRequest: Option.all({ url: Option.filter(maybeRequestUrl, isSet), token: Option.filter(maybeRequestToken, isSet) }),
+            });
+          }),
+        ),
+      ),
+      Layer.provide(FetchHttpClient.layer),
+    );
+
+    switch (hook) {
+      case "get-config": {
+        const { jive } = yield* Schema.decodeUnknownEffect(JiveBlock)(manifestText);
+        yield* decodeOrganizationManifest(manifestText);
+        return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify(jive)}\n`));
+      }
+      case "build":
+        return yield* Effect.logInfo("Nothing to build: deploy pushes the Convex app's source");
+      case "audit": {
+        // The shared audit of every Jive package: the type check, the tests, the lint and the format check.
+        yield* pipe(
+          runLibraryHook("audit"),
+          Effect.mapError((failure) => new Error(failure)),
+        );
+        yield* pipe(
+          auditConvexScans({ rootDir: root, maybeFiles: Option.none() }),
+          Effect.mapError((failure) => new Error(failure)),
+        );
+        const config = yield* organization;
+        yield* withCiStepTiming(
+          "audit:organization-definition",
+          auditOrganizationDefinition({ spawner, root, env: base, maybeExpectedName: Option.some(config.name) }),
+        );
+        return;
+      }
+      case "upload-artifacts":
+        return yield* Effect.logInfo("Nothing to upload: an organization has no build artifacts");
+      case "deploy-plan": {
+        const { name } = yield* organization;
+        const plan = yield* pipe(
+          Effect.gen(() => deployPlan(name)),
+          Effect.provide(services),
+        );
+        return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify(plan)}\n`));
+      }
+      case "deploy": {
+        const config = yield* organization;
+        const { name, namedResources, connect } = config;
+        // GitHub sets it in every job: the owner of the organization's own repository, whose repositories the CI gate lets in.
+        const maybeSource = Option.all({ name: maybeVariable("GITHUB_REPOSITORY"), id: maybeVariable("GITHUB_REPOSITORY_ID") });
+        if (Option.isNone(maybeSource)) {
+          return yield* Effect.fail(new Error("GitHub Actions must identify the source repository (GITHUB_REPOSITORY and GITHUB_REPOSITORY_ID)."));
+        }
+        const maybeGithubOwner = Option.all({ id: maybeVariable("GITHUB_REPOSITORY_OWNER_ID"), login: maybeVariable("GITHUB_REPOSITORY_OWNER") });
+        if (Option.isNone(maybeGithubOwner)) {
+          return yield* Effect.fail(
+            new Error("the deploy runs only in a GitHub Actions job, which names its repository's owner (GITHUB_REPOSITORY_OWNER_ID, GITHUB_REPOSITORY_OWNER)"),
+          );
+        }
+        // Each connector connected from a pipeline variable: the deploy job's own value (Jive's server hands it NPM_TOKEN).
+        const fromVariables = yield* Effect.forEach(connect, ({ mount, reach, variable }) =>
+          Option.match(Option.filter(maybeVariable(variable), isSet), {
+            onNone: () => Effect.fail(new Error(`the deploy job has no ${variable}, which connects ${mount}; list it in jive.cicd.requiredSecrets`)),
+            onSome: (value) => Effect.succeed({ mount, reach, value: Redacted.make(value) }),
+          }),
+        );
+        const deployed = yield* pipe(
+          Effect.gen(() =>
+            deploy({
+              organization: name,
+              maybeSource,
+              githubOwner: maybeGithubOwner.value,
+              bindings: resolveBindings(config),
+              namedResources,
+              setupResources: resolveDeploySetupPlan(config),
+              connect: fromVariables,
+            }),
+          ),
+          Effect.provide(services),
+        );
+        return yield* Effect.sync(() =>
+          process.stderr.write(
+            `deployed the organization ${name} to its ${deployed.target.hosting} Convex server at ${deployed.target.url}, registered its workflows, and its CI gate let this job in as ${deployed.jobHolder}\n`,
+          ),
+        );
+      }
+      default:
+        return yield* Effect.fail(
+          new Error(`usage: jive-organization cicd get-config | build | audit | deploy-plan | upload-artifacts | deploy (got ${hook})`),
+        );
+    }
+  });
 
 const program = Effect.gen(function* () {
-  const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const root = process.cwd();
   const base = { PATH: Option.getOrElse(maybeVariable("PATH"), () => ""), HOME: Option.getOrElse(maybeVariable("HOME"), () => "") };
   if (Option.contains(maybeGroup, "bootstrap")) {
@@ -54,138 +194,14 @@ const program = Effect.gen(function* () {
     const status = yield* bootstrapOrganization({ ...request, abstractDirectory: path.resolve(root, maybeAbstractDirectory.value), base });
     return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify({ status })}\n`));
   }
-  const manifestText = yield* fileSystem.readFileString(path.join(root, "package.json"));
-  // The jive CLI also gets the variables GitHub Actions sets for requesting the job's ID token, which `jive login --cicd` exchanges.
-  const maybeRequestUrl = maybeVariable("ACTIONS_ID_TOKEN_REQUEST_URL");
-  const maybeRequestToken = maybeVariable("ACTIONS_ID_TOKEN_REQUEST_TOKEN");
-  const idTokenRequest = Record.getSomes({ ACTIONS_ID_TOKEN_REQUEST_URL: maybeRequestUrl, ACTIONS_ID_TOKEN_REQUEST_TOKEN: maybeRequestToken });
-  const isSet = (value: string) => value !== "";
-
-  const organization = Effect.map(decodeOrganizationManifest(manifestText), (manifest) => manifest.jive.organization);
-  const services = pipe(
-    Layer.mergeAll(
-      Layer.succeed(
-        DeploymentProvisioner,
-        new JiveCliDeploymentProvisioner({
-          spawner,
-          cwd: root,
-          env: { ...base, ...idTokenRequest },
-          inGitHubActions: Option.contains(maybeVariable("GITHUB_ACTIONS"), "true"),
-        }),
-      ),
-      Layer.effect(
-        ConvexDeployer,
-        Effect.gen(function* () {
-          return new ConvexCliDeployer(
-            { spawner, convex: path.join(root, "node_modules", ".bin", "convex"), cwd: root, base },
-            new JiveServerPendingConnectorHandoff({ serverUrl: convexUrl, idTokens: yield* GitHubActionsIdTokens }),
-          );
-        }),
-      ),
-      Layer.succeed(OrganizationServer, new ConvexOrganizationServer()),
-      Layer.effect(
-        OrganizationDirectory,
-        Effect.gen(function* () {
-          return new JiveServerOrganizationDirectory({ serverUrl: convexUrl, idTokens: yield* GitHubActionsIdTokens });
-        }),
-      ),
-    ),
-    Layer.provideMerge(
-      Layer.effect(
-        GitHubActionsIdTokens,
-        Effect.gen(function* () {
-          return new GitHubActionsIdTokenRequester({
-            client: yield* HttpClient.HttpClient,
-            maybeRequest: Option.all({ url: Option.filter(maybeRequestUrl, isSet), token: Option.filter(maybeRequestToken, isSet) }),
-          });
-        }),
-      ),
-    ),
-    Layer.provide(FetchHttpClient.layer),
-  );
 
   if (!Option.contains(maybeGroup, "cicd")) return yield* Effect.fail(new Error(`usage: jive-organization cicd <hook> (got ${given(maybeGroup)})`));
-  switch (given(maybeHook)) {
-    case "get-config": {
-      const { jive } = yield* Schema.decodeUnknownEffect(JiveBlock)(manifestText);
-      yield* decodeOrganizationManifest(manifestText);
-      return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify(jive)}\n`));
-    }
-    case "build":
-      return yield* Effect.logInfo("Nothing to build: deploy pushes the Convex app's source");
-    case "audit": {
-      // The shared audit of every Jive package: the type check, the tests, the lint and the format check.
-      yield* pipe(
-        runLibraryHook("audit"),
-        Effect.mapError((failure) => new Error(failure)),
-      );
-      yield* pipe(
-        auditConvexScans({ rootDir: root, maybeFiles: Option.none() }),
-        Effect.mapError((failure) => new Error(failure)),
-      );
-      const config = yield* organization;
-      yield* withCiStepTiming(
-        "audit:organization-definition",
-        auditOrganizationDefinition({ spawner, root, env: base, maybeExpectedName: Option.some(config.name) }),
-      );
-      return;
-    }
-    case "upload-artifacts":
-      return yield* Effect.logInfo("Nothing to upload: an organization has no build artifacts");
-    case "deploy-plan": {
-      const { name } = yield* organization;
-      const plan = yield* pipe(
-        Effect.gen(() => deployPlan(name)),
-        Effect.provide(services),
-      );
-      return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify(plan)}\n`));
-    }
-    case "deploy": {
-      const config = yield* organization;
-      const { name, namedResources, connect } = config;
-      // GitHub sets it in every job: the owner of the organization's own repository, whose repositories the CI gate lets in.
-      const maybeSource = Option.all({ name: maybeVariable("GITHUB_REPOSITORY"), id: maybeVariable("GITHUB_REPOSITORY_ID") });
-      if (Option.isNone(maybeSource)) {
-        return yield* Effect.fail(new Error("GitHub Actions must identify the source repository (GITHUB_REPOSITORY and GITHUB_REPOSITORY_ID)."));
-      }
-      const maybeGithubOwner = Option.all({ id: maybeVariable("GITHUB_REPOSITORY_OWNER_ID"), login: maybeVariable("GITHUB_REPOSITORY_OWNER") });
-      if (Option.isNone(maybeGithubOwner)) {
-        return yield* Effect.fail(
-          new Error("the deploy runs only in a GitHub Actions job, which names its repository's owner (GITHUB_REPOSITORY_OWNER_ID, GITHUB_REPOSITORY_OWNER)"),
-        );
-      }
-      // Each connector connected from a pipeline variable: the deploy job's own value (Jive's server hands it NPM_TOKEN).
-      const fromVariables = yield* Effect.forEach(connect, ({ mount, reach, variable }) =>
-        Option.match(Option.filter(maybeVariable(variable), isSet), {
-          onNone: () => Effect.fail(new Error(`the deploy job has no ${variable}, which connects ${mount}; list it in jive.cicd.requiredSecrets`)),
-          onSome: (value) => Effect.succeed({ mount, reach, value: Redacted.make(value) }),
-        }),
-      );
-      const deployed = yield* pipe(
-        Effect.gen(() =>
-          deploy({
-            organization: name,
-            maybeSource,
-            githubOwner: maybeGithubOwner.value,
-            bindings: resolveBindings(config),
-            namedResources,
-            setupResources: resolveDeploySetupPlan(config),
-            connect: fromVariables,
-          }),
-        ),
-        Effect.provide(services),
-      );
-      return yield* Effect.sync(() =>
-        process.stderr.write(
-          `deployed the organization ${name} to its ${deployed.target.hosting} Convex server at ${deployed.target.url}, registered its workflows, and its CI gate let this job in as ${deployed.jobHolder}\n`,
-        ),
-      );
-    }
-    default:
-      return yield* Effect.fail(
-        new Error(`usage: jive-organization cicd get-config | build | audit | deploy-plan | upload-artifacts | deploy (got ${given(maybeHook)})`),
-      );
+  const hook = given(maybeHook);
+  if (!CICD_HOOKS.has(hook)) {
+    return yield* Effect.fail(new Error(`usage: jive-organization cicd get-config | build | audit | deploy-plan | upload-artifacts | deploy (got ${hook})`));
   }
+  const maybeEnvironment = Option.filter(maybeVariable("JIVE_DEPLOY_ENVIRONMENT"), isSet);
+  return yield* withCiCommandTelemetry({ abstraction: PACKAGE_NAME, command: hook, maybeEnvironment }, runCicdHook(hook));
 });
 
 BunRuntime.runMain(

@@ -120,6 +120,13 @@ test("get-config prints only the jive block on stdout", async () => {
   expect(result).toEqual({ stdout: `${JSON.stringify({ organization: { name: "acme" } })}\n`, stderr: "", exitCode: 0 });
 });
 
+test("get-config keeps stdout pure JSON in CI while emitting telemetry only on stderr", async () => {
+  const result = await runHook({ hook: "get-config", cwd: withManifest, env: { GITHUB_ACTIONS: "true" } });
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout).toBe(`${JSON.stringify({ organization: { name: "acme" } })}\n`);
+  expect(result.stderr).toContain("jive telemetry:");
+});
+
 test.each([{ hook: "build" }, { hook: "upload-artifacts" }])("$hook logs on stderr and prints nothing on stdout", async ({ hook }) => {
   const result = await runHook({ hook, cwd: withManifest, env: {} });
   expect(result.exitCode).toBe(0);
