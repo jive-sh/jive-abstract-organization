@@ -144,9 +144,9 @@ const start = async (server: Server) => {
       return name === "list" || name === "commentGet"
         ? caller.query(makeFunctionReference<"query">(`comments:${name}`), {
             ...args,
-            sessionToken: "invalid",
+            sessionToken: "jive_org_unknown",
           })
-        : caller.mutation(makeFunctionReference<"mutation">(`comments:${name}`), { ...args, sessionToken: "invalid" });
+        : caller.mutation(makeFunctionReference<"mutation">(`comments:${name}`), { ...args, sessionToken: "jive_org_unknown" });
     };
   };
   const byAuthor = as(Option.some(author));
@@ -467,7 +467,7 @@ describe("a run that answers comments", () => {
           ...target(name, comment),
           run: "answering",
         }),
-      ).rejects.toMatchObject(refusal("WorkerRefused", "This worker's credential doesn't allow this."));
+      ).rejects.toMatchObject(refusal("WorkerRefused", "This worker's token doesn't allow this."));
     }
   });
 

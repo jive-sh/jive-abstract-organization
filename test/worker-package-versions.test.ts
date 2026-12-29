@@ -171,7 +171,7 @@ test("two version checks in one request admit only the workflow with a matching 
 test("a request checks every authorization and lease before looking up even an allowed workflow", async () => {
   const { app, worker, reads, runs } = await fixture([review.workflow, tally.workflow]);
   const request = { ...offer, steps: [review, tally], packageVersions: exact };
-  await expect(app.mutation(take, { ...request, sessionToken: "jive_org_invalid" })).rejects.toThrow("This worker's credential doesn't allow this.");
+  await expect(app.mutation(take, { ...request, sessionToken: "jive_org_invalid" })).rejects.toThrow("This worker's token doesn't allow this.");
   await expect(worker.mutation(take, { ...request, leaseMs: 1 })).rejects.toThrow("a lease");
   const computeDeviceToken = await seedSyncedSession(app.run.bind(app), {
     ...SEED_SYNCED_SESSION_DEFAULTS,
@@ -180,7 +180,7 @@ test("a request checks every authorization and lease before looking up even an a
     maybeDeviceId: Option.some("compute:forged"),
     isAdmin: true,
   });
-  await expect(app.mutation(take, { ...request, sessionToken: computeDeviceToken })).rejects.toThrow("This worker's credential doesn't allow this.");
+  await expect(app.mutation(take, { ...request, sessionToken: computeDeviceToken })).rejects.toThrow("This worker's token doesn't allow this.");
   expect(reads).toEqual([]);
   expect(await runs()).toEqual([]);
 });

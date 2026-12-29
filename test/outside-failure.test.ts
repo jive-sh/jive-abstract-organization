@@ -44,11 +44,15 @@ test("a task whose run an outside service failed waits for the service's retry t
   });
   const refreshSync = () =>
     app.run(async (ctx) => {
-      const state = await ctx.db
-        .query("sessionSyncState")
-        .withIndex("by_organization", (q) => q.eq("organization", "acme"))
-        .unique();
-      if (state) await ctx.db.patch(state._id, { lastSyncAt: now });
+      const state = Option.getOrThrow(
+        Option.fromNullOr(
+          await ctx.db
+            .query("sessionSyncState")
+            .withIndex("by_organization", (q) => q.eq("organization", "acme"))
+            .unique(),
+        ),
+      );
+      await ctx.db.patch(state._id, { lastSyncAt: now });
     });
   const take = async () => {
     await refreshSync();

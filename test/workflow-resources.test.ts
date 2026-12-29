@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { Array, Option, Record, Schema } from "effect";
 import { permittedOffers, type ModelReport } from "@jive-sh/workflow-platform";
 import { NO_WINDOWS } from "../app/connectors/inventory";
-import { NULL, ORGANIZATION } from "./callers";
+import { member, NULL, ORGANIZATION } from "./callers";
 import { BOUND, OPUS, RESOURCES, review, SERVER, start, type Server } from "./workflow-server";
 
 /** What the organization binds its workflows' resources to, what that grants, and which model a run may take. */
@@ -535,7 +535,7 @@ describe("the model a run takes", () => {
 
 test("a member sees one allowance for the models on one account, and which of them a run holds", async () => {
   const windowsOf = (instance: string) => ({ available: true, windows: [{ window: instance, remainingPercent: 10 }] });
-  const { read } = await start({
+  const { as } = await start({
     ...WRITING,
     resources: { opus: OPUS_DECLARED, spare: OPUS_DECLARED },
     groups: WRITER,
@@ -544,7 +544,7 @@ test("a member sees one allowance for the models on one account, and which of th
     runs: { r1: { status: "running" } },
     bindings: [BOUND.opus, BOUND.spare],
   });
-  const shown = await read("modelGroups", { workflow: "review" });
+  const shown = await as(Option.some(member)).read("modelGroups", { workflow: "review" });
   const windows = [{ window: "one", remainingPercent: 10 }];
   expect(shown).toMatchObject({
     writer: {

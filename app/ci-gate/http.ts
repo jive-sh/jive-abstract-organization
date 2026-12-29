@@ -1,5 +1,5 @@
 import { httpActionGeneric, type GenericActionCtx, type GenericDataModel, type HttpRouter, type UserIdentity } from "convex/server";
-import { Option, Predicate } from "effect";
+import { Option, Predicate, Record } from "effect";
 import { CI_CALLER_PATH } from "../../src/shared/organization-ci";
 import type { InstalledConnector } from "../connectors/inventory";
 import { PREPARATION_CALLBACK } from "../dependencies/lock-preparation";
@@ -22,10 +22,10 @@ type CiContext = GenericActionCtx<GenericDataModel>;
 const pipelineIdentity = Symbol("verified pipeline identity");
 export const pipelineContext = (ctx: CiContext, identity: UserIdentity) => ({
   ...ctx,
-  [pipelineIdentity]: identity,
+  [pipelineIdentity]: Record.getSomes(Record.map(identity, Option.fromNullishOr)),
 });
 export const verifiedPipelineIdentity = (ctx: Pick<CiContext, "runQuery">) =>
-  isPipelineContext(ctx) ? Option.some(ctx[pipelineIdentity]) : Option.none<UserIdentity>();
+  isPipelineContext(ctx) ? Option.some(ctx[pipelineIdentity]) : Option.none<Readonly<Record<string, unknown>>>();
 const isPipelineContext = (ctx: object): ctx is ReturnType<typeof pipelineContext> => pipelineIdentity in ctx;
 
 type Arguments = Readonly<Record<string, unknown>>;

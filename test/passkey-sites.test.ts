@@ -382,7 +382,7 @@ describe("completing an account's setup step", () => {
       ...SERVER,
       installed: [...INSTALLED, ...WITH_GITHUB],
     });
-    expect(await completeAs("job", asked)).toEqual(refusal("Only an owner of this organization may complete an account's setup."));
+    expect(await completeAs("job", asked)).toEqual(refusal("That session token is not valid for this organization."));
   });
 
   test("reaches only this organization's accounts, and only the steps they have", async () => {

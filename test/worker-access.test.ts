@@ -12,7 +12,7 @@ signAsServer();
 const NOT_ALLOWED = {
   data: {
     tag: "WorkerRefused",
-    message: "This worker's credential doesn't allow this.",
+    message: "This worker's token doesn't allow this.",
   },
 };
 const refusal = (tag: string, message: string) => ({
@@ -108,11 +108,15 @@ describe("a worker's token", () => {
     await expect(app.query(budgets, { sessionToken: sessionToken + "x" })).rejects.toMatchObject(NOT_ALLOWED);
     await app.query(budgets, { sessionToken });
     await app.run(async ({ db }) => {
-      const row = await db
-        .query("computeLaunches")
-        .withIndex("by_worker", (q) => q.eq("worker", launch.worker))
-        .unique();
-      if (row) await db.patch(row._id, { deadline: launch.deadline + 1 });
+      const row = Option.getOrThrow(
+        Option.fromNullOr(
+          await db
+            .query("computeLaunches")
+            .withIndex("by_worker", (q) => q.eq("worker", launch.worker))
+            .unique(),
+        ),
+      );
+      await db.patch(row._id, { deadline: launch.deadline + 1 });
     });
     await expect(app.query(budgets, { sessionToken })).rejects.toMatchObject(NOT_ALLOWED);
   });

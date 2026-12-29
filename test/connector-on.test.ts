@@ -245,7 +245,7 @@ describe("which connection it runs on", () => {
 
     test("is none for a job, which names no workflow, nor for a name that can't be one", async () => {
       for (const identity of [deployJob, buildJob])
-        expect((await on(NAMED, identity, { ...MONITORS, workflow: "alerts" })).answer).toEqual(refusal("CI jobs may not specify a workflow scope."));
+        expect((await on(NAMED, identity, { ...MONITORS, workflow: "alerts" })).answer).toEqual(refusal("Invalid arguments."));
       for (const workflow of ["", "w".repeat(201)]) expect(await inWorkflow(NAMED, workflow)).toEqual(refusal("Expected a valid workflow name."));
     });
   });

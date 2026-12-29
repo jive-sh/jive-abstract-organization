@@ -376,6 +376,7 @@ test("one read of a member tells each step's use of the model its run took", asy
   await expect(
     f.app.withIdentity(legacyWorkerJwt).query(makeFunctionReference<"query">("workflows:requirements"), {
       workflow,
+      sessionToken: "jive_org_unknown",
     }),
   ).rejects.toThrow("WorkflowAccessRefused");
   for (const [event, step] of [

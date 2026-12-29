@@ -11,7 +11,7 @@ const REFUSED = {
   status: 403,
   body: {
     refused: true,
-    reason: "This worker's credential doesn't allow this.",
+    reason: "This worker's token doesn't allow this.",
   },
 };
 const refused = (status: number, reason: string) => ({

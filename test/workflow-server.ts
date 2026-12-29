@@ -402,7 +402,7 @@ export const start = async (server: Server) => {
           onNone: () => app,
           onSome: (identity) => app.withIdentity(identity),
         }),
-        args: { ...args, sessionToken: "invalid" },
+        args: { ...args, sessionToken: "jive_org_unknown" },
       };
     };
     return {

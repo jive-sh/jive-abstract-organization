@@ -269,7 +269,7 @@ export const start = async (server: Server) => {
           : app.mutation(makeFunctionReference<"mutation">(`workers:${name}`), withAuth);
       },
       fetch: async (path: string, init: RequestInit): Promise<Response> => {
-        const headers = new Headers(init.headers);
+        const headers = new Headers(Option.getOrElse(Option.fromUndefinedOr(init.headers), () => ({})));
         if (Option.isSome(maybeIdentity)) headers.set("authorization", `Bearer ${await token()}`);
         return app.fetch(path, { ...init, headers });
       },

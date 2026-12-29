@@ -307,6 +307,7 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
   const permissions = { worker: ["run"], filesystem: ["mount", "administer"] };
   const refusals: string[] = [];
   const creators = new Map<string, string>();
+  const workerSessions = new Map<string, string>();
   const requireBound = (args: { connection: string; caller: { holder: string; organization: string }; id: string }, worker: string, create = false) => {
     const maybeCurrent = Array.findLast(grants, (one) => one.connection === args.connection && one.holder === args.caller.holder);
     const isGranted = Option.exists(
@@ -371,6 +372,8 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
         handler: (_, args) => {
           const id = `${String(args.spec["pool"])}/${String(args.spec["name"])}`;
           if (!requireBound(args, id, true)) return { status: "refused", reason: "unbound" };
+          const environment = Schema.decodeUnknownSync(Schema.Struct({ JIVE_ORG_SESSION_TOKEN: Schema.String }))(args.spec["environment"]);
+          workerSessions.set(id, environment.JIVE_ORG_SESSION_TOKEN);
           calls.push("create:" + args.connection + ":" + args.caller.holder);
           return { status: "ready", resource: { id, pool: args.id, state: "starting" } };
         },
@@ -426,7 +429,23 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
       Array.findLast(grants, (one) => one.connection === name && one.holder === "workflow:build"),
       (one) => one.grants,
     );
-  return { app, component, grantsOn, account, accounts, calls, grants, migration, prepare, refusals, definition, permissions, capacity, creators };
+  return {
+    app,
+    component,
+    grantsOn,
+    account,
+    accounts,
+    calls,
+    grants,
+    migration,
+    prepare,
+    refusals,
+    definition,
+    permissions,
+    capacity,
+    creators,
+    workerSessions,
+  };
 }
 
 test("activation installs one platform wake even after a redeploy and an empty queue", async () => {
@@ -787,8 +806,8 @@ test("migration uses the stored account owner, preserves IDs, and keeps starts g
   expect(grants).toEqual([]);
 });
 
-test("legacy workers finish their own run, drain before replacement and cannot take new mounted work", async () => {
-  const { app, calls, prepare, definition, grants, grantsOn, component } = fixture();
+test("launches without a receipt cannot authenticate and must drain before the next worker starts", async () => {
+  const { app, calls, prepare, definition, grants, grantsOn, component, workerSessions } = fixture();
   const environment = {
     CONVEX_SITE_URL: "https://fixture.convex.site",
     CONVEX_CLOUD_URL: "https://fixture.convex.cloud",
@@ -807,21 +826,13 @@ test("legacy workers finish their own run, drain before replacement and cannot t
         event,
         fields: { item: event },
       });
-    const identity = async (worker: string, expiresAt: number) => {
-      const sessionToken = await getWorkerSessionToken({
-        organization,
-        worker,
-        workflow: "build",
-        expiresAt,
-      });
-      return {
-        mutation: (ref: ReturnType<typeof makeFunctionReference<"mutation">>, args: object) => app.mutation(ref, { ...args, sessionToken }),
-      };
-    };
+    const identity = (sessionToken: string) => ({
+      mutation: (ref: ReturnType<typeof makeFunctionReference<"mutation">>, args: object) => app.mutation(ref, { ...args, sessionToken }),
+    });
     const old = "jive-compute-test/legacy";
     const device = "compute:" + old;
     const deadline = Date.now() + 600_000;
-    const legacy = await identity(old, deadline);
+    const legacy = identity(await getWorkerSessionToken({ organization, worker: old, workflow: "build", expiresAt: deadline }));
     const take = makeFunctionReference<"mutation">("workers:take");
     const offer = (step: string) => ({ steps: [{ workflow: "build", step }], leaseMs: 60_000 });
     await enqueue("previous");
@@ -836,12 +847,6 @@ test("legacy workers finish their own run, drain before replacement and cannot t
         state: "running",
         startedAt: Date.now(),
         deadline,
-        receipt: {
-          organization,
-          pool: direct.instance,
-          getBound: "fixture-get",
-          removeBound: "fixture-remove",
-        },
         connection: "owned",
       });
     });
@@ -856,11 +861,10 @@ test("legacy workers finish their own run, drain before replacement and cannot t
     await prepare(true);
     await turn();
     expect(calls).not.toContain("remove:" + old);
-    expect(await legacy.mutation(take, offer("compile"))).toBeNull();
+    await expect(legacy.mutation(take, offer("compile"))).rejects.toThrow();
     const run = { workflow: "build", run: prior.run };
-    await legacy.mutation(makeFunctionReference<"mutation">("workers:heartbeat"), { ...run, leaseMs: 60_000 });
-    await legacy.mutation(makeFunctionReference<"mutation">("workers:complete"), { ...run, endState: "done" });
-    expect(await legacy.mutation(take, offer("compile"))).toBeNull();
+    await expect(legacy.mutation(makeFunctionReference<"mutation">("workers:heartbeat"), { ...run, leaseMs: 60_000 })).rejects.toThrow();
+    await expect(legacy.mutation(makeFunctionReference<"mutation">("workers:complete"), { ...run, endState: "done" })).rejects.toThrow();
     await turn();
     expect(calls).toEqual([]);
     await expect(app.mutation(bind, { ...project, connection, instance: "jive-compute-test/rebound" })).rejects.toThrow();
@@ -885,7 +889,7 @@ test("legacy workers finish their own run, drain before replacement and cannot t
     expect(grants).toEqual(beforeLaunch);
     expect(grantsOn("owned")).toEqual(Option.some([poolGrant, mountGrant]));
     expect(active).toMatchObject([{ step: "compile", workflow: "build", resource: "machines" }]);
-    const current = await identity(launched.worker, launched.deadline);
+    const current = identity(Option.getOrThrow(Option.fromUndefinedOr(workerSessions.get(launched.worker))));
     await enqueue("previous");
     expect(await current.mutation(take, { ...offer("prior"), worker: device })).toBeNull();
     await app.mutation(bind, { ...project, provider: "compute", type: "filesystem", connection, instance: "jive-compute-test/rebound" });

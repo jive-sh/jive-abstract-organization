@@ -6,6 +6,7 @@ import { answerQuestion, askEach, delegate, timed, timedWithResource } from "../
 export const {
   register,
   registerOne,
+  emitStepTelemetry,
   createTask,
   setTaskFields,
   requeueTask,

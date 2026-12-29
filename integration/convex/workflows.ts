@@ -6,6 +6,7 @@ import { workflows } from "./installedWorkflows";
 export const {
   register,
   registerOne,
+  emitStepTelemetry,
   createTask,
   take,
   complete,

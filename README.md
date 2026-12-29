@@ -1004,8 +1004,9 @@ granted only the permission `get` needs, and revoked in `finally`. The deploy th
 ## Worker access
 
 Workers send `sessionToken` to `workerFunctions` or use `x-jive-session-token` or a Bearer header with
-`workerHttp`. Local workers need a device-bound synced session and the team's `workflows:work` or
-`workflows:intake` permission. Configure a workflow list for each purpose. Intake permits feedback.
+`workerHttp`. Local workers need a synced session and the team's `workflows:work` or
+`workflows:intake` permission. A session without a device ID uses `account:<accountId>` as its device.
+Configure a workflow list for each purpose. Intake permits feedback.
 Work permits task operations and resource calls restricted to the run's declared resources.
 Taking a run records its device in the same transaction,
 and completion, failure, heartbeats, task reads and file reads require that binding. `fail` passes on a run's
