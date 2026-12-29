@@ -332,7 +332,7 @@ describe("deploy-time pending git-host handoff orchestration", () => {
         return Option.some(claimed);
       },
     };
-    const result = await Effect.runPromise(
+    const maybeResult = await Effect.runPromise(
       Effect.gen(() =>
         importPendingGitHostHandoff({
           organization: "acme",
@@ -355,7 +355,7 @@ describe("deploy-time pending git-host handoff orchestration", () => {
         }),
       ),
     );
-    expect(result).toEqual(Option.some("github:gh-1"));
+    expect(maybeResult).toEqual(Option.some("github:gh-1"));
     expect(claimRequests).toEqual([{ organization: "acme", systems: ["github"] }]);
     expect(serverCalls.map(({ name }) => name)).toEqual(["connectors:pendingGitHostHandoffTarget", "connectors:importPendingHandoff"]);
   });
@@ -368,7 +368,7 @@ describe("deploy-time pending git-host handoff orchestration", () => {
         return Option.some(claimed);
       },
     };
-    const result = await Effect.runPromise(
+    const maybeResult = await Effect.runPromise(
       Effect.gen(() =>
         importPendingGitHostHandoff({
           organization: "acme",
@@ -381,7 +381,7 @@ describe("deploy-time pending git-host handoff orchestration", () => {
         }),
       ),
     );
-    expect(result).toEqual(Option.none());
+    expect(maybeResult).toEqual(Option.none());
     expect(claimedCount).toBe(0);
   });
 

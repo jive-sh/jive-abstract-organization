@@ -51,6 +51,7 @@ const Connected = Schema.Struct({
   status: Schema.Literal("connected"),
   connection: Schema.String,
 });
+const encodeExpiry = Schema.encodeSync(Schema.Struct({ expiresAt: Schema.OptionFromNullOr(Schema.Number) }));
 const refused = (reason: string): ImportPendingHandoffResult => ({
   status: "refused",
   reason,
@@ -177,6 +178,7 @@ export const handoffFunctions = (input: {
         const maybeKeyVersion = Option.fromUndefinedOr(args.keyVersion);
         const maybeFromSystem = Option.filter(Option.fromUndefinedOr(args.fromSystem), (value) => value.length > 0);
         const maybeOwner = Option.filter(Option.fromUndefinedOr(args.owner), (value) => value.length > 0);
+        const maybeExpiresAt = Option.fromNullOr(args.expiresAt);
 
         const isMissingExport = (error: unknown): boolean =>
           error instanceof Error && /(?:no such export|Could not find (?:public |internal )?function|not a function)/i.test(error.message);
@@ -205,7 +207,7 @@ export const handoffFunctions = (input: {
                 organization,
                 account: args.account,
                 reach: effectiveReach,
-                expiresAt: args.expiresAt,
+                ...encodeExpiry({ expiresAt: maybeExpiresAt }),
                 refreshable: args.refreshable,
                 resources,
                 ...Record.getSomes({
@@ -258,7 +260,7 @@ export const handoffFunctions = (input: {
               await ctx.runAction(maybeImportSealed.value, {
                 organization: targetOrganization,
                 ...sealedPayload,
-                expiresAt: args.expiresAt,
+                ...encodeExpiry({ expiresAt: maybeExpiresAt }),
                 refreshable: args.refreshable,
                 account: args.account,
                 reach: Option.isSome(maybeUses) ? [] : effectiveReach,
