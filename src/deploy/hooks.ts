@@ -1,15 +1,51 @@
 import { Effect } from "effect";
+import type { PipelineContext, UnifiedDeployPlan } from "jive-abstract-library";
 import { organizationAudience } from "../shared/organization-ci";
 import { ConvexDeployer, type DeploymentTarget, type DeploySetup } from "./convex-deployer";
 import { DeploymentProvisioner } from "./deployment-provisioner";
 import { GitHubActionsIdTokens } from "./github-actions-id-token";
+import type { OrganizationManifest } from "./manifest";
 import { NoConvexServer, OrganizationDirectory } from "./organization-directory";
 import { OrganizationServer } from "./organization-server";
+import { deployOrderingFor, deployRunnerFor, deployVerbFor, requiredSecretsForDeployTask, selectDeployEnvironments } from "./plan";
 
-/** `jive:cicd:deploy:plan`: an organization always deploys, to its Convex server's address. */
+/** Legacy per-environment `jive:cicd:deploy:plan`: an organization always deploys, to its Convex server's address. */
 export const deployPlan = function* (organization: string): Effect.fn.Return<{ readonly deploy: true; readonly url: string }, unknown, OrganizationDirectory> {
   const directory = yield* OrganizationDirectory;
   return { deploy: true, url: yield* directory.convexServerUrl(organization) };
+};
+
+/**
+ * Unified `jive:cicd:deploy:plan` (when `JIVE_DEPLOY_ENVIRONMENT` is unset): on non-deploying runs, returns
+ * `{ tasks: [], ordering }` without contacting `@jive-sh/server` or requesting an OIDC token; on deploying runs,
+ * reads the organization's Convex server URL once and plans each target with its runner and exact deploy secrets.
+ */
+export const unifiedDeployPlan = function* (input: {
+  readonly manifest: OrganizationManifest;
+  readonly context: PipelineContext;
+}): Effect.fn.Return<UnifiedDeployPlan, unknown, OrganizationDirectory> {
+  const { manifest, context } = input;
+  const ordering = deployOrderingFor(manifest.jive.cicd);
+  const environments = selectDeployEnvironments(manifest.jive.cicd, context);
+  if (environments.length === 0) {
+    yield* Effect.logInfo(`Skipping deploy: branch "${context.sourceBranch}" on event ${context.event.type} does not deploy this organization`);
+    return { tasks: [], ordering };
+  }
+  const directory = yield* OrganizationDirectory;
+  const url = yield* directory.convexServerUrl(manifest.jive.organization.name);
+  const verb = deployVerbFor(manifest.jive.cicd);
+  const runsOn = deployRunnerFor(manifest.jive.cicd);
+  const requiredSecrets = [...requiredSecretsForDeployTask(manifest)];
+  return {
+    tasks: environments.map((environment) => ({
+      name: `${verb} ${environment}`,
+      environment,
+      url,
+      runsOn,
+      requiredSecrets,
+    })),
+    ordering,
+  };
 };
 
 /** What the deploy did: the server, and the holder its CI gate let this job in as. */

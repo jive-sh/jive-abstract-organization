@@ -33,17 +33,18 @@ const ISOLATED_CI_ENV_VARS = new Set([
   CI_TELEMETRY_ACTIVE_ENV,
 ]);
 
-/** This process's environment without a Convex credential or outer CI/telemetry vars. */
+/** This process's environment without a Convex credential or outer CI/telemetry/JIVE_* vars. */
 const env = {
-  ...Record.filter(currentEnvironment(), (_value, name) => !name.startsWith("CONVEX_") && !ISOLATED_CI_ENV_VARS.has(name)),
+  ...Record.filter(currentEnvironment(), (_value, name) => !name.startsWith("CONVEX_") && !name.startsWith("JIVE_") && !ISOLATED_CI_ENV_VARS.has(name)),
   [CI_TELEMETRY_DISABLED_ENV]: "1",
 };
-const run = async (command: ReadonlyArray<string>, cwd: string) => {
-  const child = Bun.spawn([...command], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+const run = async (command: ReadonlyArray<string>, cwd: string, extraEnv: Readonly<Record<string, string>> = {}) => {
+  const child = Bun.spawn([...command], { cwd, env: { ...env, ...extraEnv }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [exitCode, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   return { exitCode, output: `${stdout}${stderr}` };
 };
-const audit = (organization: string) => run([process.execPath, join(checkout, "src/entrypoints/jive-organization.ts"), "cicd", "audit"], organization);
+const audit = (organization: string, extraEnv: Readonly<Record<string, string>> = {}) =>
+  run([process.execPath, join(checkout, "src/entrypoints/jive-organization.ts"), "cicd", "audit"], organization, extraEnv);
 
 const readFiles = async (directory: string): Promise<ReadonlyArray<TemplateFile>> => {
   const paths = await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: directory, dot: true }));
@@ -187,4 +188,13 @@ test("audit validates exported organizationDefinition and rejects mismatched org
   const missingResult = await audit(missingExport);
   expect(missingResult.exitCode).not.toBe(0);
   expect(missingResult.output).toContain("must export `organizationDefinition`");
+});
+
+test("audit handles JIVE_BUILD_TARGET=base cleanly and rejects unknown targets", async () => {
+  const baseResult = await audit(created, { JIVE_BUILD_TARGET: "base" });
+  expect({ exitCode: baseResult.exitCode, output: baseResult.exitCode === 0 ? "" : baseResult.output }).toEqual({ exitCode: 0, output: "" });
+
+  const unknownResult = await audit(created, { JIVE_BUILD_TARGET: "darwin-arm64" });
+  expect(unknownResult.exitCode).not.toBe(0);
+  expect(unknownResult.output).toContain('Unknown JIVE_BUILD_TARGET "darwin-arm64". Expected "base".');
 });

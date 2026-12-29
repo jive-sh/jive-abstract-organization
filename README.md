@@ -1113,9 +1113,18 @@ An organization package names its Jive organization in `jive.organization.name`,
 (`organization.ts` imports `package.json`). Where its Convex server is, managed or self-hosted, is recorded on
 `@jive-sh/server` when the organization was created, never in the manifest, and the package needs no secret for it.
 
-- `jive-organization cicd deploy-plan` prints `{"deploy":true,"url":"<server address>"}` and nothing else on stdout,
-  reading the address from Jive's server (`organizationBuildPlan:authenticatedUrl`) with the job's GitHub Actions ID
-  token for `https://api.jive.sh` as bearer authentication.
+- `jive-organization cicd build-plan` validates `package.json` and prints the plan-driven `BuildPlan` JSON on stdout
+  (`{ tasks: [{ id: "base", runsOn, requiredSecrets: [] }], ordering: "parallel", assemble: { runsOn, requiredSecrets: [] } }`),
+  passing zero secrets to build, audit, and assemble jobs.
+- `jive-organization cicd deploy-plan`:
+  - **Unified mode (`JIVE_DEPLOY_ENVIRONMENT` unset):** reads `JIVE_PIPELINE_CONTEXT`; on non-deploying runs (pull
+    requests and non-`main` branches unless legacy `jive.cicd` enables them), prints `{ "tasks": [], "ordering": ... }`
+    without contacting `@jive-sh/server` or GitHub OIDC. On deploying runs (`main` on `COMMIT` or `DIRECT_WORKFLOW_RUN`),
+    reads the server address from `@jive-sh/server` (`organizationBuildPlan:authenticatedUrl`) with the job's GitHub Actions
+    ID token for `https://api.jive.sh` and prints a `UnifiedDeployPlan` whose deploy task requests only the secrets listed in
+    `jive.organization.connect` (plus legacy `jive.cicd.requiredSecrets` when present).
+  - **Legacy mode (`JIVE_DEPLOY_ENVIRONMENT` set):** preserves per-environment `{"deploy":true,"url":"<server address>"}`
+    for unmigrated repositories.
 - `jive-organization cicd deploy` signs the job in (`jive login --cicd`), asks Jive for the server and its key (`jive
   provision convex-deployment <organization>`), and refuses a server other than the recorded one. Then, with the
   package's own Convex CLI:
@@ -1126,8 +1135,8 @@ An organization package names its Jive organization in `jive.organization.name`,
   3. it pushes the app;
   4. it sets each variable `connectors:serverEnvironment` names (`WORKER_REPORT_URL`);
   5. it connects each connector `jive.organization.connect` lists (`[{ mount, variable, reach }]`) from the job's own
-     variable (`NPM_TOKEN`, which Jive's server hands the deploy job when `jive.cicd.requiredSecrets` lists it), over
-     HTTP with the server's key, never on a command line;
+     variable (`NPM_TOKEN`, requested automatically by unified `deploy-plan` or via legacy `jive.cicd.requiredSecrets`),
+     over HTTP with the server's key, never on a command line;
   6. it runs `keys:initialize` if the deployed app exports it as an internal Action, idempotently initializing the
      organization's sealed P-256 passkey root key and Ed25519 SSH key, and then runs
      `connectors:configurePasskeySigners` if exported, which gives each connector that declares a passkey site its
@@ -1151,8 +1160,10 @@ An organization package names its Jive organization in `jive.organization.name`,
      failing soft when unavailable or refused);
   9. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
      unless the gate lets it in.
-- `get-config` prints the package's `jive` block, and `build` and `upload-artifacts` have nothing to do, since the
-  deploy pushes source.
+- `build` and `audit` accept `JIVE_BUILD_TARGET=base` or unset and fail on unknown build targets; `build` and
+  `upload-artifacts` have nothing to emit because deploy pushes Convex source directly.
+- Transitional `get-config` prints the validated `jive` block for unmigrated repositories that still carry `jive.cicd`,
+  and fails with a migration message when `jive.cicd` is omitted.
 - `audit` checks the organization's own code ([below](#what-the-audit-needs)). It deploys nothing.
 
 ### What the audit needs
@@ -1227,7 +1238,7 @@ bindings):
   unique active connection for `<provider>.<resourceType>`), and optional `setup` (`resources`: map of setup argument
   name to either a declared resource key or an inline `{ provider, resourceType, id, connector?, parts? }`; `args`:
   extra generic arguments matching the provider's `setup` schema).
-- **Static validation (at `get-config`, `deploy-plan`, and `deploy`):** rejects duplicate resource keys, malformed
+- **Static validation (at `build-plan`, legacy `get-config`, `deploy-plan`, and `deploy`):** rejects duplicate resource keys, malformed
   `<connector>.<connectionId>` references, unknown named `setup.resources` references, reserved argument names or
   collisions, excess/misspelled fields, and dependency cycles. Independent resources preserve declaration order while
   dependencies are topologically ordered before dependents.
@@ -1242,7 +1253,7 @@ bindings):
   `setup.requires`, invokes `<mount>:<module>:setup`, and always revokes the ephemeral grant in `finally`.
 
 Every hook prints its logs and, when it fails, its error and that error's cause on stderr, which the job log shows. Stdout
-holds only `get-config`'s and `deploy-plan`'s answers, the only output the pipeline reads, and the pipeline drops stdout
+holds only `build-plan`'s, legacy `get-config`'s, and `deploy-plan`'s answers, the only output the pipeline reads, and the pipeline drops stdout
 when a hook fails. So a failing `deploy-plan` says why in the log, for example
 `the organization acme has no Convex server on Jive: GitHub Actions gave the job no ID token for https://api.jive.sh: …`.
 
@@ -1374,6 +1385,11 @@ though no connector does any of the three yet.
 Upgrading to 0.70.0: `getObject`'s `ready` answer has `headers`, of jive-resource-provider-object-store 0.4.0. This package
 passes on whatever the connector answers, so the connector and the workflows that download move together: 0.4.0's client
 refuses a `ready` answer without `headers`, and an older client leaves them out of the download.
+
+Upgrading to 0.82.0 (plan-driven CI/CD): organization repositories can retire `jive.cicd` and `jive:cicd:get-config` by
+replacing `"jive:cicd:get-config": "jive-organization cicd get-config"` with
+`"jive:cicd:build:plan": "jive-organization cicd build-plan"` in `package.json` and deleting the `jive.cicd` block.
+Unmigrated repositories that still carry `jive.cicd` and `jive:cicd:get-config` continue working during the transition.
 
 `bun test ./test` checks the deploy hooks against a fake Jive server and a fake Convex CLI;
 `integration-connectors` runs the real deployer against a local backend.

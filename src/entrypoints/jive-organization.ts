@@ -11,18 +11,32 @@ import { name as PACKAGE_NAME } from "../../package.json";
 import { auditOrganizationDefinition } from "../deploy/audit-organization";
 import { ConvexCliDeployer, ConvexDeployer } from "../deploy/convex-deployer";
 import { DeploymentProvisioner, JiveCliDeploymentProvisioner } from "../deploy/deployment-provisioner";
-import { deploy, deployPlan } from "../deploy/hooks";
+import { deploy, deployPlan, unifiedDeployPlan } from "../deploy/hooks";
 import { GitHubActionsIdTokenRequester, GitHubActionsIdTokens } from "../deploy/github-actions-id-token";
-import { decodeOrganizationManifest } from "../deploy/manifest";
+import { decodeOrganizationManifest, decodePackageJson } from "../deploy/manifest";
 import { JiveServerOrganizationDirectory, OrganizationDirectory } from "../deploy/organization-directory";
 import { ConvexOrganizationServer, OrganizationServer } from "../deploy/organization-server";
 import { JiveServerPendingConnectorHandoff } from "../deploy/pending-handoff";
+import {
+  BUILD_TARGET_ENV_VAR_NAME,
+  DEPLOY_ENVIRONMENT_ENV_VAR_NAME,
+  LEGACY_GET_CONFIG_MISSING_CICD_MESSAGE,
+  PIPELINE_CONTEXT_ENV_VAR_NAME,
+  computeBuildPlan,
+  decodeOptionalPipelineContext,
+  decodePipelineContext,
+  encodeBuildPlan,
+  encodeDeployPlan,
+  encodeUnifiedDeployPlan,
+  validateBuildTarget,
+} from "../deploy/plan";
 
 /**
- * `jive-organization cicd <hook>`: the six CI/CD hooks of an organization package, run from its root. `get-config` and
- * `deploy-plan` print only their JSON answer on stdout, as the CI/CD contract requires; everything else, every hook's
- * logs and failure included, goes to stderr, where the pipeline shows it (it reads only stdout, and drops it on failure).
- * An organization's Convex app is pushed as source by `deploy`, so `build` and `upload-artifacts` have nothing to do.
+ * `jive-organization cicd <hook>`: the CI/CD hooks of an organization package, run from its root. `build-plan`,
+ * legacy `get-config`, and `deploy-plan` print only their JSON answer on stdout, as the CI/CD contract requires;
+ * everything else, every hook's logs and failure included, goes to stderr, where the pipeline shows it (it reads only
+ * stdout, and drops it on failure). An organization's Convex app is pushed as source by `deploy`, so `build` and
+ * `upload-artifacts` have nothing to do.
  */
 const maybeArgument = (index: number): Option.Option<string> => Array.get(process.argv, index + 2);
 const maybeGroup = maybeArgument(0);
@@ -32,8 +46,26 @@ const maybeVariable = (name: string): Option.Option<string> => Option.fromUndefi
 const given = (maybeWord: Option.Option<string>): string => Option.getOrElse(maybeWord, () => "nothing");
 
 const JiveBlock = Schema.fromJsonString(Schema.Struct({ jive: Schema.Unknown }));
-const CICD_HOOKS: ReadonlySet<string> = new Set(["get-config", "build", "audit", "deploy-plan", "upload-artifacts", "deploy"]);
+const CICD_HOOKS: ReadonlySet<string> = new Set(["build-plan", "get-config", "build", "audit", "deploy-plan", "upload-artifacts", "deploy"]);
+const CICD_USAGE = "usage: jive-organization cicd build-plan | get-config | build | audit | deploy-plan | upload-artifacts | deploy";
 const isSet = (value: string) => value !== "";
+
+/** Strips `JIVE_BUILD_TARGET` around nested `jive-library` hook execution and restores it afterward. */
+const withoutBuildTarget = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+  Effect.suspend(() => {
+    const maybePrevious = maybeVariable(BUILD_TARGET_ENV_VAR_NAME);
+    Reflect.deleteProperty(process.env, BUILD_TARGET_ENV_VAR_NAME);
+    return Effect.ensuring(
+      effect,
+      Effect.sync(() => {
+        if (Option.isSome(maybePrevious)) {
+          process.env[BUILD_TARGET_ENV_VAR_NAME] = maybePrevious.value;
+        } else {
+          Reflect.deleteProperty(process.env, BUILD_TARGET_ENV_VAR_NAME);
+        }
+      }),
+    );
+  });
 
 const runCicdHook = (hook: string) =>
   Effect.gen(function* () {
@@ -92,17 +124,30 @@ const runCicdHook = (hook: string) =>
     );
 
     switch (hook) {
+      case "build-plan": {
+        const packageJson = yield* decodePackageJson(manifestText);
+        const maybeContext = yield* decodeOptionalPipelineContext(maybeVariable(PIPELINE_CONTEXT_ENV_VAR_NAME), "build-plan");
+        const encoded = yield* encodeBuildPlan(computeBuildPlan({ packageJson, maybeContext }));
+        return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify(encoded)}\n`));
+      }
       case "get-config": {
         const { jive } = yield* Schema.decodeUnknownEffect(JiveBlock)(manifestText);
-        yield* decodeOrganizationManifest(manifestText);
+        const manifest = yield* decodeOrganizationManifest(manifestText);
+        if (Option.isNone(manifest.jive.cicd)) {
+          return yield* Effect.fail(new Error(LEGACY_GET_CONFIG_MISSING_CICD_MESSAGE));
+        }
         return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify(jive)}\n`));
       }
-      case "build":
+      case "build": {
+        yield* validateBuildTarget(maybeVariable(BUILD_TARGET_ENV_VAR_NAME));
+        yield* organization;
         return yield* Effect.logInfo("Nothing to build: deploy pushes the Convex app's source");
+      }
       case "audit": {
+        yield* validateBuildTarget(maybeVariable(BUILD_TARGET_ENV_VAR_NAME));
         // The shared audit of every Jive package: the type check, the tests, the lint and the format check.
         yield* pipe(
-          runLibraryHook("audit"),
+          withoutBuildTarget(runLibraryHook("audit")),
           Effect.mapError((failure) => new Error(failure)),
         );
         yield* pipe(
@@ -119,12 +164,24 @@ const runCicdHook = (hook: string) =>
       case "upload-artifacts":
         return yield* Effect.logInfo("Nothing to upload: an organization has no build artifacts");
       case "deploy-plan": {
-        const { name } = yield* organization;
+        const maybeEnvironment = Option.filter(maybeVariable(DEPLOY_ENVIRONMENT_ENV_VAR_NAME), isSet);
+        if (Option.isSome(maybeEnvironment)) {
+          const { name } = yield* organization;
+          const plan = yield* pipe(
+            Effect.gen(() => deployPlan(name)),
+            Effect.provide(services),
+          );
+          const encoded = yield* encodeDeployPlan(plan);
+          return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify(encoded)}\n`));
+        }
+        const context = yield* decodePipelineContext(maybeVariable(PIPELINE_CONTEXT_ENV_VAR_NAME), "deploy-plan");
+        const manifest = yield* decodeOrganizationManifest(manifestText);
         const plan = yield* pipe(
-          Effect.gen(() => deployPlan(name)),
+          Effect.gen(() => unifiedDeployPlan({ manifest, context })),
           Effect.provide(services),
         );
-        return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify(plan)}\n`));
+        const encoded = yield* encodeUnifiedDeployPlan(plan);
+        return yield* Effect.sync(() => process.stdout.write(`${JSON.stringify(encoded)}\n`));
       }
       case "deploy": {
         const config = yield* organization;
@@ -143,7 +200,12 @@ const runCicdHook = (hook: string) =>
         // Each connector connected from a pipeline variable: the deploy job's own value (Jive's server hands it NPM_TOKEN).
         const fromVariables = yield* Effect.forEach(connect, ({ mount, reach, variable }) =>
           Option.match(Option.filter(maybeVariable(variable), isSet), {
-            onNone: () => Effect.fail(new Error(`the deploy job has no ${variable}, which connects ${mount}; list it in jive.cicd.requiredSecrets`)),
+            onNone: () =>
+              Effect.fail(
+                new Error(
+                  `the deploy job has no ${variable}, which connects ${mount}; ensure the organization or repository provides ${variable} to the deploy job`,
+                ),
+              ),
             onSome: (value) => Effect.succeed({ mount, reach, value: Redacted.make(value) }),
           }),
         );
@@ -168,9 +230,7 @@ const runCicdHook = (hook: string) =>
         );
       }
       default:
-        return yield* Effect.fail(
-          new Error(`usage: jive-organization cicd get-config | build | audit | deploy-plan | upload-artifacts | deploy (got ${hook})`),
-        );
+        return yield* Effect.fail(new Error(`${CICD_USAGE} (got ${hook})`));
     }
   });
 
@@ -209,9 +269,9 @@ const program = Effect.gen(function* () {
   if (!Option.contains(maybeGroup, "cicd")) return yield* Effect.fail(new Error(`usage: jive-organization cicd <hook> (got ${given(maybeGroup)})`));
   const hook = given(maybeHook);
   if (!CICD_HOOKS.has(hook)) {
-    return yield* Effect.fail(new Error(`usage: jive-organization cicd get-config | build | audit | deploy-plan | upload-artifacts | deploy (got ${hook})`));
+    return yield* Effect.fail(new Error(`${CICD_USAGE} (got ${hook})`));
   }
-  const maybeEnvironment = Option.filter(maybeVariable("JIVE_DEPLOY_ENVIRONMENT"), isSet);
+  const maybeEnvironment = Option.filter(maybeVariable(DEPLOY_ENVIRONMENT_ENV_VAR_NAME), isSet);
   return yield* withCiCommandTelemetry({ abstraction: PACKAGE_NAME, command: hook, maybeEnvironment }, runCicdHook(hook));
 });
 

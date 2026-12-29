@@ -1,4 +1,5 @@
 import { Effect, Schema } from "effect";
+import { CicdSchema, makeJivePackageJsonSchema } from "jive-abstract-library";
 import {
   consistentResources,
   ManifestBinding,
@@ -35,18 +36,37 @@ export type ConnectFromVariable = typeof ConnectFromVariable.Type;
 const listOf = <Item extends Schema.Constraint>(item: Item) => Schema.Array(item).pipe(Schema.withDecodingDefaultKey(Effect.succeed([])));
 
 /**
- * The part of an organization package's `package.json` its deploy hooks read: `jive.organization.name`, the Jive
- * organization whose Convex server the package deploys. Whether that server is managed by Jive or self-hosted is the
- * organization's choice, recorded on `@jive-sh/server` when the organization was created, never in the manifest.
+ * The `jive.organization` block of an organization package's `package.json`: `name`, the Jive organization whose
+ * Convex server the package deploys, plus optional named resources, workflow bindings, and pipeline-variable connector
+ * wiring. Whether that server is managed by Jive or self-hosted is the organization's choice, recorded on
+ * `@jive-sh/server` when the organization was created, never in the manifest.
+ */
+export const OrganizationSchema = Schema.Struct({
+  name: Schema.NonEmptyString,
+  namedResources: listOf(NamedResource),
+  resources: listOf(ManifestBinding),
+  connect: listOf(ConnectFromVariable),
+}).check(Schema.makeFilter(consistentResources, { expected: "unique resource names, instances and workflow bindings with matching provider and type" }));
+export type OrganizationConfig = typeof OrganizationSchema.Type;
+
+/**
+ * Full `package.json` schema for a package extending `jive-abstract-organization`: the fields every Jive package has
+ * (with transitional optional `jive.cicd` via `makeJivePackageJsonSchema`) plus `jive.organization`.
+ */
+export const PackageJsonSchema = makeJivePackageJsonSchema({ organization: OrganizationSchema });
+export type PackageJson = typeof PackageJsonSchema.Type;
+
+/** Decodes a full organization `package.json` file's text. */
+export const decodePackageJson = Schema.decodeUnknownEffect(Schema.fromJsonString(PackageJsonSchema));
+
+/**
+ * The `jive` portion of an organization package's `package.json` read by deploy and transitional hooks: optional
+ * legacy `jive.cicd` beside `jive.organization`.
  */
 export const OrganizationManifest = Schema.Struct({
   jive: Schema.Struct({
-    organization: Schema.Struct({
-      name: Schema.String,
-      namedResources: listOf(NamedResource),
-      resources: listOf(ManifestBinding),
-      connect: listOf(ConnectFromVariable),
-    }).check(Schema.makeFilter(consistentResources, { expected: "unique resource names, instances and workflow bindings with matching provider and type" })),
+    cicd: Schema.OptionFromOptionalKey(CicdSchema),
+    organization: OrganizationSchema,
   }),
 });
 export type OrganizationManifest = typeof OrganizationManifest.Type;

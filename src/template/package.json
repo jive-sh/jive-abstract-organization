@@ -19,7 +19,7 @@
     "typescript": "5.9.3"
   },
   "scripts": {
-    "jive:cicd:get-config": "jive-organization cicd get-config",
+    "jive:cicd:build:plan": "jive-organization cicd build-plan",
     "jive:cicd:build": "jive-organization cicd build",
     "jive:cicd:audit": "jive-organization cicd audit",
     "jive:cicd:deploy:plan": "jive-organization cicd deploy-plan",
@@ -28,21 +28,6 @@
     "test:deploy": "bun test ./test/deploy.local.ts"
   },
   "jive": {
-    "cicd": {
-      "deploy": {
-        "verb": "Deploy to",
-        "branches": {
-          "main": [
-            "Production"
-          ]
-        },
-        "previews": false,
-        "sequentially": true
-      },
-      "runsOnPullRequests": true,
-      "runsOn": "ubuntu-latest",
-      "requiredSecrets": []
-    },
     "organization": {
       "name": "example-jive-organization"
     }
