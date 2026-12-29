@@ -868,7 +868,8 @@ test("launches without a receipt cannot authenticate and must drain before the n
     await turn();
     expect(calls).toEqual([]);
     await expect(app.mutation(bind, { ...project, connection, instance: "jive-compute-test/rebound" })).rejects.toThrow();
-    // Only the old installation can confirm legacy removal. No creator receipt is fabricated.
+    // Simulate the old installation completing its run and confirming removal before cutover.
+    await app.mutation(component.worker.complete, { ...run, endState: "done" });
     await app.run(async (ctx) => {
       const row = Option.getOrThrow(
         Option.fromNullOr(

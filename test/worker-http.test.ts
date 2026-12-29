@@ -373,11 +373,16 @@ describe("retracting feedback (#22)", () => {
       body: { outcome: "retracted", task: "t0", changesThatStay: [] },
     });
     expect(findAsked("withdrawTask")).toMatchObject(Option.some({ workflow: "review", task: "t0", endState: "retracted" }));
-    expect(await read(await as(Option.some({ ...intake, device: "d2" })).fetch(...retract("2026-12-26-oops")))).toEqual({
+    expect(await read(await as(Option.some({ ...intake, maybeDeviceId: Option.some("d2") })).fetch(...retract("2026-12-26-oops")))).toEqual({
       status: 404,
       body: { outcome: "notFound" },
     });
     expect(await read(await as(Option.some(machine)).fetch(...retract("2026-12-26-oops")))).toEqual(REFUSED);
-    expect(await read(await as(Option.some({ ...intake, workflows: ["tally"] })).fetch(...retract("2026-12-26-oops")))).toEqual(REFUSED);
+    const restricted = await start({
+      ...withRetraction,
+      settings: { ...withRetraction.settings, maybeWorkerWorkflows: Option.some({ work: ["review"], intake: ["tally"] }) },
+    });
+    expect(await read(await restricted.as(Option.some(intake)).fetch(...retract("2026-12-26-oops")))).toEqual(REFUSED);
+    expect(restricted.calls).toEqual([]);
   });
 });
