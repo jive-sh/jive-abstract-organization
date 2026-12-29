@@ -120,7 +120,14 @@ describe("a model's capacity", () => {
     expect(calls).toEqual([]);
   });
 
-  test.each([{ capacity: NULL }, { capacity: {} }, { capacity: { available: "yes" } }, { capacity: [true] }])(
+  test.each([
+    { capacity: NULL },
+    { capacity: {} },
+    { capacity: { available: "yes" } },
+    { capacity: [true] },
+    { capacity: { status: "refused", reason: "No grant" } },
+    { capacity: { status: "refused", reason: "Different model", available: true, plan: "private", windows: [{ window: "Weekly", remainingPercent: 15 }] } },
+  ])(
     "is none when the connector answers $capacity",
     async ({ capacity }) => {
       const { inventory, ctx } = inventoryOf([MODELS], { ...ANSWERS, capacity });

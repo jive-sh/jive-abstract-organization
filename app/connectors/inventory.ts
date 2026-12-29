@@ -105,8 +105,8 @@ const publicWindow = ({ window, ...given }: typeof CapacityWindow.Type) =>
     remainingPercent: Option.filter(maybeNumber(given["remainingPercent"]), (percent) => percent >= 0 && percent <= 100),
     resetsAt: maybeNumber(given["resetsAt"]),
   });
-/** What a connector's `capacity` says of one model that this server acts on. */
-const ModelCapacity = Schema.Struct({ available: Schema.Boolean });
+/** A refusal must not authorize a reading, even if the connector also returned availability or a plan. */
+const ModelCapacity = Schema.Struct({ available: Schema.Boolean, status: Schema.optionalKey(Schema.Never) });
 /** What is sent for a connector that doesn't say its allowance. */
 export const NO_WINDOWS = Schema.encodeSync(Schema.Struct({ windows: Schema.OptionFromNullOr(Schema.Never) }))({ windows: Option.none() });
 const decodeWindows = Schema.decodeUnknownOption(Schema.Array(CapacityWindow));
