@@ -54,6 +54,15 @@ describe("what a person is told", () => {
           mount: "github",
           name: "GitHub",
           connect: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+          connectOptions: [
+            {
+              id: "default",
+              label: "Default",
+              description: "Connect with the default sign-in method.",
+              inputs: [],
+              steps: [{ kind: "device-code" }, { kind: "done" }],
+            },
+          ],
           schemaAvailable: true,
           providers: [{ provider: "git-host", resourceTypes: [{ ...resourceType("repository", "repositories"), neededFor: ["Organization repository"] }] }],
           connections: [
@@ -87,7 +96,136 @@ describe("what a person is told", () => {
 
   test("is no sign-in for a connector that declares none", async () => {
     const without = { ...MAPLE, identity: { ...MAPLE.identity, signIn: { _tag: "NotOffered" as const } } };
-    expect(await (await start({ ...SERVER, installed: [without] })).owner.discover()).toMatchObject({ connectors: [{ connector: "maple", connect: NULL }] });
+    expect(await (await start({ ...SERVER, installed: [without] })).owner.discover()).toMatchObject({
+      connectors: [{ connector: "maple", connect: NULL, connectOptions: [] }],
+    });
+    const localOnly = { ...MAPLE, identity: { ...MAPLE.identity, signIn: { _tag: "None" as const } } };
+    expect(await (await start({ ...SERVER, installed: [localOnly] })).owner.discover()).toMatchObject({
+      connectors: [{ connector: "maple", connect: NULL, connectOptions: [] }],
+    });
+  });
+
+  test("exposes single-option Options in both connectOptions and legacy connect, and multi-option Options with legacy connect null", async () => {
+    const personal = {
+      id: "personal-account",
+      label: "Personal account",
+      description: "Connect with your personal account.",
+      declaration: {
+        inputs: [{ name: "region", input: { _tag: "Choice" as const, options: ["us", "eu"] } }],
+        steps: [{ kind: "device-code" as const }, { kind: "done" as const }] as const,
+      },
+    };
+    const appOption = {
+      id: "jive-app",
+      label: "Jive App",
+      description: "Connect using the Jive App installation.",
+      declaration: { inputs: [], steps: [{ kind: "device-code" as const }, { kind: "done" as const }] as const },
+    };
+    const singleOption = { ...MAPLE, identity: { ...MAPLE.identity, signIn: { _tag: "Options" as const, options: [appOption] } } };
+    expect(await (await start({ ...SERVER, installed: [singleOption] })).owner.discover()).toMatchObject({
+      connectors: [
+        {
+          connector: "maple",
+          connect: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+          connectOptions: [
+            {
+              id: "jive-app",
+              label: "Jive App",
+              description: "Connect using the Jive App installation.",
+              inputs: [],
+              steps: [{ kind: "device-code" }, { kind: "done" }],
+            },
+          ],
+        },
+      ],
+    });
+    const multiOption = { ...MAPLE, identity: { ...MAPLE.identity, signIn: { _tag: "Options" as const, options: [personal, appOption] } } };
+    expect(await (await start({ ...SERVER, installed: [multiOption] })).owner.discover()).toMatchObject({
+      connectors: [
+        {
+          connector: "maple",
+          connect: NULL,
+          connectOptions: [
+            {
+              id: "personal-account",
+              label: "Personal account",
+              description: "Connect with your personal account.",
+              inputs: [{ name: "region", input: { _tag: "Choice", options: ["us", "eu"] } }],
+              steps: [{ kind: "device-code" }, { kind: "done" }],
+            },
+            {
+              id: "jive-app",
+              label: "Jive App",
+              description: "Connect using the Jive App installation.",
+              inputs: [],
+              steps: [{ kind: "device-code" }, { kind: "done" }],
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  test("prefers live non-empty connection.options and falls back to identity signIn when absent, empty, failing, or malformed", async () => {
+    const livePersonal = {
+      id: "personal",
+      label: "Personal",
+      description: "Personal OAuth",
+      inputs: [],
+      steps: [{ kind: "device-code" }, { kind: "done" }],
+    };
+    const liveApp = {
+      id: "app",
+      label: "App",
+      description: "App installation",
+      inputs: [{ name: "org", input: { _tag: "FreeText" } }],
+      steps: [{ kind: "device-code" }, { kind: "done" }],
+    };
+    const liveTwo = [livePersonal, liveApp];
+    const overridden = await start({ ...withMaple({ ...maple, maybeOptions: Option.some(() => liveTwo) }), installed: [MAPLE] });
+    expect(await overridden.owner.discover()).toMatchObject({
+      connectors: [{ connector: "maple", connect: NULL, connectOptions: liveTwo }],
+    });
+
+    const liveOne = [liveApp];
+    const overriddenSingle = await start({ ...withMaple({ ...maple, maybeOptions: Option.some(() => liveOne) }), installed: [MAPLE] });
+    expect(await overriddenSingle.owner.discover()).toMatchObject({
+      connectors: [
+        {
+          connector: "maple",
+          connect: { inputs: [{ name: "org", input: { _tag: "FreeText" } }], steps: [{ kind: "device-code" }, { kind: "done" }] },
+          connectOptions: liveOne,
+        },
+      ],
+    });
+
+    for (const maybeOptions of [
+      Option.none<() => unknown>(),
+      Option.some(() => []),
+      Option.some(() => {
+        throw new Error("options unavailable");
+      }),
+      Option.some(() => [{ id: "bad" }]),
+    ]) {
+      const fallback = await start({ ...withMaple({ ...maple, maybeOptions }), installed: [MAPLE] });
+      expect(await fallback.owner.discover()).toMatchObject({
+        connectors: [
+          {
+            connector: "maple",
+            connect: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+            connectOptions: [
+              {
+                id: "default",
+                label: "Default",
+                description: "Connect with the default sign-in method.",
+                inputs: [],
+                steps: [{ kind: "device-code" }, { kind: "done" }],
+              },
+            ],
+          },
+        ],
+      });
+    }
   });
 
   const unread = (): never => {

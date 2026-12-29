@@ -258,6 +258,148 @@ describe("starting a sign-in by device code", () => {
     expect((await connect(EMPTY, { connector: "jira" })).answer).toEqual(AWAITS_REDIRECT);
     expect((await connect(installing(EMPTY, { ...MAPLE, identity: { ...MAPLE.identity, signIn: { _tag: "NotOffered" } } }))).answer).toEqual(UNAVAILABLE);
   });
+
+  test("accepts method: default for legacy Offered connectors without forwarding method, and refuses unknown methods", async () => {
+    const withDefault = await connect(EMPTY, { method: "default" });
+    expect(withDefault.answer).toEqual(waiting("default"));
+    expect(withDefault.calls).toEqual([{ mount: "observabilityMaple", name: "start", args: asked }]);
+
+    const unknownDevice = await connect(EMPTY, { method: "jive-app" });
+    expect(unknownDevice.answer).toEqual(refusal('Maple has no connection option "jive-app"; valid options: default.'));
+    expect(unknownDevice.calls).toEqual([]);
+
+    const credDefault = await connect(EMPTY, { connector: "datadog", blob: "key", method: "default" });
+    expect(credDefault.answer).toMatchObject({ status: "connected", connector: "datadog" });
+    const credUnknown = await connect(EMPTY, { connector: "datadog", blob: "key", method: "other" });
+    expect(credUnknown.answer).toEqual(refusal('Datadog has no connection option "other"; valid options: default.'));
+    expect(credUnknown.calls).toEqual([]);
+  });
+
+  test("dispatches multi-option connectors by method, validates option-specific inputs and step kinds, and forwards method", async () => {
+    const multiMaple: InstalledConnector = {
+      ...MAPLE,
+      identity: {
+        ...MAPLE.identity,
+        signIn: {
+          _tag: "Options",
+          options: [
+            {
+              id: "personal-account",
+              label: "Personal account",
+              description: "Sign in with a personal account.",
+              declaration: {
+                inputs: [{ name: "region", input: { _tag: "Choice", options: ["us", "eu"] } }],
+                steps: [{ kind: "device-code" }, { kind: "done" }],
+              },
+            },
+            {
+              id: "jive-app",
+              label: "Jive App",
+              description: "Sign in with the Jive App.",
+              declaration: {
+                inputs: [{ name: "installation", input: { _tag: "FreeText" } }],
+                steps: [{ kind: "device-code" }, { kind: "done" }],
+              },
+            },
+            {
+              id: "oauth-web",
+              label: "OAuth Web",
+              description: "Browser redirect OAuth.",
+              declaration: { inputs: [], steps: [{ kind: "oauth-pkce" }, { kind: "done" }] },
+            },
+            {
+              id: "api-token",
+              label: "API token",
+              description: "Direct credential blob.",
+              declaration: { inputs: [], steps: [{ kind: "done" }] },
+            },
+          ],
+        },
+      },
+    };
+    const multiServer = installing(EMPTY, multiMaple);
+
+    const missing = await connect(multiServer);
+    expect(missing.answer).toEqual(refusal("Maple requires a connection option (method); valid options: personal-account, jive-app, oauth-web, api-token."));
+    expect(missing.calls).toEqual([]);
+
+    const unknown = await connect(multiServer, { method: "bogus" });
+    expect(unknown.answer).toEqual(refusal('Maple has no connection option "bogus"; valid options: personal-account, jive-app, oauth-web, api-token.'));
+    expect(unknown.calls).toEqual([]);
+
+    const wrongInputs = await connect(multiServer, { method: "jive-app", inputs: { region: "eu" } });
+    expect(wrongInputs.answer).toEqual(refusal("Enter the requested connector inputs."));
+    expect(wrongInputs.calls).toEqual([]);
+
+    const appStarted = await connect(multiServer, { method: "jive-app", inputs: { installation: "inst-1" } });
+    expect(appStarted.answer).toEqual(waiting("default"));
+    expect(appStarted.calls).toEqual([
+      { mount: "observabilityMaple", name: "start", args: { ...asked, inputs: { installation: "inst-1" }, method: "jive-app" } },
+    ]);
+
+    const personalStarted = await connect(multiServer, { method: "personal-account", inputs: { region: "eu" } });
+    expect(personalStarted.answer).toEqual(waiting("default"));
+    expect(personalStarted.calls).toEqual([
+      { mount: "observabilityMaple", name: "start", args: { ...asked, inputs: { region: "eu" }, method: "personal-account" } },
+    ]);
+
+    const redirectOption = await connect(multiServer, { method: "oauth-web" });
+    expect(redirectOption.answer).toEqual(AWAITS_REDIRECT);
+    expect(redirectOption.calls).toEqual([]);
+
+    const credWithoutBlob = await connect(multiServer, { method: "api-token" });
+    expect(credWithoutBlob.answer).toEqual(refusal("This connector requires credentials to connect."));
+    expect(credWithoutBlob.calls).toEqual([]);
+
+    const credWithBlob = await connect(multiServer, { method: "api-token", blob: "secret-token" });
+    expect(credWithBlob.answer).toMatchObject({ status: "connected", connector: "maple" });
+    expect(credWithBlob.calls).toEqual([
+      { mount: "observabilityMaple", name: "connect", args: { organization: ORGANIZATION, reach: ["*"], blob: "secret-token", requested: [MONITOR, METRIC] } },
+    ]);
+
+    const interactiveWithBlob = await connect(multiServer, { method: "jive-app", blob: "secret-token" });
+    expect(interactiveWithBlob.answer).toEqual(refusal("This connector uses interactive sign-in rather than a direct credential blob."));
+    expect(interactiveWithBlob.calls).toEqual([]);
+  });
+
+  test("forwards the sole option id for single-option Options connectors and honors live connection.options", async () => {
+    const singleOption: InstalledConnector = {
+      ...MAPLE,
+      identity: {
+        ...MAPLE.identity,
+        signIn: {
+          _tag: "Options",
+          options: [
+            {
+              id: "jive-app",
+              label: "Jive App",
+              description: "Connect with Jive App.",
+              declaration: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+            },
+          ],
+        },
+      },
+    };
+    expect((await connect(installing(EMPTY, singleOption))).calls).toEqual([
+      { mount: "observabilityMaple", name: "start", args: { ...asked, method: "jive-app" } },
+    ]);
+    expect((await connect(installing(EMPTY, singleOption), { method: "jive-app" })).calls).toEqual([
+      { mount: "observabilityMaple", name: "start", args: { ...asked, method: "jive-app" } },
+    ]);
+    expect((await connect(installing(EMPTY, singleOption), { method: "wrong" })).answer).toEqual(
+      refusal('Maple has no connection option "wrong"; valid options: jive-app.'),
+    );
+
+    const liveOptions = [
+      { id: "first", label: "First", description: "First live option", inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+      { id: "second", label: "Second", description: "Second live option", inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+    ];
+    const liveServer = withMaple({ ...maple, accounts: [], maybeOptions: Option.some(() => liveOptions) });
+    expect((await connect(liveServer)).answer).toEqual(refusal("Maple requires a connection option (method); valid options: first, second."));
+    expect((await connect(liveServer, { method: "second" })).calls).toEqual([
+      { mount: "observabilityMaple", name: "start", args: { ...asked, method: "second" } },
+    ]);
+  });
 });
 
 describe("a connection's name", () => {
@@ -455,6 +597,47 @@ describe("polling a sign-in by device code", () => {
     expect(await pollOf("jira")).toEqual(AWAITS_REDIRECT);
     expect(await pollOf("sentry")).toEqual(UNAVAILABLE);
     expect(calls).toEqual([]);
+  });
+
+  test("polls multi-option connectors with at least one device-code option, and refuses redirect-only multi-option connectors", async () => {
+    const multiDevice: InstalledConnector = {
+      ...MAPLE,
+      identity: {
+        ...MAPLE.identity,
+        signIn: {
+          _tag: "Options",
+          options: [
+            { id: "personal", label: "Personal", description: "Personal", declaration: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] } },
+            { id: "oauth", label: "OAuth", description: "OAuth", declaration: { inputs: [], steps: [{ kind: "oauth-pkce" }, { kind: "done" }] } },
+          ],
+        },
+      },
+    };
+    const running = await start(
+      withRows(installing(withMaple({ ...maple, accounts: [], signIn: { ...maple.signIn, poll: approved } }), multiDevice), {
+        aliases: [],
+        pending: [pendingOf("prod")],
+      }),
+    );
+    expect(await running.owner.act("pollConnect", { connector: "maple", requestId: "req-1" })).toEqual(connected("prod"));
+    expect(running.calls).toEqual([polled]);
+
+    const redirectOnly: InstalledConnector = {
+      ...MAPLE,
+      identity: {
+        ...MAPLE.identity,
+        signIn: {
+          _tag: "Options",
+          options: [
+            { id: "oauth-a", label: "OAuth A", description: "A", declaration: { inputs: [], steps: [{ kind: "oauth-pkce" }, { kind: "done" }] } },
+            { id: "oauth-b", label: "OAuth B", description: "B", declaration: { inputs: [], steps: [{ kind: "oauth-pkce" }, { kind: "done" }] } },
+          ],
+        },
+      },
+    };
+    const redirectServer = await start(installing(EMPTY, redirectOnly));
+    expect(await redirectServer.owner.act("pollConnect", { connector: "maple", requestId: "req-1" })).toEqual(AWAITS_REDIRECT);
+    expect(redirectServer.calls).toEqual([]);
   });
 });
 

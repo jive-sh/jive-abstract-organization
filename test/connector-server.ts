@@ -76,6 +76,7 @@ const INGEST = {
 const provided = (provider: string, resourceTypes: ReadonlyArray<ReturnType<typeof resourceType>>): Connector => ({
   types: resourceTypes.map(({ name, permissions }) => ({ provider, type: name, permissions })),
   maybeSchema: Option.some(() => [{ provider, resourceTypes }]),
+  maybeOptions: Option.none(),
   accounts: [],
   answer: { status: "done" },
   signIn: SIGN_IN,
@@ -93,6 +94,8 @@ export interface Connector {
   >;
   /** What it answers to `connection.schema`: none for a connector that has no such function. */
   readonly maybeSchema: Option.Option<() => unknown>;
+  /** What it answers to `connection.options`: none for a connector that has no such function. */
+  readonly maybeOptions: Option.Option<() => unknown>;
   /** The organization's accounts, as `connection.forOrganization` lists them. */
   readonly accounts: ReadonlyArray<object>;
   /** What every function of its resource types answers. */
@@ -256,6 +259,7 @@ export const start = async (server: Server) => {
         Promise.resolve({
           types: queryGeneric({ args: {}, handler: () => [...connector.types] }),
           ...answering("schema", connector.maybeSchema),
+          ...answering("options", connector.maybeOptions),
           forOrganization: queryGeneric((_ctx, { organization }: { readonly organization: string }) =>
             organization === ORGANIZATION
               ? [...connector.accounts, ...added].filter((one) => Predicate.hasProperty(one, "connection") && !ended.has(one.connection))

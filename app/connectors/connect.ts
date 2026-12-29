@@ -1,6 +1,7 @@
 import { actionGeneric, type ActionBuilder, type GenericActionCtx, type GenericDataModel } from "convex/server";
 import { v, type Infer } from "convex/values";
 import { Array, Option, Result, Schema } from "effect";
+import { DEFAULT_CONNECTION_OPTION_ID } from "jive-abstract-connector";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import type { TeamAuthSettings } from "../teams/index";
 import { requestedResourceValidator } from "./catalog";
@@ -8,7 +9,7 @@ import { ownerOf } from "./cli-caller";
 import { readCliState } from "./cli-state";
 import { isValidConnectionAlias, isValidConnectorSlug } from "./cli-tables";
 import { componentFunction, findComponentFunction } from "./component-function";
-import { declarationOf, validInputs, type ConnectDeclaration } from "./connect-declaration";
+import { readConnectOptions, resolveConnectOption, validInputs, type ConnectDeclaration } from "./connect-declaration";
 import type { ConnectRecords } from "./connect-records";
 import { ProvidedTypes, ResourceType } from "./connection-answers";
 import { DevicePoll, DeviceStart, DeviceStarted, deviceStepOf, deviceStepValidator } from "./device-sign-in";
@@ -59,7 +60,6 @@ const UNAVAILABLE = refused("This connector sign-in is unavailable.");
 const EXPIRED = refused("This connector sign-in expired. Start it again.");
 const AWAITS_REDIRECT = refused("This connector signs in through a redirect back to Jive, which organization servers don't take yet.");
 const INVALID_NAME = refused("Connection id must start with a letter or digit and use only letters, digits, hyphens, and underscores.");
-type Refusal = ReturnType<typeof refused>;
 
 const Account = Schema.Struct({ id: Schema.String, name: Schema.String });
 const Attached = Schema.Array(Schema.Struct({ connection: Schema.String }));
@@ -173,10 +173,25 @@ export const connectFunctions = (
   }
 
   /** Connects with the credential an owner gave, for a connector without an interactive sign-in. */
-  const connectWithCredential = async (ctx: Context, named: Named, blob: string, { requested, reach }: Asked): Promise<ConnectResult> => {
+  const connectWithCredential = async (
+    ctx: Context,
+    named: Named,
+    blob: string,
+    maybeMethod: Option.Option<string>,
+    { requested, reach }: Asked,
+  ): Promise<ConnectResult> => {
     const { mount } = named.connector;
-    if (Option.exists(declarationOf(named.connector), (declaration) => !Option.contains(firstStep(declaration), "done"))) {
-      return refused("This connector uses interactive sign-in rather than a direct credential blob.");
+    const options = await readConnectOptions(ctx, components, named.connector);
+    if (options.length === 0) {
+      if (Option.isSome(maybeMethod) && maybeMethod.value !== DEFAULT_CONNECTION_OPTION_ID) {
+        return refused(`${named.connector.identity.name} does not support connection option "${maybeMethod.value}".`);
+      }
+    } else {
+      const resolved = resolveConnectOption(named.connector, options, maybeMethod);
+      if (Result.isFailure(resolved)) return refused(resolved.failure);
+      if (!Option.contains(firstStep(resolved.success.option), "done")) {
+        return refused("This connector uses interactive sign-in rather than a direct credential blob.");
+      }
     }
     const maybeConnect = findComponentFunction<"action">(components, { mount, module: "connection", name: "connect" });
     if (Option.isNone(maybeConnect)) return UNAVAILABLE;
@@ -198,44 +213,46 @@ export const connectFunctions = (
     return { status: "connected", ...describe(named), connectionId, account };
   };
 
-  /** The connector's functions for a device code, if it signs in by one: otherwise why it can't be signed in to here. */
-  const deviceSignInOf = (connector: InstalledConnector, NEEDS_CREDENTIAL: Refusal) => {
-    const { mount } = connector;
-    const maybeFound = Option.all({
-      declaration: declarationOf(connector),
-      start: findComponentFunction<"action">(components, { mount, module: "deviceSignIn", name: "start" }),
-      poll: findComponentFunction<"action">(components, { mount, module: "deviceSignIn", name: "poll" }),
-      present: findComponentFunction<"query">(components, { mount, module: "deviceSignIn", name: "present" }),
-    });
-    if (Option.isNone(maybeFound)) return Result.fail(UNAVAILABLE);
-    const maybeFirst = firstStep(maybeFound.value.declaration);
-    if (Option.contains(maybeFirst, "oauth-pkce")) return Result.fail(AWAITS_REDIRECT);
-    return Option.contains(maybeFirst, "device-code") ? Result.succeed(maybeFound.value) : Result.fail(NEEDS_CREDENTIAL);
-  };
-
   /** Starts a sign-in by device code, and keeps whose it is and the name its connection gets until it ends. */
   const startDevice = async (
     ctx: Context,
     named: Named,
     owner: string,
+    maybeMethod: Option.Option<string>,
     inputs: Readonly<Record<string, string>>,
     asked: Asked["requested"],
   ): Promise<ConnectResult> => {
     const { connector, alias } = named;
     const { mount, requestedResources } = connector;
-    const device = deviceSignInOf(connector, refused("This connector requires credentials to connect."));
-    if (Result.isFailure(device)) return device.failure;
-    if (!validInputs(device.success.declaration, inputs)) return refused("Enter the requested connector inputs.");
+    const maybeDeviceFns = Option.all({
+      start: findComponentFunction<"action">(components, { mount, module: "deviceSignIn", name: "start" }),
+      poll: findComponentFunction<"action">(components, { mount, module: "deviceSignIn", name: "poll" }),
+      present: findComponentFunction<"query">(components, { mount, module: "deviceSignIn", name: "present" }),
+    });
+    if (Option.isNone(maybeDeviceFns)) return UNAVAILABLE;
+    const options = await readConnectOptions(ctx, components, connector);
+    if (options.length === 0) return UNAVAILABLE;
+    const resolved = resolveConnectOption(connector, options, maybeMethod);
+    if (Result.isFailure(resolved)) return refused(resolved.failure);
+    const { option, maybeForwardMethod } = resolved.success;
+    const maybeFirst = firstStep(option);
+    if (Option.contains(maybeFirst, "oauth-pkce")) return AWAITS_REDIRECT;
+    if (!Option.contains(maybeFirst, "device-code")) return refused("This connector requires credentials to connect.");
+    if (!validInputs(option, inputs)) return refused("Enter the requested connector inputs.");
     const requested = requestedResources && asked.length === 0 ? await readProvided(ctx, mount) : asked;
     if (requestedResources && requested.length === 0) return refused("Select at least one resource to enable.");
     if (!requestedResources && requested.length > 0) return refused("This connector does not support resource selection.");
     await reconcile(ctx, mount, true);
     const started = Schema.decodeUnknownSync(DeviceStart)(
-      await ctx.runAction(device.success.start, {
+      await ctx.runAction(maybeDeviceFns.value.start, {
         owner,
         organization,
         ...(Object.keys(inputs).length === 0 ? {} : { inputs }),
         ...(requestedResources ? { requested } : {}),
+        ...Option.match(maybeForwardMethod, {
+          onNone: () => ({}),
+          onSome: (method) => ({ method }),
+        }),
       }),
     );
     if (started.status === "refused") return refused(started.reason);
@@ -255,6 +272,7 @@ export const connectFunctions = (
       args: {
         connector: v.string(),
         id: v.optional(v.string()),
+        method: v.optional(v.string()),
         inputs: v.optional(v.record(v.string(), v.string())),
         requested: v.optional(v.array(requestedResourceValidator)),
         blob: v.optional(v.string()),
@@ -304,6 +322,7 @@ export const connectFunctions = (
         if (attached.length > 0) await allowAnotherAccount(ctx, mount);
 
         const named = { connector, alias };
+        const maybeMethod = Option.fromUndefinedOr(args.method);
         const requested = Option.getOrElse(Option.fromUndefinedOr(args.requested), () => []);
         const maybeBlob = Option.fromUndefinedOr(args.blob);
         if (Option.isNone(maybeBlob))
@@ -311,11 +330,15 @@ export const connectFunctions = (
             ctx,
             named,
             owner.success,
+            maybeMethod,
             Option.getOrElse(Option.fromUndefinedOr(args.inputs), () => ({})),
             requested,
           );
         const maybeReach = Option.filter(Option.fromUndefinedOr(args.reach), Array.isReadonlyArrayNonEmpty);
-        return await connectWithCredential(ctx, named, maybeBlob.value, { requested, reach: Option.getOrElse(maybeReach, () => signInReach.reach) });
+        return await connectWithCredential(ctx, named, maybeBlob.value, maybeMethod, {
+          requested,
+          reach: Option.getOrElse(maybeReach, () => signInReach.reach),
+        });
       },
     }),
 
@@ -342,8 +365,16 @@ export const connectFunctions = (
         if (Option.isNone(maybeConnector)) return UNAVAILABLE;
         const connector = maybeConnector.value;
         const { mount } = connector;
-        const device = deviceSignInOf(connector, UNAVAILABLE);
-        if (Result.isFailure(device)) return device.failure;
+        const maybeDeviceFns = Option.all({
+          poll: findComponentFunction<"action">(components, { mount, module: "deviceSignIn", name: "poll" }),
+          present: findComponentFunction<"query">(components, { mount, module: "deviceSignIn", name: "present" }),
+        });
+        if (Option.isNone(maybeDeviceFns)) return UNAVAILABLE;
+        const options = await readConnectOptions(ctx, components, connector);
+        if (options.length === 0) return UNAVAILABLE;
+        if (!options.some((option) => Option.contains(firstStep(option), "device-code"))) {
+          return options.some((option) => Option.contains(firstStep(option), "oauth-pkce")) ? AWAITS_REDIRECT : UNAVAILABLE;
+        }
         const signInReach = signInReachOf(connector);
         if (signInReach.status === "refused") return refused(signInReach.reason);
 
@@ -357,7 +388,7 @@ export const connectFunctions = (
 
         const named = { connector, alias };
         const result = Schema.decodeUnknownSync(DevicePoll)(
-          await ctx.runAction(device.success.poll, {
+          await ctx.runAction(maybeDeviceFns.value.poll, {
             owner: owner.success,
             requestId,
             organization,
@@ -366,7 +397,7 @@ export const connectFunctions = (
         );
         switch (result.status) {
           case "pending": {
-            const presented = await ctx.runQuery(device.success.present, { owner: owner.success, organization, requestId });
+            const presented = await ctx.runQuery(maybeDeviceFns.value.present, { owner: owner.success, organization, requestId });
             const maybeWaiting = Option.filter(Schema.decodeUnknownOption(DeviceStarted)(presented), (instructions) => instructions.requestId === requestId);
             if (Option.isSome(maybeWaiting))
               return { status: "waiting", ...describe(named), requestId, step: deviceStepOf(maybeWaiting.value, result.pollAfterMs) };

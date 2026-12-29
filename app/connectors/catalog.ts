@@ -5,7 +5,14 @@ import { sourceRepositoryOf } from "../dependencies/source-repository";
 import { nameConnections, type CliState, type NamedConnection } from "./cli-state";
 import { providerSchemaValidator, type ConnectorProviderSchema } from "./cli-tables";
 import { findComponentFunction } from "./component-function";
-import { connectDeclarationValidator, declarationOf, NO_SIGN_IN } from "./connect-declaration";
+import {
+  connectDeclarationValidator,
+  connectOptionValidator,
+  NO_SIGN_IN,
+  readConnectOptions,
+  singleDeclarationOf,
+  type ConnectOption,
+} from "./connect-declaration";
 import { ProvidedTypesWithPermissions, ResourceType, type ProvidedTypes } from "./connection-answers";
 import type { InstalledConnector, InventoryReader } from "./inventory";
 import { neededForByResource, usedByConnection, type ConnectionUsageTarget } from "./usage";
@@ -33,6 +40,7 @@ export const discoveredConnectorValidator = v.object({
   mount: v.string(),
   name: v.string(),
   connect: v.union(connectDeclarationValidator, v.null()),
+  connectOptions: v.array(connectOptionValidator),
   schemaAvailable: v.boolean(),
   providers: v.array(providerSchemaValidator),
   connections: v.array(discoveredConnectionValidator),
@@ -260,6 +268,7 @@ export const readCatalog = async (
   const nameConnection = nameConnections(state);
   const rawConnectors: Array<{
     readonly connector: InstalledConnector;
+    readonly connectOptions: Array<ConnectOption>;
     readonly maybeProviders: Option.Option<Array<ConnectorProviderSchema>>;
     readonly providers: Array<ConnectorProviderSchema>;
     readonly connections: Array<Omit<DiscoveredConnection, "usedBy">>;
@@ -321,8 +330,10 @@ export const readCatalog = async (
         enabled,
       };
     });
+    const connectOptions = await readConnectOptions(ctx, input.components, connector);
     rawConnectors.push({
       connector,
+      connectOptions,
       maybeProviders,
       providers: Option.getOrElse(maybeProviders, () => namesOnly(rawTypes, neededForOf)),
       connections,
@@ -338,14 +349,15 @@ export const readCatalog = async (
     hasRepositoryAccounts: usage.hasRepositoryAccounts,
     maybeSourceRepository: Result.getSuccess(sourceRepositoryOf(process.env)),
   });
-  const connectors: Array<DiscoveredConnector> = rawConnectors.map(({ connector, maybeProviders, providers, connections }) => ({
+  const connectors: Array<DiscoveredConnector> = rawConnectors.map(({ connector, connectOptions, maybeProviders, providers, connections }) => ({
     connector: connector.identity.system,
     mount: connector.mount,
     name: connector.identity.name,
-    ...Option.match(declarationOf(connector), {
+    ...Option.match(singleDeclarationOf(connectOptions), {
       onNone: () => NO_SIGN_IN,
       onSome: (connect) => ({ connect }),
     }),
+    connectOptions,
     schemaAvailable: Option.isSome(maybeProviders),
     providers,
     connections: connections.map((connection) => ({

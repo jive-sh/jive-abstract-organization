@@ -119,6 +119,8 @@ interface Server {
   readonly request: object;
   readonly poll: object;
   readonly present: object;
+  /** Optional live `connection.options` handlers keyed by mount. */
+  readonly optionsByMount: Readonly<Record<string, () => unknown>>;
 }
 const SERVER: Server = {
   installed: [GITHUB, DIGITALOCEAN, CLOUDFLARE, JIRA],
@@ -126,6 +128,7 @@ const SERVER: Server = {
   request: { status: "ready", warning: "Can read repositories." },
   poll: { status: "pending", pollAfterMs: 7000 },
   present: started,
+  optionsByMount: {},
 };
 
 const start = (server: Server) => {
@@ -175,6 +178,7 @@ const start = (server: Server) => {
               : [],
           ),
           schema: queryGeneric({ args: {}, handler: () => [repositorySchema] }),
+          ...Object.fromEntries(Array.fromOption(Record.get(server.optionsByMount, mount)).map((handler) => ["options", queryGeneric({ args: {}, handler })])),
           request: queryGeneric(answering("request", server.request)),
         }),
       [`./${mount}/deviceSignIn.ts`]: () =>
@@ -217,10 +221,11 @@ const start = (server: Server) => {
         });
         return caller.action(makeFunctionReference<"action">("connectors:startSignIn"), withAuth);
       },
-      pollSignIn: async (mount: string): Promise<unknown> => {
+      pollSignIn: async (mount: string, args: object = {}): Promise<unknown> => {
         const { caller, args: withAuth } = await resolveCall({
           mount,
           requestId: "req-1",
+          ...args,
         });
         return caller.action(makeFunctionReference<"action">("connectors:pollSignIn"), withAuth);
       },
@@ -272,6 +277,15 @@ describe("the organization's connectors, grouped", () => {
             name: "GitHub",
             connectHosts: ["app"],
             connect: device,
+            connectOptions: [
+              {
+                id: "default",
+                label: "Default",
+                description: "Connect with the default sign-in method.",
+                inputs: [],
+                steps: [{ kind: "device-code" }, { kind: "done" }],
+              },
+            ],
             resourceTypes: ["organization", "repository"],
             resourcePermissions: [],
             connections: [{ connectionId: "gitHostGithub:g1", accountName: "alex-gh", resources: NULL, enabled: [repository], usedBy: [] }],
@@ -298,9 +312,78 @@ describe("the organization's connectors, grouped", () => {
   test("show no sign-in for a connector that needs a redirect back, or has none", async () => {
     const { categories } = await start(SERVER).owner.groups();
     const connector = (mount: string) => categories.flatMap(({ connectors }) => connectors).filter((one) => one.mount === mount);
-    expect(connector("computeDigitalOcean")).toMatchObject([{ connect: NULL, connectHosts: [] }]);
-    expect(connector("taskBoardJira")).toMatchObject([{ connect: NULL, connectHosts: [] }]);
-    expect(connector("domainHostCloudflare")).toMatchObject([{ connect: zone, connectHosts: ["app"] }]);
+    expect(connector("computeDigitalOcean")).toMatchObject([{ connect: NULL, connectOptions: [], connectHosts: [] }]);
+    expect(connector("taskBoardJira")).toMatchObject([{ connect: NULL, connectOptions: [], connectHosts: [] }]);
+    expect(connector("domainHostCloudflare")).toMatchObject([
+      {
+        connect: zone,
+        connectOptions: [{ id: "default", label: "Default", description: "Connect with the default sign-in method.", ...zone }],
+        connectHosts: ["app"],
+      },
+    ]);
+  });
+
+  test("expose app-capable connectOptions for multi-option connectors and support live connection.options", async () => {
+    const multiGithub: InstalledConnector = {
+      ...GITHUB,
+      requestedResources: true,
+      identity: {
+        ...GITHUB.identity,
+        signIn: {
+          _tag: "Options",
+          options: [
+            { id: "personal-account", label: "Personal account", description: "Personal OAuth", declaration: device },
+            { id: "jive-app", label: "Jive GitHub App", description: "GitHub App install", declaration: zone },
+            { id: "oauth-web", label: "Web OAuth", description: "Redirect OAuth", declaration: region },
+          ],
+        },
+      },
+    };
+    const redirectOnly: InstalledConnector = {
+      ...DIGITALOCEAN,
+      identity: {
+        ...DIGITALOCEAN.identity,
+        signIn: {
+          _tag: "Options",
+          options: [
+            { id: "oauth-a", label: "OAuth A", description: "Redirect A", declaration: region },
+            { id: "oauth-b", label: "OAuth B", description: "Redirect B", declaration: region },
+          ],
+        },
+      },
+    };
+    const groups = await start({ ...SERVER, installed: [multiGithub, redirectOnly] }).owner.groups();
+    const byMount = (mount: string) => groups.categories.flatMap(({ connectors }) => connectors).filter((one) => one.mount === mount);
+    expect(byMount("gitHostGithub")).toMatchObject([
+      {
+        connectHosts: ["app"],
+        connect: NULL,
+        connectOptions: [
+          { id: "personal-account", label: "Personal account", description: "Personal OAuth", ...device },
+          { id: "jive-app", label: "Jive GitHub App", description: "GitHub App install", ...zone },
+        ],
+      },
+    ]);
+    expect(byMount("computeDigitalOcean")).toMatchObject([{ connectHosts: [], connect: NULL, connectOptions: [] }]);
+
+    const liveOverride = [
+      { id: "live-app", label: "Live App", description: "From connection.options", ...zone },
+      { id: "live-oauth", label: "Live OAuth", description: "Redirect", ...region },
+    ];
+    const overridden = await start({ ...SERVER, installed: [GITHUB], optionsByMount: { gitHostGithub: () => liveOverride } }).owner.groups();
+    expect(overridden).toMatchObject({
+      categories: [
+        {
+          connectors: [
+            {
+              connectHosts: ["app"],
+              connect: NULL,
+              connectOptions: [{ id: "live-app", label: "Live App", description: "From connection.options", ...zone }],
+            },
+          ],
+        },
+      ],
+    });
   });
 
   test("keep the accounts of a connector built before identities declared a sign-in this way, and offer no sign-in to it", async () => {
@@ -327,6 +410,40 @@ describe("the organization's connectors, grouped", () => {
     expect(plain.calls).toEqual([]);
     const selectable = start({ ...SERVER, installed: [{ ...GITHUB, requestedResources: true }], request: refusal("No such resource.") });
     await expect(selectable.member.request({ mount: "gitHostGithub", requested: [repository] })).rejects.toThrow("No such resource.");
+  });
+
+  test("validates and forwards method on connection:request while keeping legacy Offered connectors compatible", async () => {
+    const legacy = start({ ...SERVER, installed: [{ ...GITHUB, requestedResources: true }] });
+    expect(await legacy.owner.request({ mount: "gitHostGithub", requested: [repository], method: "default" })).toEqual({ warning: "Can read repositories." });
+    expect(legacy.calls).toEqual([{ mount: "gitHostGithub", name: "request", args: { requested: [repository] } }]);
+    await expect(legacy.owner.request({ mount: "gitHostGithub", requested: [repository], method: "jive-app" })).rejects.toThrow(
+      'GitHub has no connection option "jive-app"; valid options: default.',
+    );
+
+    const multiGithub: InstalledConnector = {
+      ...GITHUB,
+      requestedResources: true,
+      identity: {
+        ...GITHUB.identity,
+        signIn: {
+          _tag: "Options",
+          options: [
+            { id: "personal-account", label: "Personal account", description: "Personal OAuth", declaration: device },
+            { id: "jive-app", label: "Jive GitHub App", description: "GitHub App install", declaration: zone },
+          ],
+        },
+      },
+    };
+    const multi = start({ ...SERVER, installed: [multiGithub] });
+    await expect(multi.owner.request({ mount: "gitHostGithub", requested: [repository] })).rejects.toThrow(
+      "GitHub requires a connection option (method); valid options: personal-account, jive-app.",
+    );
+    await expect(multi.owner.request({ mount: "gitHostGithub", requested: [repository], method: "unknown" })).rejects.toThrow(
+      'GitHub has no connection option "unknown"; valid options: personal-account, jive-app.',
+    );
+    expect(multi.calls).toEqual([]);
+    expect(await multi.owner.request({ mount: "gitHostGithub", requested: [repository], method: "jive-app" })).toEqual({ warning: "Can read repositories." });
+    expect(multi.calls).toEqual([{ mount: "gitHostGithub", name: "request", args: { requested: [repository], method: "jive-app" } }]);
   });
 
   test("a member reads them, but may not connect", async () => {
@@ -552,6 +669,62 @@ describe("an owner's sign-in", () => {
     expect(await server.owner.startSignIn("taskBoardJira")).toEqual(UNAVAILABLE);
     expect(await server.owner.startSignIn("gitLab")).toEqual(UNAVAILABLE);
     expect(server.signsIn()).toEqual([]);
+  });
+
+  test("dispatches startSignIn and pollSignIn across multi-option connectors and keeps legacy method: default compatible", async () => {
+    const legacy = start(SERVER);
+    expect(await legacy.owner.startSignIn("gitHostGithub", { method: "default", inputs: {} })).toEqual(waiting);
+    expect(legacy.signsIn()).toEqual([{ mount: "gitHostGithub", name: "start", args: { owner: "account-7", organization: ORGANIZATION } }]);
+    expect(await legacy.owner.startSignIn("gitHostGithub", { method: "wrong", inputs: {} })).toEqual(
+      refusal('GitHub has no connection option "wrong"; valid options: default.'),
+    );
+
+    const multiGithub: InstalledConnector = {
+      ...GITHUB,
+      identity: {
+        ...GITHUB.identity,
+        signIn: {
+          _tag: "Options",
+          options: [
+            { id: "personal-account", label: "Personal account", description: "Personal OAuth", declaration: device },
+            { id: "jive-app", label: "Jive GitHub App", description: "GitHub App install", declaration: zone },
+            { id: "oauth-web", label: "Web OAuth", description: "Redirect OAuth", declaration: region },
+          ],
+        },
+      },
+    };
+    const multi = start({ ...SERVER, installed: [multiGithub], poll: { status: "connected", account: "alex-gh", connectionId: "g2" } });
+    expect(await multi.owner.startSignIn("gitHostGithub", { inputs: {} })).toEqual(
+      refusal("GitHub requires a connection option (method); valid options: personal-account, jive-app, oauth-web."),
+    );
+    expect(await multi.owner.startSignIn("gitHostGithub", { method: "unknown", inputs: {} })).toEqual(
+      refusal('GitHub has no connection option "unknown"; valid options: personal-account, jive-app, oauth-web.'),
+    );
+    expect(await multi.owner.startSignIn("gitHostGithub", { method: "jive-app", inputs: {} })).toEqual(INVALID_INPUTS);
+    expect(await multi.owner.startSignIn("gitHostGithub", { method: "oauth-web", inputs: { region: "nyc2" } })).toEqual(
+      refusal("This connector signs in through a redirect back to Jive, which organization servers don't take yet."),
+    );
+    expect(multi.signsIn()).toEqual([]);
+
+    expect(await multi.owner.startSignIn("gitHostGithub", { method: "jive-app", inputs: { account: "acme" } })).toEqual(waiting);
+    expect(multi.signsIn()).toEqual([
+      { mount: "gitHostGithub", name: "start", args: { owner: "account-7", organization: ORGANIZATION, inputs: { account: "acme" }, method: "jive-app" } },
+    ]);
+
+    expect(await multi.owner.pollSignIn("gitHostGithub")).toEqual({
+      status: "completed",
+      step: { kind: "done", connectionId: "gitHostGithub:g2" },
+    });
+    expect(await multi.owner.pollSignIn("gitHostGithub", { method: "jive-app" })).toEqual({
+      status: "completed",
+      step: { kind: "done", connectionId: "gitHostGithub:g2" },
+    });
+    expect(await multi.owner.pollSignIn("gitHostGithub", { method: "oauth-web" })).toEqual(
+      refusal("This connector signs in through a redirect back to Jive, which organization servers don't take yet."),
+    );
+    expect(await multi.owner.pollSignIn("gitHostGithub", { method: "unknown" })).toEqual(
+      refusal('GitHub has no connection option "unknown"; valid options: personal-account, jive-app, oauth-web.'),
+    );
   });
 
   test.each([
