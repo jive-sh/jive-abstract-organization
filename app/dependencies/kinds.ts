@@ -105,7 +105,8 @@ export const connectorKind: DependencyKind = {
           anchor: "connectors:",
           entry,
         });
-        return { [ORGANIZATION_INDEX_FILE]: updated };
+        const result: SourceFiles = { [ORGANIZATION_INDEX_FILE]: updated };
+        return result;
       }
       const inventory = yield* read(files, INSTALLED_FILE);
       const config = yield* read(files, CONVEX_CONFIG_FILE);
@@ -141,7 +142,8 @@ export const connectorKind: DependencyKind = {
         anchor: "const components",
         entry: `${connector.component}: { component: ${connector.component}, manifest: ${manifestName}, env: ${env.length === 0 ? "{}" : `{ ${env.join(", ")} }`} }`,
       });
-      return { [INSTALLED_FILE]: installed, [CONVEX_CONFIG_FILE]: mounted };
+      const result: SourceFiles = { [INSTALLED_FILE]: installed, [CONVEX_CONFIG_FILE]: mounted };
+      return result;
     }),
 };
 
@@ -189,7 +191,8 @@ export const workflowKind: DependencyKind = {
           anchor: "workflows:",
           entry: `...${name}`,
         });
-        return { [ORGANIZATION_INDEX_FILE]: updated };
+        const result: SourceFiles = { [ORGANIZATION_INDEX_FILE]: updated };
+        return result;
       }
       const names = `${name}WorkflowNames`;
       const namesImported = yield* withImport({
@@ -209,7 +212,8 @@ export const workflowKind: DependencyKind = {
         anchor: "export const workflows",
         entry: `...${name}`,
       });
-      return { [INSTALLED_FILE]: installed, [INSTALLED_WORKFLOWS_FILE]: definitions };
+      const result: SourceFiles = { [INSTALLED_FILE]: installed, [INSTALLED_WORKFLOWS_FILE]: definitions };
+      return result;
     }),
 };
 
