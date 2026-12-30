@@ -39,7 +39,7 @@
   "scripts": {
     "jive:cicd:build:plan": "jive-abstraction cicd build-plan",
     "jive:cicd:build": "jive-abstraction cicd build",
-    "jive:cicd:audit": "jive-library cicd audit && jive-backend-convex lint-scans",
+    "jive:cicd:audit": "jive-abstraction cicd audit && jive-backend-convex lint-scans",
     "jive:cicd:deploy:plan": "jive-abstraction cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-abstraction cicd upload-artifacts",
     "jive:cicd:deploy": "jive-abstraction cicd deploy",

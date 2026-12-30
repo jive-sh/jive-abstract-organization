@@ -127,7 +127,8 @@ platform's real component under `convex-test`; `bun run test:integration` runs t
 backends: two workflows' tasks (`integration`), workers' tokens (`integration-worker`), and two real connectors,
 `jive-connector-github` and `jive-connector-digitalocean`, with the CI gate, a connector that signs with the
 organization's passkey and the real deployer (`integration-connectors`, ports 3274 and 3275). This package's own audit is
-[jive-abstract-library's](https://github.com/jive-sh/jive-abstract-library#which-tests-the-audit-runs): `bun run jive:cicd:audit` runs
+[jive-abstract-library's](https://github.com/jive-sh/jive-abstract-library#which-tests-the-audit-runs), using the same version that
+`jive-abstract-abstraction` uses for the build. `bun run jive:cicd:audit` runs
 every test here, and a pipeline those a change can affect, then the type check, the lint and the format check.
 `integration-connectors` gives Convex's queries and mutations ten seconds instead of one, so a busy machine doesn't fail it: it doesn't
 show that they fit in one second.
