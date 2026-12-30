@@ -314,6 +314,8 @@ const renderConnectors = (spec: BuildOrganizationSpec): string => {
     "sealForImport",
     "pendingGitHostHandoffTarget",
     "importPendingHandoff",
+    "pendingConvexSelfConnectionTarget",
+    "connectConvexSelf",
     "groups",
     ...(hasRepoAccounts ? ["request"] : []),
     "startSignIn",

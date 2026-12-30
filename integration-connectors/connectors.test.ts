@@ -361,6 +361,17 @@ const action = async (maybeToken: Option.Option<string>, name: string, args: Rec
 // ---- the deploy ----------------------------------------------------------------------------------------------------
 
 describe("the deploy", () => {
+  test("only the admin can check or attempt a self-connection on a server without a Convex connector", async () => {
+    const target = "connectors:pendingConvexSelfConnectionTarget";
+    const action = "connectors:connectConvexSelf";
+    const args = { method: "deployment-key", reach: [ORGANIZATION], requested: [], blob: "unused" };
+    expect(await runAdmin(target, {})).toEqual({ status: "notInstalled" });
+    expect(await runAdmin(action, args)).toMatchObject({ status: "refused" });
+    const caller = client(Option.some(await personToken()));
+    await expect(caller.query(makeFunctionReference<"query">(target), {})).rejects.toThrow("Could not find public function");
+    await expect(caller.action(makeFunctionReference<"action">(action), args)).rejects.toThrow("Could not find public function");
+  });
+
   test("gives the server its own CONNECTION_KEY, which a second deploy keeps", async () => {
     const first = (await cli(["env", "get", "CONNECTION_KEY"])).trim();
     expect(first).toMatch(/^1:[A-Za-z0-9+/]{43}=$/);

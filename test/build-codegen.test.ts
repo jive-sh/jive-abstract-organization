@@ -99,6 +99,8 @@ describe("generateConvexApp", () => {
     );
     expect(contentOf(files, "convex/connectors.ts")).toContain("pendingGitHostHandoffTarget");
     expect(contentOf(files, "convex/connectors.ts")).toContain("importPendingHandoff");
+    expect(contentOf(files, "convex/connectors.ts")).toContain("pendingConvexSelfConnectionTarget");
+    expect(contentOf(files, "convex/connectors.ts")).toContain("connectConvexSelf");
     expect(contentOf(files, "convex/connectors.ts")).toContain("declaredResources: organizationDefinition.resources");
     expect(contentOf(files, "convex/teams.ts")).toContain("bootstrapAdmin");
     expect(contentOf(files, "convex/sessionSync.ts")).toContain("sessionSyncFunctions({ organization })");

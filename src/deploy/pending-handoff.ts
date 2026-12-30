@@ -1,6 +1,7 @@
 import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
 import { Array, Context, Effect, Option, pipe, Record, Redacted, Schema } from "effect";
+import { CONVEX_SELF_MOUNT, DEPLOYMENT_KEY_METHOD } from "../shared/convex-self";
 import type { IGitHubActionsIdTokens } from "./github-actions-id-token";
 import { JIVE_API_AUDIENCE } from "./organization-directory";
 
@@ -11,8 +12,7 @@ export const CLAIM_GIT_HOST_HANDOFF_ACTION = "organizationHandoff:claimPendingCo
 export const CLAIM_SESSION_SYNC_SETUP_ACTION = "organizationHandoff:claimSessionSyncSetup";
 
 export const CLAIM_CONVEX_SELF_CONNECTION_ACTION = "organizationHandoff:claimConvexSelfConnection";
-export const CONVEX_SELF_MOUNT = "backendHostConvex";
-export const DEPLOYMENT_KEY_METHOD = "deployment-key";
+export { CONVEX_SELF_MOUNT, DEPLOYMENT_KEY_METHOD };
 
 /** Action on `@jive-sh/server` that flips `awaitingFirstDeploy` to `false` once the organization's deploy completes. */
 export const MARK_DEPLOYED_ACTION = "organizationHandoff:markDeployed";

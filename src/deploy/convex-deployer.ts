@@ -12,13 +12,14 @@ import { makeFunctionReference } from "convex/server";
 import { ConvexError } from "convex/values";
 import { Array, Context, Data, Effect, Option, pipe, Predicate, Redacted, Result, Schema } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
+import { CONVEX_SELF_MOUNT, safeConvexRefusal } from "../shared/convex-self";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared/organization-ci";
 import { SESSION_SYNC_SECRET_VARIABLE } from "../shared/session-sync";
 import { WORKFLOW_FUNCTIONS_MODULE } from "../shared/organization-workflows";
 import { resolveConvexDirectory } from "../build/build-organization";
 import { runCommand } from "./command";
 import { type DeploymentAccess, moveConnections } from "./connection-moves";
-import { CONVEX_SELF_MOUNT, DEPLOYMENT_KEY_METHOD, importPendingGitHostHandoff, NO_PENDING_HANDOFF, type IPendingConnectorHandoff } from "./pending-handoff";
+import { importPendingGitHostHandoff, NO_PENDING_HANDOFF, type IPendingConnectorHandoff } from "./pending-handoff";
 
 export class DeployFailed extends Data.TaggedError("DeployFailed")<{ readonly url: string; readonly cause: unknown }> {
   override get message() {
@@ -90,36 +91,28 @@ const Connected = Schema.Union([
   Schema.Struct({ status: Schema.Literal("refused"), reason: Schema.String }),
 ]);
 
-const ConnectionMethods = Schema.Array(Schema.Struct({ method: Schema.OptionFromOptionalKey(Schema.String) }));
-const ConnectionOptions = Schema.Array(Schema.Struct({ id: Schema.String }));
+const ConvexSelfTarget = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("ready"), mount: Schema.Literal(CONVEX_SELF_MOUNT) }),
+  Schema.Struct({ status: Schema.Literals(["notInstalled", "unsupported", "alreadyConnected"]) }),
+]);
+const ConvexSelfResult = Schema.Union([Connected, Schema.Struct({ status: Schema.Literal("alreadyConnected") })]);
 
 // Convex can echo the entire request in both the error message and its data.
 class AdminCallFailed extends Data.TaggedError("AdminCallFailed")<{ readonly message: string }> {}
 
-const decodeCredentialFields = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)));
-
-/** Use the deployed component directly so existing organizations need no new app exports. */
+/** A scoped deploy key can call the app's internal functions. Only the app calls the component's public action. */
 export function* connectConvexSelf(input: {
   readonly organization: string;
   readonly access: Pick<DeploymentAccess, "call">;
   readonly handoff: IPendingConnectorHandoff;
 }): Effect.fn.Return<void> {
   const { organization, access, handoff } = input;
-  const maybeComponent = Option.some(CONVEX_SELF_MOUNT);
-  const maybeConnections = yield* pipe(
-    Effect.gen(() => access.call({ maybeComponent, name: "connection:forOrganization", args: { organization } })),
-    Effect.flatMap(Schema.decodeUnknownEffect(ConnectionMethods)),
+  const maybeTarget = yield* pipe(
+    Effect.gen(() => access.call({ maybeComponent: Option.none(), name: "connectors:pendingConvexSelfConnectionTarget", args: {} })),
+    Effect.flatMap(Schema.decodeUnknownEffect(ConvexSelfTarget)),
     Effect.option,
   );
-  if (Option.isNone(maybeConnections) || maybeConnections.value.some(({ method }) => Option.contains(method, DEPLOYMENT_KEY_METHOD))) return;
-
-  // Older installations have this mount but cannot store a deployment key. Never mint a key for them.
-  const maybeOptions = yield* pipe(
-    Effect.gen(() => access.call({ maybeComponent, name: "connection:options", args: {} })),
-    Effect.flatMap(Schema.decodeUnknownEffect(ConnectionOptions)),
-    Effect.option,
-  );
-  if (!Option.exists(maybeOptions, (options) => options.some(({ id }) => id === DEPLOYMENT_KEY_METHOD))) return;
+  if (Option.isNone(maybeTarget) || maybeTarget.value.status !== "ready") return;
 
   const maybeClaim = yield* handoff.claimConvexSelfConnection({ organization });
   if (Option.isNone(maybeClaim)) return;
@@ -128,23 +121,19 @@ export function* connectConvexSelf(input: {
   const call = yield* Effect.result(
     Effect.gen(() =>
       access.call({
-        maybeComponent,
-        name: "connection:connect",
-        args: { organization, method, reach, requested, blob: Redacted.value(blob) },
+        maybeComponent: Option.none(),
+        name: "connectors:connectConvexSelf",
+        args: { method, reach, requested, blob: Redacted.value(blob) },
       }),
     ),
   );
   if (Result.isFailure(call)) {
     return yield* warn(`admin call failed: ${call.failure instanceof AdminCallFailed ? call.failure.message : "call_failed"}`);
   }
-  const result = yield* Effect.result(Schema.decodeUnknownEffect(Connected)(call.success));
+  const result = yield* Effect.result(Schema.decodeUnknownEffect(ConvexSelfResult)(call.success));
   if (Result.isFailure(result)) return yield* warn("unexpected response shape");
   if (result.success.status === "refused") {
-    // The connector declares fixed reasons. Withhold even a partial key echo from an unexpected implementation.
-    const { reason } = result.success;
-    const maybeFields = decodeCredentialFields(Redacted.value(blob));
-    const safe = Option.exists(maybeFields, (fields) => Object.values(fields).every((value) => value.split("|").every((part) => !reason.includes(part))));
-    yield* warn(`refused: ${safe && !/prod:|[|\r\n]/.test(reason) ? reason : "reason withheld"}`);
+    yield* warn(`refused: ${safeConvexRefusal({ reason: result.success.reason, blob: Redacted.value(blob) })}`);
   }
 }
 
@@ -543,7 +532,11 @@ export class ConvexCliDeployer implements IConvexDeployer {
           handoff: pendingHandoff,
         });
       }
-      if (pendingHandoff !== NO_PENDING_HANDOFF) {
+      if (
+        pendingHandoff !== NO_PENDING_HANDOFF &&
+        exportsInternal({ identifier: "connectors.js:pendingConvexSelfConnectionTarget", functionType: "Query" }) &&
+        exportsInternal({ identifier: "connectors.js:connectConvexSelf", functionType: "Action" })
+      ) {
         yield* connectConvexSelf({ organization: setup.organization, access: deploymentAccess, handoff: pendingHandoff });
       }
       if (Option.isSome(maybeCreatorAccountId) && exportsInternal({ identifier: "teams.js:bootstrapAdmin", functionType: "Mutation" })) {

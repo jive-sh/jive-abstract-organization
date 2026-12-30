@@ -10,6 +10,8 @@ export const {
   caller,
   allow,
   connectFromVariable,
+  pendingConvexSelfConnectionTarget,
+  connectConvexSelf,
   sealForImport,
   groups,
   startSignIn,

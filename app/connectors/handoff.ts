@@ -2,12 +2,13 @@ import { internalActionGeneric, internalQueryGeneric, type ActionBuilder, type G
 import { v, type Infer } from "convex/values";
 import { Array, Option, Record, Schema } from "effect";
 import { sealCredential } from "jive-abstract-connector";
+import { CONVEX_SELF_MOUNT, DEPLOYMENT_KEY_METHOD, safeConvexRefusal } from "../../src/shared/convex-self";
 import { ORGANIZATION_REQUIRED_RESOURCES } from "../required-resources";
 import { requestedResourceValidator } from "./catalog";
 import { findComponentFunction } from "./component-function";
 import type { ConnectRecords } from "./connect-records";
-import { AttachedConnections, ProvidedTypes } from "./connection-answers";
-import type { InstalledConnector } from "./inventory";
+import { AttachedConnections, ProvidedTypes, Refused } from "./connection-answers";
+import type { InstalledConnector, InventoryReader } from "./inventory";
 import { signInReachOf } from "./reach";
 import type { RepositoryAccounts } from "./repository-accounts";
 
@@ -51,9 +52,23 @@ const Connected = Schema.Struct({
   status: Schema.Literal("connected"),
   connection: Schema.String,
 });
+const ConnectionMethods = Schema.Array(Schema.Struct({ method: Schema.OptionFromOptionalKey(Schema.String) }));
+const ConnectionOptions = Schema.Array(Schema.Struct({ id: Schema.String }));
+const decodeConnection = Schema.decodeUnknownOption(Schema.Union([Connected, Refused]));
+const convexSelfTargetValidator = v.union(
+  v.object({ status: v.literal("notInstalled") }),
+  v.object({ status: v.literal("unsupported") }),
+  v.object({ status: v.literal("alreadyConnected") }),
+  v.object({ status: v.literal("ready"), mount: v.literal(CONVEX_SELF_MOUNT) }),
+);
+const convexSelfResultValidator = v.union(
+  v.object({ status: v.literal("connected"), connection: v.string() }),
+  v.object({ status: v.literal("alreadyConnected") }),
+  v.object({ status: v.literal("refused"), reason: v.string() }),
+);
 const encodeExpiry = Schema.encodeSync(Schema.Struct({ expiresAt: Schema.OptionFromNullOr(Schema.Number) }));
-const refused = (reason: string): ImportPendingHandoffResult => ({
-  status: "refused",
+const refused = (reason: string) => ({
+  status: "refused" as const,
   reason,
 });
 
@@ -62,11 +77,7 @@ const deployingRequiredResources = ORGANIZATION_REQUIRED_RESOURCES.filter(({ dep
 const providesDeployingResource = (types: typeof ProvidedTypes.Type): boolean =>
   types.some(({ provider, type }) => deployingRequiredResources.some((required) => required.provider === provider && required.type === type));
 
-/**
- * First-deploy handoff functions for importing a newly created organization's pending `git-host` connector connection
- * claimed from `@jive-sh/server`. Both functions are strictly internal (callable only with the deployment's admin key
- * during `jive-organization cicd deploy`).
- */
+/** Internal functions for installing connections claimed from `@jive-sh/server` during deploy. */
 export const handoffFunctions = (input: {
   readonly organization: string;
   readonly installed: ReadonlyArray<InstalledConnector>;
@@ -76,7 +87,69 @@ export const handoffFunctions = (input: {
 }) => {
   const { organization, components, maybeRepositoryAccounts, records } = input;
 
+  // The claim happens between the query and the action. Read the connector again before using the claimed key.
+  const convexSelfTarget = async (ctx: InventoryReader) => {
+    const mount = CONVEX_SELF_MOUNT;
+    const maybeConnector = Array.findFirst(input.installed, (one) => one.mount === mount);
+    if (Option.isNone(maybeConnector)) return { status: "notInstalled" } as const;
+    const maybeAttached = findComponentFunction<"query">(components, { mount, module: "connection", name: "forOrganization" });
+    if (Option.isNone(maybeAttached)) return { status: "notInstalled" } as const;
+    const maybeOptions = findComponentFunction<"query">(components, { mount, module: "connection", name: "options" });
+    const maybeConnect = findComponentFunction<"action">(components, { mount, module: "connection", name: "connect" });
+    if (Option.isNone(maybeOptions) || Option.isNone(maybeConnect)) return { status: "unsupported" } as const;
+    try {
+      const attached = Schema.decodeUnknownSync(ConnectionMethods)(await ctx.runQuery(maybeAttached.value, { organization }));
+      if (attached.some(({ method }) => Option.contains(method, DEPLOYMENT_KEY_METHOD))) return { status: "alreadyConnected" } as const;
+      const options = Schema.decodeUnknownSync(ConnectionOptions)(await ctx.runQuery(maybeOptions.value, {}));
+      if (!options.some(({ id }) => id === DEPLOYMENT_KEY_METHOD)) return { status: "unsupported" } as const;
+      return { status: "ready", mount, system: maybeConnector.value.identity.system, connect: maybeConnect.value, attached } as const;
+    } catch {
+      // Convex also gives references for missing exports. A legacy connector may fail only when queried.
+      return { status: "unsupported" } as const;
+    }
+  };
+
   return {
+    pendingConvexSelfConnectionTarget: internalQuery({
+      args: {},
+      returns: convexSelfTargetValidator,
+      handler: async (ctx): Promise<Infer<typeof convexSelfTargetValidator>> => {
+        const target = await convexSelfTarget(ctx);
+        return target.status === "ready" ? { status: "ready", mount: target.mount } : target;
+      },
+    }),
+
+    connectConvexSelf: internalAction({
+      args: { method: v.string(), reach: v.array(v.string()), requested: v.array(requestedResourceValidator), blob: v.string() },
+      returns: convexSelfResultValidator,
+      handler: async (ctx, args): Promise<Infer<typeof convexSelfResultValidator>> => {
+        if (args.method !== DEPLOYMENT_KEY_METHOD) return refused("The Convex self-connection requires a deployment key.");
+        const target = await convexSelfTarget(ctx);
+        if (target.status === "alreadyConnected") return target;
+        if (target.status !== "ready") return refused("No installed Convex connector supports a deployment key.");
+        const { mount, system, connect, attached } = target;
+        const { method, reach, requested, blob } = args;
+        let answer: unknown;
+        try {
+          answer = await ctx.runAction(connect, { organization, method, reach, requested, blob });
+        } catch {
+          return refused("The Convex connector failed to connect.");
+        }
+        const maybeResult = decodeConnection(answer);
+        if (Option.isNone(maybeResult)) return refused("The Convex connector returned an unexpected response shape.");
+        const result = maybeResult.value;
+        if (result.status === "refused") return refused(safeConvexRefusal({ reason: result.reason, blob }));
+        if (attached.length === 0) {
+          try {
+            await records.nameConnection(ctx, { connector: system, mount, alias: "default", connectionId: `${mount}:${result.connection}` });
+          } catch {
+            // A server without connectorCliTables still keeps the connection.
+          }
+        }
+        return result;
+      },
+    }),
+
     /**
      * Checks whether any installed connector providing the organization's deploying `git-host` repository resource
      * already has a connection. Returns `{ status: "ready", connectors }` only when at least one matching connector is

@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, queryGeneric } from "convex/server";
 import { convexTest } from "convex-test";
-import { Array, Effect, Logger, Option, pipe, Redacted, Schema } from "effect";
+import { Array, Effect, Logger, Option, pipe, Redacted, Schema, Sink, Stream } from "effect";
+import { ChildProcessSpawner } from "effect/process";
 import { openCredential, sealCredential } from "jive-abstract-connector";
+import { convexIdentity } from "jive-connector-convex";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims";
 import { connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
-import { BunServices } from "@effect/platform-bun";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { DeploymentAccess } from "../src/deploy/connection-moves";
 import { CONNECTION_KEY_VARIABLE, connectConvexSelf, ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS, newConnectionKey } from "../src/deploy/convex-deployer";
 import type { IGitHubActionsIdTokens } from "../src/deploy/github-actions-id-token";
@@ -322,11 +322,152 @@ const selfConnection = {
   blob: JSON.stringify({ "server-url": "https://configured.convex.cloud", "deploy-key": "prod:configured|test-only" }),
 } as const;
 const redactedSelfConnection = { ...selfConnection, blob: Redacted.make(selfConnection.blob) };
+const selfArgs = { method: selfConnection.method, reach: selfConnection.reach, requested: selfConnection.requested, blob: selfConnection.blob };
+const ready = { status: "ready", mount: selfConnection.mount };
+const connected = { status: "connected", connection: "deployment" };
+
+describe("organization server Convex self-connection", () => {
+  const mount = selfConnection.mount;
+  const connector = { mount, identity: convexIdentity, requestedResources: true, modelGroups: false, movesFrom: [] };
+  const allComponents: Readonly<Record<string, object>> = componentsGeneric();
+  const start = ({ installed = true, components = allComponents, optionId = "deployment-key", connect = (): object => connected } = {}) => {
+    const attached: Array<object> = [];
+    const calls: Array<object> = [];
+    const functions = connectorFunctions({ ...CONNECTOR_DEFAULTS, organization: ORGANIZATION, installed: installed ? [connector] : [], components });
+    const app = convexTest(defineSchema(connectorCliTables), {
+      "./convex/_generated/api.ts": () => Promise.resolve({}),
+      "./convex/connectors.ts": () => Promise.resolve(functions),
+    });
+    app.registerComponent(mount, defineSchema({}), {
+      "./backendHostConvex/_generated/api.ts": () => Promise.resolve({}),
+      "./backendHostConvex/connection.ts": () =>
+        Promise.resolve({
+          forOrganization: queryGeneric((_ctx, { organization }: { organization: string }) => (organization === ORGANIZATION ? attached : [])),
+          options: queryGeneric({ args: {}, handler: () => [{ id: optionId }] }),
+          connect: actionGeneric((_ctx, args: Record<string, unknown>) => {
+            calls.push(args);
+            return connect();
+          }),
+        }),
+    });
+    return {
+      attached,
+      calls,
+      functions,
+      target: () => app.query(makeFunctionReference<"query">("connectors:pendingConvexSelfConnectionTarget"), {}),
+      connect: (args: Record<string, unknown> = selfArgs) => app.action(makeFunctionReference<"action">("connectors:connectConvexSelf"), args),
+      aliases: () => app.run(({ db }) => db.query("connectorConnectionAliases").withIndex("by_creation_time").take(2)),
+      seedDefault: () =>
+        app.run(({ db }) =>
+          db.insert("connectorConnectionAliases", {
+            organization: ORGANIZATION,
+            connector: "convex",
+            mount,
+            alias: "default",
+            connectionId: `${mount}:personal`,
+            createdAt: 1,
+          }),
+        ),
+    };
+  };
+
+  test("both exports are internal and the action accepts no caller-supplied organization", async () => {
+    const server = start();
+    for (const fn of [server.functions.pendingConvexSelfConnectionTarget, server.functions.connectConvexSelf]) {
+      expect(fn).toHaveProperty("isInternal", true);
+      expect(fn).not.toHaveProperty("isPublic", true);
+    }
+    await expect(server.connect({ ...selfArgs, organization: "other" })).rejects.toThrow();
+    expect(server.calls).toEqual([]);
+  });
+
+  test.each([
+    { name: "uninstalled", config: { installed: false }, status: "notInstalled" },
+    { name: "legacy", config: { optionId: "convex-account" }, status: "unsupported" },
+  ])("skips a $name connector even if the action is called directly", async ({ config, status }) => {
+    const server = start(config);
+    expect(await server.target()).toEqual({ status });
+    expect(await server.connect()).toMatchObject({ status: "refused" });
+    expect(server.calls).toEqual([]);
+  });
+
+  test.each([
+    { missing: "forOrganization", status: "notInstalled" },
+    { missing: "options", status: "unsupported" },
+    { missing: "connect", status: "unsupported" },
+  ])("will not claim or connect without connection:$missing", async ({ missing, status }) => {
+    const connection = Object.fromEntries(
+      ["forOrganization", "options", "connect"].filter((name) => name !== missing).map((name) => [name, makeFunctionReference(`connection:${name}`)]),
+    );
+    const server = start({ components: { [mount]: { connection } } });
+    expect(await server.target()).toEqual({ status });
+    expect(await server.connect()).toMatchObject({ status: "refused" });
+    expect(server.calls).toEqual([]);
+  });
+
+  test("connects under this organization and records the first connection as default", async () => {
+    const server = start();
+    expect(await server.target()).toEqual(ready);
+    expect(await server.connect()).toEqual(connected);
+    expect(server.calls).toEqual([{ organization: ORGANIZATION, ...selfArgs }]);
+    expect(await server.aliases()).toMatchObject([
+      { organization: ORGANIZATION, connector: "convex", mount, alias: "default", connectionId: "backendHostConvex:deployment" },
+    ]);
+  });
+
+  test("keeps the Convex account's default alias", async () => {
+    const server = start();
+    server.attached.push({ connection: "personal", method: "convex-account" });
+    await server.seedDefault();
+    const before = await server.aliases();
+    expect(await server.target()).toEqual(ready);
+    expect(await server.connect()).toEqual(connected);
+    expect(await server.aliases()).toEqual(before);
+  });
+
+  test("rechecks for a deployment key added during the claim, even alongside an older connection without a method", async () => {
+    const server = start();
+    server.attached.push({ connection: "legacy" });
+    expect(await server.target()).toEqual(ready);
+    server.attached.push({ connection: "other", method: "deployment-key" });
+    expect(await server.connect()).toEqual({ status: "alreadyConnected" });
+    expect(await server.target()).toEqual({ status: "alreadyConnected" });
+    expect(server.calls).toEqual([]);
+    expect(await server.aliases()).toEqual([]);
+  });
+
+  test("refuses another method before sending any credential", async () => {
+    const server = start();
+    expect(await server.connect({ ...selfArgs, method: "convex-account" })).toMatchObject({ status: "refused" });
+    expect(server.calls).toEqual([]);
+  });
+
+  test.each([
+    { name: "safe refusal", connect: () => ({ status: "refused", reason: "connecting took too long" }), reason: "connecting took too long" },
+    { name: "blob echo", connect: () => ({ status: "refused", reason: selfConnection.blob }), reason: "reason withheld" },
+    { name: "key echo", connect: () => ({ status: "refused", reason: "bad credential test-only" }), reason: "reason withheld" },
+    {
+      name: "exception",
+      connect: () => {
+        throw new Error(selfConnection.blob);
+      },
+      reason: "The Convex connector failed to connect.",
+    },
+    { name: "malformed reply", connect: () => ({ value: selfConnection.blob }), reason: "The Convex connector returned an unexpected response shape." },
+  ])("only returns safe diagnostics after a connector $name", async ({ connect, reason }) => {
+    const server = start({ connect });
+    expect(await server.connect()).toEqual({ status: "refused", reason });
+    expect(await server.aliases()).toEqual([]);
+  });
+});
 
 describe("deploy-time Convex self-connection", () => {
   const organization = "acme";
-  const maybeComponent = Option.some("backendHostConvex");
-  const deployment = (state: "absent" | "legacy" | "connected" | "account" | "empty" | "error" | "malformed" | "refused" | "echo") => {
+  const target = { maybeComponent: Option.none(), name: "connectors:pendingConvexSelfConnectionTarget", args: {} };
+  const action = { maybeComponent: Option.none(), name: "connectors:connectConvexSelf", args: selfArgs };
+  const deployment = (
+    state: "notInstalled" | "unsupported" | "alreadyConnected" | "wrongMount" | "noClaim" | "raced" | "ready" | "error" | "malformed" | "refused" | "echo",
+  ) => {
     const calls: Array<Parameters<DeploymentAccess["call"]>[0]> = [];
     const claims: Array<string> = [];
     const logs: Array<{ logLevel: string; message: unknown }> = [];
@@ -336,20 +477,19 @@ describe("deploy-time Convex self-connection", () => {
     const access: Pick<DeploymentAccess, "call"> = {
       *call(call) {
         calls.push(call);
-        if (state === "absent") return yield* Effect.fail(new Error("Component not found"));
-        if (call.name === "connection:forOrganization") {
-          if (state === "connected") return [{ connection: "existing", method: "deployment-key" }];
-          if (state === "account") return [{ connection: "personal", method: "convex-account" }];
-          return [];
+        if (call.name === target.name) {
+          if (state === "notInstalled" || state === "unsupported" || state === "alreadyConnected") return { status: state };
+          if (state === "wrongMount") return { status: "ready", mount: "other" };
+          return ready;
         }
-        if (call.name === "connection:options") return state === "legacy" ? [] : [{ id: "deployment-key" }];
-        if (call.name === "connection:connect") {
+        if (call.name === action.name) {
           if (state === "error") return yield* Effect.fail(new Error(`Rejected arguments: ${selfConnection.blob}`));
           if (state === "malformed") return { status: "unexpected", value: selfConnection.blob };
           if (state === "refused") return { status: "refused", reason: "connecting took too long", detail: selfConnection.blob };
           if (state === "echo") return { status: "refused", reason: "bad credential test-only" };
-          state = "connected";
-          return { status: "connected", connection: "new" };
+          if (state === "raced") return { status: "alreadyConnected" };
+          state = "alreadyConnected";
+          return connected;
         }
         return yield* Effect.fail(new Error("Unexpected admin call"));
       },
@@ -358,7 +498,7 @@ describe("deploy-time Convex self-connection", () => {
       ...NO_PENDING_HANDOFF,
       *claimConvexSelfConnection(input) {
         claims.push(input.organization);
-        return Option.some(redactedSelfConnection);
+        return state === "noClaim" ? Option.none() : Option.some(redactedSelfConnection);
       },
     };
     const deploy = () =>
@@ -376,40 +516,45 @@ describe("deploy-time Convex self-connection", () => {
     { state: "malformed", why: "unexpected response shape" },
     { state: "refused", why: "refused: connecting took too long" },
     { state: "echo", why: "refused: reason withheld" },
-  ] as const)("continues with one credential-free warning when connection:connect returns $state", async ({ state, why }) => {
+  ] as const)("continues with one credential-free warning when connectors:connectConvexSelf returns $state", async ({ state, why }) => {
     const { deploy, logs } = deployment(state);
     await deploy();
     expect(JSON.stringify(logs)).not.toContain("test-only");
     expect(logs).toEqual([{ logLevel: "Warn", message: [`Could not connect the organization to its own Convex deployment (${why}). Continuing deploy.`] }]);
   });
 
-  test.each([{ state: "absent" }, { state: "legacy" }, { state: "connected" }] as const)(
+  test.each([{ state: "notInstalled" }, { state: "unsupported" }, { state: "alreadyConnected" }, { state: "wrongMount" }] as const)(
     "does not claim a key when the connector is $state",
     async ({ state }) => {
       const { calls, claims, deploy } = deployment(state);
       await deploy();
       expect(claims).toEqual([]);
-      expect(calls.map(({ name }) => name)).toEqual(state === "legacy" ? ["connection:forOrganization", "connection:options"] : ["connection:forOrganization"]);
+      expect(calls).toEqual([target]);
     },
   );
 
-  test.each([{ state: "empty" }, { state: "account" }] as const)("connects once across two deploys starting with $state", async ({ state }) => {
-    const { calls, claims, deploy, logs } = deployment(state);
+  test("does not send an unavailable claim", async () => {
+    const { calls, claims, deploy, logs } = deployment("noClaim");
+    await deploy();
+    expect(claims).toEqual([organization]);
+    expect(calls).toEqual([target]);
+    expect(logs).toEqual([]);
+  });
+
+  test("treats alreadyConnected after claiming as success", async () => {
+    const { calls, deploy, logs } = deployment("raced");
+    await deploy();
+    expect(calls).toEqual([target, action]);
+    expect(logs).toEqual([]);
+  });
+
+  test("calls only root functions and connects once across two deploys", async () => {
+    const { calls, claims, deploy, logs } = deployment("ready");
     await deploy();
     await deploy();
     expect(logs).toEqual([]);
     expect(claims).toEqual([organization]);
-    const inventory = { maybeComponent, name: "connection:forOrganization", args: { organization } };
-    expect(calls).toEqual([
-      inventory,
-      { maybeComponent, name: "connection:options", args: {} },
-      {
-        maybeComponent,
-        name: "connection:connect",
-        args: { organization, method: "deployment-key", reach: [organization], requested: selfConnection.requested, blob: selfConnection.blob },
-      },
-      inventory,
-    ]);
+    expect(calls).toEqual([target, action, target]);
   });
 });
 
@@ -708,21 +853,32 @@ describe("deploy-time pending git-host handoff orchestration", () => {
     }
   });
 
+  const query = { identifier: "connectors.js:pendingConvexSelfConnectionTarget", functionType: "Query", visibility: { kind: "internal" } };
+  const action = { identifier: "connectors.js:connectConvexSelf", functionType: "Action", visibility: { kind: "internal" } };
+  const success = { status: "success", value: connected };
+  const selfPaths = ["connectors:pendingConvexSelfConnectionTarget", "connectors:connectConvexSelf"];
   test.each([
-    { status: "success", response: { status: "success", value: { status: "connected", connection: "deployment" } }, warnings: [] },
+    { status: "success", functions: [query, action], response: success, paths: selfPaths, warnings: [] },
+    { status: "missing action", functions: [query], response: success, paths: [], warnings: [] },
+    { status: "missing query", functions: [action], response: success, paths: [], warnings: [] },
+    { status: "public action", functions: [query, { ...action, visibility: { kind: "public" } }], response: success, paths: [], warnings: [] },
+    { status: "wrong query type", functions: [{ ...query, functionType: "Mutation" }, action], response: success, paths: [], warnings: [] },
     {
       status: "error",
+      functions: [query, action],
+      paths: selfPaths,
       response: { status: "error", errorMessage: selfConnection.blob, errorData: { code: selfConnection.blob } },
       warnings: [
-        "Could not connect the organization to its own Convex deployment (admin call failed: backendHostConvex's connection:connect failed (Convex error)). Continuing deploy.",
+        "Could not connect the organization to its own Convex deployment (admin call failed: connectors:connectConvexSelf failed (Convex error)). Continuing deploy.",
       ],
     },
-  ])("ConvexCliDeployer completes handoff, session sync and creator setup on Convex self-connection $status", async ({ response, warnings }) => {
+  ])("ConvexCliDeployer gates self-connection and completes setup on $status", async ({ functions, paths, response, warnings }) => {
     const logs: Array<string> = [];
     const logger = Logger.make(({ logLevel, message }) => {
       if (logLevel === "Warn") logs.push(String(message));
     });
     const adminPaths: Array<string> = [];
+    const selfClaims: Array<string> = [];
     const convexInvocations: Array<ReadonlyArray<string>> = [];
     const markedOrganizations: Array<string> = [];
     const realFetch = globalThis.fetch;
@@ -730,9 +886,8 @@ describe("deploy-time pending git-host handoff orchestration", () => {
       async (...args: Parameters<typeof fetch>) => {
         const body = Schema.decodeUnknownSync(Schema.Struct({ path: Schema.String }))(await new Request(...args).json());
         adminPaths.push(body.path);
-        if (body.path === "connection:forOrganization") return Response.json({ status: "success", value: [] });
-        if (body.path === "connection:options") return Response.json({ status: "success", value: [{ id: "deployment-key" }] });
-        if (body.path === "connection:connect") return Response.json(response);
+        if (body.path === "connectors:pendingConvexSelfConnectionTarget") return Response.json({ status: "success", value: ready });
+        if (body.path === "connectors:connectConvexSelf") return Response.json(response);
         if (body.path === "connectors:pendingGitHostHandoffTarget") {
           return Response.json({
             status: "success",
@@ -752,6 +907,7 @@ describe("deploy-time pending git-host handoff orchestration", () => {
     try {
       const functionSpec = JSON.stringify({
         functions: [
+          ...functions,
           {
             identifier: "connectors.js:pendingGitHostHandoffTarget",
             functionType: "Query",
@@ -771,9 +927,8 @@ describe("deploy-time pending git-host handoff orchestration", () => {
       });
       await Effect.runPromise(
         Effect.gen(function* () {
-          const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
           const spawner = ChildProcessSpawner.make((command) =>
-            Effect.gen(function* () {
+            Effect.sync(() => {
               if (command._tag !== "StandardCommand") throw new Error("expected command");
               const args = command.args.map(String);
               convexInvocations.push(args);
@@ -782,7 +937,20 @@ describe("deploy-time pending git-host handoff orchestration", () => {
               if (first === "env" && second === "list") answer = "CONNECTION_KEY";
               if (second === "connectors:serverEnvironment") answer = "[]";
               if (first === "function-spec") answer = functionSpec;
-              return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]));
+              const stdout = Stream.make(new TextEncoder().encode(answer));
+              return ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(1),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                stdin: Sink.drain,
+                stdout,
+                stderr: Stream.empty,
+                all: stdout,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+                unref: Effect.succeed(Effect.void),
+              });
             }),
           );
           const deployer = new ConvexCliDeployer(
@@ -796,7 +964,8 @@ describe("deploy-time pending git-host handoff orchestration", () => {
               *claimGitHostHandoff() {
                 return Option.some(claimed);
               },
-              *claimConvexSelfConnection() {
+              *claimConvexSelfConnection({ organization }) {
+                selfClaims.push(organization);
                 return Option.some(redactedSelfConnection);
               },
               *claimSessionSyncSetup() {
@@ -824,16 +993,11 @@ describe("deploy-time pending git-host handoff orchestration", () => {
               },
             ),
           );
-        }).pipe(Effect.provide(BunServices.layer), Effect.provide(Logger.layer([logger]))),
+        }).pipe(Effect.provide(Logger.layer([logger]))),
       );
       expect(logs).toEqual([...warnings]);
-      expect(adminPaths).toEqual([
-        "connectors:pendingGitHostHandoffTarget",
-        "connectors:importPendingHandoff",
-        "connection:forOrganization",
-        "connection:options",
-        "connection:connect",
-      ]);
+      expect(selfClaims).toEqual(paths.length === 0 ? [] : ["acme"]);
+      expect(adminPaths).toEqual(["connectors:pendingGitHostHandoffTarget", "connectors:importPendingHandoff", ...paths]);
       expect(convexInvocations).toContainEqual(["env", "set", SESSION_SYNC_SECRET_VARIABLE]);
       expect(convexInvocations).toContainEqual(["run", "teams:bootstrapAdmin", JSON.stringify({ account: "acc_creator_1" })]);
       expect(markedOrganizations).toEqual(["acme"]);
