@@ -675,6 +675,11 @@ export const buildOrganization = (input: {
           writeFileSync(target, file.contents);
           writtenPaths.add(file.path);
         }
+        const rootManifest = resolve(input.root, "package.json");
+        if (existsSync(rootManifest)) {
+          writeFileSync(join(distDir, "package.json"), readFileSync(rootManifest, "utf8"));
+          writtenPaths.add("package.json");
+        }
         if (Option.isSome(maybeExtensions)) {
           const sourceDir = resolve(input.root, maybeExtensions.value.directory);
           copyDirectoryFiles(sourceDir, join(distDir, "convex"), writtenPaths);
