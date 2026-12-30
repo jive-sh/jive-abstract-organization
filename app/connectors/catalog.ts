@@ -13,7 +13,7 @@ import {
   singleDeclarationOf,
   type ConnectOption,
 } from "./connect-declaration";
-import { ProvidedTypesWithPermissions, ResourceType, type ProvidedTypes } from "./connection-answers";
+import { ListedConnection, ProvidedTypesWithPermissions, type ProvidedTypes } from "./connection-answers";
 import type { InstalledConnector, InventoryReader } from "./inventory";
 import { neededForByResource, usedByConnection, type ConnectionUsageTarget } from "./usage";
 
@@ -28,6 +28,7 @@ export const discoveredConnectionValidator = v.object({
   id: v.string(),
   mount: v.string(),
   connectionId: v.string(),
+  method: v.optional(v.string()),
   account: v.object({ id: v.string(), name: v.string() }),
   expiresAt: v.union(v.number(), v.null()),
   enabled: v.array(requestedResourceValidator),
@@ -60,10 +61,9 @@ export type ProviderDefault = Infer<typeof providerDefaultValidator>;
 
 /** One account as its connector lists it (`connection.forOrganization`). */
 const AttachedAccount = Schema.Struct({
-  connection: Schema.String,
+  ...ListedConnection.fields,
   account: Schema.Struct({ id: Schema.String, name: Schema.String }),
   expiresAt: Schema.OptionFromOptionalNullOr(Schema.Number),
-  resources: Schema.OptionFromOptionalKey(Schema.Array(ResourceType)),
 });
 
 const Strings = Schema.mutable(Schema.Array(Schema.String));
@@ -309,7 +309,7 @@ export const readCatalog = async (
         })),
       })),
     );
-    const connections = attached.map(({ connection, account, expiresAt, resources }) => {
+    const connections = attached.map(({ connection, account, method, expiresAt, resources }) => {
       const named = nameConnection(connector, connection);
       const enabled = [...Option.getOrElse(resources, () => [])];
       active.push({ ...named, types, maybeProviders });
@@ -326,6 +326,7 @@ export const readCatalog = async (
         mount,
         connectionId: named.connectionId,
         account,
+        ...Record.getSomes({ method }),
         ...encodeExpiry({ expiresAt }),
         enabled,
       };

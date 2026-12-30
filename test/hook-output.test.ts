@@ -157,7 +157,6 @@ test("build-plan prints a strict BuildPlan with zero secrets for migrated manife
     expect(decodeBuildPlan(result.stdout)).toEqual({
       tasks: [{ id: "base", runsOn: "ubuntu-latest", requiredSecrets: [] }],
       ordering: "parallel",
-      assemble: { runsOn: "ubuntu-latest", requiredSecrets: [] },
     });
   }
 });
@@ -173,7 +172,6 @@ test("build-plan keeps build and assemble secret-free even when jive.organizatio
   expect(decodeBuildPlan(result.stdout)).toEqual({
     tasks: [{ id: "base", runsOn: "ubuntu-latest", requiredSecrets: [] }],
     ordering: "parallel",
-    assemble: { runsOn: "ubuntu-latest", requiredSecrets: [] },
   });
 });
 
@@ -187,7 +185,6 @@ test("build-plan honors legacy jive.cicd runsOn and runsOnPullRequests: false", 
   expect(decodeBuildPlan(commitResult.stdout)).toEqual({
     tasks: [{ id: "base", runsOn: ["self-hosted", "linux"], requiredSecrets: [] }],
     ordering: "parallel",
-    assemble: { runsOn: ["self-hosted", "linux"], requiredSecrets: [] },
   });
 
   const prResult = await runHook({

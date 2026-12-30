@@ -1,6 +1,6 @@
 import { actionGeneric, type ActionBuilder, type GenericActionCtx, type GenericDataModel } from "convex/server";
 import { v, type Infer } from "convex/values";
-import { Array, Option, Result, Schema } from "effect";
+import { Array, Option, Record, Result, Schema } from "effect";
 import { DEFAULT_CONNECTION_OPTION_ID } from "jive-abstract-connector";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import type { TeamAuthSettings } from "../teams/index";
@@ -182,6 +182,7 @@ export const connectFunctions = (
   ): Promise<ConnectResult> => {
     const { mount } = named.connector;
     const options = await readConnectOptions(ctx, components, named.connector);
+    let maybeForwardMethod = Option.none<string>();
     if (options.length === 0) {
       if (Option.isSome(maybeMethod) && maybeMethod.value !== DEFAULT_CONNECTION_OPTION_ID) {
         return refused(`${named.connector.identity.name} does not support connection option "${maybeMethod.value}".`);
@@ -192,6 +193,7 @@ export const connectFunctions = (
       if (!Option.contains(firstStep(resolved.success.option), "done")) {
         return refused("This connector uses interactive sign-in rather than a direct credential blob.");
       }
+      maybeForwardMethod = resolved.success.maybeForwardMethod;
     }
     const maybeConnect = findComponentFunction<"action">(components, { mount, module: "connection", name: "connect" });
     if (Option.isNone(maybeConnect)) return UNAVAILABLE;
@@ -199,6 +201,7 @@ export const connectFunctions = (
       organization,
       reach,
       blob,
+      ...Record.getSomes({ method: maybeForwardMethod }),
       requested: requested.length > 0 ? requested : await readProvided(ctx, mount),
     });
     const maybeConnected = Schema.decodeUnknownOption(Connected)(answer);
@@ -249,10 +252,7 @@ export const connectFunctions = (
         organization,
         ...(Object.keys(inputs).length === 0 ? {} : { inputs }),
         ...(requestedResources ? { requested } : {}),
-        ...Option.match(maybeForwardMethod, {
-          onNone: () => ({}),
-          onSome: (method) => ({ method }),
-        }),
+        ...Record.getSomes({ method: maybeForwardMethod }),
       }),
     );
     if (started.status === "refused") return refused(started.reason);

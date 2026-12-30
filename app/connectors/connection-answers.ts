@@ -21,6 +21,13 @@ export const ProvidedTypesWithPermissions = Schema.Array(
 /** What a connector's `connection.forOrganization` answers, as far as naming each of the organization's connections goes. */
 export const AttachedConnections = Schema.Array(Schema.Struct({ connection: Schema.String }));
 
+/** Connection details shared by the app's groups and the CLI's catalog. Older connectors may omit the method and resources. */
+export const ListedConnection = Schema.Struct({
+  connection: Schema.String,
+  method: Schema.OptionFromOptionalKey(Schema.String),
+  resources: Schema.OptionFromOptionalKey(Schema.Array(ResourceType)),
+});
+
 /** A connector's refusal, in its own words. */
 export const Refused = Schema.Struct({
   status: Schema.Literal("refused"),

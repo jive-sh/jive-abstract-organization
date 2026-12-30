@@ -135,7 +135,7 @@ describe("PackageJsonSchema", () => {
 });
 
 describe("computeBuildPlan", () => {
-  test("emits a strict BuildPlan with base task and secret-free assemble for migrated manifests", async () => {
+  test("emits a strict BuildPlan with only the base task for migrated manifests", async () => {
     const packageJson = await Effect.runPromise(decodePackageJson(JSON.stringify(BASE_PACKAGE_JSON)));
     for (const maybeContext of [Option.none(), Option.some(MAIN_COMMIT), Option.some(PULL_REQUEST)]) {
       const plan = computeBuildPlan({ packageJson, maybeContext });
@@ -143,7 +143,6 @@ describe("computeBuildPlan", () => {
       expect(decodeBuildPlanStrict(encoded)).toEqual({
         tasks: [{ id: "base", runsOn: "ubuntu-latest", requiredSecrets: [] }],
         ordering: "parallel",
-        assemble: { runsOn: "ubuntu-latest", requiredSecrets: [] },
       });
     }
   });
@@ -161,7 +160,6 @@ describe("computeBuildPlan", () => {
     expect(decodeBuildPlanStrict(commitEncoded)).toEqual({
       tasks: [{ id: "base", runsOn: { group: "jive-runners", labels: ["linux-x64"] }, requiredSecrets: [] }],
       ordering: "parallel",
-      assemble: { runsOn: { group: "jive-runners", labels: ["linux-x64"] }, requiredSecrets: [] },
     });
 
     const prEncoded = await Effect.runPromise(encodeBuildPlan(computeBuildPlan({ packageJson, maybeContext: Option.some(PULL_REQUEST) })));

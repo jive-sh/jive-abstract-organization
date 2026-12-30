@@ -74,6 +74,16 @@ describe("what a person is told", () => {
     });
   });
 
+  test("reports each connection's method in the catalog only when supplied by its connector", async () => {
+    const accounts = [{ ...account("m-1"), method: "personal-account" }, { ...account("m-2"), method: "jive-app" }, account("m-3")];
+    const server = await start({ ...withMaple({ ...maple, accounts }), installed: [MAPLE] });
+    const discovered = await server.owner.discover();
+    expect(discovered).toMatchObject({
+      connectors: [{ connections: [{ id: "m-1", method: "personal-account" }, { id: "m-2", method: "jive-app" }, { id: "m-3" }] }],
+    });
+    expect(discovered).not.toHaveProperty("connectors.0.connections.2.method");
+  });
+
   test("is that a member may read it and not manage it", async () => {
     expect(await (await start(SERVER)).member.discover()).toMatchObject({ status: "discovered", canManage: false });
   });

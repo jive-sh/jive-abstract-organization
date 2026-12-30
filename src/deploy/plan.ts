@@ -176,10 +176,6 @@ export function computeBuildPlan(input: { readonly packageJson: PackageJson; rea
   return {
     tasks: [{ id: BASE_BUILD_TARGET, runsOn, requiredSecrets: [] }],
     ordering: "parallel",
-    assemble: {
-      runsOn,
-      requiredSecrets: [],
-    },
   };
 }
 

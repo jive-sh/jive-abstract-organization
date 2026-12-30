@@ -251,7 +251,7 @@ no function here.
 | `completeSetupStep` | public action, `{ connectionId, step }` | Owner-only: has the account's connector check one setup step at its own system and record it, only on this organization's account and only when the system confirms it. Refused when the organization has no passkey for an `OrganizationPasskey` step's site, or no initialized SSH key for an `OrganizationSshKey` step (whose `sshPublicKey` is passed from `keys:_keyState`) |
 | `markPasskeyVerified` | public mutation, `{ connectionId }` | What apps before 0.76.0 call. It took the owner's word, so it now completes nothing and answers that Jive needs an update |
 | `discover` | public query, `{}` (also `POST /ci/connectors/discover`) | Read-only generic schema and connection discovery: returns installed connectors, their live `connection.schema` (falling back to `connection.types` on pre-`0.12.0` connectors) with `neededFor` on each resource type, active `<connector>.<id>` connections with `usedBy`, per-provider effective defaults (`configured` or `first-connected`), and visible bindings (CI jobs see only bindings for their own repository) |
-| `connect` | public action, `{ connector, id?, inputs?, requested?, blob?, reach? }` | Owner-only: if `<connector>` is not installed yet, initiates installing `jive-connector-<connector>` through `dependencies:add` (returning `{ status: "installing", ... }`, idempotently reporting `alreadyPending: true` while deploying); once installed, starts a device-code sign-in or completes a direct `blob` connect under `<connector>.<id>` (defaulting `id` to `"default"`, supporting multiple accounts per connector) |
+| `connect` | public action, `{ connector, id?, method?, inputs?, requested?, blob?, reach? }` | Owner-only: if `<connector>` is not installed yet, initiates installing `jive-connector-<connector>` through `dependencies:add` (returning `{ status: "installing", ... }`, idempotently reporting `alreadyPending: true` while deploying); once installed, starts a device-code sign-in or completes a direct `blob` connect under `<connector>.<id>` (defaulting `id` to `"default"`, supporting multiple accounts per connector) |
 | `pollConnect` | public action, `{ connector, requestId, id? }` | Owner-only: polls a device-code `connect` request and records the `<connector>.<id>` alias on completion |
 | `disconnect` | public action, `{ connection?, connectionId?, forgetUnreadable? }` | Owner-only: disconnects a connection addressed by `<connector>.<id>` or legacy `<mount>:<id>`, cleaning up its stored alias and any default pointing to it |
 | `on` | public action, `{ provider, resource, action, connector?, workflow?, args? }` (also `POST /ci/connectors/on`) | Generic `<resource-provider>.<resource> <action>` dispatch: resolves the target connection by precedence (explicit `connector` override > organization binding for calling repository or workflow > organization default for `<provider>`), reads `<module>.<action>` from the connector's live `connection.schema`, enforces `resourceFunctionOf` (refusing `setup`, which runs only through `connectors:runDeploySetup`), and invokes the connector under the caller's verified holder (`account:<account>`, deploy `repository:<repoId>`, or narrow CI `ci-job:<repoId>`). Verified CI jobs (`job` or `ci-job`) calling `observability.metric` `ingestBatch` with `args.id === "cicd"` on a connection resolved via repository binding or org default (not an explicit override) are authorized via an ephemeral single-call `ci-telemetry:<uuid>` grant scoped strictly to `{ resourceType: "metric", instance: "cicd", permission: "ingest" }` and revoked in `finally` |
@@ -269,6 +269,9 @@ Organizations spreading `...connectorCliTables` into `src/convex/schema.ts` and 
   calls `dependencies:add` for `jive-connector-<connector>`, returning `{ status: "installing", package, version, commit,
   repository, alreadyPending }`. Once the organization's pipeline deploys the commit, calling `connect` initiates or
   completes connecting the account under `<connector>.<id>`.
+- **Sign-in method.** When a connector offers several sign-in options, pass the chosen option's `id` as `method` to
+  `connect`. This works for both device sign-in and direct credentials. The `groups` and `discover` queries return
+  `method` on each connection when the connector reports it. Older connections may omit the field.
 - **Multiple accounts per connector (`<connector>.<id>`):** `connectorConnectionAliases` maps each active connection to
   its organization-chosen `<id>` (defaulting to `"default"` on first connect). Connecting a second account activates
   additional accounts when supported and refuses duplicate active aliases. `disconnect` accepts either `<connector>.<id>`
@@ -1098,8 +1101,8 @@ An organization package names its Jive organization in `jive.organization.name`,
 `@jive-sh/server` when the organization was created, never in the manifest, and the package needs no secret for it.
 
 - `jive-organization cicd build-plan` validates `package.json` and prints the plan-driven `BuildPlan` JSON on stdout
-  (`{ tasks: [{ id: "base", runsOn, requiredSecrets: [] }], ordering: "parallel", assemble: { runsOn, requiredSecrets: [] } }`),
-  passing zero secrets to build, audit, and assemble jobs.
+  (`{ tasks: [{ id: "base", runsOn, requiredSecrets: [] }], ordering: "parallel" }`).
+  The shared pipeline assembles the build outputs. Build, audit, and assembly require no secrets.
 - `jive-organization cicd deploy-plan`:
   - **Unified mode (`JIVE_DEPLOY_ENVIRONMENT` unset):** reads `JIVE_PIPELINE_CONTEXT`; on non-deploying runs (pull
     requests and non-`main` branches unless legacy `jive.cicd` enables them), prints `{ "tasks": [], "ordering": ... }`

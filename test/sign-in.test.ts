@@ -113,6 +113,7 @@ interface Call {
 type Settings = Omit<Parameters<typeof connectorFunctions>[0], "organization" | "installed" | "components">;
 interface Server {
   readonly installed: ReadonlyArray<InstalledConnector>;
+  readonly githubAccounts: ReadonlyArray<object>;
   /** What the organization's app gives `connectorFunctions` beside its connectors. */
   readonly settings: Settings;
   /** What each connector answers to `connection.request`, `deviceSignIn.poll` and `deviceSignIn.present`. */
@@ -124,6 +125,7 @@ interface Server {
 }
 const SERVER: Server = {
   installed: [GITHUB, DIGITALOCEAN, CLOUDFLARE, JIRA],
+  githubAccounts: [{ connection: "g1", account: { id: "1", name: "alex-gh" }, expiresAt: NULL, resources: [repository] }],
   settings: CONNECTOR_DEFAULTS,
   request: { status: "ready", warning: "Can read repositories." },
   poll: { status: "pending", pollAfterMs: 7000 },
@@ -173,9 +175,7 @@ const start = (server: Server) => {
         Promise.resolve({
           types: queryGeneric({ args: {}, handler: () => Option.getOrElse(Record.get(PROVIDES, mount), () => [{ provider: "other", type: "thing" }]) }),
           forOrganization: queryGeneric((_ctx, { organization }: { readonly organization: string }) =>
-            mount === "gitHostGithub" && organization === ORGANIZATION
-              ? [{ connection: "g1", account: { id: "1", name: "alex-gh" }, expiresAt: NULL, resources: [repository] }]
-              : [],
+            mount === "gitHostGithub" && organization === ORGANIZATION ? server.githubAccounts : [],
           ),
           schema: queryGeneric({ args: {}, handler: () => [repositorySchema] }),
           ...Object.fromEntries(Array.fromOption(Record.get(server.optionsByMount, mount)).map((handler) => ["options", queryGeneric({ args: {}, handler })])),
@@ -293,6 +293,34 @@ describe("the organization's connectors, grouped", () => {
         ],
       },
     ]);
+  });
+
+  test("lists each connection's method and omits it when the connector reports none", async () => {
+    const groups = await start({
+      ...SERVER,
+      installed: [GITHUB],
+      githubAccounts: [
+        ...SERVER.githubAccounts,
+        { connection: "g2", account: { id: "2", name: "team" }, method: "jive-app" },
+        { connection: "g3", account: { id: "3", name: "alex" }, method: "personal-account" },
+      ],
+    }).member.groups();
+    expect(groups).not.toHaveProperty("categories.0.connectors.0.connections.0.method");
+    expect(groups).toMatchObject({
+      categories: [
+        {
+          connectors: [
+            {
+              connections: [
+                { connectionId: "gitHostGithub:g1" },
+                { connectionId: "gitHostGithub:g2", method: "jive-app" },
+                { connectionId: "gitHostGithub:g3", method: "personal-account" },
+              ],
+            },
+          ],
+        },
+      ],
+    });
   });
 
   test("lists enabled resources separately and passes only the owner's selected resources to a new sign-in", async () => {

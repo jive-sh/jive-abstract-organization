@@ -118,6 +118,18 @@ describe("connecting with a credential", () => {
   });
 
   test.each([
+    { name: "no method for a legacy default", args: { method: "default" }, server: EMPTY, passed: given, as: "default" },
+    {
+      name: "the sole live credential method when the caller omits it",
+      args: {},
+      server: withDatadog({
+        ...datadog,
+        accounts: [],
+        maybeOptions: Option.some(() => [{ id: "api-token", label: "API token", description: "Use a token.", inputs: [], steps: [{ kind: "done" }] }]),
+      }),
+      passed: { ...given, method: "api-token" },
+      as: "default",
+    },
     {
       name: "the name, resources and reach the owner gave",
       args: { id: "eu", requested: [METRIC], reach: ["eu-1"] },
@@ -354,7 +366,11 @@ describe("starting a sign-in by device code", () => {
     const credWithBlob = await connect(multiServer, { method: "api-token", blob: "secret-token" });
     expect(credWithBlob.answer).toMatchObject({ status: "connected", connector: "maple" });
     expect(credWithBlob.calls).toEqual([
-      { mount: "observabilityMaple", name: "connect", args: { organization: ORGANIZATION, reach: ["*"], blob: "secret-token", requested: [MONITOR, METRIC] } },
+      {
+        mount: "observabilityMaple",
+        name: "connect",
+        args: { organization: ORGANIZATION, reach: ["*"], blob: "secret-token", method: "api-token", requested: [MONITOR, METRIC] },
+      },
     ]);
 
     const interactiveWithBlob = await connect(multiServer, { method: "jive-app", blob: "secret-token" });

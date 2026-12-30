@@ -32,7 +32,7 @@ import {
   type ConnectDeclaration,
   type ConnectOption,
 } from "./connect-declaration";
-import { ProvidedTypesWithPermissions, Refused, ResourceType } from "./connection-answers";
+import { ListedConnection, ProvidedTypesWithPermissions, Refused } from "./connection-answers";
 import { DevicePoll, DeviceStart, DeviceStarted, deviceStepOf, deviceStepValidator } from "./device-sign-in";
 import type { InstalledConnector } from "./inventory";
 import { passkeySetupOf, passkeySetupValidator, SetupStep } from "./passkey";
@@ -73,6 +73,7 @@ const resourcePermission = v.object({
 });
 const linkedConnector = v.object({
   connectionId: v.string(),
+  method: v.optional(v.string()),
   accountName: v.union(v.string(), v.null()),
   /** The connection's resources, or null while nothing lists them: no connector's listing runs here yet, so the app shows them as unknown. */
   resources: v.union(
@@ -133,9 +134,8 @@ type ResourcePermission = Infer<typeof resourcePermission>;
 
 /** One account as its connector lists it (`connection.forOrganization`). One older than jive-abstract-connector 0.14.0 says no status and no setup. */
 const AttachedAccount = Schema.Struct({
-  connection: Schema.String,
+  ...ListedConnection.fields,
   account: Schema.Struct({ name: Schema.String }),
-  resources: Schema.OptionFromOptionalKey(Schema.Array(ResourceType)),
   status: Schema.OptionFromOptionalKey(
     Schema.Union([
       Schema.Struct({ _tag: Schema.Literal("Connected") }),
@@ -168,7 +168,7 @@ const encodeUnknownResources = Schema.encodeSync(Schema.Struct({ resources: Sche
 
 const linkedConnectorOf = (
   mount: string,
-  { connection, account, resources, status, setup }: typeof AttachedAccount.Type,
+  { connection, account, method, resources, status, setup }: typeof AttachedAccount.Type,
   maybeOrgSshPublicKey: Option.Option<string>,
   usedBy: Array<string>,
 ): LinkedConnector => {
@@ -181,6 +181,7 @@ const linkedConnectorOf = (
     ...encodeUnknownResources({ resources: Option.none() }),
     enabled: [...Option.getOrElse(resources, () => [])],
     usedBy,
+    ...Record.getSomes({ method }),
     ...Record.getSomes({ status }),
     ...Record.getSomes({
       setup: Option.map(maybeSetup, (steps) => encodeSetup([...steps])),
