@@ -9,6 +9,7 @@ import {
 import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE, sourceRepositoryOf } from "../shared/source-repository";
 import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
+import { ConvexError } from "convex/values";
 import { Array, Context, Data, Effect, Option, pipe, Predicate, Redacted, Result, Schema } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared/organization-ci";
@@ -91,6 +92,11 @@ const Connected = Schema.Union([
 const ConnectionMethods = Schema.Array(Schema.Struct({ method: Schema.OptionFromOptionalKey(Schema.String) }));
 const ConnectionOptions = Schema.Array(Schema.Struct({ id: Schema.String }));
 
+// Convex can echo the entire request in both the error message and its data.
+class AdminCallFailed extends Data.TaggedError("AdminCallFailed")<{ readonly message: string }> {}
+
+const decodeCredentialFields = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)));
+
 /** Use the deployed component directly so existing organizations need no new app exports. */
 export function* connectConvexSelf(input: {
   readonly organization: string;
@@ -117,7 +123,8 @@ export function* connectConvexSelf(input: {
   const maybeClaim = yield* handoff.claimConvexSelfConnection({ organization });
   if (Option.isNone(maybeClaim)) return;
   const { method, reach, requested, blob } = maybeClaim.value;
-  const maybeResult = yield* pipe(
+  const warn = (why: string) => Effect.logWarning(`Could not connect the organization to its own Convex deployment (${why}). Continuing deploy.`);
+  const call = yield* Effect.result(
     Effect.gen(() =>
       access.call({
         maybeComponent,
@@ -125,11 +132,18 @@ export function* connectConvexSelf(input: {
         args: { organization, method, reach, requested, blob: Redacted.value(blob) },
       }),
     ),
-    Effect.flatMap(Schema.decodeUnknownEffect(Connected)),
-    Effect.option,
   );
-  if (!Option.exists(maybeResult, ({ status }) => status === "connected")) {
-    yield* Effect.logWarning("Could not connect the organization to its own Convex deployment. Continuing deploy.");
+  if (Result.isFailure(call)) {
+    return yield* warn(`admin call failed: ${call.failure instanceof AdminCallFailed ? call.failure.message : "call_failed"}`);
+  }
+  const result = yield* Effect.result(Schema.decodeUnknownEffect(Connected)(call.success));
+  if (Result.isFailure(result)) return yield* warn("unexpected response shape");
+  if (result.success.status === "refused") {
+    // The connector declares fixed reasons. Withhold even a partial key echo from an unexpected implementation.
+    const { reason } = result.success;
+    const maybeFields = decodeCredentialFields(Redacted.value(blob));
+    const safe = Option.exists(maybeFields, (fields) => Object.values(fields).every((value) => value.split("|").every((part) => !reason.includes(part))));
+    yield* warn(`refused: ${safe && !/prod:|[|\r\n]/.test(reason) ? reason : "reason withheld"}`);
   }
 }
 
@@ -423,7 +437,10 @@ export class ConvexCliDeployer implements IConvexDeployer {
       *call({ maybeComponent, name, args }) {
         return yield* Effect.tryPromise({
           try: () => runAsAdmin({ url: target.url, key }, { maybeComponent, name, args }),
-          catch: () => new Error(`${Option.match(maybeComponent, { onNone: () => "", onSome: (component) => `${component}'s ` })}${name} failed`),
+          catch: (error) => {
+            const prefix = Option.match(maybeComponent, { onNone: () => "", onSome: (component) => `${component}'s ` });
+            return new AdminCallFailed({ message: `${prefix}${name} failed${error instanceof ConvexError ? " (Convex error)" : ""}` });
+          },
         });
       },
     };
