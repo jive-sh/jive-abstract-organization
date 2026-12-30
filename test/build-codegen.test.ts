@@ -248,6 +248,7 @@ describe("buildOrganization", () => {
     expect(built.generated).toBe(true);
     expect(built.fileCount).toBeGreaterThanOrEqual(15);
     expect(await Bun.file(join(appDir, "dist/convex.json")).text()).toContain('"functions": "convex"');
+    expect(await Bun.file(join(appDir, "dist/package.json")).text()).toContain('"example-jive-organization"');
     expect(await Bun.file(join(appDir, "dist/convex/convex.config.ts")).text()).toContain("backendHostConvex");
     expect(await Bun.file(join(appDir, "dist/convex/convex.config.ts")).text()).toContain("github");
   });
