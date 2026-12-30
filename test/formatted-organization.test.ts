@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Option, Record, Result, Schema } from "effect";
-import { currentEnvironment } from "jive-abstract-library";
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,11 +22,8 @@ const format = async (files: SourceFiles, ...flags: ReadonlyArray<string>) => {
   const folder = mkdtempSync(join(scratch, "files-"));
   for (const [path, text] of Object.entries(files)) await Bun.write(join(folder, path), text);
   const run = Bun.spawnSync(
-    [join(library, "bin/jive-library"), `--config=${join(library, "bunfig.toml")}`, "fmt", "--no-script", "--no-config", "--no-editorconfig", ...flags, "."],
-    {
-      cwd: folder,
-      env: { ...currentEnvironment(), BUN_BE_BUN: "1" },
-    },
+    [process.execPath, `--config=${join(library, "bunfig.toml")}`, "fmt", "--no-script", "--no-config", "--no-editorconfig", ...flags, "."],
+    { cwd: folder },
   );
   const read = (path: string) => readFileSync(join(folder, path), "utf8");
   return { exitCode: run.exitCode, said: `${run.stdout.toString()}${run.stderr.toString()}`, files: Record.map(files, (_text, path) => read(path)) };
