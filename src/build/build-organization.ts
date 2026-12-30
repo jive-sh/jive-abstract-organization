@@ -19,7 +19,13 @@ import type {
 } from "../shared/organization-declaration";
 import { validateOrganizationDefinition } from "../shared/organization-definition";
 import { isOrgCapability, type OrgCapability } from "../shared/organization-permissions";
-import { generateConvexApp, type BuildConnectorSpec, type BuildOrganizationSpec, type BuildWorkflowPackageSpec } from "./generate-convex";
+import {
+  generateConvexApp,
+  type BuildConnectorSpec,
+  type BuildOrganizationSpec,
+  type BuildWorkflowPackageSpec,
+  type BuildWorkflowReview,
+} from "./generate-convex";
 
 /** Standard Alchemy-style entrypoint of an organization package. */
 export const ORGANIZATION_ENTRYPOINT_PATH = "src/index.ts";
@@ -60,9 +66,21 @@ const connectors = Array.isArray(def.connectors)
 const workflowEntries = Array.isArray(def.workflows)
   ? def.workflows.map((w) => {
       const pkg = optVal(w.package);
+      const rev = optVal(w.maybeReview);
       return {
         name: w.name,
         packageName: pkg.present && pkg.value && typeof pkg.value.name === "string" ? pkg.value.name : "",
+        review:
+          rev.present && rev.value && typeof rev.value.step === "string"
+            ? {
+                present: true,
+                step: rev.value.step,
+                revision: rev.value.revision,
+                approval: rev.value.approval,
+                rejection: rev.value.rejection,
+                failure: rev.value.failure,
+              }
+            : { present: false },
       };
     })
   : [];
@@ -328,6 +346,18 @@ const ExtractedTeamSchema = Schema.Struct({
   resourceGrants: Schema.Array(ExtractedGrantSchema),
 });
 
+const WorkflowReviewOptSchema = Schema.Union([
+  Schema.Struct({ present: Schema.Literal(false) }),
+  Schema.Struct({
+    present: Schema.Literal(true),
+    step: Schema.String,
+    revision: Schema.String,
+    approval: Schema.String,
+    rejection: Schema.String,
+    failure: Schema.String,
+  }),
+]);
+
 const ExtractOutputSchema = Schema.Union([
   Schema.Struct({ status: Schema.Literal("missing") }),
   Schema.Struct({
@@ -337,7 +367,7 @@ const ExtractOutputSchema = Schema.Union([
       name: Schema.String,
       connectors: Schema.Array(ExtractedConnectorSchema),
       workflowNames: Schema.Array(Schema.String),
-      workflowEntries: Schema.Array(Schema.Struct({ name: Schema.String, packageName: Schema.String })),
+      workflowEntries: Schema.Array(Schema.Struct({ name: Schema.String, packageName: Schema.String, review: WorkflowReviewOptSchema })),
       resources: Schema.Array(ExtractedResourceSchema),
       teams: Schema.Array(ExtractedTeamSchema),
       workers: WorkersOptSchema,
@@ -491,9 +521,21 @@ export const buildOrganization = (input: {
       });
     }
 
+    const installedWorkflowsOverridden = extracted.extensions.present && extracted.extensions.overrideModules.includes("installedWorkflows");
     const byWorkflowPkg = new Map<string, Array<string>>();
+    const workflowReviews: Record<string, BuildWorkflowReview> = {};
     for (const entry of extracted.workflowEntries) {
+      if (entry.review.present) {
+        workflowReviews[entry.name] = {
+          step: entry.review.step,
+          revision: entry.review.revision,
+          approval: entry.review.approval,
+          rejection: entry.review.rejection,
+          failure: entry.review.failure,
+        };
+      }
       if (entry.packageName.trim().length === 0) {
+        if (installedWorkflowsOverridden) continue;
         return yield* Effect.fail(
           new Error(
             `Workflow ${JSON.stringify(entry.name)} in ${ORGANIZATION_ENTRYPOINT_PATH} has no package metadata; import workflows from an installed \`jive-agentic-workflow-*\` package.`,
@@ -595,6 +637,7 @@ export const buildOrganization = (input: {
       connectors,
       workflowNames: extracted.workflowNames,
       workflowPackages,
+      workflowReviews,
       snapshot,
       maybeWorkers,
       maybeCompute,

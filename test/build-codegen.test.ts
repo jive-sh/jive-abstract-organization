@@ -43,6 +43,7 @@ const baseSpec = (): BuildOrganizationSpec => ({
   ],
   workflowNames: [],
   workflowPackages: [],
+  workflowReviews: {},
   snapshot: {
     name: "acme",
     workflowNames: [],
@@ -113,6 +114,9 @@ describe("generateConvexApp", () => {
       ...baseSpec(),
       workflowNames: ["skillRefinement"],
       workflowPackages: [{ packageName: "jive-agentic-workflow-skill-refinement", workflowNames: ["skillRefinement"] }],
+      workflowReviews: {
+        skillRefinement: { step: "judge", revision: "draftAgain", approval: "winner", rejection: "noWinner", failure: "failed" },
+      },
       maybeWorkers: Option.some({
         ...ORGANIZATION_WORKERS_DEFAULTS,
         workWorkflows: ["skillRefinement"],
@@ -128,6 +132,8 @@ describe("generateConvexApp", () => {
     });
     expect(files.has("convex/platform.ts")).toBe(true);
     expect(contentOf(files, "convex/installedWorkflows.ts")).toContain('import { workflows as wf_0 } from "jive-agentic-workflow-skill-refinement/workflows";');
+    expect(contentOf(files, "convex/installedWorkflows.ts")).toContain("maybeReview: Option.some");
+    expect(contentOf(files, "convex/installedWorkflows.ts")).toContain('"step": "judge"');
     expect(contentOf(files, "convex/workers.ts")).toContain("export const withdrawTask = internalMutation(");
     expect(contentOf(files, "convex/workers.ts")).toContain('endState: v.literal("retracted")');
     expect(contentOf(files, "convex/http.ts")).toContain('path: "/worker/feedback/retract"');
@@ -157,6 +163,7 @@ describe("generateConvexApp", () => {
     });
     expect(files.has("convex/compute.ts")).toBe(true);
     expect(files.has("convex/computeLauncher.ts")).toBe(false);
+    expect(contentOf(files, "convex/workflows.ts")).toContain("otherUses: [machineLaunchUses],");
     expect(files.has("convex/repositoryAccounts.ts")).toBe(true);
     expect(files.has("convex/proposals.ts")).toBe(true);
     expect(contentOf(files, "convex/schema.ts")).toContain('import { extraTables } from "./extraTables";');

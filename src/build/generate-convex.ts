@@ -27,12 +27,22 @@ export interface BuildWorkflowPackageSpec {
   readonly workflowNames: ReadonlyArray<string>;
 }
 
+/** Optional review transition config attached to a workflow in `src/index.ts`. */
+export interface BuildWorkflowReview {
+  readonly step: string;
+  readonly revision: string;
+  readonly approval: string;
+  readonly rejection: string;
+  readonly failure: string;
+}
+
 /** Complete serializable build specification extracted from an organization's `src/index.ts`. */
 export interface BuildOrganizationSpec {
   readonly name: string;
   readonly connectors: ReadonlyArray<BuildConnectorSpec>;
   readonly workflowNames: ReadonlyArray<string>;
   readonly workflowPackages: ReadonlyArray<BuildWorkflowPackageSpec>;
+  readonly workflowReviews: Readonly<Record<string, BuildWorkflowReview>>;
   readonly snapshot: SerializedOrganizationSnapshot;
   readonly maybeWorkers: Option.Option<OrganizationWorkersConfig>;
   readonly maybeCompute: Option.Option<OrganizationComputeConfig>;
@@ -139,21 +149,39 @@ const renderInstalledWorkflows = (spec: BuildOrganizationSpec): string => {
       "",
     ].join("\n");
   }
+  const hasReviews = Object.keys(spec.workflowReviews).length > 0;
   const imports: Array<string> = [];
   const selectors: Array<string> = [];
   const spreads: Array<string> = [];
   for (const [index, pkg] of spec.workflowPackages.entries()) {
     imports.push(`import { workflows as wf_${index} } from ${JSON.stringify(`${pkg.packageName}/workflows`)};`);
     selectors.push(`const selected_${index}: ReadonlySet<string> = new Set(${JSON.stringify(pkg.workflowNames)});`);
-    spreads.push(`  ...wf_${index}.filter((workflow) => selected_${index}.has(workflow.name)),`);
+    spreads.push(
+      hasReviews
+        ? `  ...wf_${index}.filter((workflow) => selected_${index}.has(workflow.name)).map(withReview),`
+        : `  ...wf_${index}.filter((workflow) => selected_${index}.has(workflow.name)),`,
+    );
   }
+  const reviewBlock = hasReviews
+    ? [
+        `const workflowReviews: Readonly<Record<string, { readonly step: string; readonly revision: string; readonly approval: string; readonly rejection: string; readonly failure: string }>> = ${Formatter.formatJson(spec.workflowReviews, { space: 2 })};`,
+        "const withReview = <Workflow extends OrganizationWorkflow>(workflow: Workflow): OrganizationWorkflow =>",
+        "  Option.match(Record.get(workflowReviews, workflow.name), {",
+        "    onNone: () => workflow,",
+        "    onSome: (review) => ({ ...workflow, maybeReview: Option.some(review) }),",
+        "  });",
+        "",
+      ]
+    : [];
   return [
     HEADER,
+    ...(hasReviews ? ['import { Option, Record } from "effect";'] : []),
     'import type { OrganizationWorkflow } from "jive-abstract-organization/app/index.js";',
     ...imports,
     "",
     ...selectors,
     "",
+    ...reviewBlock,
     "export const workflows: ReadonlyArray<OrganizationWorkflow> = [",
     ...spreads,
     "];",
@@ -312,7 +340,7 @@ const renderConnectors = (spec: BuildOrganizationSpec): string => {
   return [
     HEADER,
     'import { componentsGeneric } from "convex/server";',
-    ...(hasRepoAccounts ? ['import { Formatter, Option } from "effect";'] : []),
+    ...(hasRepoAccounts ? ['import { Option } from "effect";'] : []),
     'import { CONNECTOR_DEFAULTS, connectorFunctions, teamAuth } from "jive-abstract-organization/app/index.js";',
     'import { requiredRepositoryFunctions } from "jive-abstract-organization/app/connectors/required-repositories.js";',
     'import { connectors, organization } from "./installed";',
@@ -405,7 +433,7 @@ const renderDependencies = (spec: BuildOrganizationSpec): string => {
   return [
     HEADER,
     'import { componentsGeneric } from "convex/server";',
-    'import { Formatter, Option } from "effect";',
+    'import { Option } from "effect";',
     'import { DEPENDENCY_DEFAULTS, dependencyFunctions, teamAuth } from "jive-abstract-organization/app/index.js";',
     'import manifest from "../../package.json";',
     'import { connectors, organization } from "./installed";',
@@ -493,7 +521,7 @@ const renderWorkflows = (spec: BuildOrganizationSpec): string => {
     "    components: componentsGeneric(),",
     "    connectors: { organization, installed: connectors },",
     `    workerModelResources: ${hasWorkers ? "workerModelResources" : "{}"},`,
-    `    otherUses: ${hasComputeLauncher ? '[machineLaunchUses("computeLauncher")]' : "[]"},`,
+    `    otherUses: ${hasComputeLauncher ? "[machineLaunchUses]" : "[]"},`,
     "  },",
     "  teamAuth(organizationDefinition.policy),",
     ");",
@@ -583,7 +611,7 @@ const renderWorkers = (workers: OrganizationWorkersConfig): string => {
       ? 'import { internalMutationGeneric, makeFunctionReference, type GenericDataModel, type MutationBuilder } from "convex/server";'
       : 'import { makeFunctionReference } from "convex/server";',
     ...(hasRetraction ? ['import { v } from "convex/values";'] : []),
-    'import { Formatter, Option } from "effect";',
+    'import { Option } from "effect";',
     'import { WORKER_ACCESS_DEFAULTS, authorizeWorkerSession, teamAuth, workerFunctions, type WorkerAccessInput } from "jive-abstract-organization/app/index.js";',
     'import { organization, workerModelResources } from "./installed";',
     'import { organizationDefinition } from "./organizationDefinition";',
@@ -660,7 +688,7 @@ const renderComputeLauncher = (compute: OrganizationComputeConfig): string =>
   [
     HEADER,
     'import { componentsGeneric } from "convex/server";',
-    'import { Formatter, Option } from "effect";',
+    'import { Option } from "effect";',
     'import { computeLauncherFunctions } from "jive-abstract-organization/app/index.js";',
     'import { connectors, organization } from "./installed";',
     'import { workflows } from "./installedWorkflows";',
@@ -725,7 +753,7 @@ const renderHttp = (spec: BuildOrganizationSpec): string => {
   const lines: Array<string> = [
     HEADER,
     'import { componentsGeneric, httpRouter } from "convex/server";',
-    'import { Formatter, Option } from "effect";',
+    'import { Option } from "effect";',
     "import {",
     ...appImports.map((name) => `  ${name},`),
     '} from "jive-abstract-organization/app/index.js";',
