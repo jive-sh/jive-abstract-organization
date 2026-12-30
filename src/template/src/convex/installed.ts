@@ -1,3 +1,4 @@
+import { convexIdentity } from "jive-connector-convex";
 import { githubIdentity } from "jive-connector-github";
 import type { InstalledConnector } from "jive-abstract-organization/app/index.js";
 
@@ -20,5 +21,6 @@ export const workflowNames: ReadonlyArray<string> = [];
  * connections. A GitHub sign-in that enables repositories lets this server commit added packages to its own repository.
  */
 export const connectors: ReadonlyArray<InstalledConnector> = [
+  { mount: "backendHostConvex", identity: convexIdentity, requestedResources: true, modelGroups: false, movesFrom: [] },
   { mount: "github", identity: githubIdentity, requestedResources: true, modelGroups: false, movesFrom: [] },
 ];

@@ -10,6 +10,10 @@ export const CLAIM_GIT_HOST_HANDOFF_ACTION = "organizationHandoff:claimPendingCo
 /** Action on `@jive-sh/server` that claims a newly created organization's session-sync secret and creator account for first deploy. */
 export const CLAIM_SESSION_SYNC_SETUP_ACTION = "organizationHandoff:claimSessionSyncSetup";
 
+export const CLAIM_CONVEX_SELF_CONNECTION_ACTION = "organizationHandoff:claimConvexSelfConnection";
+export const CONVEX_SELF_MOUNT = "backendHostConvex";
+export const DEPLOYMENT_KEY_METHOD = "deployment-key";
+
 /** Action on `@jive-sh/server` that flips `awaitingFirstDeploy` to `false` once the organization's deploy completes. */
 export const MARK_DEPLOYED_ACTION = "organizationHandoff:markDeployed";
 
@@ -41,13 +45,14 @@ export interface ClaimedConnectorHandoff {
 }
 
 /**
- * Claims an organization's pending `git-host` connector handoff and first-deploy session-sync setup from
+ * Claims an organization's pending `git-host` handoff, Convex self-connection and first-deploy session-sync setup from
  * `@jive-sh/server`, and marks first deploy complete. Every operation always fails soft (`never`) so existing
  * organizations and older servers are unaffected.
  */
 export interface IPendingConnectorHandoff {
   claimGitHostHandoff(input: { readonly organization: string }): Effect.fn.Return<Option.Option<ClaimedConnectorHandoff>, never>;
   claimSessionSyncSetup(input: { readonly organization: string }): Effect.fn.Return<Option.Option<ClaimedSessionSyncSetup>, never>;
+  claimConvexSelfConnection(input: { readonly organization: string }): Effect.fn.Return<Option.Option<ClaimedConvexSelfConnection>, never>;
   markOrganizationDeployed(input: { readonly organization: string }): Effect.fn.Return<void, never>;
 }
 
@@ -58,6 +63,9 @@ export const NO_PENDING_HANDOFF: IPendingConnectorHandoff = {
     return Option.none();
   },
   *claimSessionSyncSetup() {
+    return Option.none();
+  },
+  *claimConvexSelfConnection() {
     return Option.none();
   },
   *markOrganizationDeployed() {
@@ -78,6 +86,20 @@ const RequestedResourceSchema = Schema.Struct({
   provider: Schema.NonEmptyString,
   resourceType: Schema.NonEmptyString,
 });
+
+const ClaimedConvexSelfConnection = Schema.Struct({
+  status: Schema.Literal("claimed"),
+  mount: Schema.Literal(CONVEX_SELF_MOUNT),
+  method: Schema.Literal(DEPLOYMENT_KEY_METHOD),
+  reach: Schema.Array(Schema.NonEmptyString),
+  requested: Schema.Array(RequestedResourceSchema),
+  blob: Schema.RedactedFromValue(Schema.NonEmptyString),
+});
+export type ClaimedConvexSelfConnection = typeof ClaimedConvexSelfConnection.Type;
+const ConvexSelfConnectionAnswer = Schema.Union([
+  ClaimedConvexSelfConnection,
+  Schema.Struct({ status: Schema.Literals(["unavailable", "refused"]), reason: Schema.String }),
+]);
 
 const HandoffConnectionPayload = Schema.Struct({
   organization: Schema.NonEmptyString,
@@ -160,10 +182,8 @@ const noRedirectClient = (serverUrl: string): ConvexHttpClient =>
 const SESSION_REUSE_BUFFER_MS = 5_000;
 
 /**
- * Claims a pending `git-host` connector handoff and records deploy completion on `@jive-sh/server` using the deploy
- * job's pipeline OIDC session token (`pipelineSessions:signIn` -> `organizationHandoff:claimPendingConnection` and
- * `organizationHandoff:markDeployed`). Fails soft whenever `@jive-sh/server` does not expose either endpoint, returns
- * refused, or OIDC is unavailable, so existing organizations and older servers are unaffected.
+ * Reuses the deploy job's pipeline session across handoff claims and deploy completion. An older server without a
+ * claim endpoint or a job without OIDC can still deploy.
  */
 export class JiveServerPendingConnectorHandoff implements IPendingConnectorHandoff {
   private maybeCachedSession: Option.Option<{
@@ -277,6 +297,37 @@ export class JiveServerPendingConnectorHandoff implements IPendingConnectorHando
       }),
       Effect.catch(() => Effect.succeed(Option.none<ClaimedSessionSyncSetup>())),
     );
+  }
+
+  *claimConvexSelfConnection({ organization }: { readonly organization: string }): Effect.fn.Return<Option.Option<ClaimedConvexSelfConnection>> {
+    const maybeSession = yield* this.pipelineSessionToken();
+    if (Option.isNone(maybeSession)) return Option.none();
+
+    const maybeAnswer = yield* pipe(
+      Effect.tryPromise({
+        try: () =>
+          noRedirectClient(this.input.serverUrl).action(
+            makeFunctionReference<"action", { sessionToken: string; organizationName: string }, unknown>(CLAIM_CONVEX_SELF_CONNECTION_ACTION),
+            { sessionToken: Redacted.value(maybeSession.value), organizationName: organization },
+          ),
+        catch: () => "Convex self-connection claim unavailable",
+      }),
+      Effect.flatMap(Schema.decodeUnknownEffect(ConvexSelfConnectionAnswer)),
+      Effect.option,
+    );
+    // Neither Convex errors nor refusal reasons are safe to log alongside a credential exchange.
+    if (Option.isNone(maybeAnswer)) {
+      yield* Effect.logWarning("Could not read the Convex self-connection claim from @jive-sh/server. Continuing deploy.");
+      return Option.none();
+    }
+    const answer = maybeAnswer.value;
+    if (answer.status === "claimed") return Option.some(answer);
+    if (answer.status === "unavailable") {
+      yield* Effect.logInfo("Convex self-connection is unavailable for this organization. Continuing deploy.");
+    } else {
+      yield* Effect.logWarning("@jive-sh/server refused the Convex self-connection. Continuing deploy.");
+    }
+    return Option.none();
   }
 
   *markOrganizationDeployed(asked: { readonly organization: string }) {

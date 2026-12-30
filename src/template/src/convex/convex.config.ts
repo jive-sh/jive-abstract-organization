@@ -1,5 +1,7 @@
 import { defineApp } from "convex/server";
 import workflowPlatform from "@jive-sh/workflow-platform/component/convex.config.js";
+import backendHostConvex from "jive-connector-convex/convex.config.js";
+import backendHostConvexManifest from "jive-connector-convex/package.json";
 import github from "jive-connector-github/convex.config.js";
 import githubManifest from "jive-connector-github/package.json";
 import { connectorAppEnv, installConnectors, installWorkflows } from "jive-abstract-organization/app/index.js";
@@ -18,6 +20,7 @@ import { connectors, workflowNames } from "./installed";
  * activates more, so one account writes to this repository.
  */
 const components = {
+  backendHostConvex: { component: backendHostConvex, manifest: backendHostConvexManifest, env: {} },
   github: { component: github, manifest: githubManifest, env: { REQUIRE_ACCOUNT_ACTIVATION: "true" } },
 };
 const app = defineApp({ env: connectorAppEnv(components) });

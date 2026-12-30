@@ -45,7 +45,7 @@ import { neededForByResource, usedByConnection, type ConnectionUsageTarget } fro
  * organization's connectors grouped by the provider each implements (`groups`, any member), and a sign-in to one of them
  * (`startSignIn`, then `pollSignIn`, owners only), each the shape Jive's server answered before the move
  * (`organizations:connectorGroups`, `connections:start` and `connections:poll` in jive-sh/server), with each connector's
- * mount added. A device-code sign-in runs here, inside the connector's component, so the credential first exists sealed
+ * mount added. Device codes and direct credentials go to the connector's component, which seals the credential
  * under this server's key. A sign-in that needs a redirect back (`oauth-pkce`) is refused here until Jive's common
  * redirect route exists.
  */
@@ -162,6 +162,7 @@ const SchemaResourcePermissions = Schema.Array(
   }),
 );
 const RequestAnswer = Schema.Union([Schema.Struct({ status: Schema.Literal("ready"), warning: Schema.String }), Refused]);
+const ConnectAnswer = Schema.Union([Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.NonEmptyString }), Refused]);
 const encodeSetup = Schema.encodeSync(Schema.mutable(Schema.Array(SetupStep)));
 /** The app shows null as unknown. */
 const encodeUnknownResources = Schema.encodeSync(Schema.Struct({ resources: Schema.OptionFromNullOr(Schema.Never) }));
@@ -221,8 +222,9 @@ const EXPIRED = refused("This connector sign-in expired. Start it again.");
 const NOT_AN_OWNER = refused("Only an owner of this organization may connect it.");
 const AWAITS_REDIRECT = refused("This connector signs in through a redirect back to Jive, which organization servers don't take yet.");
 
-/** Whether the person can sign in to the connector here: a device-code sign-in can; one needing a redirect back can't yet. */
-const signsInHere = ({ steps }: ConnectDeclaration): boolean => Option.exists(Array.head(steps), ({ kind }) => kind === "device-code");
+const usesDeviceCode = ({ steps }: ConnectDeclaration): boolean => Option.exists(Array.head(steps), ({ kind }) => kind === "device-code");
+const takesCredential = ({ steps }: ConnectDeclaration): boolean => Option.exists(Array.head(steps), ({ kind }) => kind === "done");
+const signsInHere = (option: ConnectDeclaration): boolean => usesDeviceCode(option) || takesCredential(option);
 const awaitsRedirect = ({ steps }: ConnectDeclaration): boolean => Option.exists(Array.head(steps), ({ kind }) => kind === "oauth-pkce");
 
 const kindName = (kind: string) => kind.charAt(0).toUpperCase() + kind.slice(1).replaceAll("-", " ");
@@ -503,7 +505,7 @@ export const signInFunctions = (
         return { warning: answer.warning };
       },
     }),
-    /** Starts an owner's sign-in to one connector: the device code to approve on the system's own page. */
+    /** Connects with the owner's credential or starts a device sign-in for the owner to approve. */
     startSignIn: action({
       args: {
         mount: v.string(),
@@ -518,12 +520,7 @@ export const signInFunctions = (
         const owner = await ownerOf(ctx, args.sessionToken);
         if (Result.isFailure(owner)) return owner.failure;
         const maybeConnector = findInstalled(mount);
-        const maybeStart = findComponentFunction<"action">(components, {
-          mount,
-          module: "deviceSignIn",
-          name: "start",
-        });
-        if (Option.isNone(maybeConnector) || Option.isNone(maybeStart)) return UNAVAILABLE;
+        if (Option.isNone(maybeConnector)) return UNAVAILABLE;
         const connector = maybeConnector.value;
         const options = await readConnectOptions(ctx, components, connector);
         if (options.length === 0) return UNAVAILABLE;
@@ -538,17 +535,35 @@ export const signInFunctions = (
         if (!connector.requestedResources && requested.length > 0) return refused("This connector does not support resource selection.");
         const reach = signInReachOf(connector);
         if (reach.status === "refused") return refused(reach.reason);
+        const direct = takesCredential(option);
+        const maybeStart = findComponentFunction<"action">(
+          components,
+          direct ? { mount, module: "connection", name: "connect" } : { mount, module: "deviceSignIn", name: "start" },
+        );
+        if (Option.isNone(maybeStart)) return UNAVAILABLE;
+        const selection = {
+          organization,
+          ...(connector.requestedResources ? { requested } : {}),
+          ...Record.getSomes({ method: maybeForwardMethod }),
+        };
         if (Option.isSome(maybeRepositoryAccounts)) await maybeRepositoryAccounts.value.reconcileSignIn(ctx, mount, true);
+        if (direct) {
+          const answer = Schema.decodeUnknownSync(ConnectAnswer)(
+            await ctx.runAction(maybeStart.value, {
+              ...selection,
+              reach: connector.identity.reach === "account" ? [organization] : reach.reach,
+              blob: JSON.stringify(inputs),
+            }),
+          );
+          if (answer.status === "refused") return refused(answer.reason);
+          if (Option.isSome(maybeRepositoryAccounts)) await maybeRepositoryAccounts.value.reconcileSignIn(ctx, mount, false);
+          return { status: "completed", step: { kind: "done", connectionId: `${mount}:${answer.connection}` } };
+        }
         const started = Schema.decodeUnknownSync(DeviceStart)(
           await ctx.runAction(maybeStart.value, {
+            ...selection,
             owner: owner.success,
-            organization,
             ...(Object.keys(inputs).length === 0 ? {} : { inputs }),
-            ...(connector.requestedResources ? { requested } : {}),
-            ...Option.match(maybeForwardMethod, {
-              onNone: () => ({}),
-              onSome: (method) => ({ method }),
-            }),
           }),
         );
         return started.status === "refused"
@@ -587,8 +602,8 @@ export const signInFunctions = (
           const resolved = resolveConnectOption(connector, options, maybeMethod);
           if (Result.isFailure(resolved)) return refused(resolved.failure);
           if (awaitsRedirect(resolved.success.option)) return AWAITS_REDIRECT;
-          if (!signsInHere(resolved.success.option)) return UNAVAILABLE;
-        } else if (!options.some(signsInHere)) {
+          if (!usesDeviceCode(resolved.success.option)) return UNAVAILABLE;
+        } else if (!options.some(usesDeviceCode)) {
           return options.some(awaitsRedirect) ? AWAITS_REDIRECT : UNAVAILABLE;
         }
         const reach = signInReachOf(connector);

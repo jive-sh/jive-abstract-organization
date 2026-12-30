@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Option } from "effect";
+import { githubIdentity } from "jive-connector-github";
 import { gitHost } from "jive-resource-provider-git-host";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims";
 import { connector, RESOURCE_METADATA_DEFAULTS, resourceProvider } from "../app/teams/index";
@@ -53,16 +54,8 @@ describe("what a person is told", () => {
           connector: "github",
           mount: "github",
           name: "GitHub",
-          connect: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
-          connectOptions: [
-            {
-              id: "default",
-              label: "Default",
-              description: "Connect with the default sign-in method.",
-              inputs: [],
-              steps: [{ kind: "device-code" }, { kind: "done" }],
-            },
-          ],
+          connect: NULL,
+          connectOptions: githubIdentity.signIn.options.map(({ declaration, ...option }) => ({ ...option, ...declaration })),
           schemaAvailable: true,
           providers: [{ provider: "git-host", resourceTypes: [{ ...resourceType("repository", "repositories"), neededFor: ["Organization repository"] }] }],
           connections: [

@@ -8,14 +8,17 @@ import { connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import { BunServices } from "@effect/platform-bun";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { CONNECTION_KEY_VARIABLE, ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS, newConnectionKey } from "../src/deploy/convex-deployer";
+import type { DeploymentAccess } from "../src/deploy/connection-moves";
+import { CONNECTION_KEY_VARIABLE, connectConvexSelf, ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS, newConnectionKey } from "../src/deploy/convex-deployer";
 import type { IGitHubActionsIdTokens } from "../src/deploy/github-actions-id-token";
 import {
+  CLAIM_CONVEX_SELF_CONNECTION_ACTION,
   CLAIM_GIT_HOST_HANDOFF_ACTION,
   CLAIM_SESSION_SYNC_SETUP_ACTION,
   importPendingGitHostHandoff,
   JiveServerPendingConnectorHandoff,
   MARK_DEPLOYED_ACTION,
+  NO_PENDING_HANDOFF,
   type ClaimedConnectorHandoff,
   type IPendingConnectorHandoff,
 } from "../src/deploy/pending-handoff";
@@ -310,6 +313,79 @@ describe("organization server pending git-host handoff functions", () => {
   });
 });
 
+const selfConnection = {
+  status: "claimed",
+  mount: "backendHostConvex",
+  method: "deployment-key",
+  reach: ["acme"],
+  requested: [{ provider: "backend-host", resourceType: "server" }],
+  blob: JSON.stringify({ "server-url": "https://configured.convex.cloud", "deploy-key": "test-only" }),
+} as const;
+const redactedSelfConnection = { ...selfConnection, blob: Redacted.make(selfConnection.blob) };
+
+describe("deploy-time Convex self-connection", () => {
+  const organization = "acme";
+  const maybeComponent = Option.some("backendHostConvex");
+  const deployment = (state: "absent" | "legacy" | "connected" | "account" | "empty") => {
+    const calls: Array<Parameters<DeploymentAccess["call"]>[0]> = [];
+    const claims: Array<string> = [];
+    const access: Pick<DeploymentAccess, "call"> = {
+      *call(call) {
+        calls.push(call);
+        if (state === "absent") return yield* Effect.fail(new Error("Component not found"));
+        if (call.name === "connection:forOrganization") {
+          if (state === "connected") return [{ connection: "existing", method: "deployment-key" }];
+          if (state === "account") return [{ connection: "personal", method: "convex-account" }];
+          return [];
+        }
+        if (call.name === "connection:options") return state === "legacy" ? [] : [{ id: "deployment-key" }];
+        if (call.name === "connection:connect") {
+          state = "connected";
+          return { status: "connected", connection: "new" };
+        }
+        return yield* Effect.fail(new Error("Unexpected admin call"));
+      },
+    };
+    const handoff: IPendingConnectorHandoff = {
+      ...NO_PENDING_HANDOFF,
+      *claimConvexSelfConnection(input) {
+        claims.push(input.organization);
+        return Option.some(redactedSelfConnection);
+      },
+    };
+    const deploy = () => Effect.runPromise(Effect.gen(() => connectConvexSelf({ organization, access, handoff })));
+    return { calls, claims, deploy };
+  };
+
+  test.each([{ state: "absent" }, { state: "legacy" }, { state: "connected" }] as const)(
+    "does not claim a key when the connector is $state",
+    async ({ state }) => {
+      const { calls, claims, deploy } = deployment(state);
+      await deploy();
+      expect(claims).toEqual([]);
+      expect(calls.map(({ name }) => name)).toEqual(state === "legacy" ? ["connection:forOrganization", "connection:options"] : ["connection:forOrganization"]);
+    },
+  );
+
+  test.each([{ state: "empty" }, { state: "account" }] as const)("connects once across two deploys starting with $state", async ({ state }) => {
+    const { calls, claims, deploy } = deployment(state);
+    await deploy();
+    await deploy();
+    expect(claims).toEqual([organization]);
+    const inventory = { maybeComponent, name: "connection:forOrganization", args: { organization } };
+    expect(calls).toEqual([
+      inventory,
+      { maybeComponent, name: "connection:options", args: {} },
+      {
+        maybeComponent,
+        name: "connection:connect",
+        args: { organization, method: "deployment-key", reach: [organization], requested: selfConnection.requested, blob: selfConnection.blob },
+      },
+      inventory,
+    ]);
+  });
+});
+
 describe("deploy-time pending git-host handoff orchestration", () => {
   const claimed: ClaimedConnectorHandoff = {
     maybeMount: Option.some("github"),
@@ -331,15 +407,10 @@ describe("deploy-time pending git-host handoff orchestration", () => {
     }> = [];
     const claimRequests: Array<unknown> = [];
     const handoff: IPendingConnectorHandoff = {
+      ...NO_PENDING_HANDOFF,
       *claimGitHostHandoff(input) {
         claimRequests.push(input);
         return Option.some({ ...claimed, maybeMount: Option.some("githubSecondary") });
-      },
-      *claimSessionSyncSetup() {
-        return Option.none();
-      },
-      *markOrganizationDeployed() {
-        return;
       },
     };
     const maybeResult = await Effect.runPromise(
@@ -380,14 +451,9 @@ describe("deploy-time pending git-host handoff orchestration", () => {
       readonly args: Readonly<Record<string, unknown>>;
     }> = [];
     const handoff: IPendingConnectorHandoff = {
+      ...NO_PENDING_HANDOFF,
       *claimGitHostHandoff() {
         return Option.some({ ...claimed, maybeMount: Option.some("otherMount") });
-      },
-      *claimSessionSyncSetup() {
-        return Option.none();
-      },
-      *markOrganizationDeployed() {
-        return;
       },
     };
     const maybeResult = await Effect.runPromise(
@@ -420,15 +486,10 @@ describe("deploy-time pending git-host handoff orchestration", () => {
   test("never contacts @jive-sh/server when git-host connector is already connected", async () => {
     let claimedCount = 0;
     const handoff: IPendingConnectorHandoff = {
+      ...NO_PENDING_HANDOFF,
       *claimGitHostHandoff() {
         claimedCount += 1;
         return Option.some(claimed);
-      },
-      *claimSessionSyncSetup() {
-        return Option.none();
-      },
-      *markOrganizationDeployed() {
-        return;
       },
     };
     const maybeResult = await Effect.runPromise(
@@ -470,6 +531,7 @@ describe("deploy-time pending git-host handoff orchestration", () => {
       status: "error",
       errorMessage: `Could not find public function for '${CLAIM_SESSION_SYNC_SETUP_ACTION}'.`,
     };
+    let convexResponse: object = { status: "error", errorMessage: "Could not find public function for 'organizationHandoff:claimConvexSelfConnection'." };
     let markDeployedResponse: object = {
       status: "error",
       errorMessage: `Could not find public function for '${MARK_DEPLOYED_ACTION}'.`,
@@ -502,6 +564,7 @@ describe("deploy-time pending git-host handoff orchestration", () => {
         if (body.path === CLAIM_SESSION_SYNC_SETUP_ACTION) {
           return Response.json(sessionSyncResponse);
         }
+        if (body.path === CLAIM_CONVEX_SELF_CONNECTION_ACTION) return Response.json(convexResponse);
         if (body.path === MARK_DEPLOYED_ACTION) {
           return Response.json(markDeployedResponse);
         }
@@ -568,7 +631,22 @@ describe("deploy-time pending git-host handoff orchestration", () => {
         expect(maybeSyncSetup.value.maybeCreatorAccountId).toEqual(Option.some("acc_creator_1"));
       }
 
-      // 5. markOrganizationDeployed fails soft when endpoint is absent or refuses, and succeeds when recorded, reusing pipeline session
+      const claimConvex = () => Effect.runPromise(Effect.gen(() => client.claimConvexSelfConnection({ organization: "acme" })));
+      expect(await claimConvex()).toEqual(Option.none());
+      for (const status of ["unavailable", "refused"]) {
+        convexResponse = { status: "success", value: { status, reason: "No deployment available." } };
+        expect(await claimConvex()).toEqual(Option.none());
+      }
+      convexResponse = { status: "success", value: { ...selfConnection, mount: "anotherMount" } };
+      expect(await claimConvex()).toEqual(Option.none());
+      convexResponse = { status: "success", value: selfConnection };
+      const result = Option.getOrThrow(await claimConvex());
+      expect({ ...result, blob: Redacted.value(result.blob) }).toEqual(selfConnection);
+      expect(Option.getOrThrow(Array.findFirst(requests, ({ path }) => path === "organizationHandoff:claimConvexSelfConnection")).args).toEqual([
+        { sessionToken: "sess_pipeline_123", organizationName: "acme" },
+      ]);
+
+      // markOrganizationDeployed fails soft when endpoint is absent or refuses, and succeeds when recorded, reusing pipeline session
       await Effect.runPromise(Effect.gen(() => client.markOrganizationDeployed({ organization: "acme" })));
       markDeployedResponse = { status: "success", value: { status: "refused", reason: "not authorized" } };
       await Effect.runPromise(Effect.gen(() => client.markOrganizationDeployed({ organization: "acme" })));
@@ -603,7 +681,7 @@ describe("deploy-time pending git-host handoff orchestration", () => {
     }
   });
 
-  test("ConvexCliDeployer runs pending git-host handoff, claims session-sync setup when missing, bootstraps creator admin, and calls markOrganizationDeployed after deploy succeeds", async () => {
+  test("ConvexCliDeployer imports the git host, connects Convex, sets up session sync and the creator, and records deployment", async () => {
     const adminPaths: Array<string> = [];
     const convexInvocations: Array<ReadonlyArray<string>> = [];
     const markedOrganizations: Array<string> = [];
@@ -612,6 +690,9 @@ describe("deploy-time pending git-host handoff orchestration", () => {
       async (...args: Parameters<typeof fetch>) => {
         const body = Schema.decodeUnknownSync(Schema.Struct({ path: Schema.String }))(await new Request(...args).json());
         adminPaths.push(body.path);
+        if (body.path === "connection:forOrganization") return Response.json({ status: "success", value: [] });
+        if (body.path === "connection:options") return Response.json({ status: "success", value: [{ id: "deployment-key" }] });
+        if (body.path === "connection:connect") return Response.json({ status: "success", value: { status: "connected", connection: "deployment" } });
         if (body.path === "connectors:pendingGitHostHandoffTarget") {
           return Response.json({
             status: "success",
@@ -675,6 +756,9 @@ describe("deploy-time pending git-host handoff orchestration", () => {
               *claimGitHostHandoff() {
                 return Option.some(claimed);
               },
+              *claimConvexSelfConnection() {
+                return Option.some(redactedSelfConnection);
+              },
               *claimSessionSyncSetup() {
                 return Option.some({
                   sessionSyncSecret: Redacted.make("jive_sync_first_deploy_secret"),
@@ -702,7 +786,13 @@ describe("deploy-time pending git-host handoff orchestration", () => {
           );
         }).pipe(Effect.provide(BunServices.layer)),
       );
-      expect(adminPaths).toEqual(["connectors:pendingGitHostHandoffTarget", "connectors:importPendingHandoff"]);
+      expect(adminPaths).toEqual([
+        "connectors:pendingGitHostHandoffTarget",
+        "connectors:importPendingHandoff",
+        "connection:forOrganization",
+        "connection:options",
+        "connection:connect",
+      ]);
       expect(convexInvocations).toContainEqual(["env", "set", SESSION_SYNC_SECRET_VARIABLE]);
       expect(convexInvocations).toContainEqual(["run", "teams:bootstrapAdmin", JSON.stringify({ account: "acc_creator_1" })]);
       expect(markedOrganizations).toEqual(["acme"]);

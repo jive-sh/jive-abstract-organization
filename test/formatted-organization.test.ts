@@ -51,7 +51,7 @@ const install = (files: SourceFiles, published: PublishedPackage) =>
     (kind) => kind.install({ files, published }),
   );
 const ADDABLE = PUBLISHED.filter((published) => Result.isSuccess(install(EMPTIED(), published)));
-/** The template's own files, which installs GitHub's connector and no workflow. */
+/** The template installs the Convex and GitHub connectors and no workflow. */
 function template(): SourceFiles {
   return Object.fromEntries(
     [INSTALLED_FILE, CONVEX_CONFIG_FILE, INSTALLED_WORKFLOWS_FILE].map((path) => [path, readFileSync(join(import.meta.dir, "../src/template", path), "utf8")]),
@@ -64,8 +64,12 @@ function EMPTIED(): SourceFiles {
     lines.reduce((text, line) => text.replace(line, ""), Option.getOrThrow(Record.get(files, path)));
   return {
     ...files,
-    [INSTALLED_FILE]: without(INSTALLED_FILE, /import \{ githubIdentity \}.*\n/, / *\{ mount: "github".*\n/),
-    [CONVEX_CONFIG_FILE]: without(CONVEX_CONFIG_FILE, /import github from.*\n/, /import githubManifest from.*\n/, / *github: \{ component.*\n/),
+    [INSTALLED_FILE]: without(INSTALLED_FILE, /^import \{ (?:convex|github)Identity \}.*\n/gm, /^ *\{ mount: "(?:backendHostConvex|github)".*\n/gm),
+    [CONVEX_CONFIG_FILE]: without(
+      CONVEX_CONFIG_FILE,
+      /^import (?:backendHostConvex|github)(?:Manifest)? from.*\n/gm,
+      /^ *(?:backendHostConvex|github): \{ component.*\n/gm,
+    ),
   };
 }
 

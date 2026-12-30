@@ -16,7 +16,7 @@ import { SESSION_SYNC_SECRET_VARIABLE } from "../shared/session-sync";
 import { WORKFLOW_FUNCTIONS_MODULE } from "../shared/organization-workflows";
 import { runCommand } from "./command";
 import { type DeploymentAccess, moveConnections } from "./connection-moves";
-import { importPendingGitHostHandoff, NO_PENDING_HANDOFF, type IPendingConnectorHandoff } from "./pending-handoff";
+import { CONVEX_SELF_MOUNT, DEPLOYMENT_KEY_METHOD, importPendingGitHostHandoff, NO_PENDING_HANDOFF, type IPendingConnectorHandoff } from "./pending-handoff";
 
 export class DeployFailed extends Data.TaggedError("DeployFailed")<{ readonly url: string; readonly cause: unknown }> {
   override get message() {
@@ -82,11 +82,56 @@ export const newConnectionKey = (): Redacted.Redacted<string> =>
 /** What `connectors:serverEnvironment` answers: each variable the connectors need from this server's own address. */
 const ServerEnvironment = Schema.fromJsonString(Schema.Array(Schema.Struct({ name: Schema.NonEmptyString, value: Schema.NonEmptyString })));
 
-/** What `connectors:connectFromVariable` answers. */
+/** The result shared by `connection:connect` and `connectors:connectFromVariable`. */
 const Connected = Schema.Union([
   Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String }),
   Schema.Struct({ status: Schema.Literal("refused"), reason: Schema.String }),
 ]);
+
+const ConnectionMethods = Schema.Array(Schema.Struct({ method: Schema.OptionFromOptionalKey(Schema.String) }));
+const ConnectionOptions = Schema.Array(Schema.Struct({ id: Schema.String }));
+
+/** Use the deployed component directly so existing organizations need no new app exports. */
+export function* connectConvexSelf(input: {
+  readonly organization: string;
+  readonly access: Pick<DeploymentAccess, "call">;
+  readonly handoff: IPendingConnectorHandoff;
+}): Effect.fn.Return<void> {
+  const { organization, access, handoff } = input;
+  const maybeComponent = Option.some(CONVEX_SELF_MOUNT);
+  const maybeConnections = yield* pipe(
+    Effect.gen(() => access.call({ maybeComponent, name: "connection:forOrganization", args: { organization } })),
+    Effect.flatMap(Schema.decodeUnknownEffect(ConnectionMethods)),
+    Effect.option,
+  );
+  if (Option.isNone(maybeConnections) || maybeConnections.value.some(({ method }) => Option.contains(method, DEPLOYMENT_KEY_METHOD))) return;
+
+  // Older installations have this mount but cannot store a deployment key. Never mint a key for them.
+  const maybeOptions = yield* pipe(
+    Effect.gen(() => access.call({ maybeComponent, name: "connection:options", args: {} })),
+    Effect.flatMap(Schema.decodeUnknownEffect(ConnectionOptions)),
+    Effect.option,
+  );
+  if (!Option.exists(maybeOptions, (options) => options.some(({ id }) => id === DEPLOYMENT_KEY_METHOD))) return;
+
+  const maybeClaim = yield* handoff.claimConvexSelfConnection({ organization });
+  if (Option.isNone(maybeClaim)) return;
+  const { method, reach, requested, blob } = maybeClaim.value;
+  const maybeResult = yield* pipe(
+    Effect.gen(() =>
+      access.call({
+        maybeComponent,
+        name: "connection:connect",
+        args: { organization, method, reach, requested, blob: Redacted.value(blob) },
+      }),
+    ),
+    Effect.flatMap(Schema.decodeUnknownEffect(Connected)),
+    Effect.option,
+  );
+  if (!Option.exists(maybeResult, ({ status }) => status === "connected")) {
+    yield* Effect.logWarning("Could not connect the organization to its own Convex deployment. Continuing deploy.");
+  }
+}
 
 /** What `connectors:runDeploySetup` answers on stdout. */
 const DeploySetupItemResultSchema = Schema.Union([
@@ -478,6 +523,9 @@ export class ConvexCliDeployer implements IConvexDeployer {
           },
           handoff: pendingHandoff,
         });
+      }
+      if (pendingHandoff !== NO_PENDING_HANDOFF) {
+        yield* connectConvexSelf({ organization: setup.organization, access: deploymentAccess, handoff: pendingHandoff });
       }
       if (Option.isSome(maybeCreatorAccountId) && exportsInternal({ identifier: "teams.js:bootstrapAdmin", functionType: "Mutation" })) {
         yield* convex(["run", "teams:bootstrapAdmin", JSON.stringify({ account: maybeCreatorAccountId.value.trim() })]);

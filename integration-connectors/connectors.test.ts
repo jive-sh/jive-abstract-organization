@@ -83,6 +83,7 @@ const GroupsResponse = Schema.Struct({
             }),
           ),
           connectHosts: Schema.Array(Schema.String),
+          connectOptions: Schema.Array(Schema.Struct({ id: Schema.String, steps: Schema.Array(Schema.Struct({ kind: Schema.String })) })),
         }),
       ),
     }),
@@ -1006,12 +1007,12 @@ describe("the app's access token", () => {
     const githubConnections = (await organizationConnections()).filter(({ system }) => system === "github").map(({ connection }) => connection);
     expect(githubConnections.length).toBeGreaterThan(0);
     expect(githubConnector.connections.map(({ connectionId }) => connectionId).sort()).toEqual(githubConnections.sort());
-    const maybeFirstStep = pipe(
-      githubConnector.connect,
-      Option.flatMap((connect) => Arr.head(connect.steps)),
-      Option.map(({ kind }) => kind),
-    );
-    expect(maybeFirstStep).toEqual(Option.some("device-code"));
+    expect(githubConnector.connect).toEqual(Option.none());
+    expect(githubConnector.connectHosts).toEqual(["app"]);
+    expect(githubConnector.connectOptions).toEqual([
+      { id: "personal-account", steps: [{ kind: "device-code" }, { kind: "done" }] },
+      { id: "jive-app", steps: [{ kind: "device-code" }, { kind: "done" }] },
+    ]);
     const computeCategory = Option.getOrThrow(Arr.findFirst(asOwner.categories, (category) => category.kind === "compute"));
     const digitalOcean = Option.getOrThrow(Arr.head(computeCategory.connectors));
     expect(digitalOcean).toMatchObject({ mount: "computeDigitalOcean", connect: Option.none(), connectHosts: [] });

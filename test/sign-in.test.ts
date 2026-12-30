@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, queryGeneric } from "convex/server";
 import { convexTest } from "convex-test";
 import { Array, Option, Record } from "effect";
+import { convexIdentity } from "jive-connector-convex";
 import { githubIdentity } from "jive-connector-github";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims";
 import { connectorCliTables } from "../app/connectors/cli-tables";
@@ -14,7 +15,7 @@ import { GITHUB_ACTIONS_ISSUER, older, PLAIN, WITH_GITHUB } from "./github-pipel
 import { SYNCED_CALLER_DEFAULTS, isTestSyncedCaller, seedSyncedCallerToken, syncedCaller } from "./synced-session-fixture";
 
 /**
- * The app's Connectors flow on the organization's server: `groups` for any member, and a device-code sign-in for an
+ * The app's Connectors flow on the organization's server: `groups` for any member, and credential or device sign-in for an
  * owner, each called with their synced session token.
  */
 const ORGANIZATION = "jive-sh";
@@ -73,6 +74,7 @@ const JIRA: InstalledConnector = {
 };
 
 const PROVIDES: Readonly<Record<string, ReadonlyArray<{ readonly provider: string; readonly type: string }>>> = {
+  backendHostConvex: [{ provider: "backend-host", type: "server" }],
   gitHostGithub: [
     { provider: "git-host", type: "repository" },
     { provider: "git-host", type: "organization" },
@@ -107,7 +109,7 @@ const started = {
 
 interface Call {
   readonly mount: string;
-  readonly name: "request" | "start" | "poll" | "present";
+  readonly name: "request" | "connect" | "start" | "poll" | "present";
   readonly args: unknown;
 }
 type Settings = Omit<Parameters<typeof connectorFunctions>[0], "organization" | "installed" | "components">;
@@ -116,8 +118,9 @@ interface Server {
   readonly githubAccounts: ReadonlyArray<object>;
   /** What the organization's app gives `connectorFunctions` beside its connectors. */
   readonly settings: Settings;
-  /** What each connector answers to `connection.request`, `deviceSignIn.poll` and `deviceSignIn.present`. */
+  /** What each connector answers to `connection.request`, `connection.connect`, `deviceSignIn.poll` and `deviceSignIn.present`. */
   readonly request: object;
+  readonly connect: object;
   readonly poll: object;
   readonly present: object;
   /** Optional live `connection.options` handlers keyed by mount. */
@@ -128,6 +131,7 @@ const SERVER: Server = {
   githubAccounts: [{ connection: "g1", account: { id: "1", name: "alex-gh" }, expiresAt: NULL, resources: [repository] }],
   settings: CONNECTOR_DEFAULTS,
   request: { status: "ready", warning: "Can read repositories." },
+  connect: { status: "connected", connection: "deployment-1" },
   poll: { status: "pending", pollAfterMs: 7000 },
   present: started,
   optionsByMount: {},
@@ -180,6 +184,7 @@ const start = (server: Server) => {
           schema: queryGeneric({ args: {}, handler: () => [repositorySchema] }),
           ...Object.fromEntries(Array.fromOption(Record.get(server.optionsByMount, mount)).map((handler) => ["options", queryGeneric({ args: {}, handler })])),
           request: queryGeneric(answering("request", server.request)),
+          connect: actionGeneric(answering("connect", server.connect)),
         }),
       [`./${mount}/deviceSignIn.ts`]: () =>
         Promise.resolve({
@@ -487,6 +492,64 @@ describe("the organization's connectors, grouped", () => {
     await expect(server.as(maybeIdentity).groups()).rejects.toThrow(NOT_A_MEMBER);
     await expect(server.as(maybeIdentity).request({ mount: "gitHostGithub", requested: [repository] })).rejects.toThrow(NOT_A_MEMBER);
     expect(server.calls).toEqual([]);
+  });
+});
+
+describe("an owner's direct credential sign-in", () => {
+  const mount = "backendHostConvex";
+  const installed = [{ ...PLAIN, mount, identity: convexIdentity, requestedResources: true }];
+  const method = "deployment-key";
+  const inputs = { "deploy-key": "test-only", "server-url": "https://example.convex.cloud" };
+  const requested = [{ provider: "backend-host", resourceType: "server" }];
+
+  test("groups offers the deployment key alongside the device code, and startSignIn completes without polling", async () => {
+    const server = start({ ...SERVER, installed });
+    expect(await server.owner.groups()).toMatchObject({
+      categories: [
+        {
+          kind: "backend-host",
+          connectors: [
+            {
+              mount,
+              connectHosts: ["app"],
+              connectOptions: [{ id: "convex-account" }, { id: method, steps: [{ kind: "done" }] }],
+            },
+          ],
+        },
+      ],
+    });
+    expect(await server.owner.startSignIn(mount, { method, inputs, requested })).toEqual({
+      status: "completed",
+      step: { kind: "done", connectionId: "backendHostConvex:deployment-1" },
+    });
+    expect(server.signsIn()).toEqual([
+      { mount, name: "connect", args: { method, organization: ORGANIZATION, reach: [ORGANIZATION], requested, blob: JSON.stringify(inputs) } },
+    ]);
+  });
+
+  test("offers a single direct sign-in without forwarding a legacy method or unsupported resource selection", async () => {
+    const declaration = { inputs: zone.inputs, steps: [{ kind: "done" }] } as const;
+    const identity = { ...CLOUDFLARE.identity, signIn: { _tag: "Offered", declaration } } as const;
+    const server = start({ ...SERVER, installed: [{ ...CLOUDFLARE, identity }] });
+    expect(await server.owner.groups()).toMatchObject({
+      categories: [{ connectors: [{ connect: declaration, connectOptions: [{ id: "default", ...declaration }], connectHosts: ["app"] }] }],
+    });
+    await server.owner.startSignIn(CLOUDFLARE.mount, { inputs: { account: "example" } });
+    expect(server.signsIn()).toEqual([
+      { mount: CLOUDFLARE.mount, name: "connect", args: { organization: ORGANIZATION, reach: [ORGANIZATION], blob: JSON.stringify({ account: "example" }) } },
+    ]);
+    expect(await server.owner.pollSignIn(CLOUDFLARE.mount)).toEqual(UNAVAILABLE);
+  });
+
+  test("validates credentials and requested resources before dispatch, refuses device polling and returns the connector's refusal", async () => {
+    const denied = refusal("The deployment rejected the key.");
+    const server = start({ ...SERVER, installed, connect: denied });
+    expect(await server.owner.startSignIn(mount, { method, inputs: {}, requested })).toEqual(INVALID_INPUTS);
+    expect(await server.owner.startSignIn(mount, { method, inputs })).toEqual(refusal("Select at least one resource to enable."));
+    expect(await server.owner.pollSignIn(mount, { method })).toEqual(UNAVAILABLE);
+    expect(server.signsIn()).toEqual([]);
+    expect(await server.owner.startSignIn(mount, { method, inputs, requested })).toEqual(denied);
+    expect(server.signsIn()).toHaveLength(1);
   });
 });
 
