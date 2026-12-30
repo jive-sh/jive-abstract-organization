@@ -19,12 +19,7 @@ import type {
 } from "../shared/organization-declaration";
 import { validateOrganizationDefinition } from "../shared/organization-definition";
 import { isOrgCapability, type OrgCapability } from "../shared/organization-permissions";
-import {
-  generateConvexApp,
-  type BuildConnectorSpec,
-  type BuildOrganizationSpec,
-  type BuildWorkflowPackageSpec,
-} from "./generate-convex";
+import { generateConvexApp, type BuildConnectorSpec, type BuildOrganizationSpec, type BuildWorkflowPackageSpec } from "./generate-convex";
 
 /** Standard Alchemy-style entrypoint of an organization package. */
 export const ORGANIZATION_ENTRYPOINT_PATH = "src/index.ts";
@@ -369,8 +364,8 @@ const decodeConnectorManifest = Schema.decodeUnknownOption(Schema.fromJsonString
 const resolveConnectorIdentityExport = (root: string, packageName: string): Option.Option<string> => {
   const pkgPath = join(root, "node_modules", ...packageName.split("/"), "package.json");
   if (!existsSync(pkgPath)) return Option.none();
-  const parsed = decodeConnectorManifest(readFileSync(pkgPath, "utf8"));
-  return Option.map(parsed, (manifest) => manifest.jive.connector.identity);
+  const maybeParsed = decodeConnectorManifest(readFileSync(pkgPath, "utf8"));
+  return Option.map(maybeParsed, (manifest) => manifest.jive.connector.identity);
 };
 
 const toOptStr = (input: { readonly present: boolean; readonly value: string }): Option.Option<string> =>

@@ -59,12 +59,18 @@ export interface OrganizationConnector<Mount extends string = string> extends In
 }
 
 /** Standard defaults for `connector({ ...CONNECTOR_SPEC_DEFAULTS, mount, identity })`. */
-export const CONNECTOR_SPEC_DEFAULTS = {
+export const CONNECTOR_SPEC_DEFAULTS: {
+  readonly requestedResources: boolean;
+  readonly modelGroups: boolean;
+  readonly movesFrom: ReadonlyArray<ConnectionMoveSource>;
+  readonly maybePackage: Option.Option<string>;
+  readonly componentEnv: Readonly<Record<string, string>>;
+} = {
   requestedResources: true,
   modelGroups: false,
-  movesFrom: [] as ReadonlyArray<ConnectionMoveSource>,
-  maybePackage: Option.none<string>(),
-  componentEnv: {} as Readonly<Record<string, string>>,
+  movesFrom: [],
+  maybePackage: Option.none(),
+  componentEnv: {},
 };
 
 export type ConnectorSpecInput<Mount extends string = string> =

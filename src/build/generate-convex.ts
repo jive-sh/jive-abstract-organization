@@ -568,7 +568,7 @@ const renderWorkers = (workers: OrganizationWorkersConfig): string => {
     onNone: () => [],
     onSome: ({ workflow, retraction }) => [
       "",
-      "const internalMutation: MutationBuilder<GenericDataModel, \"internal\"> = internalMutationGeneric;",
+      'const internalMutation: MutationBuilder<GenericDataModel, "internal"> = internalMutationGeneric;',
       `const feedbackPlatform = platformOf(${JSON.stringify(workflow)});`,
       "",
       "export const withdrawTask = internalMutation({",
@@ -717,14 +717,7 @@ const renderHttp = (spec: BuildOrganizationSpec): string => {
   const hasCompute = Option.isSome(spec.maybeCompute);
   const hasRepoAccounts = Option.isSome(spec.maybeRepositoryAccounts);
   const maybeExtraHttp = Option.flatMap(spec.maybeExtensions, (ext) => ext.maybeExtraHttpModule);
-  const appImports: Array<string> = [
-    "CI_HTTP_DEFAULTS",
-    "CONNECTOR_DEFAULTS",
-    "connectorFunctions",
-    "installCiHttp",
-    "installSessionSyncHttp",
-    "lockCallback",
-  ];
+  const appImports: Array<string> = ["CI_HTTP_DEFAULTS", "CONNECTOR_DEFAULTS", "connectorFunctions", "installCiHttp", "installSessionSyncHttp", "lockCallback"];
   if (hasCompute) appImports.push("computeFunctions");
   if (hasWorkers) appImports.push("workerHttp");
   appImports.sort();

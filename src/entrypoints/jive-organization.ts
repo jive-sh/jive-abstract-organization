@@ -146,20 +146,14 @@ const runCicdHook = (hook: string) =>
         if (!hasDeclarativeEntrypoint(root)) {
           return yield* Effect.logInfo("Nothing to build: deploy pushes the Convex app's source");
         }
-        const built = yield* withCiStepTiming(
-          "build:convex",
-          buildOrganization({ spawner, root, env: base, maybeExpectedName: Option.some(config.name) }),
-        );
+        const built = yield* withCiStepTiming("build:convex", buildOrganization({ spawner, root, env: base, maybeExpectedName: Option.some(config.name) }));
         return yield* Effect.logInfo(`Built organization ${config.name} into ${built.outputDirectory} (${built.fileCount} files)`);
       }
       case "audit": {
         yield* validateBuildTarget(maybeVariable(BUILD_TARGET_ENV_VAR_NAME));
         const config = yield* organization;
         const built = hasDeclarativeEntrypoint(root)
-          ? yield* withCiStepTiming(
-              "build:convex",
-              buildOrganization({ spawner, root, env: base, maybeExpectedName: Option.some(config.name) }),
-            )
+          ? yield* withCiStepTiming("build:convex", buildOrganization({ spawner, root, env: base, maybeExpectedName: Option.some(config.name) }))
           : { generated: false, outputDirectory: root, fileCount: 0 };
         // The shared audit of every Jive package: the type check, the tests, the lint and the format check.
         yield* pipe(
@@ -175,7 +169,7 @@ const runCicdHook = (hook: string) =>
               args: ["--noEmit", "-p", path.join(built.outputDirectory, "convex", "tsconfig.json")],
               cwd: root,
               env: base,
-              stdoutMayBeShown: false,
+              stdoutMayBeShown: true,
               maybeStdin: Option.none(),
             }).pipe(Effect.mapError((cause) => new Error(`Generated Convex app failed type-checking:\n${cause.message}`))),
           );
@@ -216,10 +210,7 @@ const runCicdHook = (hook: string) =>
         const config = yield* organization;
         const { name, namedResources, connect } = config;
         if (hasDeclarativeEntrypoint(root)) {
-          yield* withCiStepTiming(
-            "build:convex",
-            buildOrganization({ spawner, root, env: base, maybeExpectedName: Option.some(name) }),
-          );
+          yield* withCiStepTiming("build:convex", buildOrganization({ spawner, root, env: base, maybeExpectedName: Option.some(name) }));
         }
         // GitHub sets it in every job: the owner of the organization's own repository, whose repositories the CI gate lets in.
         const maybeSource = Option.all({ name: maybeVariable("GITHUB_REPOSITORY"), id: maybeVariable("GITHUB_REPOSITORY_ID") });
