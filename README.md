@@ -12,6 +12,40 @@ This package is a library: its pipeline publishes it to npm.
 Jive's main server pushes account sessions to each organization. The organization stores the hash of
 each derived session token and checks its own teams and policy on each request.
 
+## Declarative organization (`src/index.ts` → generated `dist/convex/`, 0.87.0+)
+
+Organizations declare their connectors, workflows, resources, and teams Alchemy-style in `src/index.ts` (importing
+directly from `jive-abstract-organization`) with **zero `src/convex/` boilerplate files and zero `convex.json`**.
+
+```ts
+import { CONNECTOR_SPEC_DEFAULTS, ORGANIZATION_DEFAULTS, connector, createOrganization } from "jive-abstract-organization";
+import { convexIdentity } from "jive-connector-convex";
+import { githubIdentity } from "jive-connector-github";
+
+export const backendHostConvex = connector({ ...CONNECTOR_SPEC_DEFAULTS, mount: "backendHostConvex", identity: convexIdentity });
+export const github = connector({ ...CONNECTOR_SPEC_DEFAULTS, mount: "github", identity: githubIdentity, componentEnv: { REQUIRE_ACCOUNT_ACTIVATION: "true" } });
+
+export const organizationDefinition = createOrganization({
+  ...ORGANIZATION_DEFAULTS,
+  name: "my-org",
+  connectors: [backendHostConvex, github],
+  workflows: [],
+  resources: [],
+  teams: [],
+});
+
+export default organizationDefinition;
+```
+
+- `jive-organization cicd build` evaluates `src/index.ts`, validates the declaration, and emits the full Convex backend
+  into `dist/convex/` plus `dist/convex.json`.
+- `jive-organization cicd audit` builds `dist/`, runs the shared library audit on `src/` and `test/`, type-checks
+  `dist/convex/tsconfig.json`, runs Convex scan linting on `dist/`, and validates `organizationDefinition`.
+- `jive-organization cicd deploy` builds `dist/` and deploys `dist/` to the organization's managed or self-hosted Convex
+  server. Legacy organizations with hand-written `src/convex/` continue to work during migration.
+- Organizations with custom Convex modules can pass `maybeExtensions: Option.some({ ...ORGANIZATION_EXTENSIONS_DEFAULTS, directory: "src/extensions", ... })`
+  in `createOrganization(...)` without owning any of the generated core platform files.
+
 ## Upgrading to 0.83.0
 
 Use `@jive-sh/workflow-platform` 6 and regenerate the Convex API after updating the organization modules.

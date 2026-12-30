@@ -8,7 +8,9 @@ import { auditConvexScans } from "jive-abstract-backend-convex";
 import { runLibraryHook, withCiCommandTelemetry, withCiStepTiming } from "jive-abstract-library";
 import { ChildProcessSpawner } from "effect/process";
 import { name as PACKAGE_NAME } from "../../package.json";
+import { buildOrganization, hasDeclarativeEntrypoint } from "../build/build-organization";
 import { auditOrganizationDefinition } from "../deploy/audit-organization";
+import { runCommand } from "../deploy/command";
 import { ConvexCliDeployer, ConvexDeployer } from "../deploy/convex-deployer";
 import { DeploymentProvisioner, JiveCliDeploymentProvisioner } from "../deploy/deployment-provisioner";
 import { deploy, deployPlan, unifiedDeployPlan } from "../deploy/hooks";
@@ -140,21 +142,48 @@ const runCicdHook = (hook: string) =>
       }
       case "build": {
         yield* validateBuildTarget(maybeVariable(BUILD_TARGET_ENV_VAR_NAME));
-        yield* organization;
-        return yield* Effect.logInfo("Nothing to build: deploy pushes the Convex app's source");
+        const config = yield* organization;
+        if (!hasDeclarativeEntrypoint(root)) {
+          return yield* Effect.logInfo("Nothing to build: deploy pushes the Convex app's source");
+        }
+        const built = yield* withCiStepTiming(
+          "build:convex",
+          buildOrganization({ spawner, root, env: base, maybeExpectedName: Option.some(config.name) }),
+        );
+        return yield* Effect.logInfo(`Built organization ${config.name} into ${built.outputDirectory} (${built.fileCount} files)`);
       }
       case "audit": {
         yield* validateBuildTarget(maybeVariable(BUILD_TARGET_ENV_VAR_NAME));
+        const config = yield* organization;
+        const built = hasDeclarativeEntrypoint(root)
+          ? yield* withCiStepTiming(
+              "build:convex",
+              buildOrganization({ spawner, root, env: base, maybeExpectedName: Option.some(config.name) }),
+            )
+          : { generated: false, outputDirectory: root, fileCount: 0 };
         // The shared audit of every Jive package: the type check, the tests, the lint and the format check.
         yield* pipe(
           withoutBuildTarget(runLibraryHook("audit")),
           Effect.mapError((failure) => new Error(failure)),
         );
+        if (built.generated) {
+          yield* withCiStepTiming(
+            "audit:generated-convex-typecheck",
+            runCommand({
+              spawner,
+              command: path.join(root, "node_modules", ".bin", "tsc"),
+              args: ["--noEmit", "-p", path.join(built.outputDirectory, "convex", "tsconfig.json")],
+              cwd: root,
+              env: base,
+              stdoutMayBeShown: false,
+              maybeStdin: Option.none(),
+            }).pipe(Effect.mapError((cause) => new Error(`Generated Convex app failed type-checking:\n${cause.message}`))),
+          );
+        }
         yield* pipe(
-          auditConvexScans({ rootDir: root, maybeFiles: Option.none() }),
+          auditConvexScans({ rootDir: built.generated ? built.outputDirectory : root, maybeFiles: Option.none() }),
           Effect.mapError((failure) => new Error(failure)),
         );
-        const config = yield* organization;
         yield* withCiStepTiming(
           "audit:organization-definition",
           auditOrganizationDefinition({ spawner, root, env: base, maybeExpectedName: Option.some(config.name) }),
@@ -186,6 +215,12 @@ const runCicdHook = (hook: string) =>
       case "deploy": {
         const config = yield* organization;
         const { name, namedResources, connect } = config;
+        if (hasDeclarativeEntrypoint(root)) {
+          yield* withCiStepTiming(
+            "build:convex",
+            buildOrganization({ spawner, root, env: base, maybeExpectedName: Option.some(name) }),
+          );
+        }
         // GitHub sets it in every job: the owner of the organization's own repository, whose repositories the CI gate lets in.
         const maybeSource = Option.all({ name: maybeVariable("GITHUB_REPOSITORY"), id: maybeVariable("GITHUB_REPOSITORY_ID") });
         if (Option.isNone(maybeSource)) {

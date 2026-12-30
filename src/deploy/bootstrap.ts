@@ -1,6 +1,7 @@
 import { makeFunctionReference } from "convex/server";
 import { Effect, FileSystem, Option, Path, Redacted, Schema } from "effect";
 import { ChildProcessSpawner } from "effect/process";
+import { buildOrganization, hasDeclarativeEntrypoint } from "../build/build-organization";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared/organization-ci";
 import { SESSION_SYNC_SECRET_VARIABLE } from "../shared/session-sync";
 import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE } from "../shared/source-repository";
@@ -79,18 +80,6 @@ export const bootstrapOrganization = Effect.fn(function* (input: BootstrapOrgani
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "jive-organization-bootstrap-" });
   yield* writeBootstrapTemplate({ abstractDirectory: input.abstractDirectory, destination: cwd, organization: input.organization });
-  // This internal query is installed atomically with the app. A retry can tell whose app was pushed even when
-  // the first worker lost its response. The regular repository deploy removes it along with the bootstrap source.
-  yield* fs.writeFileString(
-    path.join(cwd, "src", "convex", "jiveBootstrap.ts"),
-    [
-      'import { internalQueryGeneric } from "convex/server"',
-      'import { organization as name } from "./organization"',
-      "export const organization = internalQueryGeneric({ args: {}, handler: () => name })",
-      "",
-    ].join("\n"),
-    { flag: "wx" },
-  );
   yield* runCommand({
     spawner,
     command: "bun",
@@ -100,6 +89,30 @@ export const bootstrapOrganization = Effect.fn(function* (input: BootstrapOrgani
     stdoutMayBeShown: false,
     maybeStdin: Option.none(),
   }).pipe(Effect.mapError(() => new Error("Could not install the rendered organization template's dependencies.")));
+
+  const isDeclarative = hasDeclarativeEntrypoint(cwd);
+  if (isDeclarative) {
+    yield* buildOrganization({
+      spawner,
+      root: cwd,
+      env: input.base,
+      maybeExpectedName: Option.some(input.organization),
+    }).pipe(Effect.mapError((cause) => new Error(`Could not build the rendered organization template: ${cause.message}`)));
+  }
+
+  // This internal query is installed atomically with the app. A retry can tell whose app was pushed even when
+  // the first worker lost its response. The regular repository deploy removes it along with the bootstrap source.
+  const convexFunctionsDir = isDeclarative ? path.join(cwd, "dist", "convex") : path.join(cwd, "src", "convex");
+  yield* fs.writeFileString(
+    path.join(convexFunctionsDir, "jiveBootstrap.ts"),
+    [
+      'import { internalQueryGeneric } from "convex/server"',
+      'import { organization as name } from "./organization"',
+      "export const organization = internalQueryGeneric({ args: {}, handler: () => name })",
+      "",
+    ].join("\n"),
+    { flag: "wx" },
+  );
 
   const home = path.join(cwd, ".bootstrap-home");
   yield* fs.makeDirectory(home);

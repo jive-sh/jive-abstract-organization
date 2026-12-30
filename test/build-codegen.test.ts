@@ -1,0 +1,229 @@
+import { BunServices } from "@effect/platform-bun";
+import { afterAll, describe, expect, test } from "bun:test";
+import { Effect, Option, pipe } from "effect";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { buildOrganization } from "../src/build/build-organization";
+import { generateConvexApp, type BuildOrganizationSpec } from "../src/build/generate-convex";
+import { ORGANIZATION_COMPUTE_DEFAULTS, ORGANIZATION_EXTENSIONS_DEFAULTS, ORGANIZATION_FEEDBACK_DEFAULTS, ORGANIZATION_WORKERS_DEFAULTS } from "../src/shared/organization-declaration";
+
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), "org-codegen-test-")));
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+
+const baseSpec = (): BuildOrganizationSpec => ({
+  name: "acme",
+  connectors: [
+    {
+      mount: "backendHostConvex",
+      packageName: "jive-connector-convex",
+      maybeIdentityExport: Option.some("convexIdentity"),
+      identityJson: "{}",
+      requestedResources: true,
+      modelGroups: false,
+      movesFromJson: "[]",
+      componentEnv: {},
+    },
+    {
+      mount: "github",
+      packageName: "jive-connector-github",
+      maybeIdentityExport: Option.some("githubIdentity"),
+      identityJson: "{}",
+      requestedResources: true,
+      modelGroups: false,
+      movesFromJson: "[]",
+      componentEnv: { REQUIRE_ACCOUNT_ACTIVATION: "true" },
+    },
+  ],
+  workflowNames: [],
+  workflowPackages: [],
+  snapshot: {
+    name: "acme",
+    workflowNames: [],
+    resources: [
+      {
+        provider: "git-host",
+        resourceType: "organization",
+        module: "organizations",
+        connectorMount: "github",
+        id: "acme",
+        immutableId: "12345",
+        hasImmutableId: true,
+        name: "acmeOrg",
+        hasName: true,
+        availablePermissions: ["read", "administer"],
+      },
+    ],
+    teams: [
+      {
+        name: "admin",
+        description: "Full administrative access to the organization.",
+        hasDescription: true,
+        capabilities: ["*"],
+        passkeys: [],
+        resourceGrants: [],
+      },
+    ],
+  },
+  maybeWorkers: Option.none(),
+  maybeCompute: Option.none(),
+  maybeRepositoryAccounts: Option.none(),
+  maybeDependencies: Option.none(),
+  comments: false,
+  proposals: false,
+  maybeExtensions: Option.none(),
+});
+
+const fileMap = (spec: BuildOrganizationSpec) => new Map(generateConvexApp(spec).map((file) => [file.path, file.contents]));
+
+describe("generateConvexApp", () => {
+  test("emits convex.json and all core platform modules from a minimal Alchemy-style spec", () => {
+    const files = fileMap(baseSpec());
+    expect(files.get("convex.json")).toBe('{\n  "functions": "convex"\n}\n');
+    expect(files.get("convex/auth.config.ts")).toContain("export default { providers: [] };");
+    expect(files.get("convex/organization.ts")).toContain('export const organization: string = "acme";');
+    expect(files.get("convex/convex.config.ts")).toContain('import backendHostConvex from "jive-connector-convex/convex.config.js";');
+    expect(files.get("convex/convex.config.ts")).toContain('backendHostConvex: { component: backendHostConvex, manifest: backendHostConvexManifest, env: {} },');
+    expect(files.get("convex/convex.config.ts")).toContain(
+      'github: { component: github, manifest: githubManifest, env: {"REQUIRE_ACCOUNT_ACTIVATION":"true"} },',
+    );
+    expect(files.get("convex/connectors.ts")).toContain("pendingGitHostHandoffTarget");
+    expect(files.get("convex/connectors.ts")).toContain("importPendingHandoff");
+    expect(files.get("convex/connectors.ts")).toContain("declaredResources: organizationDefinition.resources");
+    expect(files.get("convex/teams.ts")).toContain("bootstrapAdmin");
+    expect(files.get("convex/sessionSync.ts")).toContain("sessionSyncFunctions({ organization })");
+    expect(files.get("convex/organizationDefinition.ts")).toContain("hydrateOrganizationDefinition");
+    expect(files.get("convex/organizationDefinition.ts")).not.toContain("../../src/index");
+    expect(files.has("convex/workers.ts")).toBe(false);
+    expect(files.has("convex/compute.ts")).toBe(false);
+    expect(files.has("convex/platform.ts")).toBe(false);
+  });
+
+  test("emits workers, platform, feedback retraction, and worker HTTP routes when maybeWorkers is set", () => {
+    const files = fileMap({
+      ...baseSpec(),
+      workflowNames: ["skillRefinement"],
+      workflowPackages: [{ packageName: "jive-agentic-workflow-skill-refinement", workflowNames: ["skillRefinement"] }],
+      maybeWorkers: Option.some({
+        ...ORGANIZATION_WORKERS_DEFAULTS,
+        workWorkflows: ["skillRefinement"],
+        intakeWorkflows: ["skillRefinement"],
+        workerModelResources: { skillRefinement: ["model"] },
+        requirePackageVersionFor: ["skillRefinement"],
+        maybeFeedback: Option.some({
+          ...ORGANIZATION_FEEDBACK_DEFAULTS,
+          workflow: "skillRefinement",
+          maybeRetraction: Option.some({ endState: "retracted", noteField: "retractionNote" }),
+        }),
+      }),
+    });
+    expect(files.has("convex/platform.ts")).toBe(true);
+    expect(files.get("convex/installedWorkflows.ts")).toContain('import { workflows as wf_0 } from "jive-agentic-workflow-skill-refinement/workflows";');
+    expect(files.get("convex/workers.ts")).toContain("export const withdrawTask = internalMutation(");
+    expect(files.get("convex/workers.ts")).toContain('endState: v.literal("retracted")');
+    expect(files.get("convex/http.ts")).toContain('path: "/worker/feedback/retract"');
+    expect(files.get("convex/schema.ts")).toContain("...workerTables,");
+    expect(files.get("convex/schema.ts")).toContain("...computeLauncherTables,");
+  });
+
+  test("emits compute, repositoryAccounts, proposals, and extension hooks while honoring overrideModules", () => {
+    const files = fileMap({
+      ...baseSpec(),
+      maybeCompute: Option.some({
+        ...ORGANIZATION_COMPUTE_DEFAULTS,
+        mount: "computeDigitalOcean",
+        system: "digitalocean",
+        launcher: true,
+      }),
+      maybeRepositoryAccounts: Option.some({ additionalAccountMounts: ["github"] }),
+      proposals: true,
+      comments: true,
+      maybeExtensions: Option.some({
+        ...ORGANIZATION_EXTENSIONS_DEFAULTS,
+        directory: "src/extensions",
+        maybeExtraTablesModule: Option.some("./extraTables"),
+        maybeExtraHttpModule: Option.some("./extraHttp"),
+        overrideModules: ["computeLauncher"],
+      }),
+    });
+    expect(files.has("convex/compute.ts")).toBe(true);
+    expect(files.has("convex/computeLauncher.ts")).toBe(false);
+    expect(files.has("convex/repositoryAccounts.ts")).toBe(true);
+    expect(files.has("convex/proposals.ts")).toBe(true);
+    expect(files.get("convex/schema.ts")).toContain('import { extraTables } from "./extraTables";');
+    expect(files.get("convex/schema.ts")).toContain("...extraTables,");
+    expect(files.get("convex/schema.ts")).toContain("...repositoryAccountTables,");
+    expect(files.get("convex/schema.ts")).toContain("...commentTables,");
+    expect(files.get("convex/schema.ts")).toContain("...proposalTables,");
+    expect(files.get("convex/http.ts")).toContain('import { installExtraHttp } from "./extraHttp";');
+    expect(files.get("convex/http.ts")).toContain("installExtraHttp(http);");
+    expect(files.get("convex/http.ts")).toContain("compute.workerReportPath");
+  });
+});
+
+describe("buildOrganization", () => {
+  test("returns generated=false for legacy organizations without src/index.ts", async () => {
+    const legacy = mkdtempSync(join(scratch, "legacy-"));
+    const result = await Effect.runPromise(
+      pipe(
+        Effect.gen(function* () {
+          const { ChildProcessSpawner } = yield* Effect.promise(() => import("effect/process"));
+          const spawner = yield* ChildProcessSpawner;
+          return yield* buildOrganization({
+            spawner,
+            root: legacy,
+            env: { PATH: Option.getOrElse(Option.fromUndefinedOr(process.env["PATH"]), () => ""), HOME: Option.getOrElse(Option.fromUndefinedOr(process.env["HOME"]), () => "") },
+            maybeExpectedName: Option.some("legacy-org"),
+          });
+        }),
+        Effect.provide(BunServices.layer),
+      ),
+    );
+    expect(result).toEqual({ generated: false, outputDirectory: legacy, fileCount: 0 });
+  });
+
+  test("builds the published template's src/index.ts into dist/convex/", async () => {
+    const checkout = resolve(import.meta.dir, "..");
+    const appDir = mkdtempSync(join(scratch, "declarative-"));
+    await Bun.write(join(appDir, "package.json"), await Bun.file(join(checkout, "src/template/package.json")).text());
+    await Bun.write(join(appDir, "src/index.ts"), await Bun.file(join(checkout, "src/template/src/index.ts")).text());
+    const { mkdirSync, readdirSync, symlinkSync } = await import("node:fs");
+    mkdirSync(join(appDir, "node_modules"));
+    for (const name of readdirSync(join(checkout, "node_modules")).filter((each) => each !== "jive-abstract-organization")) {
+      symlinkSync(join(checkout, "node_modules", name), join(appDir, "node_modules", name));
+    }
+    const abstract = join(appDir, "node_modules", "jive-abstract-organization");
+    mkdirSync(abstract, { recursive: true });
+    for (const entry of ["app", "src", "tsconfig.package.json"]) symlinkSync(join(checkout, entry), join(abstract, entry));
+    await Bun.write(
+      join(abstract, "package.json"),
+      JSON.stringify({
+        name: "jive-abstract-organization",
+        version: "0.87.0",
+        type: "module",
+        exports: { ".": "./src/index.ts", "./app/*": "./app/*", "./tsconfig.package.json": "./tsconfig.package.json" },
+      }),
+    );
+
+    const built = await Effect.runPromise(
+      pipe(
+        Effect.gen(function* () {
+          const { ChildProcessSpawner } = yield* Effect.promise(() => import("effect/process"));
+          const spawner = yield* ChildProcessSpawner;
+          return yield* buildOrganization({
+            spawner,
+            root: appDir,
+            env: { PATH: Option.getOrElse(Option.fromUndefinedOr(process.env["PATH"]), () => ""), HOME: Option.getOrElse(Option.fromUndefinedOr(process.env["HOME"]), () => "") },
+            maybeExpectedName: Option.some("example-jive-organization"),
+          });
+        }),
+        Effect.provide(BunServices.layer),
+      ),
+    );
+    expect(built.generated).toBe(true);
+    expect(built.fileCount).toBeGreaterThanOrEqual(15);
+    expect(await Bun.file(join(appDir, "dist/convex.json")).text()).toContain('"functions": "convex"');
+    expect(await Bun.file(join(appDir, "dist/convex/convex.config.ts")).text()).toContain("backendHostConvex");
+    expect(await Bun.file(join(appDir, "dist/convex/convex.config.ts")).text()).toContain("github");
+  });
+});

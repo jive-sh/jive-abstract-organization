@@ -21,6 +21,7 @@ export type SourceFiles = Readonly<Record<string, string>>;
  * names), one for its Convex app's config, and one for its workflows' definitions, which only the modules that run
  * workflows import.
  */
+export const ORGANIZATION_INDEX_FILE = "src/index.ts";
 export const INSTALLED_FILE = "src/convex/installed.ts";
 export const CONVEX_CONFIG_FILE = "src/convex/convex.config.ts";
 export const INSTALLED_WORKFLOWS_FILE = "src/convex/installedWorkflows.ts";
@@ -79,13 +80,35 @@ const componentEnvOf = (declared: ReadonlyArray<string>): ReadonlyArray<string> 
 export const connectorKind: DependencyKind = {
   indexKind: "connector",
   prefix: CONNECTOR_PREFIX,
-  files: [INSTALLED_FILE, CONVEX_CONFIG_FILE],
+  files: [ORGANIZATION_INDEX_FILE, INSTALLED_FILE, CONVEX_CONFIG_FILE],
   install: ({ files, published }) =>
     Result.gen(function* () {
       const connector = yield* connectorManifestOf(published);
+      const mount = JSON.stringify(connector.component);
+      const env = componentEnvOf(connector.environment);
+      if (Record.has(files, ORGANIZATION_INDEX_FILE)) {
+        const indexSource = yield* read(files, ORGANIZATION_INDEX_FILE);
+        if (indexSource.includes(`mount: ${mount}`)) {
+          return yield* Result.fail(`${ORGANIZATION_INDEX_FILE} already lists a connector mounted as ${connector.component}`);
+        }
+        yield* unbound({ source: indexSource, file: ORGANIZATION_INDEX_FILE, name: connector.identity });
+        const imported = yield* withImport({
+          source: indexSource,
+          file: ORGANIZATION_INDEX_FILE,
+          line: `import { ${connector.identity} } from ${JSON.stringify(published.name)}`,
+        });
+        const envSuffix = env.length === 0 ? "" : `, componentEnv: { ${env.join(", ")} }`;
+        const entry = `connector({ ...CONNECTOR_SPEC_DEFAULTS, mount: ${mount}, identity: ${connector.identity}${envSuffix} })`;
+        const updated = yield* appendToArray({
+          source: imported,
+          file: ORGANIZATION_INDEX_FILE,
+          anchor: "connectors:",
+          entry,
+        });
+        return { [ORGANIZATION_INDEX_FILE]: updated };
+      }
       const inventory = yield* read(files, INSTALLED_FILE);
       const config = yield* read(files, CONVEX_CONFIG_FILE);
-      const mount = JSON.stringify(connector.component);
       const manifestName = `${connector.component}Manifest`;
       if (inventory.includes(`mount: ${mount}`)) return yield* Result.fail(`${INSTALLED_FILE} already lists a connector mounted as ${connector.component}`);
       yield* unbound({ source: inventory, file: INSTALLED_FILE, name: connector.identity });
@@ -112,7 +135,6 @@ export const connectorKind: DependencyKind = {
         file: CONVEX_CONFIG_FILE,
         line: `import ${manifestName} from ${JSON.stringify(`${published.name}/package.json`)}`,
       });
-      const env = componentEnvOf(connector.environment);
       const mounted = yield* appendToObject({
         source: withManifest,
         file: CONVEX_CONFIG_FILE,
@@ -144,7 +166,7 @@ const publishesWorkflowNames = ({ maybeExports }: PublishedPackage): boolean =>
 export const workflowKind: DependencyKind = {
   indexKind: "workflow",
   prefix: WORKFLOW_PREFIX,
-  files: [INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE],
+  files: [ORGANIZATION_INDEX_FILE, INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE],
   install: ({ files, published }) =>
     Result.gen(function* () {
       if (!publishesWorkflowNames(published)) {
@@ -153,6 +175,22 @@ export const workflowKind: DependencyKind = {
         );
       }
       const name = identifierOf({ name: published.name, prefix: WORKFLOW_PREFIX });
+      if (Record.has(files, ORGANIZATION_INDEX_FILE)) {
+        const indexSource = yield* read(files, ORGANIZATION_INDEX_FILE);
+        yield* unbound({ source: indexSource, file: ORGANIZATION_INDEX_FILE, name });
+        const imported = yield* withImport({
+          source: indexSource,
+          file: ORGANIZATION_INDEX_FILE,
+          line: `import { workflows as ${name} } from ${JSON.stringify(`${published.name}/workflows`)}`,
+        });
+        const updated = yield* appendToArray({
+          source: imported,
+          file: ORGANIZATION_INDEX_FILE,
+          anchor: "workflows:",
+          entry: `...${name}`,
+        });
+        return { [ORGANIZATION_INDEX_FILE]: updated };
+      }
       const names = `${name}WorkflowNames`;
       const namesImported = yield* withImport({
         source: yield* read(files, INSTALLED_FILE),
