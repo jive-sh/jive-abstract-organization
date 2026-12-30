@@ -15,6 +15,7 @@ import type { ChildProcessSpawner } from "effect/process";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared/organization-ci";
 import { SESSION_SYNC_SECRET_VARIABLE } from "../shared/session-sync";
 import { WORKFLOW_FUNCTIONS_MODULE } from "../shared/organization-workflows";
+import { resolveConvexDirectory } from "../build/build-organization";
 import { runCommand } from "./command";
 import { type DeploymentAccess, moveConnections } from "./connection-moves";
 import { CONVEX_SELF_MOUNT, DEPLOYMENT_KEY_METHOD, importPendingGitHostHandoff, NO_PENDING_HANDOFF, type IPendingConnectorHandoff } from "./pending-handoff";
@@ -394,8 +395,9 @@ export const convexCommand = (input: ConvexCli, target: DeploymentTarget) => {
     target.hosting === "managed"
       ? { ...input.base, CONVEX_DEPLOYMENT: "", CONVEX_DEPLOY_KEY: Redacted.value(target.deployKey) }
       : { ...input.base, CONVEX_DEPLOYMENT: "", CONVEX_SELF_HOSTED_URL: target.url, CONVEX_SELF_HOSTED_ADMIN_KEY: Redacted.value(target.adminKey) };
+  const convexCwd = resolveConvexDirectory(input.cwd);
   return (args: ReadonlyArray<string>, maybeStdin: Option.Option<Redacted.Redacted<string>> = Option.none()) =>
-    runCommand({ spawner: input.spawner, command: input.convex, args, cwd: input.cwd, env, stdoutMayBeShown: false, maybeStdin });
+    runCommand({ spawner: input.spawner, command: input.convex, args, cwd: convexCwd, env, stdoutMayBeShown: false, maybeStdin });
 };
 
 export const pushConvex = (convex: ReturnType<typeof convexCommand>) => convex(["deploy", "--yes", "--typecheck", "disable"]);

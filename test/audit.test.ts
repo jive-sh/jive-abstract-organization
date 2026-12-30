@@ -99,23 +99,23 @@ describe("an organization fails", () => {
   const MISTAKES = [
     {
       name: "a null",
-      file: "src/convex/banner.ts",
+      file: "src/banner.ts",
       text: "export const banner = null;\n",
-      says: ["null is banned", "src/convex/banner.ts:1:23"],
+      says: ["null is banned", "src/banner.ts:1:23"],
       check: "bun lint",
     },
     {
       name: "a value that can be undefined, used as it comes",
-      file: "src/convex/banner.ts",
+      file: "src/banner.ts",
       text: `export const banner = [new Map([["a", 1]]).get("a")];\n`,
-      says: ["Option.fromUndefinedOr", "src/convex/banner.ts:1:24"],
+      says: ["Option.fromUndefinedOr", "src/banner.ts:1:24"],
       check: "type-aware rules",
     },
     {
       name: "a file that isn't formatted",
-      file: "src/convex/banner.ts",
+      file: "src/banner.ts",
       text: "export const banner   = 'Hello'\n",
-      says: ["src/convex/banner.ts\n"],
+      says: ["src/banner.ts\n"],
       check: "bun fmt",
     },
     {
@@ -158,14 +158,16 @@ test("audit validates exported organizationDefinition and rejects mismatched org
   const wrongName = mkdtempSync(join(scratch, "orgdef-wrong-name-"));
   cpSync(created, wrongName, { recursive: true, verbatimSymlinks: true });
   await Bun.write(
-    join(wrongName, "src/convex/organizationDefinition.ts"),
+    join(wrongName, "src/index.ts"),
     [
-      `import { createOrganization, ORGANIZATION_DEFAULTS } from "jive-abstract-organization/app/index.js";`,
+      `import { createOrganization, ORGANIZATION_DEFAULTS } from "jive-abstract-organization";`,
       ``,
       `export const organizationDefinition = createOrganization({`,
       `  ...ORGANIZATION_DEFAULTS,`,
       `  name: "wrong-org-name",`,
       `});`,
+      ``,
+      `export default organizationDefinition;`,
       ``,
     ].join("\n"),
   );
@@ -181,13 +183,13 @@ test("audit validates exported organizationDefinition and rejects mismatched org
   );
   await Bun.write(join(missingExport, "tsconfig.json"), JSON.stringify({ extends: "jive-abstract-organization/tsconfig.package.json" }));
   await Bun.write(join(missingExport, "renovate.json"), await Bun.file(join(checkout, "src/template/renovate.json")).text());
-  await Bun.write(join(missingExport, "src/convex/organizationDefinition.ts"), `export const somethingElse = 1;\n`);
+  await Bun.write(join(missingExport, "src/index.ts"), `export const somethingElse = 1;\n`);
   await install(missingExport);
   expect(await run(["git", "init", "--quiet", "."], missingExport)).toEqual({ exitCode: 0, output: "" });
   expect((await run(["git", "add", "--all"], missingExport)).exitCode).toBe(0);
   const missingResult = await audit(missingExport);
   expect(missingResult.exitCode).not.toBe(0);
-  expect(missingResult.output).toContain("must export `organizationDefinition`");
+  expect(missingResult.output).toContain("must export");
 });
 
 test("audit handles JIVE_BUILD_TARGET=base cleanly and rejects unknown targets", async () => {

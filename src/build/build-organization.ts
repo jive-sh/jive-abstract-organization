@@ -1,0 +1,675 @@
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { Effect, Option, Schema } from "effect";
+import type { ChildProcessSpawner } from "effect/process";
+import { runCommand } from "../deploy/command";
+import type {
+  OrganizationComputeConfig,
+  OrganizationDependenciesConfig,
+  OrganizationExtensionsConfig,
+  OrganizationFeedbackConfig,
+  OrganizationFeedbackRetraction,
+  OrganizationRepositoryAccountsConfig,
+  OrganizationWorkersConfig,
+  SerializedDeclaredResource,
+  SerializedOrganizationSnapshot,
+  SerializedResourceGrant,
+  SerializedTeamDefinition,
+} from "../shared/organization-declaration";
+import { validateOrganizationDefinition } from "../shared/organization-definition";
+import { isOrgCapability, type OrgCapability } from "../shared/organization-permissions";
+import {
+  generateConvexApp,
+  type BuildConnectorSpec,
+  type BuildOrganizationSpec,
+  type BuildWorkflowPackageSpec,
+  type BuildWorkflowReview,
+} from "./generate-convex";
+
+/** Standard Alchemy-style entrypoint of an organization package. */
+export const ORGANIZATION_ENTRYPOINT_PATH = "src/index.ts";
+
+/** Directory where `jive-organization cicd build` emits the generated Convex app (`dist/convex.json` + `dist/convex/`). */
+export const GENERATED_DIST_DIRECTORY = "dist";
+
+const EXTRACT_SCRIPT = `
+import { Option } from "effect";
+
+const url = process.argv[1];
+const mod = await import(url);
+const def = Object.hasOwn(mod, "default") ? mod.default : Object.hasOwn(mod, "organizationDefinition") ? mod.organizationDefinition : undefined;
+if (def === undefined) {
+  process.stdout.write(JSON.stringify({ status: "missing" }));
+  process.exit(0);
+}
+
+const optStr = (value) => (Option.isOption(value) && Option.isSome(value) ? { present: true, value: String(value.value) } : { present: false, value: "" });
+const optVal = (value) => (Option.isOption(value) && Option.isSome(value) ? { present: true, value: value.value } : { present: false });
+
+const connectors = Array.isArray(def.connectors)
+  ? def.connectors.map((c) => {
+      const maybePkg = optStr(c.maybePackage);
+      const system = c && c.identity && typeof c.identity.system === "string" ? c.identity.system : "";
+      return {
+        mount: c.mount,
+        packageName: maybePkg.present ? maybePkg.value : system ? "jive-connector-" + system : "",
+        identity: c.identity,
+        requestedResources: Boolean(c.requestedResources),
+        modelGroups: Boolean(c.modelGroups),
+        movesFrom: Array.isArray(c.movesFrom) ? c.movesFrom : [],
+        componentEnv: c && c.componentEnv && typeof c.componentEnv === "object" ? c.componentEnv : {},
+      };
+    })
+  : [];
+
+const workflowEntries = Array.isArray(def.workflows)
+  ? def.workflows.map((w) => {
+      const pkg = optVal(w.package);
+      const rev = optVal(w.maybeReview);
+      return {
+        name: w.name,
+        packageName: pkg.present && pkg.value && typeof pkg.value.name === "string" ? pkg.value.name : "",
+        review:
+          rev.present && rev.value && typeof rev.value.step === "string"
+            ? {
+                present: true,
+                step: rev.value.step,
+                revision: rev.value.revision,
+                approval: rev.value.approval,
+                rejection: rev.value.rejection,
+                failure: rev.value.failure,
+              }
+            : { present: false },
+      };
+    })
+  : [];
+
+const resources = Array.isArray(def.resources)
+  ? def.resources.map((r) => {
+      const imm = optStr(r.maybeImmutableId);
+      const nm = optStr(r.maybeName);
+      return {
+        provider: r.provider,
+        resourceType: r.resourceType,
+        module: r.module,
+        connectorMount: r.connector.mount,
+        id: r.id,
+        immutableId: imm.value,
+        hasImmutableId: imm.present,
+        name: nm.value,
+        hasName: nm.present,
+        availablePermissions: Array.isArray(r.availablePermissions) ? [...r.availablePermissions] : [],
+      };
+    })
+  : [];
+
+const teams = Array.isArray(def.teams)
+  ? def.teams.map((t) => {
+      const desc = optStr(t.maybeDescription);
+      return {
+        name: t.name,
+        description: desc.value,
+        hasDescription: desc.present,
+        capabilities: Array.isArray(t.capabilities) ? [...t.capabilities] : [],
+        passkeys: Array.isArray(t.passkeys) ? t.passkeys.map((p) => ({ kind: p.kind, rpId: p.rpId, action: p.action })) : [],
+        resourceGrants: Array.isArray(t.resourceGrants)
+          ? t.resourceGrants.map((g) => {
+              const imm = optStr(g.maybeImmutableId);
+              const rname = optStr(g.maybeResourceName);
+              return {
+                provider: g.provider,
+                resourceType: g.resourceType,
+                module: g.module,
+                connectorMount: g.connectorMount,
+                instance: g.instance,
+                immutableId: imm.value,
+                hasImmutableId: imm.present,
+                resourceName: rname.value,
+                hasResourceName: rname.present,
+                permissions: Array.isArray(g.permissions) ? [...g.permissions] : [],
+              };
+            })
+          : [],
+      };
+    })
+  : [];
+
+const serializeWorkers = (opt) => {
+  const unwrapped = optVal(opt);
+  if (!unwrapped.present) return { present: false };
+  const w = unwrapped.value;
+  const pool = optStr(w.maybeWorkerScopedPool);
+  const fb = optVal(w.maybeFeedback);
+  let feedback = { present: false };
+  if (fb.present) {
+    const r = optVal(fb.value.maybeRetraction);
+    feedback = {
+      present: true,
+      workflow: fb.value.workflow,
+      textFile: fb.value.textFile,
+      earlierTriesFile: fb.value.earlierTriesFile,
+      retraction: r.present ? { present: true, endState: r.value.endState, noteField: r.value.noteField } : { present: false },
+    };
+  }
+  return {
+    present: true,
+    workWorkflows: [...w.workWorkflows],
+    intakeWorkflows: [...w.intakeWorkflows],
+    workerModelResources: w.workerModelResources,
+    requirePackageVersionFor: [...w.requirePackageVersionFor],
+    workerScopedPool: pool,
+    feedback,
+  };
+};
+
+const serializeCompute = (opt) => {
+  const unwrapped = optVal(opt);
+  if (!unwrapped.present) return { present: false };
+  const c = unwrapped.value;
+  return {
+    present: true,
+    mount: c.mount,
+    system: c.system,
+    workerScopedPool: optStr(c.maybeWorkerScopedPool),
+    launcher: Boolean(c.launcher),
+  };
+};
+
+const serializeRepoAccounts = (opt) => {
+  const unwrapped = optVal(opt);
+  if (!unwrapped.present) return { present: false };
+  return { present: true, additionalAccountMounts: [...unwrapped.value.additionalAccountMounts] };
+};
+
+const serializeDependencies = (opt) => {
+  const unwrapped = optVal(opt);
+  if (!unwrapped.present) return { present: false };
+  const d = unwrapped.value;
+  return {
+    present: true,
+    checkWriteAccess: Boolean(d.checkWriteAccess),
+    trackedLockAdd: Boolean(d.trackedLockAdd),
+    installBlocked: optStr(d.maybeInstallBlocked),
+  };
+};
+
+const serializeExtensions = (opt) => {
+  const unwrapped = optVal(opt);
+  if (!unwrapped.present) return { present: false };
+  const e = unwrapped.value;
+  return {
+    present: true,
+    directory: e.directory,
+    extraTablesModule: optStr(e.maybeExtraTablesModule),
+    extraHttpModule: optStr(e.maybeExtraHttpModule),
+    overrideModules: [...e.overrideModules],
+  };
+};
+
+process.stdout.write(
+  JSON.stringify({
+    status: "loaded",
+    raw: {
+      _tag: def._tag,
+      name: def.name,
+      connectors: connectors.map((c) => ({ mount: c.mount })),
+      teams: teams.map((t) => ({
+        name: t.name,
+        capabilities: t.capabilities,
+        resourceGrants: t.resourceGrants.map((g) => ({ connectorMount: g.connectorMount })),
+      })),
+      teamNames: Array.isArray(def.teamNames) ? [...def.teamNames] : [],
+    },
+    extracted: {
+      name: def.name,
+      connectors,
+      workflowNames: Array.isArray(def.workflowNames) ? [...def.workflowNames] : [],
+      workflowEntries,
+      resources,
+      teams,
+      workers: serializeWorkers(def.maybeWorkers),
+      compute: serializeCompute(def.maybeCompute),
+      repositoryAccounts: serializeRepoAccounts(def.maybeRepositoryAccounts),
+      dependencies: serializeDependencies(def.maybeDependencies),
+      comments: Boolean(def.comments),
+      proposals: Boolean(def.proposals),
+      extensions: serializeExtensions(def.maybeExtensions),
+    },
+  }),
+);
+`;
+
+const OptStrSchema = Schema.Struct({ present: Schema.Boolean, value: Schema.String });
+const RetractionOptSchema = Schema.Union([
+  Schema.Struct({ present: Schema.Literal(false) }),
+  Schema.Struct({ present: Schema.Literal(true), endState: Schema.String, noteField: Schema.String }),
+]);
+const FeedbackOptSchema = Schema.Union([
+  Schema.Struct({ present: Schema.Literal(false) }),
+  Schema.Struct({
+    present: Schema.Literal(true),
+    workflow: Schema.String,
+    textFile: Schema.String,
+    earlierTriesFile: Schema.String,
+    retraction: RetractionOptSchema,
+  }),
+]);
+const WorkersOptSchema = Schema.Union([
+  Schema.Struct({ present: Schema.Literal(false) }),
+  Schema.Struct({
+    present: Schema.Literal(true),
+    workWorkflows: Schema.Array(Schema.String),
+    intakeWorkflows: Schema.Array(Schema.String),
+    workerModelResources: Schema.Record(Schema.String, Schema.Array(Schema.String)),
+    requirePackageVersionFor: Schema.Array(Schema.String),
+    workerScopedPool: OptStrSchema,
+    feedback: FeedbackOptSchema,
+  }),
+]);
+const ComputeOptSchema = Schema.Union([
+  Schema.Struct({ present: Schema.Literal(false) }),
+  Schema.Struct({
+    present: Schema.Literal(true),
+    mount: Schema.String,
+    system: Schema.String,
+    workerScopedPool: OptStrSchema,
+    launcher: Schema.Boolean,
+  }),
+]);
+const RepoAccountsOptSchema = Schema.Union([
+  Schema.Struct({ present: Schema.Literal(false) }),
+  Schema.Struct({ present: Schema.Literal(true), additionalAccountMounts: Schema.Array(Schema.String) }),
+]);
+const DependenciesOptSchema = Schema.Union([
+  Schema.Struct({ present: Schema.Literal(false) }),
+  Schema.Struct({
+    present: Schema.Literal(true),
+    checkWriteAccess: Schema.Boolean,
+    trackedLockAdd: Schema.Boolean,
+    installBlocked: OptStrSchema,
+  }),
+]);
+const ExtensionsOptSchema = Schema.Union([
+  Schema.Struct({ present: Schema.Literal(false) }),
+  Schema.Struct({
+    present: Schema.Literal(true),
+    directory: Schema.String,
+    extraTablesModule: OptStrSchema,
+    extraHttpModule: OptStrSchema,
+    overrideModules: Schema.Array(Schema.String),
+  }),
+]);
+
+const ExtractedConnectorSchema = Schema.Struct({
+  mount: Schema.String,
+  packageName: Schema.String,
+  identity: Schema.Unknown,
+  requestedResources: Schema.Boolean,
+  modelGroups: Schema.Boolean,
+  movesFrom: Schema.Unknown,
+  componentEnv: Schema.Record(Schema.String, Schema.String),
+});
+
+const ExtractedResourceSchema = Schema.Struct({
+  provider: Schema.String,
+  resourceType: Schema.String,
+  module: Schema.String,
+  connectorMount: Schema.String,
+  id: Schema.String,
+  immutableId: Schema.String,
+  hasImmutableId: Schema.Boolean,
+  name: Schema.String,
+  hasName: Schema.Boolean,
+  availablePermissions: Schema.Array(Schema.String),
+});
+
+const ExtractedGrantSchema = Schema.Struct({
+  provider: Schema.String,
+  resourceType: Schema.String,
+  module: Schema.String,
+  connectorMount: Schema.String,
+  instance: Schema.String,
+  immutableId: Schema.String,
+  hasImmutableId: Schema.Boolean,
+  resourceName: Schema.String,
+  hasResourceName: Schema.Boolean,
+  permissions: Schema.Array(Schema.String),
+});
+
+const ExtractedTeamSchema = Schema.Struct({
+  name: Schema.String,
+  description: Schema.String,
+  hasDescription: Schema.Boolean,
+  capabilities: Schema.Array(Schema.String),
+  passkeys: Schema.Array(Schema.Struct({ kind: Schema.Literal("passkey"), rpId: Schema.String, action: Schema.Literals(["read", "sign"]) })),
+  resourceGrants: Schema.Array(ExtractedGrantSchema),
+});
+
+const WorkflowReviewOptSchema = Schema.Union([
+  Schema.Struct({ present: Schema.Literal(false) }),
+  Schema.Struct({
+    present: Schema.Literal(true),
+    step: Schema.String,
+    revision: Schema.String,
+    approval: Schema.String,
+    rejection: Schema.String,
+    failure: Schema.String,
+  }),
+]);
+
+const ExtractOutputSchema = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("missing") }),
+  Schema.Struct({
+    status: Schema.Literal("loaded"),
+    raw: Schema.Unknown,
+    extracted: Schema.Struct({
+      name: Schema.String,
+      connectors: Schema.Array(ExtractedConnectorSchema),
+      workflowNames: Schema.Array(Schema.String),
+      workflowEntries: Schema.Array(Schema.Struct({ name: Schema.String, packageName: Schema.String, review: WorkflowReviewOptSchema })),
+      resources: Schema.Array(ExtractedResourceSchema),
+      teams: Schema.Array(ExtractedTeamSchema),
+      workers: WorkersOptSchema,
+      compute: ComputeOptSchema,
+      repositoryAccounts: RepoAccountsOptSchema,
+      dependencies: DependenciesOptSchema,
+      comments: Schema.Boolean,
+      proposals: Schema.Boolean,
+      extensions: ExtensionsOptSchema,
+    }),
+  }),
+]);
+const decodeExtractOutput = Schema.decodeUnknownOption(Schema.fromJsonString(ExtractOutputSchema));
+
+const ConnectorPackageManifest = Schema.Struct({
+  jive: Schema.Struct({
+    connector: Schema.Struct({
+      identity: Schema.NonEmptyString,
+    }),
+  }),
+});
+const decodeConnectorManifest = Schema.decodeUnknownOption(Schema.fromJsonString(ConnectorPackageManifest));
+
+const resolveConnectorIdentityExport = (root: string, packageName: string): Option.Option<string> => {
+  const pkgPath = join(root, "node_modules", ...packageName.split("/"), "package.json");
+  if (!existsSync(pkgPath)) return Option.none();
+  const maybeParsed = decodeConnectorManifest(readFileSync(pkgPath, "utf8"));
+  return Option.map(maybeParsed, (manifest) => manifest.jive.connector.identity);
+};
+
+const toOptStr = (input: { readonly present: boolean; readonly value: string }): Option.Option<string> =>
+  input.present ? Option.some(input.value) : Option.none();
+
+const copyDirectoryFiles = (sourceDir: string, destDir: string, writtenRelativePaths: Set<string>): void => {
+  if (!existsSync(sourceDir)) {
+    throw new Error(`Configured extensions directory ${JSON.stringify(sourceDir)} does not exist.`);
+  }
+  const walk = (current: string) => {
+    for (const entry of readdirSync(current)) {
+      const full = join(current, entry);
+      const rel = relative(sourceDir, full).split("\\").join("/");
+      if (statSync(full).isDirectory()) {
+        if (entry === "_generated" || entry === "node_modules") continue;
+        walk(full);
+      } else {
+        const target = join(destDir, rel);
+        mkdirSync(dirname(target), { recursive: true });
+        writeFileSync(target, readFileSync(full, "utf8"));
+        writtenRelativePaths.add(`convex/${rel}`);
+      }
+    }
+  };
+  walk(sourceDir);
+};
+
+const removeStaleGeneratedFiles = (convexDir: string, keepRelativePaths: ReadonlySet<string>): void => {
+  if (!existsSync(convexDir)) return;
+  const walk = (current: string) => {
+    for (const entry of readdirSync(current)) {
+      if (entry === "_generated") continue;
+      const full = join(current, entry);
+      const rel = `convex/${relative(convexDir, full).split("\\").join("/")}`;
+      if (statSync(full).isDirectory()) {
+        walk(full);
+        if (readdirSync(full).length === 0) rmSync(full, { recursive: true, force: true });
+      } else if (!keepRelativePaths.has(rel)) {
+        rmSync(full, { force: true });
+      }
+    }
+  };
+  walk(convexDir);
+};
+
+export interface BuiltOrganization {
+  readonly generated: boolean;
+  readonly outputDirectory: string;
+  readonly fileCount: number;
+}
+
+/** Whether the organization repository uses the declarative `src/index.ts` entrypoint (generating `dist/convex/`). */
+export const hasDeclarativeEntrypoint = (root: string): boolean => existsSync(resolve(root, ORGANIZATION_ENTRYPOINT_PATH));
+
+/** Resolves the directory containing `convex.json` for `convex` CLI commands (`dist/` when generated, `root` for legacy). */
+export const resolveConvexDirectory = (root: string): string => {
+  const generatedConfig = resolve(root, GENERATED_DIST_DIRECTORY, "convex.json");
+  const rootConfig = resolve(root, "convex.json");
+  if (existsSync(generatedConfig) && !existsSync(rootConfig)) {
+    return resolve(root, GENERATED_DIST_DIRECTORY);
+  }
+  return root;
+};
+
+/**
+ * Evaluates an organization's declarative `src/index.ts`, validates its `OrganizationDefinition`, and generates the
+ * complete Convex application into `dist/convex.json` and `dist/convex/*.ts`.
+ *
+ * Returns `{ generated: false }` when `src/index.ts` is absent (legacy `src/convex/` organizations).
+ */
+export const buildOrganization = (input: {
+  readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
+  readonly root: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly maybeExpectedName: Option.Option<string>;
+}): Effect.Effect<BuiltOrganization, Error> =>
+  Effect.gen(function* () {
+    const entrypoint = resolve(input.root, ORGANIZATION_ENTRYPOINT_PATH);
+    const distDir = resolve(input.root, GENERATED_DIST_DIRECTORY);
+    if (!existsSync(entrypoint)) {
+      return { generated: false, outputDirectory: input.root, fileCount: 0 };
+    }
+    const url = pathToFileURL(entrypoint).href;
+    const result = yield* runCommand({
+      spawner: input.spawner,
+      command: "bun",
+      args: ["-e", EXTRACT_SCRIPT, url],
+      cwd: input.root,
+      env: input.env,
+      stdoutMayBeShown: false,
+      maybeStdin: Option.none(),
+    }).pipe(Effect.mapError((cause) => new Error(`Could not load ${ORGANIZATION_ENTRYPOINT_PATH}: ${cause.message}`)));
+    const maybeParsed = decodeExtractOutput(result.stdout.trim());
+    if (Option.isNone(maybeParsed)) {
+      return yield* Effect.fail(new Error(`Could not read build output from ${ORGANIZATION_ENTRYPOINT_PATH}.`));
+    }
+    if (maybeParsed.value.status === "missing") {
+      return yield* Effect.fail(
+        new Error(`${ORGANIZATION_ENTRYPOINT_PATH} must export default or \`organizationDefinition\` created with \`createOrganization(...)\`.`),
+      );
+    }
+    const problems = validateOrganizationDefinition(maybeParsed.value.raw, input.maybeExpectedName);
+    if (problems.length > 0) {
+      return yield* Effect.fail(new Error(`Invalid organization definition in ${ORGANIZATION_ENTRYPOINT_PATH}: ${problems.join("; ")}`));
+    }
+    const { extracted } = maybeParsed.value;
+    const connectors: Array<BuildConnectorSpec> = [];
+    for (const conn of extracted.connectors) {
+      if (conn.packageName.trim().length === 0) {
+        return yield* Effect.fail(
+          new Error(`Connector mount ${JSON.stringify(conn.mount)} has no package name: set \`maybePackage\` or provide \`identity.system\`.`),
+        );
+      }
+      connectors.push({
+        mount: conn.mount,
+        packageName: conn.packageName,
+        maybeIdentityExport: resolveConnectorIdentityExport(input.root, conn.packageName),
+        identityJson: JSON.stringify(conn.identity),
+        requestedResources: conn.requestedResources,
+        modelGroups: conn.modelGroups,
+        movesFromJson: JSON.stringify(conn.movesFrom),
+        componentEnv: conn.componentEnv,
+      });
+    }
+
+    const installedWorkflowsOverridden = extracted.extensions.present && extracted.extensions.overrideModules.includes("installedWorkflows");
+    const byWorkflowPkg = new Map<string, Array<string>>();
+    const workflowReviews: Record<string, BuildWorkflowReview> = {};
+    for (const entry of extracted.workflowEntries) {
+      if (entry.review.present) {
+        workflowReviews[entry.name] = {
+          step: entry.review.step,
+          revision: entry.review.revision,
+          approval: entry.review.approval,
+          rejection: entry.review.rejection,
+          failure: entry.review.failure,
+        };
+      }
+      if (entry.packageName.trim().length === 0) {
+        if (installedWorkflowsOverridden) continue;
+        return yield* Effect.fail(
+          new Error(
+            `Workflow ${JSON.stringify(entry.name)} in ${ORGANIZATION_ENTRYPOINT_PATH} has no package metadata; import workflows from an installed \`jive-agentic-workflow-*\` package.`,
+          ),
+        );
+      }
+      const maybeList = Option.fromUndefinedOr(byWorkflowPkg.get(entry.packageName));
+      if (Option.isNone(maybeList)) byWorkflowPkg.set(entry.packageName, [entry.name]);
+      else maybeList.value.push(entry.name);
+    }
+    const workflowPackages: ReadonlyArray<BuildWorkflowPackageSpec> = [...byWorkflowPkg.entries()].map(([packageName, workflowNames]) => ({
+      packageName,
+      workflowNames,
+    }));
+
+    const resources: ReadonlyArray<SerializedDeclaredResource> = extracted.resources.map((r) => ({ ...r }));
+    const teams: Array<SerializedTeamDefinition> = [];
+    for (const team of extracted.teams) {
+      const capabilities: Array<OrgCapability> = [];
+      for (const cap of team.capabilities) {
+        if (!isOrgCapability(cap)) {
+          return yield* Effect.fail(new Error(`Unknown capability ${JSON.stringify(cap)} on team ${JSON.stringify(team.name)}.`));
+        }
+        capabilities.push(cap);
+      }
+      const resourceGrants: ReadonlyArray<SerializedResourceGrant> = team.resourceGrants.map((g) => ({ ...g }));
+      teams.push({
+        name: team.name,
+        description: team.description,
+        hasDescription: team.hasDescription,
+        capabilities,
+        passkeys: team.passkeys,
+        resourceGrants,
+      });
+    }
+
+    const snapshot: SerializedOrganizationSnapshot = {
+      name: extracted.name,
+      workflowNames: extracted.workflowNames,
+      resources,
+      teams,
+    };
+
+    const maybeWorkers: Option.Option<OrganizationWorkersConfig> = extracted.workers.present
+      ? Option.some({
+          workWorkflows: extracted.workers.workWorkflows,
+          intakeWorkflows: extracted.workers.intakeWorkflows,
+          workerModelResources: extracted.workers.workerModelResources,
+          requirePackageVersionFor: extracted.workers.requirePackageVersionFor,
+          maybeWorkerScopedPool: toOptStr(extracted.workers.workerScopedPool),
+          maybeFeedback: extracted.workers.feedback.present
+            ? Option.some<OrganizationFeedbackConfig>({
+                workflow: extracted.workers.feedback.workflow,
+                textFile: extracted.workers.feedback.textFile,
+                earlierTriesFile: extracted.workers.feedback.earlierTriesFile,
+                maybeRetraction: extracted.workers.feedback.retraction.present
+                  ? Option.some<OrganizationFeedbackRetraction>({
+                      endState: extracted.workers.feedback.retraction.endState,
+                      noteField: extracted.workers.feedback.retraction.noteField,
+                    })
+                  : Option.none(),
+              })
+            : Option.none(),
+        })
+      : Option.none();
+
+    const maybeCompute: Option.Option<OrganizationComputeConfig> = extracted.compute.present
+      ? Option.some({
+          mount: extracted.compute.mount,
+          system: extracted.compute.system,
+          maybeWorkerScopedPool: toOptStr(extracted.compute.workerScopedPool),
+          launcher: extracted.compute.launcher,
+        })
+      : Option.none();
+
+    const maybeRepositoryAccounts: Option.Option<OrganizationRepositoryAccountsConfig> = extracted.repositoryAccounts.present
+      ? Option.some({ additionalAccountMounts: extracted.repositoryAccounts.additionalAccountMounts })
+      : Option.none();
+
+    const maybeDependencies: Option.Option<OrganizationDependenciesConfig> = extracted.dependencies.present
+      ? Option.some({
+          checkWriteAccess: extracted.dependencies.checkWriteAccess,
+          trackedLockAdd: extracted.dependencies.trackedLockAdd,
+          maybeInstallBlocked: toOptStr(extracted.dependencies.installBlocked),
+        })
+      : Option.none();
+
+    const maybeExtensions: Option.Option<OrganizationExtensionsConfig> = extracted.extensions.present
+      ? Option.some({
+          directory: extracted.extensions.directory,
+          maybeExtraTablesModule: toOptStr(extracted.extensions.extraTablesModule),
+          maybeExtraHttpModule: toOptStr(extracted.extensions.extraHttpModule),
+          overrideModules: extracted.extensions.overrideModules,
+        })
+      : Option.none();
+
+    const spec: BuildOrganizationSpec = {
+      name: extracted.name,
+      connectors,
+      workflowNames: extracted.workflowNames,
+      workflowPackages,
+      workflowReviews,
+      snapshot,
+      maybeWorkers,
+      maybeCompute,
+      maybeRepositoryAccounts,
+      maybeDependencies,
+      comments: extracted.comments,
+      proposals: extracted.proposals,
+      maybeExtensions,
+    };
+
+    const generatedFiles = yield* Effect.try({
+      try: () => generateConvexApp(spec),
+      catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+    });
+
+    const writtenPaths = new Set<string>();
+    yield* Effect.try({
+      try: () => {
+        for (const file of generatedFiles) {
+          const target = join(distDir, file.path);
+          mkdirSync(dirname(target), { recursive: true });
+          writeFileSync(target, file.contents);
+          writtenPaths.add(file.path);
+        }
+        if (Option.isSome(maybeExtensions)) {
+          const sourceDir = resolve(input.root, maybeExtensions.value.directory);
+          copyDirectoryFiles(sourceDir, join(distDir, "convex"), writtenPaths);
+        }
+        removeStaleGeneratedFiles(join(distDir, "convex"), writtenPaths);
+      },
+      catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+    });
+
+    return { generated: true, outputDirectory: distDir, fileCount: writtenPaths.size };
+  });

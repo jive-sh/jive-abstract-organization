@@ -3,7 +3,7 @@ import { Option, Record, Result, Schema } from "effect";
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CONVEX_CONFIG_FILE, INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE, findKind, type PublishedPackage, type SourceFiles } from "../app/dependencies/kinds";
+import { ORGANIZATION_INDEX_FILE, findKind, type PublishedPackage, type SourceFiles } from "../app/dependencies/kinds";
 import { appendToArray, appendToObject, boundNamesOf, withImport } from "../app/dependencies/source-edits";
 import { organizationFiles } from "./connector-versions";
 
@@ -51,25 +51,30 @@ const install = (files: SourceFiles, published: PublishedPackage) =>
     (kind) => kind.install({ files, published }),
   );
 const ADDABLE = PUBLISHED.filter((published) => Result.isSuccess(install(EMPTIED(), published)));
-/** The template installs the Convex and GitHub connectors and no workflow. */
+/** The template installs the Convex and GitHub connectors and no workflow in `src/index.ts`. */
 function template(): SourceFiles {
-  return Object.fromEntries(
-    [INSTALLED_FILE, CONVEX_CONFIG_FILE, INSTALLED_WORKFLOWS_FILE].map((path) => [path, readFileSync(join(import.meta.dir, "../src/template", path), "utf8")]),
-  );
-}
-/** The template's files with nothing installed, as an owner may leave them, and not laid out yet. */
-function EMPTIED(): SourceFiles {
-  const files = template();
-  const without = (path: string, ...lines: ReadonlyArray<RegExp>) =>
-    lines.reduce((text, line) => text.replace(line, ""), Option.getOrThrow(Record.get(files, path)));
   return {
-    ...files,
-    [INSTALLED_FILE]: without(INSTALLED_FILE, /^import \{ (?:convex|github)Identity \}.*\n/gm, /^ *\{ mount: "(?:backendHostConvex|github)".*\n/gm),
-    [CONVEX_CONFIG_FILE]: without(
-      CONVEX_CONFIG_FILE,
-      /^import (?:backendHostConvex|github)(?:Manifest)? from.*\n/gm,
-      /^ *(?:backendHostConvex|github): \{ component.*\n/gm,
-    ),
+    [ORGANIZATION_INDEX_FILE]: readFileSync(join(import.meta.dir, "../src/template", ORGANIZATION_INDEX_FILE), "utf8"),
+  };
+}
+/** The template's `src/index.ts` with nothing installed, as an owner may leave it. */
+function EMPTIED(): SourceFiles {
+  return {
+    [ORGANIZATION_INDEX_FILE]: [
+      'import { CONNECTOR_SPEC_DEFAULTS, ORGANIZATION_DEFAULTS, connector, createOrganization } from "jive-abstract-organization";',
+      "",
+      "export const organizationDefinition = createOrganization({",
+      "  ...ORGANIZATION_DEFAULTS,",
+      '  name: "example-jive-organization",',
+      "  connectors: [],",
+      "  workflows: [],",
+      "  resources: [],",
+      "  teams: [],",
+      "});",
+      "",
+      "export default organizationDefinition;",
+      "",
+    ].join("\n"),
   };
 }
 
@@ -113,7 +118,7 @@ describe.each([
     const { name } = published;
     const added = install(files, published);
     if (Result.isFailure(added)) {
-      expect(added.failure).toMatch(new RegExp(`^src/convex/.* already (?:has|imports|lists) `));
+      expect(added.failure).toMatch(new RegExp(`^src/(?:convex/.*|index\\.ts) already (?:has|imports|lists) `));
       return;
     }
     expect(Object.values(added.success).every((text) => text.includes(`from "${name}`))).toBe(true);
