@@ -510,7 +510,8 @@ export const createTeamPolicy = (organization: string, teams: ReadonlyArray<Team
 
 export interface OrganizationFeedbackRetraction {
   readonly endState: string;
-  readonly noteField: string;
+  readonly keepWhenEndedAs: ReadonlyArray<string>;
+  readonly changesThatStay: Readonly<Record<string, string>>;
 }
 
 export interface OrganizationFeedbackConfig {
