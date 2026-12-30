@@ -66,6 +66,7 @@ const CONVEX_JSON = `${Formatter.formatJson({ functions: "convex" }, { space: 2 
 const CONVEX_TSCONFIG = `{
   "compilerOptions": {
     "allowJs": true,
+    "allowImportingTsExtensions": true,
     "strict": true,
     "moduleResolution": "Bundler",
     "jsx": "react-jsx",
@@ -737,7 +738,7 @@ const renderProposals = (): string =>
     'import { organization } from "./installed";',
     'import { organizationDefinition } from "./organizationDefinition";',
     "",
-    "export const { list, open, update } = proposalFunctions({ organization }, teamAuth(organizationDefinition.policy));",
+    "export const { list, get, put, remove } = proposalFunctions({ organization }, teamAuth(organizationDefinition.policy));",
     "",
   ].join("\n");
 
