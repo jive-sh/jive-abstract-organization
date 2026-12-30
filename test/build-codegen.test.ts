@@ -173,6 +173,8 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/workflows.ts")).toContain("otherUses: [machineLaunchUses],");
     expect(files.has("convex/repositoryAccounts.ts")).toBe(true);
     expect(files.has("convex/proposals.ts")).toBe(true);
+    expect(contentOf(files, "convex/proposals.ts")).toContain("export const { list, get, put, remove } = proposalFunctions");
+    expect(contentOf(files, "convex/tsconfig.json")).toContain('"allowImportingTsExtensions": true');
     expect(contentOf(files, "convex/schema.ts")).toContain('import { extraTables } from "./extraTables";');
     expect(contentOf(files, "convex/schema.ts")).toContain("...extraTables,");
     expect(contentOf(files, "convex/schema.ts")).toContain("...repositoryAccountTables,");
