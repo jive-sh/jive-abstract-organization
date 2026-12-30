@@ -102,6 +102,9 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/connectors.ts")).toContain("declaredResources: organizationDefinition.resources");
     expect(contentOf(files, "convex/teams.ts")).toContain("bootstrapAdmin");
     expect(contentOf(files, "convex/sessionSync.ts")).toContain("sessionSyncFunctions({ organization })");
+    expect(contentOf(files, "convex/workflows.ts")).toContain("deliverResourceEvent,");
+    expect(contentOf(files, "convex/http.ts")).toContain("installConnectorEventsHttp(http,");
+    expect(contentOf(files, "convex/http.ts")).toContain('"workflows:deliverResourceEvent"');
     expect(contentOf(files, "convex/organizationDefinition.ts")).toContain("hydrateOrganizationDefinition");
     expect(contentOf(files, "convex/organizationDefinition.ts")).not.toContain("../../src/index");
     expect(files.has("convex/workers.ts")).toBe(false);
@@ -222,7 +225,7 @@ describe("buildOrganization", () => {
       join(abstract, "package.json"),
       JSON.stringify({
         name: "jive-abstract-organization",
-        version: "0.87.0",
+        version: "0.88.0",
         type: "module",
         exports: { ".": "./src/index.ts", "./app/*": "./app/*", "./tsconfig.package.json": "./tsconfig.package.json" },
       }),

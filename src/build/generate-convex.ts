@@ -486,6 +486,7 @@ const renderWorkflows = (spec: BuildOrganizationSpec): string => {
     "  unboundResources,",
     "  resourceRequirements,",
     "  createTask,",
+    "  deliverResourceEvent,",
     "  timerTurnDue,",
     "  moveToFront,",
     "  requeueTask,",
@@ -745,19 +746,31 @@ const renderHttp = (spec: BuildOrganizationSpec): string => {
   const hasCompute = Option.isSome(spec.maybeCompute);
   const hasRepoAccounts = Option.isSome(spec.maybeRepositoryAccounts);
   const maybeExtraHttp = Option.flatMap(spec.maybeExtensions, (ext) => ext.maybeExtraHttpModule);
-  const appImports: Array<string> = ["CI_HTTP_DEFAULTS", "CONNECTOR_DEFAULTS", "connectorFunctions", "installCiHttp", "installSessionSyncHttp", "lockCallback"];
+  const appImports: Array<string> = [
+    "CI_HTTP_DEFAULTS",
+    "CONNECTOR_DEFAULTS",
+    "CONNECTOR_EVENTS_HTTP_DEFAULTS",
+    "connectorFunctions",
+    "installCiHttp",
+    "installConnectorEventsHttp",
+    "installSessionSyncHttp",
+    "lockCallback",
+  ];
   if (hasCompute) appImports.push("computeFunctions");
   if (hasWorkers) appImports.push("workerHttp");
   appImports.sort();
 
   const lines: Array<string> = [
     HEADER,
-    'import { componentsGeneric, httpRouter } from "convex/server";',
+    'import { componentsGeneric, httpRouter, makeFunctionReference } from "convex/server";',
     'import { Option } from "effect";',
     "import {",
     ...appImports.map((name) => `  ${name},`),
+    "  type DeliverResourceEventArgs,",
+    "  type DeliverResourceEventResult,",
     '} from "jive-abstract-organization/app/index.js";',
     'import { connectors, organization } from "./installed";',
+    'import { workflows } from "./installedWorkflows";',
     ...(hasRepoAccounts ? ['import { repositoryAccounts } from "./repositoryAccounts";'] : []),
     ...(hasWorkers ? ['import { access, references } from "./workers";'] : []),
     ...Option.match(maybeExtraHttp, {
@@ -766,6 +779,7 @@ const renderHttp = (spec: BuildOrganizationSpec): string => {
     }),
     "",
     "const http = httpRouter();",
+    "const components = componentsGeneric();",
   ];
   if (Option.isSome(spec.maybeCompute)) {
     const compute = spec.maybeCompute.value;
@@ -775,7 +789,7 @@ const renderHttp = (spec: BuildOrganizationSpec): string => {
       "  installed: connectors,",
       `  mount: ${JSON.stringify(compute.mount)},`,
       `  system: ${JSON.stringify(compute.system)},`,
-      "  components: componentsGeneric(),",
+      "  components,",
       "});",
       'http.route({ path: compute.workerReportPath, method: "POST", handler: compute.workerReport });',
     );
@@ -785,7 +799,7 @@ const renderHttp = (spec: BuildOrganizationSpec): string => {
     "  ...CONNECTOR_DEFAULTS,",
     "  organization,",
     "  installed: connectors,",
-    "  components: componentsGeneric(),",
+    "  components,",
     ...(hasRepoAccounts ? ["  maybeRepositoryAccounts: Option.some(repositoryAccounts),"] : []),
     "});",
     "installCiHttp(http, {",
@@ -795,6 +809,14 @@ const renderHttp = (spec: BuildOrganizationSpec): string => {
     ...(hasRepoAccounts ? ["  maybeObserveJob: Option.some(repositoryAccounts.observeJob),"] : []),
     `  operations: ${hasCompute ? "{ ...functions.ci, ...compute.ci }" : "functions.ci"},`,
     '  maybeLockPreparation: Option.some(lockCallback("dependencies")),',
+    "});",
+    "installConnectorEventsHttp(http, {",
+    "  ...CONNECTOR_EVENTS_HTTP_DEFAULTS,",
+    "  organization,",
+    "  installed: connectors,",
+    "  components,",
+    "  workflows,",
+    '  deliverResourceEvent: makeFunctionReference<"mutation", DeliverResourceEventArgs, DeliverResourceEventResult>("workflows:deliverResourceEvent"),',
     "});",
     "installSessionSyncHttp(http, { organization });",
   );
