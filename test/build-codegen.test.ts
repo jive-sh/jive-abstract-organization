@@ -126,7 +126,11 @@ describe("generateConvexApp", () => {
         maybeFeedback: Option.some({
           ...ORGANIZATION_FEEDBACK_DEFAULTS,
           workflow: "skillRefinement",
-          maybeRetraction: Option.some({ endState: "retracted", noteField: "retractionNote" }),
+          maybeRetraction: Option.some({
+            endState: "retracted",
+            keepWhenEndedAs: ["installed"],
+            changesThatStay: { install: "commits stay" },
+          }),
         }),
       }),
     });

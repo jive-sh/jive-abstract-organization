@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Effect, Option, Schema } from "effect";
+import { Effect, Option, Result, Schema } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import { runCommand } from "../deploy/command";
 import type {
@@ -149,7 +149,14 @@ const serializeWorkers = (opt) => {
       workflow: fb.value.workflow,
       textFile: fb.value.textFile,
       earlierTriesFile: fb.value.earlierTriesFile,
-      retraction: r.present ? { present: true, endState: r.value.endState, noteField: r.value.noteField } : { present: false },
+      retraction: r.present
+        ? {
+            present: true,
+            endState: r.value.endState,
+            keepWhenEndedAs: Array.isArray(r.value.keepWhenEndedAs) ? [...r.value.keepWhenEndedAs] : [],
+            changesThatStay: r.value.changesThatStay && typeof r.value.changesThatStay === "object" ? r.value.changesThatStay : {},
+          }
+        : { present: false },
     };
   }
   return {
@@ -243,7 +250,12 @@ process.stdout.write(
 const OptStrSchema = Schema.Struct({ present: Schema.Boolean, value: Schema.String });
 const RetractionOptSchema = Schema.Union([
   Schema.Struct({ present: Schema.Literal(false) }),
-  Schema.Struct({ present: Schema.Literal(true), endState: Schema.String, noteField: Schema.String }),
+  Schema.Struct({
+    present: Schema.Literal(true),
+    endState: Schema.String,
+    keepWhenEndedAs: Schema.Array(Schema.String),
+    changesThatStay: Schema.Record(Schema.String, Schema.String),
+  }),
 ]);
 const FeedbackOptSchema = Schema.Union([
   Schema.Struct({ present: Schema.Literal(false) }),
@@ -380,7 +392,7 @@ const ExtractOutputSchema = Schema.Union([
     }),
   }),
 ]);
-const decodeExtractOutput = Schema.decodeUnknownOption(Schema.fromJsonString(ExtractOutputSchema));
+const decodeExtractOutput = Schema.decodeUnknownResult(Schema.fromJsonString(ExtractOutputSchema));
 
 const ConnectorPackageManifest = Schema.Struct({
   jive: Schema.Struct({
@@ -488,20 +500,20 @@ export const buildOrganization = (input: {
       stdoutMayBeShown: false,
       maybeStdin: Option.none(),
     }).pipe(Effect.mapError((cause) => new Error(`Could not load ${ORGANIZATION_ENTRYPOINT_PATH}: ${cause.message}`)));
-    const maybeParsed = decodeExtractOutput(result.stdout.trim());
-    if (Option.isNone(maybeParsed)) {
-      return yield* Effect.fail(new Error(`Could not read build output from ${ORGANIZATION_ENTRYPOINT_PATH}.`));
+    const decoded = decodeExtractOutput(result.stdout.trim());
+    if (Result.isFailure(decoded)) {
+      return yield* Effect.fail(new Error(`Could not read build output from ${ORGANIZATION_ENTRYPOINT_PATH}: ${String(decoded.failure)}`));
     }
-    if (maybeParsed.value.status === "missing") {
+    if (decoded.success.status === "missing") {
       return yield* Effect.fail(
         new Error(`${ORGANIZATION_ENTRYPOINT_PATH} must export default or \`organizationDefinition\` created with \`createOrganization(...)\`.`),
       );
     }
-    const problems = validateOrganizationDefinition(maybeParsed.value.raw, input.maybeExpectedName);
+    const problems = validateOrganizationDefinition(decoded.success.raw, input.maybeExpectedName);
     if (problems.length > 0) {
       return yield* Effect.fail(new Error(`Invalid organization definition in ${ORGANIZATION_ENTRYPOINT_PATH}: ${problems.join("; ")}`));
     }
-    const { extracted } = maybeParsed.value;
+    const { extracted } = decoded.success;
     const connectors: Array<BuildConnectorSpec> = [];
     for (const conn of extracted.connectors) {
       if (conn.packageName.trim().length === 0) {
@@ -594,7 +606,8 @@ export const buildOrganization = (input: {
                 maybeRetraction: extracted.workers.feedback.retraction.present
                   ? Option.some<OrganizationFeedbackRetraction>({
                       endState: extracted.workers.feedback.retraction.endState,
-                      noteField: extracted.workers.feedback.retraction.noteField,
+                      keepWhenEndedAs: extracted.workers.feedback.retraction.keepWhenEndedAs,
+                      changesThatStay: extracted.workers.feedback.retraction.changesThatStay,
                     })
                   : Option.none(),
               })
