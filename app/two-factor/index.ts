@@ -12,8 +12,10 @@ export {
 } from "../../src/shared/organization-declaration";
 export {
   DEFAULT_TWO_FACTOR_CHALLENGE_TTL_MS,
+  DEFAULT_TWO_FACTOR_DENIAL_COOLDOWN_MS,
   DEFAULT_TWO_FACTOR_MODULE,
   TWO_FACTOR_DEFAULTS,
+  hasAgentTwoFactorRuleForModule,
   matchingTwoFactorRules,
   matchingTwoFactorRulesByModule,
   requiresTwoFactor,
@@ -22,6 +24,18 @@ export {
   type TwoFactorCheckInput,
   type TwoFactorSettings,
 } from "./policy";
+export {
+  TWO_FACTOR_WEBAUTHN_CHALLENGE_PREFIX,
+  canonicalJson,
+  computeBoundWebAuthnChallenge,
+  hashActionArgs,
+  humanizeActionLabel,
+  humanizeResourceTypeLabel,
+  humanizeTargetLabel,
+  isSensitiveArgKey,
+  summarizeActionArgs,
+  type BoundWebAuthnChallengeInput,
+} from "./summary";
 export {
   enforceKnownActionTwoFactor,
   enforceResolvedActionTwoFactor,

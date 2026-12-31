@@ -50,6 +50,10 @@ import {
   defineTeam,
   derEcdsaToRawP256,
   encodeCoseEc2P256Key,
+  hashActionArgs,
+  humanizeActionLabel,
+  humanizeResourceTypeLabel,
+  humanizeTargetLabel,
   hydrateOrganizationDefinition,
   orgPermissions,
   rawP256SignatureToDer,
@@ -59,6 +63,7 @@ import {
   resourceProvider,
   sessionSyncFunctions,
   sessionSyncTables,
+  summarizeActionArgs,
   teamAuth,
   teamFunctions,
   teamTables,
@@ -200,6 +205,8 @@ const TwoFactorRequiredSchema = Schema.Struct({
   status: Schema.Literal("two_factor_required"),
   challengeId: Schema.String,
   challengeNonce: Schema.String,
+  webAuthnChallenge: Schema.OptionFromOptionalKey(Schema.String),
+  argsHash: Schema.String,
   actor: Schema.Literals(["human", "agent"]),
   provider: Schema.String,
   resourceType: Schema.String,
@@ -207,6 +214,11 @@ const TwoFactorRequiredSchema = Schema.Struct({
   instance: Schema.String,
   permission: Schema.String,
   functionName: Schema.String,
+  changeSummary: Schema.String,
+  actionLabel: Schema.String,
+  resourceTypeLabel: Schema.String,
+  targetLabel: Schema.String,
+  deviceId: Schema.OptionFromOptionalKey(Schema.String),
   expiresAt: Schema.Number,
 });
 
@@ -540,6 +552,7 @@ const makeRuntimeServer = async (twoFactor: ReadonlyArray<TwoFactorRuleEntry>, m
     ...SEED_SYNCED_SESSION_DEFAULTS,
     organization: ORGANIZATION,
     accountId: "acct-alice",
+    maybeDeviceId: Option.some("dev-alice-laptop"),
   });
   const bobToken = await seedSyncedSession(t.run.bind(t), {
     ...SEED_SYNCED_SESSION_DEFAULTS,
@@ -1019,9 +1032,15 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
     expect(challengeOn.instance).toBe("acme/api");
     expect(challengeOn.permission).toBe("write-source");
     expect(challengeOn.challengeNonce).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(challengeOn.argsHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(challengeOn.changeSummary).toBe('Commit to main: "Apply approved change" (1 file: README.md)');
+    expect(challengeOn.actionLabel).toBe("Commit source");
+    expect(challengeOn.resourceTypeLabel).toBe("Repositories");
+    expect(challengeOn.targetLabel).toBe("apiRepo");
+    expect(challengeOn.deviceId).toEqual(Option.some("dev-alice-laptop"));
     expect(executedCalls).toHaveLength(2);
 
-    // Pending challenge is visible to Alice (with challengeNonce), not to Bob (non-admin).
+    // Pending challenge is visible to Alice (with challengeNonce + bound webAuthnChallenge), not to Bob (non-admin).
     const rulesList = await t.query(fns.twoFactor.listRules, { sessionToken: aliceToken });
     expect(rulesList).toHaveLength(1);
     const fetchedChallenge = await t.query(fns.twoFactor.getChallenge, {
@@ -1029,9 +1048,18 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
       sessionToken: aliceToken,
     });
     expect(fetchedChallenge.status).toBe("found");
-    if (fetchedChallenge.status === "found") {
-      expect(fetchedChallenge.challenge.challengeNonce).toBe(challengeOn.challengeNonce);
-    }
+    if (fetchedChallenge.status !== "found") throw new Error("Expected challenge to be found");
+    expect(fetchedChallenge.challenge.challengeNonce).toBe(challengeOn.challengeNonce);
+    expect(fetchedChallenge.challenge.webAuthnChallenge).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(fetchedChallenge.challenge.webAuthnChallenge).not.toBe(challengeOn.challengeNonce);
+    expect(challengeOn.webAuthnChallenge).toEqual(Option.some(fetchedChallenge.challenge.webAuthnChallenge));
+    expect(fetchedChallenge.challenge.argsHash).toBe(challengeOn.argsHash);
+    expect(fetchedChallenge.challenge.changeSummary).toBe(challengeOn.changeSummary);
+    expect(fetchedChallenge.challenge.actionLabel).toBe("Commit source");
+    expect(fetchedChallenge.challenge.resourceTypeLabel).toBe("Repositories");
+    expect(fetchedChallenge.challenge.targetLabel).toBe("apiRepo");
+    expect(Option.fromUndefinedOr(fetchedChallenge.challenge.deviceId)).toEqual(Option.some("dev-alice-laptop"));
+
     const bobFetched = await t.query(fns.twoFactor.getChallenge, {
       challengeId: challengeOn.challengeId,
       sessionToken: bobToken,
@@ -1039,8 +1067,8 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
     expect(bobFetched.status).toBe("missing");
 
     const alicePending = await t.query(fns.twoFactor.listPending, { sessionToken: aliceToken });
-    expect(alicePending.map((c) => ({ id: c.challengeId, nonce: c.challengeNonce }))).toEqual([
-      { id: challengeOn.challengeId, nonce: challengeOn.challengeNonce },
+    expect(alicePending.map((c) => ({ id: c.challengeId, nonce: c.challengeNonce, bound: c.webAuthnChallenge }))).toEqual([
+      { id: challengeOn.challengeId, nonce: challengeOn.challengeNonce, bound: fetchedChallenge.challenge.webAuthnChallenge },
     ]);
     const bobPending = await t.query(fns.twoFactor.listPending, { sessionToken: bobToken });
     expect(bobPending).toEqual([]);
@@ -1072,11 +1100,11 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
       }),
     ).rejects.toThrow(/TwoFactorVerificationFailed/);
 
-    // Alice approves with a cryptographically signed passkey assertion, then retries connectors:on with the approval ID.
+    // Alice approves with a cryptographically signed passkey assertion over webAuthnChallenge, then retries connectors:on.
     const aliceAssertionOn = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: alicePasskey,
-      challenge: challengeOn.challengeNonce,
+      challenge: fetchedChallenge.challenge.webAuthnChallenge,
     });
     const approvedOn = await t.mutation(fns.twoFactor.approve, {
       challengeId: challengeOn.challengeId,
@@ -1118,10 +1146,16 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
       sessionToken: aliceToken,
     });
     const challengeCall = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(blockedCall);
+    expect(challengeCall.deviceId).toEqual(Option.some("dev-alice-laptop"));
+    const fetchedCall = await t.query(fns.twoFactor.getChallenge, {
+      challengeId: challengeCall.challengeId,
+      sessionToken: aliceToken,
+    });
+    if (fetchedCall.status !== "found") throw new Error("Expected connectors:call challenge to be found");
     const aliceAssertionCall = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: alicePasskey,
-      challenge: challengeCall.challengeNonce,
+      challenge: fetchedCall.challenge.webAuthnChallenge,
     });
     await t.mutation(fns.twoFactor.approve, {
       challengeId: challengeCall.challengeId,
@@ -1224,13 +1258,17 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
       }),
     ).rejects.toThrow(/TwoFactorAccessRefused/);
 
-    // Admin sees and approves the pending agent challenge with a real WebAuthn assertion.
+    // Admin sees and approves the pending agent challenge with a real WebAuthn assertion over webAuthnChallenge.
+    expect(challenge.deviceId).toEqual(Option.none());
+    expect(challenge.webAuthnChallenge).toEqual(Option.none());
     const adminPending = await t.query(fns.twoFactor.listPending, { sessionToken: ownerToken });
     expect(adminPending.map((c) => c.challengeId)).toEqual([challenge.challengeId]);
+    const maybePendingAgent = Array.head(adminPending);
+    if (Option.isNone(maybePendingAgent)) throw new Error("Expected admin pending agent challenge");
     const ownerAssertion = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: ownerPasskey,
-      challenge: challenge.challengeNonce,
+      challenge: maybePendingAgent.value.webAuthnChallenge,
     });
     await t.mutation(fns.twoFactor.approve, {
       challengeId: challenge.challengeId,
@@ -1318,11 +1356,16 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
     expect(Schema.decodeUnknownSync(RefusedSchema)(afterDeny).reason).toContain("was denied");
     expect(executedCalls).toHaveLength(0);
 
-    // Approving human challenge with a real passkey assertion allows human call.
+    // Approving human challenge with a real passkey assertion over webAuthnChallenge allows human call.
+    const fetchedHuman = await t.query(fns.twoFactor.getChallenge, {
+      challengeId: humanChallenge.challengeId,
+      sessionToken: aliceToken,
+    });
+    if (fetchedHuman.status !== "found") throw new Error("Expected human challenge to be found");
     const aliceAssertion = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: alicePasskey,
-      challenge: humanChallenge.challengeNonce,
+      challenge: fetchedHuman.challenge.webAuthnChallenge,
     });
     await t.mutation(fns.twoFactor.approve, {
       challengeId: humanChallenge.challengeId,
@@ -1495,8 +1538,28 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
         sessionToken: aliceToken,
       }),
     );
+    const fetched1 = await t.query(fns.twoFactor.getChallenge, {
+      challengeId: challenge1.challengeId,
+      sessionToken: aliceToken,
+    });
+    if (fetched1.status !== "found") throw new Error("Expected challenge1 to be found");
+    const boundChallenge1 = fetched1.challenge.webAuthnChallenge;
 
-    // 1. Wrong challenge nonce -> refused.
+    // 0. Signing the raw challengeNonce (instead of the bound webAuthnChallenge) -> refused.
+    const rawNonceAssertion = await signTestWebAuthnAssertion({
+      ...SIGN_ASSERTION_DEFAULTS,
+      passkey: alicePasskey,
+      challenge: challenge1.challengeNonce,
+    });
+    await expect(
+      t.mutation(fns.twoFactor.approve, {
+        challengeId: challenge1.challengeId,
+        verification: { method: "passkey", assertion: rawNonceAssertion },
+        sessionToken: aliceToken,
+      }),
+    ).rejects.toThrow(/challenge mismatch/);
+
+    // 1. Wrong random challenge -> refused.
     const wrongChallenge = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: alicePasskey,
@@ -1508,13 +1571,13 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
         verification: { method: "passkey", assertion: wrongChallenge },
         sessionToken: aliceToken,
       }),
-    ).rejects.toThrow(/challenge nonce mismatch/);
+    ).rejects.toThrow(/challenge mismatch/);
 
     // 2. Wrong RP ID -> refused.
     const wrongRpId = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: alicePasskey,
-      challenge: challenge1.challengeNonce,
+      challenge: boundChallenge1,
       rpId: "evil.example.com",
     });
     await expect(
@@ -1529,7 +1592,7 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
     const wrongOrigin = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: alicePasskey,
-      challenge: challenge1.challengeNonce,
+      challenge: boundChallenge1,
       origin: "https://evil.example.com",
     });
     await expect(
@@ -1544,7 +1607,7 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
     const missingUp = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: alicePasskey,
-      challenge: challenge1.challengeNonce,
+      challenge: boundChallenge1,
       flags: 0x04,
     });
     await expect(
@@ -1559,7 +1622,7 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
     const missingUv = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: alicePasskey,
-      challenge: challenge1.challengeNonce,
+      challenge: boundChallenge1,
       flags: 0x01,
     });
     await expect(
@@ -1575,7 +1638,7 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
     const invalidSig = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: { ...alicePasskey, privateKey: rogueKey.privateKey },
-      challenge: challenge1.challengeNonce,
+      challenge: boundChallenge1,
     });
     await expect(
       t.mutation(fns.twoFactor.approve, {
@@ -1589,7 +1652,7 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
     const bobsAssertionForAlice = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: bobPasskey,
-      challenge: challenge1.challengeNonce,
+      challenge: boundChallenge1,
     });
     await expect(
       t.mutation(fns.twoFactor.approve, {
@@ -1612,7 +1675,7 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
     const validAssertion1 = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: alicePasskey,
-      challenge: challenge1.challengeNonce,
+      challenge: boundChallenge1,
     });
     const approved1 = await t.mutation(fns.twoFactor.approve, {
       challengeId: challenge1.challengeId,
@@ -1629,7 +1692,7 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
       }),
     ).rejects.toThrow(/TwoFactorChallengeNotPending/);
 
-    // Consume challenge1 and open a fresh challenge2; replaying validAssertion1 against challenge2 fails due to fresh challengeNonce.
+    // Consume challenge1 and open a fresh challenge2; replaying validAssertion1 against challenge2 fails due to fresh bound challenge.
     const allowed1 = await t.action(fns.connectors.on, {
       provider: "git-host",
       resource: "repository",
@@ -1650,13 +1713,19 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
       }),
     );
     expect(challenge2.challengeNonce).not.toBe(challenge1.challengeNonce);
+    const fetched2 = await t.query(fns.twoFactor.getChallenge, {
+      challengeId: challenge2.challengeId,
+      sessionToken: aliceToken,
+    });
+    if (fetched2.status !== "found") throw new Error("Expected challenge2 to be found");
+    expect(fetched2.challenge.webAuthnChallenge).not.toBe(boundChallenge1);
     await expect(
       t.mutation(fns.twoFactor.approve, {
         challengeId: challenge2.challengeId,
         verification: { method: "passkey", assertion: validAssertion1 },
         sessionToken: aliceToken,
       }),
-    ).rejects.toThrow(/challenge nonce mismatch/);
+    ).rejects.toThrow(/challenge mismatch/);
 
     // Removing Alice's passkey via sessionSync immediately revokes its ability to approve challenges.
     await t.mutation(fns.sessionSync.applyEvent, {
@@ -1667,7 +1736,7 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
     const aliceAssertion2 = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: alicePasskey,
-      challenge: challenge2.challengeNonce,
+      challenge: fetched2.challenge.webAuthnChallenge,
     });
     await expect(
       t.mutation(fns.twoFactor.approve, {
@@ -1677,7 +1746,7 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
       }),
     ).rejects.toThrow(/not registered to the approving account/);
 
-    // Bob's SPKI passkey works for Bob's own challenge.
+    // Bob's SPKI passkey works for Bob's own challenge (with deviceId absent when not set on session).
     const bobChallenge = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
       await t.action(fns.connectors.on, {
         provider: "git-host",
@@ -1687,10 +1756,16 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
         sessionToken: bobToken,
       }),
     );
+    expect(bobChallenge.deviceId).toEqual(Option.none());
+    const fetchedBob = await t.query(fns.twoFactor.getChallenge, {
+      challengeId: bobChallenge.challengeId,
+      sessionToken: bobToken,
+    });
+    if (fetchedBob.status !== "found") throw new Error("Expected bobChallenge to be found");
     const bobAssertion = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: bobPasskey,
-      challenge: bobChallenge.challengeNonce,
+      challenge: fetchedBob.challenge.webAuthnChallenge,
     });
     const bobApproved = await t.mutation(fns.twoFactor.approve, {
       challengeId: bobChallenge.challengeId,
@@ -1739,5 +1814,403 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
     });
     expect(approved.status).toBe("approved");
     expect(seenNonces).toEqual([challenge.challengeNonce, challenge.challengeNonce]);
+  });
+
+  test("binds exact action arguments and approver identity into fingerprint and webAuthnChallenge", async () => {
+    const hashA = await hashActionArgs({ a: 1, b: { y: 2, x: 3 }, sessionToken: "jive_org_1" });
+    const hashB = await hashActionArgs({ b: { x: 3, y: 2 }, a: 1, twoFactorApprovalId: "tfa_prev" });
+    const hashC = await hashActionArgs({ a: 1, b: { x: 3, y: 99 } });
+    expect(hashA).toBe(hashB);
+    expect(hashA).not.toBe(hashC);
+
+    const { t, fns, executedCalls, ownerToken, aliceToken, ownerPasskey, alicePasskey } = await makeRuntimeServer(
+      require2FA({
+        ...REQUIRE_2FA_DEFAULTS,
+        human: [git.permissions.repository["write-source"](apiRepo)],
+      }),
+    );
+
+    const readmeArgs = { id: "acme/api", ...COMMIT_ARGS };
+    const otherFileArgs = {
+      id: "acme/api",
+      ...COMMIT_ARGS,
+      title: "Modify workflow",
+      files: [{ path: ".github/workflows/release.yml", contents: "changed" }],
+    };
+
+    const readmeChallenge = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        args: readmeArgs,
+        sessionToken: aliceToken,
+      }),
+    );
+
+    // Owner and Alice receive distinct approver-bound webAuthnChallenges for the same challenge row.
+    const aliceFetched = await t.query(fns.twoFactor.getChallenge, {
+      challengeId: readmeChallenge.challengeId,
+      sessionToken: aliceToken,
+    });
+    const ownerFetched = await t.query(fns.twoFactor.getChallenge, {
+      challengeId: readmeChallenge.challengeId,
+      sessionToken: ownerToken,
+    });
+    if (aliceFetched.status !== "found" || ownerFetched.status !== "found") {
+      throw new Error("Expected challenge visible to Alice and Owner");
+    }
+    expect(aliceFetched.challenge.webAuthnChallenge).not.toBe(ownerFetched.challenge.webAuthnChallenge);
+
+    // Owner signing Alice's webAuthnChallenge fails verification.
+    const wrongApproverAssertion = await signTestWebAuthnAssertion({
+      ...SIGN_ASSERTION_DEFAULTS,
+      passkey: ownerPasskey,
+      challenge: aliceFetched.challenge.webAuthnChallenge,
+    });
+    await expect(
+      t.mutation(fns.twoFactor.approve, {
+        challengeId: readmeChallenge.challengeId,
+        verification: { method: "passkey", assertion: wrongApproverAssertion },
+        sessionToken: ownerToken,
+      }),
+    ).rejects.toThrow(/challenge mismatch/);
+
+    // Alice approves the README.md commit challenge.
+    const aliceAssertion = await signTestWebAuthnAssertion({
+      ...SIGN_ASSERTION_DEFAULTS,
+      passkey: alicePasskey,
+      challenge: aliceFetched.challenge.webAuthnChallenge,
+    });
+    await t.mutation(fns.twoFactor.approve, {
+      challengeId: readmeChallenge.challengeId,
+      verification: { method: "passkey", assertion: aliceAssertion },
+      sessionToken: aliceToken,
+    });
+
+    // Attempting to spend the README.md approval on a different file commit is refused (explicit approval ID)
+    // and opens a separate pending challenge (without approval ID) rather than consuming the README.md approval.
+    const crossExplicit = await t.action(fns.connectors.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      args: otherFileArgs,
+      twoFactorApprovalId: readmeChallenge.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(crossExplicit).reason).toContain("does not match this resource action");
+    expect(executedCalls).toHaveLength(0);
+
+    const crossImplicit = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        args: otherFileArgs,
+        sessionToken: aliceToken,
+      }),
+    );
+    expect(crossImplicit.challengeId).not.toBe(readmeChallenge.challengeId);
+    expect(crossImplicit.argsHash).not.toBe(readmeChallenge.argsHash);
+    expect(executedCalls).toHaveLength(0);
+
+    // The original README.md approval still succeeds for the exact README.md commit.
+    const allowedOriginal = await t.action(fns.connectors.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      args: readmeArgs,
+      twoFactorApprovalId: readmeChallenge.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(allowedOriginal.status).toBe("answered");
+    expect(executedCalls).toHaveLength(1);
+  });
+
+  test("generates secret-free approval summaries and human-readable labels including wildcard targets", () => {
+    expect(summarizeActionArgs({})).toBe("No arguments");
+    expect(summarizeActionArgs(COMMIT_ARGS)).toBe('Commit to main: "Apply approved change" (1 file: README.md)');
+    expect(
+      summarizeActionArgs({
+        branch: "release",
+        title: "Update service",
+        files: [
+          { path: "a.ts", contents: "TOP_SECRET_FILE_BODY" },
+          { path: "b.ts", contents: "ANOTHER_SECRET" },
+        ],
+        deletions: ["old.ts"],
+        apiKey: "sk-secret-1",
+      }),
+    ).toBe('Commit to release: "Update service" (2 files: a.ts, b.ts; 1 deletion: old.ts)');
+
+    const redactedSummary = summarizeActionArgs({
+      name: "prod-worker",
+      region: "nyc3",
+      secretValue: "s-val-1",
+      accessToken: "t-val-2",
+      password: "p-val-3",
+      passwd: "p-val-4",
+      apiKey: "k-val-5",
+      authorization: "a-val-6",
+      cookie: "c-val-7",
+      credential: "cr-val-8",
+      privatePem: "pr-val-9",
+      bearer: "b-val-10",
+      signature: "sig-val-11",
+      proof: "prf-val-12",
+      nested: { clientSecret: "nested-secret-13", safeFlag: true },
+    });
+    expect(redactedSummary).toContain('name="prod-worker"');
+    expect(redactedSummary).toContain('region="nyc3"');
+    expect(redactedSummary).toContain("nested={safeFlag}");
+    expect(redactedSummary.length).toBeLessThanOrEqual(200);
+    for (const leaked of [
+      "s-val-1",
+      "t-val-2",
+      "p-val-3",
+      "p-val-4",
+      "k-val-5",
+      "a-val-6",
+      "c-val-7",
+      "cr-val-8",
+      "pr-val-9",
+      "b-val-10",
+      "sig-val-11",
+      "prf-val-12",
+      "nested-secret-13",
+    ]) {
+      expect(redactedSummary).not.toContain(leaked);
+    }
+
+    expect(summarizeActionArgs({ secretToken: "only-secret" })).toBe("Sensitive fields redacted");
+    expect(humanizeActionLabel("commitSource", "write-source")).toBe("Commit source");
+    expect(humanizeActionLabel("remove", "administer")).toBe("Remove");
+    expect(humanizeActionLabel("", "write-source")).toBe("Write source");
+    expect(humanizeResourceTypeLabel("repository", Option.some("Repositories"))).toBe("Repositories");
+    expect(humanizeResourceTypeLabel("repository", Option.none())).toBe("Repository");
+    expect(humanizeResourceTypeLabel("worker", Option.none())).toBe("Worker");
+    expect(
+      humanizeTargetLabel({
+        instance: "*",
+        resourceTypeLabel: "Repositories",
+        connectorMount: "github",
+        maybeResourceName: Option.none(),
+      }),
+    ).toBe("All repositories");
+    expect(
+      humanizeTargetLabel({
+        instance: "*",
+        resourceTypeLabel: "Worker",
+        connectorMount: "computeDigitalOcean",
+        maybeResourceName: Option.none(),
+      }),
+    ).toBe("All workers");
+    expect(
+      humanizeTargetLabel({
+        instance: "acme/api",
+        resourceTypeLabel: "Repositories",
+        connectorMount: "github",
+        maybeResourceName: Option.some("apiRepo"),
+      }),
+    ).toBe("apiRepo");
+    expect(
+      humanizeTargetLabel({
+        instance: "acme/web",
+        resourceTypeLabel: "Repositories",
+        connectorMount: "github",
+        maybeResourceName: Option.none(),
+      }),
+    ).toBe("acme/web");
+  });
+
+  test("fails closed in workflows:callResource when run or bound resource is missing under an agent 2FA rule", async () => {
+    const { t, fns, executedCalls } = await makeRuntimeServer(
+      require2FA({
+        ...REQUIRE_2FA_DEFAULTS,
+        agent: [git.permissions.repository["write-source"](apiRepo)],
+      }),
+    );
+
+    const missingRun = await t.action(fns.workflows.callResource, {
+      workflow: "review",
+      step: "write",
+      resource: "code",
+      module: "repositories",
+      function: "commitSource",
+      args: COMMIT_ARGS,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(missingRun).reason).toContain("bound workflow run resource");
+    expect(executedCalls).toHaveLength(0);
+
+    const unboundResource = await t.action(fns.workflows.callResource, {
+      workflow: "review",
+      step: "write",
+      run: "r1",
+      resource: "unbound-repo",
+      module: "repositories",
+      function: "commitSource",
+      args: COMMIT_ARGS,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(unboundResource).reason).toContain("bound workflow run resource");
+    expect(executedCalls).toHaveLength(0);
+  });
+
+  test("keeps fresh pending challenges visible in listPending past >200 expired rows and marks expired rows", async () => {
+    const { t, fns, aliceToken } = await makeRuntimeServer(
+      require2FA({
+        ...REQUIRE_2FA_DEFAULTS,
+        human: [git.permissions.repository["write-source"](apiRepo)],
+      }),
+    );
+
+    const expiredAt = Date.now() - 60_000;
+    await t.run(async ({ db }) => {
+      for (let i = 0; i < 205; i += 1) {
+        await db.insert("twoFactorChallenges", {
+          organization: ORGANIZATION,
+          challengeId: `tfa_expired_${i}`,
+          challengeNonce: `nonce_${i}`,
+          fingerprint: `stale_fp_${i}`,
+          argsHash: `stale_hash_${i}`,
+          actor: "human",
+          requestedBy: "account:acct-alice",
+          provider: "git-host",
+          resourceType: "repository",
+          module: "repositories",
+          connectorMount: "github",
+          instance: "acme/api",
+          permission: "write-source",
+          functionName: "commitSource",
+          changeSummary: "Old change",
+          actionLabel: "Commit source",
+          resourceTypeLabel: "Repositories",
+          targetLabel: "apiRepo",
+          status: "pending",
+          createdAt: expiredAt - 1000,
+          expiresAt: expiredAt,
+        });
+      }
+    });
+
+    const fresh = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        args: { id: "acme/api", ...COMMIT_ARGS },
+        sessionToken: aliceToken,
+      }),
+    );
+
+    const pending = await t.query(fns.twoFactor.listPending, { sessionToken: aliceToken });
+    expect(pending.map((row) => row.challengeId)).toEqual([fresh.challengeId]);
+
+    // Explicitly passing an expired challengeId transitions that row to status: "expired".
+    const expiredId = "tfa_expired_same_fp";
+    await t.run(async ({ db }) => {
+      const freshRow = await db
+        .query("twoFactorChallenges")
+        .withIndex("by_org_challenge", (q) => q.eq("organization", ORGANIZATION).eq("challengeId", fresh.challengeId))
+        .first();
+      const maybeBase = Option.fromNullOr(freshRow);
+      if (Option.isNone(maybeBase)) throw new Error("Expected fresh challenge row");
+      const base = maybeBase.value;
+      await db.insert("twoFactorChallenges", {
+        organization: ORGANIZATION,
+        challengeId: expiredId,
+        challengeNonce: "expired_nonce",
+        fingerprint: base.fingerprint,
+        argsHash: fresh.argsHash,
+        actor: "human",
+        requestedBy: "account:acct-alice",
+        provider: "git-host",
+        resourceType: "repository",
+        module: "repositories",
+        connectorMount: "github",
+        instance: "acme/api",
+        permission: "write-source",
+        functionName: "commitSource",
+        status: "pending",
+        createdAt: expiredAt - 1000,
+        expiresAt: expiredAt,
+      });
+    });
+
+    const expiredRetry = await t.action(fns.connectors.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      args: { id: "acme/api", ...COMMIT_ARGS },
+      twoFactorApprovalId: expiredId,
+      sessionToken: aliceToken,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(expiredRetry).reason).toContain("has expired");
+
+    const updatedStatus = await t.run(async ({ db }) => {
+      const row = await db
+        .query("twoFactorChallenges")
+        .withIndex("by_org_challenge", (q) => q.eq("organization", ORGANIZATION).eq("challengeId", expiredId))
+        .first();
+      return Option.map(Option.fromNullOr(row), (doc) => doc.status);
+    });
+    expect(updatedStatus).toEqual(Option.some("expired"));
+  });
+
+  test("enforces denial cooldown so denied agent calls do not reopen identical pending challenges", async () => {
+    const { t, fns, executedCalls, ownerToken } = await makeRuntimeServer(
+      require2FA({
+        ...REQUIRE_2FA_DEFAULTS,
+        agent: [git.permissions.repository["write-source"](apiRepo)],
+      }),
+    );
+
+    const initial = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.workflows.callResource, {
+        workflow: "review",
+        step: "write",
+        run: "r1",
+        resource: "code",
+        module: "repositories",
+        function: "commitSource",
+        args: COMMIT_ARGS,
+      }),
+    );
+
+    const denied = await t.mutation(fns.twoFactor.deny, {
+      challengeId: initial.challengeId,
+      sessionToken: ownerToken,
+    });
+    expect(denied.status).toBe("denied");
+
+    // Retrying the exact same agent call WITHOUT twoFactorApprovalId is refused during denial cooldown
+    // and does NOT create a new pending challenge.
+    const retryAfterDeny = await t.action(fns.workflows.callResource, {
+      workflow: "review",
+      step: "write",
+      run: "r1",
+      resource: "code",
+      module: "repositories",
+      function: "commitSource",
+      args: COMMIT_ARGS,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(retryAfterDeny).reason).toContain("was denied");
+    expect(await t.query(fns.twoFactor.listPending, { sessionToken: ownerToken })).toEqual([]);
+    expect(executedCalls).toHaveLength(0);
+
+    // A different change (distinct argsHash) is allowed to open its own fresh pending challenge.
+    const distinctChange = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.workflows.callResource, {
+        workflow: "review",
+        step: "write",
+        run: "r1",
+        resource: "code",
+        module: "repositories",
+        function: "commitSource",
+        args: { ...COMMIT_ARGS, title: "Different approved change", files: [{ path: "CHANGELOG.md", contents: "new" }] },
+      }),
+    );
+    expect(distinctChange.challengeId).not.toBe(initial.challengeId);
+    expect(distinctChange.argsHash).not.toBe(initial.argsHash);
+    expect((await t.query(fns.twoFactor.listPending, { sessionToken: ownerToken })).map((row) => row.challengeId)).toEqual([distinctChange.challengeId]);
   });
 });

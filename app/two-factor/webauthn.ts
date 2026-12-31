@@ -599,7 +599,7 @@ export const verifyWebAuthnAssertion = async (input: VerifyWebAuthnAssertionInpu
     return { verified: false, reason: "WebAuthn clientDataJSON type must be webauthn.get." };
   }
   if (!constantTimeEqual(clientData.challenge, expectedChallenge)) {
-    return { verified: false, reason: "WebAuthn challenge nonce mismatch." };
+    return { verified: false, reason: "WebAuthn challenge mismatch." };
   }
   if (!expectedOrigins.includes(clientData.origin)) {
     return { verified: false, reason: `WebAuthn origin ${JSON.stringify(clientData.origin)} is not allowed.` };
