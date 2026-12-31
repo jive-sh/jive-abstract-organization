@@ -957,7 +957,7 @@ describe("a deploy that binds a workflow's resources together", () => {
   const sentBy = async (input: CliRun) => {
     const { calls, exit } = await cliRun(input);
     expect(Exit.isSuccess(exit)).toBe(true);
-    return callsOf(calls, "run").filter(isBindResources).flatMap((args) => args.slice(1).map((json) => decodeArguments(json)));
+    return callsOf(calls, "run").flatMap((args) => (isBindResources(args) ? args.slice(1).map((json) => decodeArguments(json)) : []));
   };
   const onG1 = (resource: string, instance: string) => ({ ...bound(resource, instance), connection: "github:g1" });
   const read = (resource: string, immutableId: string) => ({ workflow: "review", resource, status: "read", provider: "git-host", immutableId });
