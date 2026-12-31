@@ -102,6 +102,7 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/connectors.ts")).toContain("importPendingHandoff");
     expect(contentOf(files, "convex/connectors.ts")).toContain("pendingConvexSelfConnectionTarget");
     expect(contentOf(files, "convex/connectors.ts")).toContain("connectConvexSelf");
+    expect(contentOf(files, "convex/connectors.ts")).toContain("  readback,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  reconcileDeclaredResources,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  startSetupStep,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  pollSetupStep,");
@@ -239,7 +240,7 @@ describe("buildOrganization", () => {
         Effect.provide(BunServices.layer),
       ),
     );
-    expect(result).toEqual({ generated: false, outputDirectory: legacy, fileCount: 0, connectors: [] });
+    expect(result).toEqual({ generated: false, outputDirectory: legacy, fileCount: 0, connectors: [], workflows: [] });
   });
 
   test("builds the published template's src/index.ts into dist/convex/", async () => {
@@ -286,5 +287,6 @@ describe("buildOrganization", () => {
     expect(await Bun.file(join(appDir, "dist/convex/convex.config.ts")).text()).toContain("github");
     // The deploy resolves a named resource's <connector>.<connection id> against these.
     expect(built.connectors.map(({ system }) => system)).toContain("github");
+    expect(built.workflows).toEqual([]);
   });
 });

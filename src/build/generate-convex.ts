@@ -304,6 +304,7 @@ const renderConnectors = (spec: BuildOrganizationSpec): string => {
   const exportsList = [
     "connections",
     "serverEnvironment",
+    "readback",
     "configurePasskeySigners",
     "signPasskey",
     "runDeploySetup",

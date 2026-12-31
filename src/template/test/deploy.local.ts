@@ -56,7 +56,15 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
       ])
         await expect(call()).rejects.toThrow("Could not find public function");
     }
-    for (const name of ["connections", "serverEnvironment", "configurePasskeySigners", "signPasskey", "runDeploySetup", "reconcileDeclaredResources"]) {
+    for (const name of [
+      "connections",
+      "serverEnvironment",
+      "readback",
+      "configurePasskeySigners",
+      "signPasskey",
+      "runDeploySetup",
+      "reconcileDeclaredResources",
+    ]) {
       await expect(newClient().query(makeFunctionReference<"query">(`connectors:${name}`), {})).rejects.toThrow("Could not find public function");
       await expect(newClient().action(makeFunctionReference<"action">(`connectors:${name}`), {})).rejects.toThrow("Could not find public function");
     }
