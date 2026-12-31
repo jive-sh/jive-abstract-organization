@@ -332,7 +332,7 @@ export const humanizeTargetLabel = (input: {
     }
     return `Organization-wide (${input.connectorMount})`;
   }
-  const trimmedName = Option.map(input.maybeResourceName, (name) => name.trim());
-  const maybeNamed = Option.filter(trimmedName, (name) => name.length > 0);
+  const maybeTrimmedName = Option.map(input.maybeResourceName, (name) => name.trim());
+  const maybeNamed = Option.filter(maybeTrimmedName, (name) => name.length > 0);
   return Option.getOrElse(maybeNamed, () => trimmedInstance);
 };

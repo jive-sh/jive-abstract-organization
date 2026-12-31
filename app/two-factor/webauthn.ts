@@ -158,9 +158,15 @@ const originForWebsiteDomain = (domain: string): string => {
 const rpIdForWebsiteDomain = (domain: string): string => domain.replace(/:.*$/s, "");
 
 const readEnvTrimmed = (name: string): Option.Option<string> => {
-  const trimmed = Option.map(Option.fromUndefinedOr(process.env[name]), (value) => value.trim());
-  return Option.filter(trimmed, (value) => value.length > 0);
+  const maybeTrimmed = Option.map(Option.fromUndefinedOr(process.env[name]), (value) => value.trim());
+  return Option.filter(maybeTrimmed, (value) => value.length > 0);
 };
+
+const parseOriginsList = (value: string): ReadonlyArray<string> =>
+  value
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
 
 /**
  * Resolves the default WebAuthn relying-party configuration from deployment environment variables
@@ -170,15 +176,8 @@ const readEnvTrimmed = (name: string): Option.Option<string> => {
 export const resolveDefaultWebAuthnConfig = (): TwoFactorWebAuthnConfig => {
   const maybeWebsiteDomain = readEnvTrimmed("WEBSITE_DOMAIN");
   const maybeEnvRpId = readEnvTrimmed(TWO_FACTOR_WEBAUTHN_RP_ID_VARIABLE);
-  const maybeEnvOrigins = Option.filter(
-    Option.map(readEnvTrimmed(TWO_FACTOR_WEBAUTHN_ORIGINS_VARIABLE), (value) =>
-      value
-        .split(",")
-        .map((entry) => entry.trim())
-        .filter((entry) => entry.length > 0),
-    ),
-    (origins) => origins.length > 0,
-  );
+  const maybeRawOrigins = readEnvTrimmed(TWO_FACTOR_WEBAUTHN_ORIGINS_VARIABLE);
+  const maybeEnvOrigins = Option.filter(Option.map(maybeRawOrigins, parseOriginsList), (origins) => origins.length > 0);
   const defaultRpId = Option.match(maybeWebsiteDomain, { onNone: () => DEFAULT_TWO_FACTOR_WEBAUTHN_RP_ID, onSome: rpIdForWebsiteDomain });
   const defaultOrigin = Option.match(maybeWebsiteDomain, { onNone: () => DEFAULT_TWO_FACTOR_WEBAUTHN_ORIGIN, onSome: originForWebsiteDomain });
   const rpId = Option.getOrElse(maybeEnvRpId, () => defaultRpId);
@@ -220,7 +219,8 @@ export const decodeWebAuthnAssertion = (input: {
     } catch {
       return Option.none();
     }
-    return Option.map(Schema.decodeUnknownOption(WebAuthnAssertionWireSchema)(parsed), (decoded) => ({
+    const maybeDecoded = Schema.decodeUnknownOption(WebAuthnAssertionWireSchema)(parsed);
+    return Option.map(maybeDecoded, (decoded) => ({
       id: decoded.id,
       maybeRawId: decoded.rawId,
       type: decoded.type,
@@ -462,15 +462,8 @@ const importCosePublicKey = async (keyBytes: Uint8Array<ArrayBuffer>): Promise<O
     const maybeCrv = Option.fromUndefinedOr(ints.get(-1));
     const maybeX = Option.fromUndefinedOr(bytes.get(-2));
     const maybeY = Option.fromUndefinedOr(bytes.get(-3));
-    if (
-      !Option.contains(maybeCrv, COSE_CRV_P256) ||
-      Option.isNone(maybeX) ||
-      Option.isNone(maybeY) ||
-      maybeX.value.length !== 32 ||
-      maybeY.value.length !== 32
-    ) {
-      return Option.none();
-    }
+    if (!Option.contains(maybeCrv, COSE_CRV_P256) || Option.isNone(maybeX) || Option.isNone(maybeY)) return Option.none();
+    if (maybeX.value.length !== 32 || maybeY.value.length !== 32) return Option.none();
     const rawPoint = new Uint8Array(new ArrayBuffer(65));
     rawPoint[0] = 0x04;
     rawPoint.set(maybeX.value, 1);
@@ -551,6 +544,24 @@ const importWebAuthnPublicKey = async (encodedKey: string): Promise<Option.Optio
     return await importSpkiPublicKey(keyBytes);
   }
   return await importCosePublicKey(keyBytes);
+};
+
+const verifyImportedSignature = async (
+  imported: ImportedWebAuthnKey,
+  signatureBytes: Uint8Array<ArrayBuffer>,
+  signedData: Uint8Array<ArrayBuffer>,
+): Promise<boolean> => {
+  try {
+    if (imported.algorithm === "ES256") {
+      return await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, imported.key, signatureBytes, signedData);
+    }
+    if (imported.algorithm === "RS256") {
+      return await crypto.subtle.verify({ name: "RSASSA-PKCS1-v1_5" }, imported.key, signatureBytes, signedData);
+    }
+    return await crypto.subtle.verify({ name: "Ed25519" }, imported.key, signatureBytes, signedData);
+  } catch {
+    return false;
+  }
 };
 
 // ---- WebAuthn assertion verification (W3C WebAuthn Level 3 §7.2) ------------------------------------------------------
@@ -643,23 +654,19 @@ export const verifyWebAuthnAssertion = async (input: VerifyWebAuthnAssertionInpu
   }
   const imported = maybeImported.value;
 
-  let signatureValid = false;
-  try {
-    if (imported.algorithm === "ES256") {
-      const maybeRawSig = derEcdsaToRawP256(signatureBytes);
-      if (Option.isNone(maybeRawSig)) {
-        return { verified: false, reason: "WebAuthn ES256 signature is not valid ASN.1 DER." };
-      }
-      signatureValid = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, imported.key, maybeRawSig.value, signedData);
-    } else if (imported.algorithm === "RS256") {
-      signatureValid = await crypto.subtle.verify({ name: "RSASSA-PKCS1-v1_5" }, imported.key, signatureBytes, signedData);
-    } else {
-      signatureValid = await crypto.subtle.verify({ name: "Ed25519" }, imported.key, signatureBytes, signedData);
+  if (imported.algorithm === "ES256") {
+    const maybeRawSig = derEcdsaToRawP256(signatureBytes);
+    if (Option.isNone(maybeRawSig)) {
+      return { verified: false, reason: "WebAuthn ES256 signature is not valid ASN.1 DER." };
     }
-  } catch {
-    signatureValid = false;
+    const signatureValid = await verifyImportedSignature(imported, maybeRawSig.value, signedData);
+    if (!signatureValid) {
+      return { verified: false, reason: "WebAuthn signature verification failed." };
+    }
+    return { verified: true, credentialId: credential.credentialId, signCount };
   }
 
+  const signatureValid = await verifyImportedSignature(imported, signatureBytes, signedData);
   if (!signatureValid) {
     return { verified: false, reason: "WebAuthn signature verification failed." };
   }

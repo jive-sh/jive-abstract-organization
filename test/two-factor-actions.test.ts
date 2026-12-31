@@ -2108,11 +2108,12 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
     // Explicitly passing an expired challengeId transitions that row to status: "expired".
     const expiredId = "tfa_expired_same_fp";
     await t.run(async ({ db }) => {
-      const freshRow = await db
-        .query("twoFactorChallenges")
-        .withIndex("by_org_challenge", (q) => q.eq("organization", ORGANIZATION).eq("challengeId", fresh.challengeId))
-        .first();
-      const maybeBase = Option.fromNullOr(freshRow);
+      const maybeBase = Option.fromNullOr(
+        await db
+          .query("twoFactorChallenges")
+          .withIndex("by_org_challenge", (q) => q.eq("organization", ORGANIZATION).eq("challengeId", fresh.challengeId))
+          .first(),
+      );
       if (Option.isNone(maybeBase)) throw new Error("Expected fresh challenge row");
       const base = maybeBase.value;
       await db.insert("twoFactorChallenges", {
@@ -2146,14 +2147,16 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
     });
     expect(Schema.decodeUnknownSync(RefusedSchema)(expiredRetry).reason).toContain("has expired");
 
-    const updatedStatus = await t.run(async ({ db }) => {
-      const row = await db
-        .query("twoFactorChallenges")
-        .withIndex("by_org_challenge", (q) => q.eq("organization", ORGANIZATION).eq("challengeId", expiredId))
-        .first();
-      return Option.map(Option.fromNullOr(row), (doc) => doc.status);
+    const maybeUpdatedStatus = await t.run(async ({ db }) => {
+      const maybeRow = Option.fromNullOr(
+        await db
+          .query("twoFactorChallenges")
+          .withIndex("by_org_challenge", (q) => q.eq("organization", ORGANIZATION).eq("challengeId", expiredId))
+          .first(),
+      );
+      return Option.map(maybeRow, (doc) => doc.status);
     });
-    expect(updatedStatus).toEqual(Option.some("expired"));
+    expect(maybeUpdatedStatus).toEqual(Option.some("expired"));
   });
 
   test("enforces denial cooldown so denied agent calls do not reopen identical pending challenges", async () => {

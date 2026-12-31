@@ -132,14 +132,15 @@ const summarizeChallenge = async (row: TwoFactorModel["twoFactorChallenges"]["do
       : "";
   const actionLabel = Option.getOrElse(Option.fromUndefinedOr(row.actionLabel), () => humanizeActionLabel(row.functionName, row.permission));
   const resourceTypeLabel = Option.getOrElse(Option.fromUndefinedOr(row.resourceTypeLabel), () => humanizeResourceTypeLabel(row.resourceType, Option.none()));
-  const targetLabel = Option.getOrElse(Option.fromUndefinedOr(row.targetLabel), () =>
-    humanizeTargetLabel({
-      instance: row.instance,
-      resourceTypeLabel,
-      connectorMount: row.connectorMount,
-      maybeResourceName: Option.none(),
-    }),
-  );
+  const maybeTargetLabel = Option.fromUndefinedOr(row.targetLabel);
+  const targetLabel = Option.isSome(maybeTargetLabel)
+    ? maybeTargetLabel.value
+    : humanizeTargetLabel({
+        instance: row.instance,
+        resourceTypeLabel,
+        connectorMount: row.connectorMount,
+        maybeResourceName: Option.none(),
+      });
   const changeSummary = Option.getOrElse(Option.fromUndefinedOr(row.changeSummary), () => "No arguments");
   return {
     challengeId: row.challengeId,
