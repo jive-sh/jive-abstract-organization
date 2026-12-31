@@ -9,6 +9,7 @@ import { GENERATED_DIST_DIRECTORY, hasDeclarativeEntrypoint, ORGANIZATION_ENTRYP
 import { validateOrganizationDefinition } from "../shared/organization-definition";
 import { runCommand } from "./command";
 import { findDuplicateAbstracts, formatDuplicateAbstractFindings } from "./duplicate-abstracts";
+import { DEFAULT_LOCAL_DEPLOY_TEST_DEPS, LOCAL_DEPLOY_TEST_PATH, runLocalDeployTest } from "./local-deploy-test";
 import { PackageJsonSchema } from "./manifest";
 
 /** Legacy path where older organizations export `organizationDefinition` before migrating to `src/index.ts`. */
@@ -20,6 +21,9 @@ const SKIP_SCAN_DIRS: ReadonlySet<string> = new Set([".git", "node_modules", "di
 
 const isOrganizationSourceFile = (path: string): boolean => path === "package.json" || (path.startsWith("src/") && !TEST_FILE.test(path));
 const isDependencyManifestFile = (path: string): boolean => path === "package.json" || path === "bun.lock";
+
+const isLocalDeployTestInput = (path: string): boolean =>
+  path === LOCAL_DEPLOY_TEST_PATH || path === "convex.json" || path.startsWith("convex/") || isOrganizationSourceFile(path);
 
 const isConvexScanSourceFile = (path: string): boolean => {
   if (!CONVEX_SCAN_FILE.test(path) || DECLARATION_FILE.test(path)) return false;
@@ -182,6 +186,28 @@ export const generatedConvexTypecheckPhase: AuditPhase<ChildProcessSpawner.Child
         stdoutMayBeShown: true,
         maybeStdin: Option.none(),
       }).pipe(Effect.mapError((cause) => `Generated Convex app failed type-checking:\n${cause.message}`));
+    }),
+};
+
+/**
+ * Reusable `AuditPhase` that starts a fresh local Convex backend on `127.0.0.1`, runs `test/deploy.local.ts`
+ * against it, and stops the backend cleanly (even on failure).
+ *
+ * Skips when `test/deploy.local.ts` is absent or on scoped audits where no organization source, Convex config, or
+ * deploy-test files are affected.
+ */
+export const localDeployTestAuditPhase: AuditPhase<ChildProcessSpawner.ChildProcessSpawner> = {
+  id: "local-deploy-test",
+  timingStep: "audit:local-deploy-test",
+  trigger: AuditPhaseTrigger.OnAffectedFiles({ match: isLocalDeployTestInput }),
+  run: ({ context }) =>
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      yield* pipe(
+        runLocalDeployTest({ spawner, root: context.rootDir, env: baseCommandEnv(), deps: DEFAULT_LOCAL_DEPLOY_TEST_DEPS }),
+        Effect.asVoid,
+        Effect.mapError((error) => error.message),
+      );
     }),
 };
 

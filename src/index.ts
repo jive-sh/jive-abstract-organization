@@ -3,6 +3,7 @@ export {
   convexScansLintExtension,
   duplicateAbstractsAuditPhase,
   generatedConvexTypecheckPhase,
+  localDeployTestAuditPhase,
   organizationDefinitionAuditPhase,
 } from "./deploy/audit-organization";
 export {
