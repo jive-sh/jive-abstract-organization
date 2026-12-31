@@ -50,6 +50,8 @@ import {
   createTwoFactorPolicy,
   defineTeam,
   derEcdsaToRawP256,
+  deriveOrgSessionToken,
+  deriveOrgSessionTokenHash,
   encodeCoseEc2P256Key,
   hashActionArgs,
   humanizeActionLabel,
@@ -222,6 +224,7 @@ const TwoFactorRequiredSchema = Schema.Struct({
   resourceTypeLabel: Schema.String,
   targetLabel: Schema.String,
   deviceId: Schema.OptionFromOptionalKey(Schema.String),
+  deviceName: Schema.OptionFromOptionalKey(Schema.String),
   expiresAt: Schema.Number,
 });
 
@@ -562,6 +565,7 @@ const makeRuntimeServer = async (
     organization: ORGANIZATION,
     accountId: "acct-alice",
     maybeDeviceId: Option.some("dev-alice-laptop"),
+    maybeDeviceName: Option.some("Alice's MacBook Pro"),
   });
   const bobToken = await seedSyncedSession(t.run.bind(t), {
     ...SEED_SYNCED_SESSION_DEFAULTS,
@@ -1047,6 +1051,7 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
     expect(challengeOn.resourceTypeLabel).toBe("Repositories");
     expect(challengeOn.targetLabel).toBe("apiRepo");
     expect(challengeOn.deviceId).toEqual(Option.some("dev-alice-laptop"));
+    expect(challengeOn.deviceName).toEqual(Option.some("Alice's MacBook Pro"));
     expect(executedCalls).toHaveLength(2);
 
     // Pending challenge is visible to Alice (with challengeNonce + bound webAuthnChallenge), not to Bob (non-admin).
@@ -1068,6 +1073,7 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
     expect(fetchedChallenge.challenge.resourceTypeLabel).toBe("Repositories");
     expect(fetchedChallenge.challenge.targetLabel).toBe("apiRepo");
     expect(Option.fromUndefinedOr(fetchedChallenge.challenge.deviceId)).toEqual(Option.some("dev-alice-laptop"));
+    expect(Option.fromUndefinedOr(fetchedChallenge.challenge.deviceName)).toEqual(Option.some("Alice's MacBook Pro"));
 
     const bobFetched = await t.query(fns.twoFactor.getChallenge, {
       challengeId: challengeOn.challengeId,
@@ -1079,6 +1085,7 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
     expect(alicePending.map((c) => ({ id: c.challengeId, nonce: c.challengeNonce, bound: c.webAuthnChallenge }))).toEqual([
       { id: challengeOn.challengeId, nonce: challengeOn.challengeNonce, bound: fetchedChallenge.challenge.webAuthnChallenge },
     ]);
+    expect(alicePending.map((c) => Option.fromUndefinedOr(c.deviceName))).toEqual([Option.some("Alice's MacBook Pro")]);
     const bobPending = await t.query(fns.twoFactor.listPending, { sessionToken: bobToken });
     expect(bobPending).toEqual([]);
 
@@ -1156,6 +1163,7 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
     });
     const challengeCall = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(blockedCall);
     expect(challengeCall.deviceId).toEqual(Option.some("dev-alice-laptop"));
+    expect(challengeCall.deviceName).toEqual(Option.some("Alice's MacBook Pro"));
     const fetchedCall = await t.query(fns.twoFactor.getChallenge, {
       challengeId: challengeCall.challengeId,
       sessionToken: aliceToken,
@@ -1269,11 +1277,14 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
 
     // Admin sees and approves the pending agent challenge with a real WebAuthn assertion over webAuthnChallenge.
     expect(challenge.deviceId).toEqual(Option.none());
+    expect(challenge.deviceName).toEqual(Option.none());
     expect(challenge.webAuthnChallenge).toEqual(Option.none());
     const adminPending = await t.query(fns.twoFactor.listPending, { sessionToken: ownerToken });
     expect(adminPending.map((c) => c.challengeId)).toEqual([challenge.challengeId]);
     const maybePendingAgent = Array.head(adminPending);
     if (Option.isNone(maybePendingAgent)) throw new Error("Expected admin pending agent challenge");
+    expect("deviceId" in maybePendingAgent.value).toBe(false);
+    expect("deviceName" in maybePendingAgent.value).toBe(false);
     const ownerAssertion = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: ownerPasskey,
@@ -1424,6 +1435,180 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
     });
     expect(agentRes).toEqual({ status: "committed", id: "acme/api" });
     expect(executedCalls).toHaveLength(3);
+  });
+
+  test("snapshots optional deviceName onto 2FA challenges and exposes or omits it cleanly in listPending and getChallenge", async () => {
+    const { t, fns, ownerToken, aliceToken } = await makeRuntimeServer(
+      require2FA({
+        ...REQUIRE_2FA_DEFAULTS,
+        human: [git.permissions.repository["write-source"](apiRepo)],
+        agent: [git.permissions.repository["write-source"](apiRepo)],
+      }),
+    );
+
+    // 1. Named human session exposes both deviceId and deviceName on two_factor_required, getChallenge, and listPending.
+    const aliceBlocked = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        args: { id: "acme/api", ...COMMIT_ARGS },
+        sessionToken: aliceToken,
+      }),
+    );
+    expect(aliceBlocked.deviceId).toEqual(Option.some("dev-alice-laptop"));
+    expect(aliceBlocked.deviceName).toEqual(Option.some("Alice's MacBook Pro"));
+
+    const aliceFetched = await t.query(fns.twoFactor.getChallenge, {
+      challengeId: aliceBlocked.challengeId,
+      sessionToken: ownerToken,
+    });
+    expect(aliceFetched.status).toBe("found");
+    if (aliceFetched.status !== "found") throw new Error("Expected Alice challenge to be found");
+    expect(Option.fromUndefinedOr(aliceFetched.challenge.deviceId)).toEqual(Option.some("dev-alice-laptop"));
+    expect(Option.fromUndefinedOr(aliceFetched.challenge.deviceName)).toEqual(Option.some("Alice's MacBook Pro"));
+
+    // 2. Human session with deviceId but no deviceName exposes deviceId and strictly omits deviceName.
+    const bobUnnamedDeviceToken = await seedSyncedSession(t.run.bind(t), {
+      ...SEED_SYNCED_SESSION_DEFAULTS,
+      organization: ORGANIZATION,
+      accountId: "acct-bob",
+      maybeSessionId: Option.some("sess-bob-unnamed-device"),
+      maybeDeviceId: Option.some("dev-bob-unnamed"),
+    });
+    const bobBlocked = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        args: { id: "acme/api", ...COMMIT_ARGS },
+        sessionToken: bobUnnamedDeviceToken,
+      }),
+    );
+    expect(bobBlocked.deviceId).toEqual(Option.some("dev-bob-unnamed"));
+    expect(bobBlocked.deviceName).toEqual(Option.none());
+
+    const bobFetched = await t.query(fns.twoFactor.getChallenge, {
+      challengeId: bobBlocked.challengeId,
+      sessionToken: ownerToken,
+    });
+    expect(bobFetched.status).toBe("found");
+    if (bobFetched.status !== "found") throw new Error("Expected Bob challenge to be found");
+    expect(Option.fromUndefinedOr(bobFetched.challenge.deviceId)).toEqual(Option.some("dev-bob-unnamed"));
+    expect("deviceName" in bobFetched.challenge).toBe(false);
+
+    // 3. Agent request strictly omits both deviceId and deviceName.
+    const agentBlocked = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.workflows.callResource, {
+        workflow: "review",
+        step: "write",
+        run: "r1",
+        resource: "code",
+        module: "repositories",
+        function: "commitSource",
+        args: COMMIT_ARGS,
+      }),
+    );
+    expect(agentBlocked.deviceId).toEqual(Option.none());
+    expect(agentBlocked.deviceName).toEqual(Option.none());
+
+    const agentFetched = await t.query(fns.twoFactor.getChallenge, {
+      challengeId: agentBlocked.challengeId,
+      sessionToken: ownerToken,
+    });
+    expect(agentFetched.status).toBe("found");
+    if (agentFetched.status !== "found") throw new Error("Expected agent challenge to be found");
+    expect("deviceId" in agentFetched.challenge).toBe(false);
+    expect("deviceName" in agentFetched.challenge).toBe(false);
+
+    // 4. listPending surfaces deviceName when present and omits the key cleanly when absent.
+    const pending = await t.query(fns.twoFactor.listPending, { sessionToken: ownerToken });
+    const maybeAliceSummary = Array.findFirst(pending, (c) => c.challengeId === aliceBlocked.challengeId);
+    const maybeBobSummary = Array.findFirst(pending, (c) => c.challengeId === bobBlocked.challengeId);
+    const maybeAgentSummary = Array.findFirst(pending, (c) => c.challengeId === agentBlocked.challengeId);
+    if (Option.isNone(maybeAliceSummary) || Option.isNone(maybeBobSummary) || Option.isNone(maybeAgentSummary)) {
+      throw new Error("Expected Alice, Bob, and agent challenges in listPending");
+    }
+    expect(Option.fromUndefinedOr(maybeAliceSummary.value.deviceName)).toEqual(Option.some("Alice's MacBook Pro"));
+    expect(Option.fromUndefinedOr(maybeBobSummary.value.deviceId)).toEqual(Option.some("dev-bob-unnamed"));
+    expect("deviceName" in maybeBobSummary.value).toBe(false);
+    expect("deviceId" in maybeAgentSummary.value).toBe(false);
+    expect("deviceName" in maybeAgentSummary.value).toBe(false);
+
+    // 5. deviceName is snapshotted at challenge creation: clearing it on syncedSessions preserves existing challenges while new challenges omit it.
+    const dynamicRaw = "jive_session_dynamic_device_name";
+    const dynamicToken = await deriveOrgSessionToken(dynamicRaw, ORGANIZATION);
+    const dynamicHash = await deriveOrgSessionTokenHash(dynamicRaw, ORGANIZATION);
+    const syncNow = Date.now();
+    const expiresAt = syncNow + 3_600_000;
+    await t.mutation(fns.sessionSync.applyEvent, {
+      seq: 10,
+      sentAt: syncNow,
+      event: {
+        kind: "upsert",
+        session: {
+          sessionId: "sess-alice-dynamic",
+          accountId: "acct-alice",
+          orgTokenHash: dynamicHash,
+          deviceId: "dev-alice-studio",
+          deviceName: "Initial Studio",
+          expiresAt,
+        },
+      },
+    });
+    const firstDynamic = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        args: { id: "acme/api", ...COMMIT_ARGS, title: "First dynamic change" },
+        sessionToken: dynamicToken,
+      }),
+    );
+    expect(firstDynamic.deviceName).toEqual(Option.some("Initial Studio"));
+
+    await t.mutation(fns.sessionSync.applyEvent, {
+      seq: 11,
+      sentAt: syncNow,
+      event: {
+        kind: "upsert",
+        session: {
+          sessionId: "sess-alice-dynamic",
+          accountId: "acct-alice",
+          orgTokenHash: dynamicHash,
+          deviceId: "dev-alice-studio",
+          expiresAt,
+        },
+      },
+    });
+
+    const firstDynamicFetched = await t.query(fns.twoFactor.getChallenge, {
+      challengeId: firstDynamic.challengeId,
+      sessionToken: ownerToken,
+    });
+    expect(firstDynamicFetched.status).toBe("found");
+    if (firstDynamicFetched.status !== "found") throw new Error("Expected first dynamic challenge to be found");
+    expect(Option.fromUndefinedOr(firstDynamicFetched.challenge.deviceName)).toEqual(Option.some("Initial Studio"));
+
+    const secondDynamic = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        args: { id: "acme/api", ...COMMIT_ARGS, title: "Second dynamic change" },
+        sessionToken: dynamicToken,
+      }),
+    );
+    expect(secondDynamic.deviceId).toEqual(Option.some("dev-alice-studio"));
+    expect(secondDynamic.deviceName).toEqual(Option.none());
+    const secondDynamicFetched = await t.query(fns.twoFactor.getChallenge, {
+      challengeId: secondDynamic.challengeId,
+      sessionToken: ownerToken,
+    });
+    expect(secondDynamicFetched.status).toBe("found");
+    if (secondDynamicFetched.status !== "found") throw new Error("Expected second dynamic challenge to be found");
+    expect(Option.fromUndefinedOr(secondDynamicFetched.challenge.deviceId)).toEqual(Option.some("dev-alice-studio"));
+    expect("deviceName" in secondDynamicFetched.challenge).toBe(false);
   });
 });
 
@@ -1766,11 +1951,14 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
       }),
     );
     expect(bobChallenge.deviceId).toEqual(Option.none());
+    expect(bobChallenge.deviceName).toEqual(Option.none());
     const fetchedBob = await t.query(fns.twoFactor.getChallenge, {
       challengeId: bobChallenge.challengeId,
       sessionToken: bobToken,
     });
     if (fetchedBob.status !== "found") throw new Error("Expected bobChallenge to be found");
+    expect("deviceId" in fetchedBob.challenge).toBe(false);
+    expect("deviceName" in fetchedBob.challenge).toBe(false);
     const bobAssertion = await signTestWebAuthnAssertion({
       ...SIGN_ASSERTION_DEFAULTS,
       passkey: bobPasskey,

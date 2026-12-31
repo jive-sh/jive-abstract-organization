@@ -76,7 +76,7 @@ export const authorizeWorkerSession =
     if (resolved.status !== "authenticated") {
       return { status: "refused", reason: resolved.reason };
     }
-    const { accountId, maybeDeviceId } = resolved.session;
+    const { accountId, maybeDeviceId, maybeDeviceName } = resolved.session;
     const allowed = await authorizePersonCapability(ctx, {
       organization,
       person: { account: accountId },
@@ -92,7 +92,7 @@ export const authorizeWorkerSession =
       session: {
         accountId,
         maybeDeviceId,
-        maybeDeviceName: maybeDeviceId,
+        maybeDeviceName: Option.orElse(maybeDeviceName, () => maybeDeviceId),
       },
     };
   };

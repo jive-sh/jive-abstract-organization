@@ -621,6 +621,306 @@ describe("Phase 1 dual-accept push-synced sessions and local authorization", () 
     expect(revokedFeedback.status).toBe(403);
   });
 
+  test("stores, updates, clears, and omits optional deviceName across upsert, snapshot, and session resolution", async () => {
+    const nowRef = { value: Date.now() };
+    const t = setupConvex(nowRef);
+    const resolveSessionRef = makeFunctionReference<"query">(`${DEFAULT_SESSION_SYNC_MODULE}:_resolveSession`);
+    const resolveInDb = (token: string) =>
+      t.run((ctx) =>
+        resolveSyncedSession(
+          ctx,
+          { organization: ORG, sessionToken: token },
+          {
+            sessionSyncModule: DEFAULT_SESSION_SYNC_MODULE,
+            maybeNow: Option.some(nowRef.value),
+          },
+        ),
+      );
+    const resolveCallerInDb = (token: string) =>
+      t.run((ctx) =>
+        resolvePersonCaller(
+          ctx,
+          { organization: ORG, sessionToken: token },
+          {
+            sessionSyncModule: DEFAULT_SESSION_SYNC_MODULE,
+            maybeNow: Option.some(nowRef.value),
+          },
+        ),
+      );
+
+    const alphaRaw = "jive_session_device_name_alpha";
+    const betaRaw = "jive_session_device_name_beta";
+    const alphaToken = await deriveOrgSessionToken(alphaRaw, ORG);
+    const betaToken = await deriveOrgSessionToken(betaRaw, ORG);
+    const alphaHash = await deriveOrgSessionTokenHash(alphaRaw, ORG);
+    const betaHash = await deriveOrgSessionTokenHash(betaRaw, ORG);
+    const expiresAt = nowRef.value + 3_600_000;
+
+    // 1. Upsert with deviceName stores and exposes it across DB resolution, internal _resolveSession, and PersonCaller.
+    const upsertNamed = await t.fetch(
+      SESSION_SYNC_PATH,
+      await makeSignedSyncRequest(
+        {
+          organization: ORG,
+          seq: 1,
+          sentAt: nowRef.value,
+          event: {
+            kind: "upsert",
+            session: {
+              sessionId: "sess_alpha",
+              accountId: "acc_alpha",
+              orgTokenHash: alphaHash,
+              deviceId: "dev_alpha",
+              deviceName: "Alex's MacBook Pro",
+              expiresAt,
+            },
+          },
+        },
+        { ...SYNC_REQUEST_DEFAULTS, maybeTimestamp: Option.some(nowRef.value) },
+      ),
+    );
+    expect(upsertNamed.status).toBe(200);
+
+    const alphaNamed = await resolveInDb(alphaToken);
+    expect(alphaNamed.status).toBe("authenticated");
+    if (alphaNamed.status === "authenticated") {
+      expect(alphaNamed.session.maybeDeviceId).toEqual(Option.some("dev_alpha"));
+      expect(alphaNamed.session.maybeDeviceName).toEqual(Option.some("Alex's MacBook Pro"));
+    }
+    const alphaCaller = await resolveCallerInDb(alphaToken);
+    expect(alphaCaller.status).toBe("allowed");
+    if (alphaCaller.status === "allowed") {
+      expect(alphaCaller.caller.maybeDeviceId).toEqual(Option.some("dev_alpha"));
+      expect(alphaCaller.caller.maybeDeviceName).toEqual(Option.some("Alex's MacBook Pro"));
+    }
+    expect(await t.query(resolveSessionRef, { orgTokenHash: alphaHash, now: nowRef.value })).toEqual({
+      status: "authenticated",
+      session: {
+        sessionId: "sess_alpha",
+        accountId: "acc_alpha",
+        deviceId: "dev_alpha",
+        deviceName: "Alex's MacBook Pro",
+        expiresAt,
+      },
+    });
+
+    // 2. Upsert updating deviceName replaces the stored deviceName cleanly.
+    const upsertRenamed = await t.fetch(
+      SESSION_SYNC_PATH,
+      await makeSignedSyncRequest(
+        {
+          organization: ORG,
+          seq: 2,
+          sentAt: nowRef.value,
+          event: {
+            kind: "upsert",
+            session: {
+              sessionId: "sess_alpha",
+              accountId: "acc_alpha",
+              orgTokenHash: alphaHash,
+              deviceId: "dev_alpha",
+              deviceName: "Work MacBook",
+              expiresAt,
+            },
+          },
+        },
+        { ...SYNC_REQUEST_DEFAULTS, maybeTimestamp: Option.some(nowRef.value) },
+      ),
+    );
+    expect(upsertRenamed.status).toBe(200);
+    const alphaRenamed = await resolveInDb(alphaToken);
+    expect(alphaRenamed.status).toBe("authenticated");
+    if (alphaRenamed.status === "authenticated") {
+      expect(alphaRenamed.session.maybeDeviceName).toEqual(Option.some("Work MacBook"));
+    }
+
+    // 3. Upsert omitting deviceName clears the stale deviceName rather than preserving it.
+    const upsertCleared = await t.fetch(
+      SESSION_SYNC_PATH,
+      await makeSignedSyncRequest(
+        {
+          organization: ORG,
+          seq: 3,
+          sentAt: nowRef.value,
+          event: {
+            kind: "upsert",
+            session: {
+              sessionId: "sess_alpha",
+              accountId: "acc_alpha",
+              orgTokenHash: alphaHash,
+              deviceId: "dev_alpha",
+              expiresAt,
+            },
+          },
+        },
+        { ...SYNC_REQUEST_DEFAULTS, maybeTimestamp: Option.some(nowRef.value) },
+      ),
+    );
+    expect(upsertCleared.status).toBe(200);
+    const alphaCleared = await resolveInDb(alphaToken);
+    expect(alphaCleared.status).toBe("authenticated");
+    if (alphaCleared.status === "authenticated") {
+      expect(alphaCleared.session.maybeDeviceId).toEqual(Option.some("dev_alpha"));
+      expect(alphaCleared.session.maybeDeviceName).toEqual(Option.none());
+    }
+    expect(await t.query(resolveSessionRef, { orgTokenHash: alphaHash, now: nowRef.value })).toEqual({
+      status: "authenticated",
+      session: {
+        sessionId: "sess_alpha",
+        accountId: "acc_alpha",
+        deviceId: "dev_alpha",
+        expiresAt,
+      },
+    });
+    const maybeClearedRow = Option.fromNullOr(
+      await t.run((ctx) =>
+        ctx.db
+          .query("syncedSessions")
+          .withIndex("by_session_id", (q) => q.eq("sessionId", "sess_alpha"))
+          .unique(),
+      ),
+    );
+    expect(Option.isSome(maybeClearedRow)).toBe(true);
+    if (Option.isSome(maybeClearedRow)) {
+      expect("deviceName" in maybeClearedRow.value).toBe(false);
+    }
+
+    // 4. Backwards-compatible upsert omitting both deviceId and deviceName succeeds cleanly.
+    const upsertUnnamed = await t.fetch(
+      SESSION_SYNC_PATH,
+      await makeSignedSyncRequest(
+        {
+          organization: ORG,
+          seq: 4,
+          sentAt: nowRef.value,
+          event: {
+            kind: "upsert",
+            session: {
+              sessionId: "sess_beta",
+              accountId: "acc_beta",
+              orgTokenHash: betaHash,
+              expiresAt,
+            },
+          },
+        },
+        { ...SYNC_REQUEST_DEFAULTS, maybeTimestamp: Option.some(nowRef.value) },
+      ),
+    );
+    expect(upsertUnnamed.status).toBe(200);
+    const betaUnnamed = await resolveInDb(betaToken);
+    expect(betaUnnamed.status).toBe("authenticated");
+    if (betaUnnamed.status === "authenticated") {
+      expect(betaUnnamed.session.maybeDeviceId).toEqual(Option.none());
+      expect(betaUnnamed.session.maybeDeviceName).toEqual(Option.none());
+    }
+    expect(await t.query(resolveSessionRef, { orgTokenHash: betaHash, now: nowRef.value })).toEqual({
+      status: "authenticated",
+      session: {
+        sessionId: "sess_beta",
+        accountId: "acc_beta",
+        expiresAt,
+      },
+    });
+
+    // 5. Snapshot persists deviceName when present and omits it cleanly when absent.
+    const snap1 = await t.fetch(
+      SESSION_SYNC_PATH,
+      await makeSignedSyncRequest(
+        {
+          organization: ORG,
+          seq: 5,
+          sentAt: nowRef.value,
+          event: {
+            kind: "snapshot",
+            sessions: [
+              {
+                sessionId: "sess_alpha",
+                accountId: "acc_alpha",
+                orgTokenHash: alphaHash,
+                deviceId: "dev_alpha",
+                deviceName: "Studio Desktop",
+                expiresAt,
+              },
+              {
+                sessionId: "sess_beta",
+                accountId: "acc_beta",
+                orgTokenHash: betaHash,
+                deviceId: "dev_beta",
+                expiresAt,
+              },
+            ],
+          },
+        },
+        { ...SYNC_REQUEST_DEFAULTS, maybeTimestamp: Option.some(nowRef.value) },
+      ),
+    );
+    expect(snap1.status).toBe(200);
+    const alphaSnap1 = await resolveInDb(alphaToken);
+    const betaSnap1 = await resolveInDb(betaToken);
+    expect(alphaSnap1.status).toBe("authenticated");
+    expect(betaSnap1.status).toBe("authenticated");
+    if (alphaSnap1.status === "authenticated") {
+      expect(alphaSnap1.session.maybeDeviceName).toEqual(Option.some("Studio Desktop"));
+    }
+    if (betaSnap1.status === "authenticated") {
+      expect(betaSnap1.session.maybeDeviceId).toEqual(Option.some("dev_beta"));
+      expect(betaSnap1.session.maybeDeviceName).toEqual(Option.none());
+    }
+
+    // 6. Follow-up snapshot clears deviceName when omitted and sets deviceName when newly provided.
+    const snap2 = await t.fetch(
+      SESSION_SYNC_PATH,
+      await makeSignedSyncRequest(
+        {
+          organization: ORG,
+          seq: 6,
+          sentAt: nowRef.value,
+          event: {
+            kind: "snapshot",
+            sessions: [
+              {
+                sessionId: "sess_alpha",
+                accountId: "acc_alpha",
+                orgTokenHash: alphaHash,
+                deviceId: "dev_alpha",
+                expiresAt,
+              },
+              {
+                sessionId: "sess_beta",
+                accountId: "acc_beta",
+                orgTokenHash: betaHash,
+                deviceId: "dev_beta",
+                deviceName: "Linux Box",
+                expiresAt,
+              },
+            ],
+          },
+        },
+        { ...SYNC_REQUEST_DEFAULTS, maybeTimestamp: Option.some(nowRef.value) },
+      ),
+    );
+    expect(snap2.status).toBe(200);
+    expect(await t.query(resolveSessionRef, { orgTokenHash: alphaHash, now: nowRef.value })).toEqual({
+      status: "authenticated",
+      session: {
+        sessionId: "sess_alpha",
+        accountId: "acc_alpha",
+        deviceId: "dev_alpha",
+        expiresAt,
+      },
+    });
+    expect(await t.query(resolveSessionRef, { orgTokenHash: betaHash, now: nowRef.value })).toEqual({
+      status: "authenticated",
+      session: {
+        sessionId: "sess_beta",
+        accountId: "acc_beta",
+        deviceId: "dev_beta",
+        deviceName: "Linux Box",
+        expiresAt,
+      },
+    });
+  });
+
   test("session-sync and teams Convex code contain zero unbounded .collect() or multi-call .paginate() loops", () => {
     const files = [
       "app/session-sync/tables.ts",

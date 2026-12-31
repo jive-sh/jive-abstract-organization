@@ -46,11 +46,13 @@ export interface TestSyncedCaller {
   readonly organization: string;
   readonly isAdmin: boolean;
   readonly maybeDeviceId: Option.Option<string>;
+  readonly maybeDeviceName: Option.Option<string>;
   readonly teams: ReadonlyArray<string>;
 }
 
-export const SYNCED_CALLER_DEFAULTS: Pick<TestSyncedCaller, "maybeDeviceId" | "teams"> = {
+export const SYNCED_CALLER_DEFAULTS: Pick<TestSyncedCaller, "maybeDeviceId" | "maybeDeviceName" | "teams"> = {
   maybeDeviceId: Option.none(),
+  maybeDeviceName: Option.none(),
   teams: [],
 };
 
@@ -68,6 +70,7 @@ export interface SeedSyncedSessionInput {
   readonly accountId: string;
   readonly maybeSessionId: Option.Option<string>;
   readonly maybeDeviceId: Option.Option<string>;
+  readonly maybeDeviceName: Option.Option<string>;
   readonly isAdmin: boolean;
   readonly teams: ReadonlyArray<string>;
   readonly maybeNow: Option.Option<number>;
@@ -77,6 +80,7 @@ export interface SeedSyncedSessionInput {
 export const SEED_SYNCED_SESSION_DEFAULTS: Omit<SeedSyncedSessionInput, "organization" | "accountId"> = {
   maybeSessionId: Option.none(),
   maybeDeviceId: Option.none(),
+  maybeDeviceName: Option.none(),
   isAdmin: false,
   teams: [],
   maybeNow: Option.none(),
@@ -124,7 +128,7 @@ export async function seedSyncedSession(
         sessionId,
         accountId: input.accountId,
         orgTokenHash,
-        ...Record.getSomes({ deviceId: input.maybeDeviceId }),
+        ...Record.getSomes({ deviceId: input.maybeDeviceId, deviceName: input.maybeDeviceName }),
         expiresAt,
         syncedAt: now,
       });
@@ -174,6 +178,7 @@ export async function seedSyncedCallerToken(
     accountId: caller.accountId,
     maybeSessionId: Option.some(sessionId),
     maybeDeviceId: caller.maybeDeviceId,
+    maybeDeviceName: caller.maybeDeviceName,
     isAdmin: caller.isAdmin,
     teams: caller.teams,
   });

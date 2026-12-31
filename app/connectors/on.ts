@@ -324,6 +324,7 @@ export const onFunction = (
           actionArgs: target.args,
           maybeResourceTypeLabel: Option.filter(Option.some(maybeType.value.label), (value) => value.trim().length > 0),
           maybeDeviceId: who.caller.maybeDeviceId,
+          maybeDeviceName: who.caller.maybeDeviceName,
           maybeWorkflow: Option.none(),
           maybeStep: Option.none(),
           maybeRun: Option.none(),

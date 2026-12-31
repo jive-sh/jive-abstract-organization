@@ -242,6 +242,7 @@ const checkAndRecordChallenge = async (
     readonly maybeResourceTypeLabel: Option.Option<string>;
     readonly maybeResourceName: Option.Option<string>;
     readonly maybeDeviceId: Option.Option<string>;
+    readonly maybeDeviceName: Option.Option<string>;
     readonly maybeWorkflow: Option.Option<string>;
     readonly maybeStep: Option.Option<string>;
     readonly maybeRun: Option.Option<string>;
@@ -284,6 +285,7 @@ const checkAndRecordChallenge = async (
     targetLabel,
     ...Record.getSomes({
       deviceId: input.maybeDeviceId,
+      deviceName: input.maybeDeviceName,
       workflow: input.maybeWorkflow,
       step: input.maybeStep,
       run: input.maybeRun,
@@ -345,6 +347,7 @@ const checkAndRecordChallenge = async (
       ...Record.getSomes({
         webAuthnChallenge: answer.webAuthnChallenge,
         deviceId: input.maybeDeviceId,
+        deviceName: input.maybeDeviceName,
         description: input.maybeDescription,
       }),
     },
@@ -374,6 +377,7 @@ export const enforceKnownActionTwoFactor = async (
     readonly actionArgs: unknown;
     readonly maybeResourceTypeLabel: Option.Option<string>;
     readonly maybeDeviceId: Option.Option<string>;
+    readonly maybeDeviceName: Option.Option<string>;
     readonly maybeWorkflow: Option.Option<string>;
     readonly maybeStep: Option.Option<string>;
     readonly maybeRun: Option.Option<string>;
@@ -423,6 +427,7 @@ export const enforceKnownActionTwoFactor = async (
     maybeResourceTypeLabel: input.maybeResourceTypeLabel,
     maybeResourceName: firstRuleResourceName(matched),
     maybeDeviceId: input.maybeDeviceId,
+    maybeDeviceName: input.maybeDeviceName,
     maybeWorkflow: input.maybeWorkflow,
     maybeStep: input.maybeStep,
     maybeRun: input.maybeRun,
@@ -451,6 +456,7 @@ export const enforceResolvedActionTwoFactor = async (
     readonly maybeProvider: Option.Option<string>;
     readonly maybeResourceType: Option.Option<string>;
     readonly maybeDeviceId: Option.Option<string>;
+    readonly maybeDeviceName: Option.Option<string>;
     readonly maybeWorkflow: Option.Option<string>;
     readonly maybeStep: Option.Option<string>;
     readonly maybeRun: Option.Option<string>;
@@ -492,6 +498,7 @@ export const enforceResolvedActionTwoFactor = async (
       actionArgs: input.actionArgs,
       maybeResourceTypeLabel: maybeDescriptor.value.maybeResourceTypeLabel,
       maybeDeviceId: input.maybeDeviceId,
+      maybeDeviceName: input.maybeDeviceName,
       maybeWorkflow: input.maybeWorkflow,
       maybeStep: input.maybeStep,
       maybeRun: input.maybeRun,
@@ -525,6 +532,7 @@ export const enforceResolvedActionTwoFactor = async (
     maybeResourceTypeLabel: Option.none(),
     maybeResourceName: firstRuleResourceName(matched),
     maybeDeviceId: input.maybeDeviceId,
+    maybeDeviceName: input.maybeDeviceName,
     maybeWorkflow: input.maybeWorkflow,
     maybeStep: input.maybeStep,
     maybeRun: input.maybeRun,

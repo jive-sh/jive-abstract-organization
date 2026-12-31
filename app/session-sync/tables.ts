@@ -15,8 +15,8 @@ export const DEFAULT_SESSION_SYNC_MODULE = "sessionSync";
  * Organization-local synced sessions pushed from `@jive-sh/server`.
  *
  * Strictly stores ONLY identity/session metadata (`sessionId`, `accountId`, `orgTokenHash`, optional `deviceId`,
- * `expiresAt`, `syncedAt`). Never stores `role` or resource permissions — the organization's own
- * `organizationTeamMemberships` and IaC team policy own authorization locally.
+ * optional `deviceName`, `expiresAt`, `syncedAt`). Never stores `role` or resource permissions — the organization's
+ * own `organizationTeamMemberships` and IaC team policy own authorization locally.
  */
 export const sessionSyncTables = {
   syncedSessions: defineTable({
@@ -25,6 +25,7 @@ export const sessionSyncTables = {
     accountId: v.string(),
     orgTokenHash: v.string(),
     deviceId: v.optional(v.string()),
+    deviceName: v.optional(v.string()),
     expiresAt: v.number(),
     syncedAt: v.number(),
   })
