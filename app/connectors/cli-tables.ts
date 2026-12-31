@@ -145,7 +145,7 @@ export type ConnectorCliDataModel = DataModelFromSchemaDefinition<SchemaDefiniti
 const CONNECTOR_SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const ALIAS_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PROVIDER_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
-const RESOURCE_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
+const RESOURCE_PATTERN = /^[a-z][A-Za-z0-9-]{0,63}$/;
 const ACTION_PATTERN = /^[A-Za-z][A-Za-z0-9]{0,60}$/;
 
 export const isValidConnectorSlug = (value: string): boolean => CONNECTOR_SLUG.test(value);
