@@ -1,6 +1,7 @@
 import {
-  encodeBoundResource,
+  bindingsByWorkflow,
   encodeDeploySetup,
+  encodeWorkflowBindings,
   isComputeNamedResource,
   type BoundResource,
   type DeploySetupResource,
@@ -26,13 +27,6 @@ import { importPendingGitHostHandoff, NO_PENDING_HANDOFF, type IPendingConnector
 export class DeployFailed extends Data.TaggedError("DeployFailed")<{ readonly url: string; readonly cause: unknown }> {
   override get message() {
     return `deploying to ${this.url} failed: ${String(this.cause)}`;
-  }
-}
-
-/** A deploy that failed while applying two or more bindings, which leaves compute starts off. */
-export class ComputeStartsHeld extends Data.TaggedError("ComputeStartsHeld")<{ readonly cause: unknown }> {
-  override get message() {
-    return `Compute launches stay off because this deploy failed while applying its resource bindings: some may be applied and others not, and a machine started now could hold a mix of old and new ones. The next deploy that completes switches launches back on. ${String(this.cause)}`;
   }
 }
 
@@ -544,6 +538,18 @@ export class ConvexCliDeployer implements IConvexDeployer {
       const exportsInternal = (wanted: { readonly identifier: string; readonly functionType: "Query" | "Mutation" | "Action" }) =>
         exportsAs({ ...wanted, visibility: "internal" });
       const prepares = functions.some((fn) => fn.identifier === "computeLauncher.js:prepare");
+      // A workflows module built against a platform before 6.12.0 has no `bindResources`: fail before anything holds or binds.
+      if (
+        setup.bindings.length > 0 &&
+        functions.some((fn) => fn.identifier.startsWith(`${WORKFLOW_FUNCTIONS_MODULE}.js:`)) &&
+        !exportsInternal({ identifier: `${WORKFLOW_FUNCTIONS_MODULE}.js:bindResources`, functionType: "Mutation" })
+      ) {
+        return yield* Effect.fail(
+          new Error(
+            `Export ${WORKFLOW_FUNCTIONS_MODULE}:bindResources as an internal Mutation before binding resources: install @jive-sh/workflow-platform 6.12.0 or later. This deploy bound nothing.`,
+          ),
+        );
+      }
       if (exportsInternal({ identifier: "keys.js:initialize", functionType: "Action" })) yield* convex(["run", "keys:initialize", "{}"]);
       if (exportsInternal({ identifier: "connectors.js:configurePasskeySigners", functionType: "Action" }))
         yield* convex(["run", "connectors:configurePasskeySigners", "{}"]);
@@ -650,9 +656,6 @@ export class ConvexCliDeployer implements IConvexDeployer {
           }),
         ]);
       }
-      // A bind call that failed may still have committed, so while two or more are being applied the deploy cannot know
-      // which applied: a machine started then could hold a mix of old and new bindings.
-      let bindingsMayBeMixed = false;
       const heldSteps = Effect.gen(function* () {
         for (const entry of computeNamedResources) {
           if (Option.isNone(entry.create)) continue;
@@ -669,9 +672,9 @@ export class ConvexCliDeployer implements IConvexDeployer {
             }),
           ]);
         }
-        bindingsMayBeMixed = bindings.length > 1;
-        for (const { binding } of bindings) yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:bindResource`, yield* encodeBoundResource(binding)]);
-        bindingsMayBeMixed = false;
+        for (const ofWorkflow of bindingsByWorkflow(bindings.map(({ binding }) => binding))) {
+          yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:bindResources`, yield* encodeWorkflowBindings(ofWorkflow)]);
+        }
         // Organizations opt in by exporting the complete migration API. Older organizations still register normally.
         // Apply the manifest's bindings first so the migration can move bindings that still name a replaced connector.
         if (requiredMoveExports.every(exportsInternal)) yield* moveConnections({ organization: setup.organization, access: deploymentAccess });
@@ -681,25 +684,23 @@ export class ConvexCliDeployer implements IConvexDeployer {
         yield* Effect.asVoid(heldSteps);
       } else {
         const activate = convex(["run", "computeLauncher:prepare", JSON.stringify({ organization: setup.organization, activate: true })]);
-        // A failure reopens starts unless the bindings may be mixed. Before the first bind and after the last one returns,
-        // a machine can reach only what it could before this deploy or after it succeeds: the migration commits whole, each
-        // bind grants in its own transaction, and the platform starts no machine for a workflow whose registration
-        // differs from its code.
+        // Every failure switches starts back on. Each workflow's bindings and grants are written in one transaction, so
+        // each workflow is wholly on its old bindings or wholly on its new ones, whichever call failed, committed or not;
+        // the migration commits whole too. The platform starts no machine for a workflow whose registered graph differs
+        // from the code this deploy pushed, and one whose graph is the same may run on either set of bindings, as an
+        // owner's rebind lets it at any time.
         yield* pipe(
           heldSteps,
           Effect.onError(() =>
-            bindingsMayBeMixed
-              ? Effect.void
-              : pipe(
-                  activate,
-                  Effect.catch(() =>
-                    Effect.logError(
-                      "This deploy failed after holding compute starts, and switching them back on failed too; the next deploy that completes switches them on",
-                    ),
-                  ),
+            pipe(
+              activate,
+              Effect.catch(() =>
+                Effect.logError(
+                  "This deploy failed after holding compute starts, and switching them back on failed too; the next deploy that completes switches them on",
                 ),
+              ),
+            ),
           ),
-          Effect.mapError((cause) => (bindingsMayBeMixed ? new ComputeStartsHeld({ cause }) : cause)),
         );
         yield* activate;
       }

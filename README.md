@@ -1009,13 +1009,12 @@ never creates a share, copies credentials or changes worker records.
 The platform can refresh workers with bound receipts during preparation. A live legacy row without a receipt
 blocks new starts for its workflow. Only the original installation can finish its cleanup. Never invent a receipt
 or mark a worker removed to clear the fence. New starts remain disabled until deployment calls
-`prepare` with `activate: true` after binding and registration. When a step after that hold fails, the deploy still
-calls `prepare` with `activate: true` and then fails with the original error: after a failed provisioning, a failed
-single binding, or a failure once every binding has returned (a connection move, a refused registration). It leaves
-starts off only when it fails while applying two or more bindings, from the first bind call until the last returns,
-because a bind call that failed may still have committed and a machine could then hold a mix of old and new bindings;
-its error says so, and the next deploy that completes switches starts on. A workflow whose registration did not match
-its code still gets no machine. When the hold itself fails, nothing is activated. That mutation also initializes the platform
+`prepare` with `activate: true` after binding and registration. When any step after that hold fails, the deploy still
+calls `prepare` with `activate: true` and then fails with the original error (0.96.0). Each workflow's bindings and
+grants are written in one transaction ([below](#binding-a-workflows-resources-together-0960)), so whichever call failed,
+and whether or not it committed, every workflow is wholly on its old bindings or wholly on its new ones. A workflow whose
+registered graph differs from the code the deploy pushed gets no machine, and one whose graph is unchanged may run on
+either set of bindings, as an owner's rebind lets it at any time. When the hold itself fails, nothing is activated. That mutation also initializes the platform
 scheduler. Repeated activation keeps one scheduled wake. The platform keeps checking live workers for
 completion and removal even when queues are empty. Drain old workers before switching versions.
 For a scoped connector, pass its trusted pool name
@@ -1126,6 +1125,26 @@ granted only the permission `get` needs, and revoked in `finally`. The deploy th
 - Export `bindingImmutableIds` from `workflowFunctions` in `workflows.ts`, as the template does. An organization that doesn't
   export it is deployed as before 0.79.0, with its bindings bound as the manifest gives them, so its repository's commits are
   refused.
+
+### Binding a workflow's resources together (0.96.0)
+
+The deploy binds all of one workflow's bindings in one `workflows:bindResources` call, one call per workflow, in the order
+the manifest first names each workflow (`@jive-sh/workflow-platform` 6.12.0). The server checks every binding as before,
+works out each connection's grants once from the workflow's finished bindings, and writes every row and grant or none.
+So a binding stored before, which the deploy replaces, no longer refuses it: two resources of one repository both stored
+without an id take the id the deploy read, and a resource whose workflow release no longer declares a pinned permission
+loses its id, whatever order the manifest names them in. Refused bindings still fail the deploy, naming the refusal, and
+compute starts are switched back on ([Bind compute resources](#bind-compute-resources)).
+
+- Export `bindResources` from `workflowFunctions` in `workflows.ts`, as the template and the generated `workflows.ts` do,
+  with `@jive-sh/workflow-platform` 6.12.0 or later installed. The deploy reads the deployed function spec after the push:
+  when the workflows module is listed without an internal `bindResources`, it fails before it holds compute starts or binds
+  anything, with `Export workflows:bindResources as an internal Mutation before binding resources: install @jive-sh/workflow-platform 6.12.0 or later. This deploy bound nothing.`
+- `bindResource`, one binding at a time, stays in the platform for deployers older than 0.96.0. Keep exporting it where
+  the organization's own code calls it.
+- An owner's `bind` from the app no longer writes a resource whose provider pins a permission the workflow declares (a
+  repository's `write-source`, a filesystem's `mount`) without its id: binding it again to what it is bound to keeps the
+  stored id, and anything else is refused with `ResourcePinRequired`, naming the deploy as the way to bind it.
 
 ## Worker access
 
@@ -1270,9 +1289,9 @@ An organization package names its Jive organization in `jive.organization.name`,
   9. it reads, through `workflows:bindingImmutableIds` if exported, the immutable id of each binding whose provider pins a
      permission the workflow declares, and fails naming each binding it can't read
      ([below](#a-binding-pinned-to-its-resources-immutable-id-0790)); then it prepares compute if installed, provisions
-     only explicit creation requests, applies the direct and named bindings, moves any replaced connections, registers the
-     workflows, activates compute (activating it as well when any of those steps fails, except while two or more bindings
-     are being applied), and marks the organization deployed on `@jive-sh/server` (`organizationHandoff:markDeployed`,
+     only explicit creation requests, binds each workflow's direct and named bindings in one `workflows:bindResources`
+     call ([below](#binding-a-workflows-resources-together-0960)), moves any replaced connections, registers the
+     workflows, activates compute (activating it as well when any of those steps fails), and marks the organization deployed on `@jive-sh/server` (`organizationHandoff:markDeployed`,
      failing soft when unavailable or refused);
   10. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
       unless the gate lets it in.

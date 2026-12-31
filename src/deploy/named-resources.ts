@@ -236,9 +236,8 @@ export type DeploySetupResource = typeof DeploySetupResource.Type;
 /** The argument of `connectors:runDeploySetup`, as JSON: a field a resource lacks is left out. */
 export const encodeDeploySetup = Schema.encodeEffect(Schema.fromJsonString(Schema.Struct({ resources: Schema.Array(DeploySetupResource) })));
 
-/** One workflow resource and the connection and instance it is bound to, as `workflows:bindResource` takes it. */
-export const BoundResource = Schema.Struct({
-  workflow: Schema.String,
+/** One of a workflow's resources and the connection and instance it is bound to, as `workflows:bindResources` takes each. */
+const resourceBinding = {
   resource: Schema.String,
   immutableId: Schema.OptionFromOptionalKey(Schema.String),
   /** The kind of resource, for a binding the manifest makes by a compute resource's name. */
@@ -246,11 +245,26 @@ export const BoundResource = Schema.Struct({
   type: Schema.OptionFromOptionalKey(Schema.String),
   connection: Schema.String,
   instance: Schema.String,
-});
+};
+/** One workflow resource and the connection and instance it is bound to. */
+export const BoundResource = Schema.Struct({ workflow: Schema.String, ...resourceBinding });
 export type BoundResource = typeof BoundResource.Type;
 
-/** The argument of `workflows:bindResource`, as JSON: a field a binding lacks is left out. */
-export const encodeBoundResource = Schema.encodeEffect(Schema.fromJsonString(BoundResource));
+/** Every binding the manifest makes of one workflow, which the deploy binds together in one `workflows:bindResources` call. */
+export const WorkflowBindings = Schema.Struct({ workflow: Schema.String, bindings: Schema.Array(Schema.Struct(resourceBinding)) });
+export type WorkflowBindings = typeof WorkflowBindings.Type;
+
+/** The argument of `workflows:bindResources`, as JSON: a field a binding lacks is left out. */
+export const encodeWorkflowBindings = Schema.encodeEffect(Schema.fromJsonString(WorkflowBindings));
+
+/** The manifest's bindings, all of each workflow's together, in the order the manifest first names each workflow. */
+export const bindingsByWorkflow = (bindings: ReadonlyArray<BoundResource>): ReadonlyArray<WorkflowBindings> => {
+  const byWorkflow = new Map<string, ReadonlyArray<WorkflowBindings["bindings"][number]>>();
+  for (const { workflow, ...binding } of bindings) {
+    byWorkflow.set(workflow, [...Option.getOrElse(Option.fromUndefinedOr(byWorkflow.get(workflow)), () => []), binding]);
+  }
+  return Array.map(Array.fromIterable(byWorkflow), ([workflow, ofWorkflow]) => ({ workflow, bindings: ofWorkflow }));
+};
 
 /** The resources of a manifest: each list is empty where the manifest leaves it out. */
 export interface ManifestResources {

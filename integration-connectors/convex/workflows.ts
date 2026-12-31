@@ -8,7 +8,7 @@ export const {
   registerOne,
   startSubWorkflowTasks,
   subWorkflowTaskEnded,
-  bindResource,
+  bindResources,
   unboundResources,
   list,
   requirements,

@@ -505,7 +505,7 @@ const renderWorkflows = (spec: BuildOrganizationSpec): string => {
     "  remove,",
     "  setBudgets,",
     "  provisionResource,",
-    "  bindResource,",
+    "  bindResources,",
     "  unbindResource,",
     "  unboundResources,",
     "  resourceRequirements,",
