@@ -1,0 +1,114 @@
+import { defineTable, type DataModelFromSchemaDefinition, type SchemaDefinition } from "convex/server";
+import { v, type Infer } from "convex/values";
+
+export const twoFactorActorValidator = v.union(v.literal("human"), v.literal("agent"));
+
+export const twoFactorStatusValidator = v.union(v.literal("pending"), v.literal("approved"), v.literal("denied"), v.literal("consumed"));
+
+export const twoFactorVerificationMethodValidator = v.union(v.literal("passkey"), v.literal("totp"), v.literal("webauthn"));
+
+export const twoFactorVerificationValidator = v.object({
+  method: twoFactorVerificationMethodValidator,
+  proof: v.string(),
+});
+export type TwoFactorVerification = Infer<typeof twoFactorVerificationValidator>;
+
+/**
+ * Storage for declarative resource-action 2FA challenges and human/agent approvals inside an organization's Convex
+ * database. Spread into `schema.ts`.
+ */
+export const twoFactorTables = {
+  twoFactorChallenges: defineTable({
+    organization: v.string(),
+    /** Stable identifier returned to callers (`tfa_<uuid>`). */
+    challengeId: v.string(),
+    /** Deterministic action fingerprint preventing replay across actors, runs, targets, or functions. */
+    fingerprint: v.string(),
+    actor: twoFactorActorValidator,
+    /** `"account:<id>"` for human callers, `"workflow:<name>"` for agent callers. */
+    requestedBy: v.string(),
+    provider: v.string(),
+    resourceType: v.string(),
+    module: v.string(),
+    connectorMount: v.string(),
+    instance: v.string(),
+    permission: v.string(),
+    functionName: v.string(),
+    workflow: v.optional(v.string()),
+    step: v.optional(v.string()),
+    run: v.optional(v.string()),
+    description: v.optional(v.string()),
+    status: twoFactorStatusValidator,
+    createdAt: v.number(),
+    expiresAt: v.number(),
+    decidedBy: v.optional(v.string()),
+    decidedAt: v.optional(v.number()),
+    verificationMethod: v.optional(twoFactorVerificationMethodValidator),
+    verificationProof: v.optional(v.string()),
+    consumedAt: v.optional(v.number()),
+  })
+    .index("by_org_challenge", ["organization", "challengeId"])
+    .index("by_org_status", ["organization", "status"])
+    .index("by_org_fingerprint_status", ["organization", "fingerprint", "status"]),
+};
+
+export type TwoFactorModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof twoFactorTables, true>>;
+
+export const twoFactorRuleSummaryValidator = v.object({
+  provider: v.string(),
+  resourceType: v.string(),
+  module: v.string(),
+  connectorMount: v.string(),
+  instance: v.string(),
+  immutableId: v.optional(v.string()),
+  resourceName: v.optional(v.string()),
+  permissions: v.array(v.string()),
+  functions: v.optional(v.array(v.string())),
+  human: v.boolean(),
+  agent: v.boolean(),
+  description: v.optional(v.string()),
+});
+export type TwoFactorRuleSummary = Infer<typeof twoFactorRuleSummaryValidator>;
+
+export const twoFactorChallengeSummaryValidator = v.object({
+  challengeId: v.string(),
+  actor: twoFactorActorValidator,
+  requestedBy: v.string(),
+  provider: v.string(),
+  resourceType: v.string(),
+  module: v.string(),
+  connectorMount: v.string(),
+  instance: v.string(),
+  permission: v.string(),
+  functionName: v.string(),
+  workflow: v.optional(v.string()),
+  step: v.optional(v.string()),
+  run: v.optional(v.string()),
+  description: v.optional(v.string()),
+  status: twoFactorStatusValidator,
+  createdAt: v.number(),
+  expiresAt: v.number(),
+  decidedBy: v.optional(v.string()),
+  decidedAt: v.optional(v.number()),
+  verificationMethod: v.optional(twoFactorVerificationMethodValidator),
+  consumedAt: v.optional(v.number()),
+});
+export type TwoFactorChallengeSummary = Infer<typeof twoFactorChallengeSummaryValidator>;
+
+export const twoFactorRequiredFields = {
+  status: v.literal("two_factor_required"),
+  challengeId: v.string(),
+  reason: v.string(),
+  actor: twoFactorActorValidator,
+  provider: v.string(),
+  resourceType: v.string(),
+  connectorMount: v.string(),
+  instance: v.string(),
+  permission: v.string(),
+  functionName: v.string(),
+  expiresAt: v.number(),
+  description: v.optional(v.string()),
+};
+
+export const twoFactorRequiredValidator = v.object(twoFactorRequiredFields);
+export type TwoFactorRequiredResponse = Infer<typeof twoFactorRequiredValidator>;

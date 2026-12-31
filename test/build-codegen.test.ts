@@ -71,6 +71,7 @@ const baseSpec = (): BuildOrganizationSpec => ({
         resourceGrants: [],
       },
     ],
+    twoFactorRules: [],
   },
   maybeWorkers: Option.none(),
   maybeCompute: Option.none(),
@@ -102,9 +103,15 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/connectors.ts")).toContain("pendingConvexSelfConnectionTarget");
     expect(contentOf(files, "convex/connectors.ts")).toContain("connectConvexSelf");
     expect(contentOf(files, "convex/connectors.ts")).toContain("declaredResources: organizationDefinition.resources");
+    expect(contentOf(files, "convex/connectors.ts")).toContain("...twoFactorAuth(organizationDefinition.twoFactorPolicy)");
     expect(contentOf(files, "convex/teams.ts")).toContain("bootstrapAdmin");
+    expect(contentOf(files, "convex/twoFactor.ts")).toContain("twoFactorFunctions({");
+    expect(contentOf(files, "convex/twoFactor.ts")).toContain("listPending");
+    expect(contentOf(files, "convex/schema.ts")).toContain("...twoFactorTables,");
     expect(contentOf(files, "convex/sessionSync.ts")).toContain("sessionSyncFunctions({ organization })");
     expect(contentOf(files, "convex/workflows.ts")).toContain("deliverResourceEvent,");
+    expect(contentOf(files, "convex/workflows.ts")).toContain("_platformCallResource,");
+    expect(contentOf(files, "convex/workflows.ts")).toContain("twoFactorAuth(organizationDefinition.twoFactorPolicy)");
     expect(contentOf(files, "convex/http.ts")).toContain("installConnectorEventsHttp(http,");
     expect(contentOf(files, "convex/http.ts")).toContain('"workflows:deliverResourceEvent"');
     expect(contentOf(files, "convex/organizationDefinition.ts")).toContain("hydrateOrganizationDefinition");

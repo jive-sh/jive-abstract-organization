@@ -28,6 +28,7 @@ import {
   type OrganizationResource,
   type TeamAuthSettings,
 } from "../teams/index";
+import { TWO_FACTOR_DEFAULTS, enforceResolvedActionTwoFactor, extractInstanceFromArgs, type TwoFactorSettings } from "../two-factor/index";
 import { callerArgument, callerOfCall } from "./caller";
 import { cliFunctions } from "./cli";
 import { DEFAULT_CONNECTORS_MODULE, DEFAULT_DEPENDENCIES_MODULE } from "./cli-tables";
@@ -54,7 +55,7 @@ const refused = (reason: string) => ({ status: "refused" as const, reason });
 const encodeIdToken = Schema.encodeSync(Schema.Struct({ idToken: Schema.OptionFromNullOr(Schema.String) }));
 
 /** What an organization's app may say of its connectors beside their list. `CONNECTOR_DEFAULTS` is what one says that says nothing. */
-export interface ConnectorSettings extends TeamAuthSettings {
+export interface ConnectorSettings extends TeamAuthSettings, TwoFactorSettings {
   /** The account of each connector that each repository uses, for an organization that keeps several (`repositoryAccountFunctions`). */
   readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
   /** Why this organization takes no new connector, for the app to show. */
@@ -92,6 +93,7 @@ export const CONNECTOR_DEFAULTS: ConnectorSettings = {
   declaredResources: [],
   workflows: [],
   ...TEAM_AUTH_DEFAULTS,
+  ...TWO_FACTOR_DEFAULTS,
 };
 
 /** What a connector's `connection.connect` answers when it took the credential. */
@@ -152,6 +154,7 @@ export const connectorFunctions = (
       readonly function: string;
       readonly args: unknown;
       readonly credential: CallerCredential;
+      readonly maybeTwoFactorApprovalId: Option.Option<string>;
     },
   ): Promise<unknown> => {
     const who = await callerOfCall(ctx, {
@@ -168,6 +171,27 @@ export const connectorFunctions = (
       args: args.args,
     });
     if (target.status === "refused") return target;
+    // TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
+    if (who.caller.kind === "person" && Option.isSome(input.maybeTwoFactor)) {
+      const gate = await enforceResolvedActionTwoFactor(ctx, {
+        settings: input,
+        components,
+        actor: "human",
+        requestedBy: who.caller.holder,
+        connectorMount: target.address.connector.mount,
+        module: args.module,
+        functionName: args.function,
+        instance: extractInstanceFromArgs(target.args),
+        maybeProvider: Option.none(),
+        maybeResourceType: Option.none(),
+        maybeWorkflow: Option.none(),
+        maybeStep: Option.none(),
+        maybeRun: Option.none(),
+        maybeApprovalId: args.maybeTwoFactorApprovalId,
+      });
+      if (gate.status === "two_factor_required") return gate.response;
+      if (gate.status === "refused") return refused(gate.reason);
+    }
     if (who.caller.kind === "person" && Option.isSome(input.maybeTeams)) {
       const teamHolders = await teamHoldersForConnector(ctx, {
         organization,
@@ -486,6 +510,7 @@ export const connectorFunctions = (
         module: v.string(),
         function: v.string(),
         args: v.optional(v.any()),
+        twoFactorApprovalId: v.optional(v.string()),
         sessionToken: v.string(),
       },
       handler: async (ctx, asked) =>
@@ -495,6 +520,7 @@ export const connectorFunctions = (
           function: asked.function,
           args: asked.args,
           credential: { sessionToken: asked.sessionToken },
+          maybeTwoFactorApprovalId: Option.fromUndefinedOr(asked.twoFactorApprovalId),
         }),
     }),
     /**
@@ -531,7 +557,7 @@ export const connectorFunctions = (
             readonly function: string;
             readonly args: unknown;
           },
-        ) => call(ctx, { ...asked, credential: { ci: true } }),
+        ) => call(ctx, { ...asked, credential: { ci: true }, maybeTwoFactorApprovalId: Option.none() }),
         {
           connection: ciArguments.string,
           module: ciArguments.string,
@@ -582,6 +608,7 @@ export const connectorFunctions = (
             maybeConnector: maybeText(connector),
             maybeWorkflow: Option.none(),
             credential: { ci: true },
+            maybeTwoFactorApprovalId: Option.none(),
           }),
         {
           provider: ciArguments.string,

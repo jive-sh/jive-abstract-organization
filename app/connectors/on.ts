@@ -5,6 +5,13 @@ import { v, type Infer } from "convex/values";
 import { Array, Option, Order, pipe, Record, Result, Schema } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { isMissingGrantRefusal, teamHoldersForConnector, type TeamAuthSettings } from "../teams/index";
+import {
+  enforceKnownActionTwoFactor,
+  extractInstanceFromArgs,
+  permissionForSchemaAction,
+  twoFactorRequiredFields,
+  type TwoFactorSettings,
+} from "../two-factor/index";
 import { readCatalog, type ActiveConnection, type Catalog } from "./catalog";
 import { cliCallerOf, type CliCaller } from "./cli-caller";
 import { findNamed, readCliState, type CliState } from "./cli-state";
@@ -64,6 +71,10 @@ export const onResultValidator = v.union(
     reason: v.string(),
     connection: v.optional(resolvedConnectionValidator),
   }),
+  v.object({
+    ...twoFactorRequiredFields,
+    connection: resolvedConnectionValidator,
+  }),
 );
 export type OnResult = Infer<typeof onResultValidator>;
 
@@ -80,6 +91,8 @@ export interface OnRequest {
   readonly credential: CallerCredential;
   /** The action's own arguments, or nothing. */
   readonly args: unknown;
+  /** Optional explicit 2FA challenge/approval id from a prior `two_factor_required` response. */
+  readonly maybeTwoFactorApprovalId: Option.Option<string>;
 }
 
 interface Chosen {
@@ -97,14 +110,15 @@ const refused = (reason: string) => ({ status: "refused" as const, reason });
  * connector is told who calls (`account:<account>`, `repository:<id>` or `ci-job:<id>`) and checks that holder's grants.
  */
 export const onFunction = (
-  input: TeamAuthSettings & {
-    readonly organization: string;
-    readonly installed: ReadonlyArray<InstalledConnector>;
-    readonly components: Readonly<Record<string, object>>;
-    /** The Convex module that exports the connector functions, whose `_cliState` this reads. */
-    readonly module: string;
-    readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
-  },
+  input: TeamAuthSettings &
+    TwoFactorSettings & {
+      readonly organization: string;
+      readonly installed: ReadonlyArray<InstalledConnector>;
+      readonly components: Readonly<Record<string, object>>;
+      /** The Convex module that exports the connector functions, whose `_cliState` this reads. */
+      readonly module: string;
+      readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
+    },
 ) => {
   const { organization, components } = input;
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
@@ -264,6 +278,27 @@ export const onFunction = (
       args: request.args,
     });
     if (target.status === "refused") return refusedOn(target.reason);
+    // TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
+    if (who.caller.kind === "person" && Option.isSome(input.maybeTwoFactor)) {
+      const gate = await enforceKnownActionTwoFactor(ctx, {
+        settings: input,
+        actor: "human",
+        requestedBy: who.caller.holder,
+        provider,
+        resourceType: resource,
+        module,
+        connectorMount: connector.mount,
+        instance: extractInstanceFromArgs(target.args),
+        maybePermission: permissionForSchemaAction(maybeType.value, name),
+        functionName: name,
+        maybeWorkflow: Option.none(),
+        maybeStep: Option.none(),
+        maybeRun: Option.none(),
+        maybeApprovalId: request.maybeTwoFactorApprovalId,
+      });
+      if (gate.status === "two_factor_required") return { ...gate.response, connection };
+      if (gate.status === "refused") return refusedOn(gate.reason);
+    }
     const runTarget = async (holder: string): Promise<unknown> =>
       await ctx.runAction(target.reference, {
         ...target.args,
@@ -332,6 +367,7 @@ export const onFunction = (
         connector: v.optional(v.string()),
         workflow: v.optional(v.string()),
         args: v.optional(v.any()),
+        twoFactorApprovalId: v.optional(v.string()),
         sessionToken: v.string(),
       },
       returns: onResultValidator,
@@ -344,6 +380,7 @@ export const onFunction = (
           maybeWorkflow: Option.fromUndefinedOr(asked.workflow),
           credential: { sessionToken: asked.sessionToken },
           args: asked.args,
+          maybeTwoFactorApprovalId: Option.fromUndefinedOr(asked.twoFactorApprovalId),
         }),
     }),
   };
