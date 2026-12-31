@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { maskCommands } from "../src/deploy/deployment-provisioner";
 
 /** The real provisioner, with a stand-in `bun` on PATH in place of the jive CLI, in its own process so its whole output is read. */
 const KEY = "prod:happy-otter-123|secret%value";
@@ -59,5 +60,40 @@ describe("the key in a public deploy log", () => {
     expect(output).toContain("FAILED");
     expect(output).toContain("stderr text");
     expect(output).not.toContain("secret%value");
+  });
+});
+
+describe("maskCommands", () => {
+  test("splits bare CR, CRLF, and LF line breaks into separate mask commands", () => {
+    expect(maskCommands({ secret: "first\rsecond", inGitHubActions: true })).toEqual(["::add-mask::first", "::add-mask::second"]);
+    expect(maskCommands({ secret: "first\r\nsecond", inGitHubActions: true })).toEqual(["::add-mask::first", "::add-mask::second"]);
+    expect(maskCommands({ secret: "first\nsecond", inGitHubActions: true })).toEqual(["::add-mask::first", "::add-mask::second"]);
+    const mixed = maskCommands({ secret: "a%b\rc\r\nd\ne\r\r\n", inGitHubActions: true });
+    expect(mixed).toEqual(["::add-mask::a%25b", "::add-mask::c", "::add-mask::d", "::add-mask::e"]);
+  });
+
+  test("emits zero raw CR or LF characters for line breaks and workflow-command injection inputs", () => {
+    const inputs = [
+      "first\rsecond",
+      "first\r\nsecond",
+      "first\nsecond",
+      "secret\r::debug::injected",
+      "secret\r\n::error::injected",
+      "secret\n::stop-commands::end\r::add-mask::other",
+      "\r\n\r",
+    ];
+    for (const secret of inputs) {
+      const lines = maskCommands({ secret, inGitHubActions: true });
+      for (const line of lines) {
+        expect(line).toMatch(/^::add-mask::/);
+        expect(line).not.toMatch(/[\r\n]/);
+      }
+    }
+    const injected = maskCommands({ secret: "secret\r::debug::injected", inGitHubActions: true });
+    expect(injected).toEqual(["::add-mask::secret", "::add-mask::::debug::injected"]);
+  });
+
+  test("emits nothing outside GitHub Actions", () => {
+    expect(maskCommands({ secret: "first\rsecond\nthird", inGitHubActions: false })).toEqual([]);
   });
 });

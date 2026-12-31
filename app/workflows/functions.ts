@@ -15,7 +15,7 @@ import { DEFAULT_CONNECTORS_MODULE } from "../connectors/cli-tables";
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory";
 import { resourceFunctionOf } from "../connectors/resource-function";
 import { TEAM_AUTH_DEFAULTS, type TeamAuthSettings } from "../teams/index";
-import { TWO_FACTOR_DEFAULTS, enforceResolvedActionTwoFactor, type TwoFactorSettings } from "../two-factor/index";
+import { TWO_FACTOR_DEFAULTS, enforceResolvedActionTwoFactor, hasAgentTwoFactorRuleForModule, type TwoFactorSettings } from "../two-factor/index";
 import { bindingImmutableIdsFunction } from "./binding-immutable-ids";
 import { authorizeWorkflowPerson } from "./person";
 import { ORGANIZATION_BOUND_CALL_PROVIDERS } from "./resource-call";
@@ -94,7 +94,7 @@ export const workflowFunctions = (
       }),
   });
 
-  const hasTwoFactorRules = Option.exists(twoFactor.maybeTwoFactor, (policy) => policy.rules.length > 0);
+  const maybeTwoFactorPolicy = twoFactor.maybeTwoFactor;
   const resourceOfRunRef = makeFunctionReference<"query", DefaultFunctionArgs, unknown>("workflows:resourceOfRun");
   const platformCallResourceRef = makeFunctionReference<"action", DefaultFunctionArgs, unknown>("workflows:_platformCallResource");
 
@@ -111,7 +111,10 @@ export const workflowFunctions = (
     },
     handler: async (ctx, asked): Promise<unknown> => {
       const maybeRun = Option.fromUndefinedOr(asked.run);
-      if (hasTwoFactorRules && Option.isSome(maybeRun)) {
+      if (Option.isSome(maybeTwoFactorPolicy) && hasAgentTwoFactorRuleForModule(maybeTwoFactorPolicy.value, asked.module, asked.function)) {
+        if (Option.isNone(maybeRun)) {
+          return { status: "refused" as const, reason: "Two-factor policy requires a bound workflow run resource before calling this action." };
+        }
         const rawBound = await ctx.runQuery(resourceOfRunRef, {
           workflow: asked.workflow,
           step: asked.step,
@@ -119,30 +122,34 @@ export const workflowFunctions = (
           resource: asked.resource,
         });
         const maybeBound = Schema.decodeUnknownOption(BoundResourceOfRunSchema)(rawBound);
-        if (Option.isSome(maybeBound)) {
-          const { bound } = maybeBound.value;
-          const maybeAddress = inventory.findAddress(bound.connection);
-          if (Option.isSome(maybeAddress)) {
-            const gate = await enforceResolvedActionTwoFactor(ctx, {
-              settings: twoFactor,
-              components,
-              actor: "agent",
-              requestedBy: `workflow:${asked.workflow}`,
-              connectorMount: maybeAddress.value.connector.mount,
-              module: asked.module,
-              functionName: asked.function,
-              instance: bound.instance,
-              maybeProvider: Option.some(bound.provider),
-              maybeResourceType: Option.some(bound.type),
-              maybeWorkflow: Option.some(asked.workflow),
-              maybeStep: Option.some(asked.step),
-              maybeRun,
-              maybeApprovalId: Option.fromUndefinedOr(asked.twoFactorApprovalId),
-            });
-            if (gate.status === "two_factor_required") return gate.response;
-            if (gate.status === "refused") return { status: "refused" as const, reason: gate.reason };
-          }
+        if (Option.isNone(maybeBound)) {
+          return { status: "refused" as const, reason: "Two-factor policy requires a bound workflow run resource before calling this action." };
         }
+        const { bound } = maybeBound.value;
+        const maybeAddress = inventory.findAddress(bound.connection);
+        if (Option.isNone(maybeAddress)) {
+          return { status: "refused" as const, reason: "Two-factor policy requires a bound workflow run resource before calling this action." };
+        }
+        const gate = await enforceResolvedActionTwoFactor(ctx, {
+          settings: twoFactor,
+          components,
+          actor: "agent",
+          requestedBy: `workflow:${asked.workflow}`,
+          connectorMount: maybeAddress.value.connector.mount,
+          module: asked.module,
+          functionName: asked.function,
+          instance: bound.instance,
+          actionArgs: asked.args,
+          maybeProvider: Option.some(bound.provider),
+          maybeResourceType: Option.some(bound.type),
+          maybeDeviceId: Option.none(),
+          maybeWorkflow: Option.some(asked.workflow),
+          maybeStep: Option.some(asked.step),
+          maybeRun,
+          maybeApprovalId: Option.fromUndefinedOr(asked.twoFactorApprovalId),
+        });
+        if (gate.status === "two_factor_required") return gate.response;
+        if (gate.status === "refused") return { status: "refused" as const, reason: gate.reason };
       }
       return await ctx.runAction(platformCallResourceRef, {
         workflow: asked.workflow,
