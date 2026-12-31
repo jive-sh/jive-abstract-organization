@@ -110,6 +110,9 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/teams.ts")).toContain("bootstrapAdmin");
     expect(contentOf(files, "convex/twoFactor.ts")).toContain("twoFactorFunctions({");
     expect(contentOf(files, "convex/twoFactor.ts")).toContain("listPending");
+    expect(contentOf(files, "convex/twoFactor.ts")).toContain("_prepareApprove");
+    expect(contentOf(files, "convex/twoFactor.ts")).toContain("_expireChallenge");
+    expect(contentOf(files, "convex/twoFactor.ts")).toContain("_commitApprove");
     expect(contentOf(files, "convex/schema.ts")).toContain("...twoFactorTables,");
     expect(contentOf(files, "convex/sessionSync.ts")).toContain("sessionSyncFunctions({ organization })");
     expect(contentOf(files, "convex/workflows.ts")).toContain("deliverResourceEvent,");

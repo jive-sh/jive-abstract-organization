@@ -4,7 +4,7 @@ import type { ResourceTwoFactorRule, TwoFactorActor, TwoFactorPolicy } from "../
 import { findComponentFunction } from "../connectors/component-function";
 import { ORGANIZATION_PROVIDERS } from "../workflows/resource-call";
 import { matchingTwoFactorRules, matchingTwoFactorRulesByModule, type TwoFactorSettings } from "./policy";
-import { hashActionArgs, humanizeActionLabel, humanizeResourceTypeLabel, humanizeTargetLabel, summarizeActionArgs } from "./summary";
+import { hashActionArgs, humanizeActionLabel, humanizeResourceTypeLabel, humanizeTargetLabel, summarizeResourceAction } from "./summary";
 import type { TwoFactorRequiredResponse } from "./tables";
 import { generateWebAuthnChallengeNonce } from "./webauthn";
 
@@ -250,7 +250,6 @@ const checkAndRecordChallenge = async (
   },
 ): Promise<TwoFactorEnforcementOutcome> => {
   const argsHash = await hashActionArgs(input.actionArgs);
-  const changeSummary = summarizeActionArgs(input.actionArgs);
   const actionLabel = humanizeActionLabel(input.functionName, input.permission);
   const resourceTypeLabel = humanizeResourceTypeLabel(input.resourceType, input.maybeResourceTypeLabel);
   const targetLabel = humanizeTargetLabel({
@@ -258,6 +257,14 @@ const checkAndRecordChallenge = async (
     resourceTypeLabel,
     connectorMount: input.connectorMount,
     maybeResourceName: input.maybeResourceName,
+  });
+  const changeSummary = summarizeResourceAction({
+    args: input.actionArgs,
+    functionName: input.functionName,
+    actionLabel,
+    resourceType: input.resourceType,
+    resourceTypeLabel,
+    targetLabel,
   });
   const ref = makeFunctionReference<"mutation", DefaultFunctionArgs, unknown>(`${input.settings.twoFactorModule}:_recordOrConsume`);
   const maybeRaw = await runTwoFactorMutation(ctx, ref, {
