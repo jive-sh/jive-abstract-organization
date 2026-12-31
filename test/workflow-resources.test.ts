@@ -533,7 +533,8 @@ describe("the model a run takes", () => {
   });
 });
 
-test("a member sees one allowance for the models on one account, and which of them a run holds", async () => {
+// Since @jive-sh/workflow-platform 6.5.0 an allowance is a subscription's: two instances on one connection are two.
+test("a member sees each subscription's allowance for the models on one account, and which of them a run holds", async () => {
   const windowsOf = (instance: string) => ({ available: true, windows: [{ window: instance, remainingPercent: 10 }] });
   const { as } = await start({
     ...WRITING,
@@ -545,13 +546,13 @@ test("a member sees one allowance for the models on one account, and which of th
     bindings: [BOUND.opus, BOUND.spare],
   });
   const shown = await as(Option.some(member)).read("modelGroups", { workflow: "review" });
-  const windows = [{ window: "one", remainingPercent: 10 }];
+  const windowsOn = (instance: string) => [{ window: instance, remainingPercent: 10 }];
   expect(shown).toMatchObject({
     writer: {
       active: 1,
       choices: [
-        { name: "big", windows, subscription: { id: 0 } },
-        { name: "small", windows, subscription: { id: 0 } },
+        { name: "big", windows: windowsOn("one"), subscription: { id: 0 } },
+        { name: "small", windows: windowsOn("two"), subscription: { id: 1 } },
       ],
     },
   });

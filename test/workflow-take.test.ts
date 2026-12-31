@@ -1,6 +1,7 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
 import type { WorkflowGraph } from "@jive-sh/workflow-platform";
 import { Option, Predicate, Record, Schema } from "effect";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { NULL, ORGANIZATION } from "./callers";
 import { BOUND, graphOf, RESOURCES, review, SERVER, start, type Server } from "./workflow-server";
@@ -361,6 +362,7 @@ describe("a machine the launcher started", () => {
   const isFunction = (value: unknown): value is (input: object) => Promise<unknown> => Predicate.isFunction(value);
   const Platform = Schema.Struct({ boundMachines: Schema.declare(isFunction) });
   const Due = Schema.Struct({ byStep: Schema.ReadonlyMap(Schema.String, Schema.Struct({ identity: Schema.String })) });
+  const Manifest = Schema.Struct({ version: Schema.String });
   const launched = async (server: Server): Promise<Server> => {
     const { boundMachines } = Schema.decodeUnknownSync(Platform)(
       await import(fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/src/compute/bindings.ts", import.meta.url))),
@@ -378,6 +380,10 @@ describe("a machine the launcher started", () => {
       maybeModelChoiceAvailable: Option.none(),
     });
     const { identity } = Option.getOrThrow(Option.fromUndefinedOr(Schema.decodeUnknownSync(Due)(due).byStep.get("write")));
+    // Since 6.3.0 a launch is its step's only while it runs the platform version this server runs.
+    const { version: platformVersion } = Schema.decodeUnknownSync(Schema.fromJsonString(Manifest))(
+      readFileSync(fileURLToPath(new URL("../node_modules/@jive-sh/workflow-platform/package.json", import.meta.url)), "utf8"),
+    );
     const { module, ...rest } = machine;
     return {
       ...server,
@@ -386,7 +392,7 @@ describe("a machine the launcher started", () => {
           step: "write",
           deadline: Date.now() + 600_000,
           receipt: { organization: ORGANIZATION, pool: "pool", getBound: "a", removeBound: "b" },
-          assignment: { mount: "compute", module, machine: rest, identity },
+          assignment: { mount: "compute", module, machine: rest, identity, platformVersion },
         },
       ],
     };

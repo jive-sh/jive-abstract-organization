@@ -152,6 +152,11 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/installedWorkflows.ts")).toContain('"step": "judge"');
     expect(contentOf(files, "convex/workers.ts")).toContain("export const withdrawTask = internalMutation(");
     expect(contentOf(files, "convex/workers.ts")).toContain('endState: v.literal("retracted")');
+    // A waiting machine watches its steps live and keeps its model report, through the workflow functions of the same names.
+    expect(contentOf(files, "convex/workers.ts")).toContain('maybeWaiting: Option.some(makeFunctionReference<"query">("workflows:waiting")),');
+    expect(contentOf(files, "convex/workers.ts")).toContain('maybeReportModels: Option.some(makeFunctionReference<"mutation">("workflows:reportModels")),');
+    expect(contentOf(files, "convex/workers.ts")).toContain("  waiting,\n  reportModels,\n");
+    expect(contentOf(files, "convex/workflows.ts")).toContain("  waiting,\n  reportModels,\n");
     expect(contentOf(files, "convex/http.ts")).toContain('path: "/worker/feedback/retract"');
     expect(contentOf(files, "convex/schema.ts")).toContain("...workerTables,");
     expect(contentOf(files, "convex/schema.ts")).toContain("...computeLauncherTables,");

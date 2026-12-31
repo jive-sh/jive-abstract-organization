@@ -660,6 +660,18 @@ for reporting. If an agent also lists a worker-provided classifier, it needs an 
 classifier as well. Bindings with `connection: "worker"` authorize local execution only. They grant no remote
 connector calls. A timer or feedback item can enter the queue before any device offers a model.
 
+**A managed worker waiting for tasks (0.93.0).** The generated `workers` module also exports `waiting` and
+`reportModels`, through `workflows:waiting` and `workflows:reportModels`, so a managed worker needn't ask `take` on a
+timer:
+- `workers:waiting({ sessionToken, steps })` is a live query. It names the steps the worker serves, as it names them
+  to `take`, and answers those that could hand out a task now, with the flows at the head of their queues. The worker
+  calls `take` once for each answer that lists one.
+- `workers:reportModels({ sessionToken, packageVersions, modelOffers })` keeps the worker's device reading current
+  while it waits, as `take` would, and answers `{ renewInMs }`.
+
+Both take the same synced session as `take` and refuse a workflow outside the organization's allowed list. See
+`@jive-sh/workflow-platform`'s README, "Waiting between takes (6.9.0)".
+
 During an upgrade, a worker matching the registered resource-free package can finish non-entry work and
 resume interrupted steps while registration waits. It receives no new grants. New entries wait for registration.
 
@@ -667,7 +679,7 @@ resume interrupted steps while registration waits. It receives no new grants. Ne
 or `null` when none is available. A missing group means no report. Reading activity reserves no capacity.
 Members see connector readings and their own account's latest managed device report for the registered
 version. Device readings expire after three minutes (unchanged reports are only rewritten once half of that
-lifetime has elapsed so idle polls stay read-only) and never authorize a take. The task and step history
+lifetime has elapsed), so a waiting worker renews its own every two minutes with `reportModels`. They never authorize a take. The task and step history
 show the model and connector label recorded at claim time, even after routing changes.
 
 ## Proposals (0.9.0)
