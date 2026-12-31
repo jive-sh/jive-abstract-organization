@@ -2,11 +2,20 @@ import { BunFileSystem } from "@effect/platform-bun";
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Effect, pipe, Record, Schema } from "effect";
 import { encodeTemplate, renderTemplate, type TemplateFile } from "jive-abstract-abstraction";
-import { CI_STEP_TIMINGS_ENV, CI_TELEMETRY_ACTIVE_ENV, CI_TELEMETRY_DISABLED_ENV, currentEnvironment } from "jive-abstract-library";
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import {
+  CI_STEP_TIMINGS_ENV,
+  CI_TELEMETRY_ACTIVE_ENV,
+  CI_TELEMETRY_DISABLED_ENV,
+  currentEnvironment,
+  PACKAGE_SCHEMA_FILE,
+  PACKAGE_SCHEMA_REF,
+  renderPackageSchema,
+} from "jive-abstract-library";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import manifest from "../package.json";
+import { PackageJsonSchema } from "../src/deploy/manifest";
 
 /**
  * The audit of an organization, as its pipeline runs it, on one that `jive create organization` writes: as it is, then
@@ -43,8 +52,11 @@ const run = async (command: ReadonlyArray<string>, cwd: string, extraEnv: Readon
   const [exitCode, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   return { exitCode, output: `${stdout}${stderr}` };
 };
-const audit = (organization: string, extraEnv: Readonly<Record<string, string>> = {}) =>
-  run([process.execPath, join(checkout, "src/entrypoints/jive-organization.ts"), "cicd", "audit"], organization, extraEnv);
+const cliEntrypoint = join(checkout, "src/entrypoints/jive-organization.ts");
+const build = (organization: string, extraEnv: Readonly<Record<string, string>> = {}) =>
+  run([process.execPath, cliEntrypoint, "cicd", "build"], organization, extraEnv);
+const audit = (organization: string, extraEnv: Readonly<Record<string, string>> = {}, extraArgs: ReadonlyArray<string> = []) =>
+  run([process.execPath, cliEntrypoint, "cicd", "audit", ...extraArgs], organization, extraEnv);
 
 const readFiles = async (directory: string): Promise<ReadonlyArray<TemplateFile>> => {
   const paths = await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: directory, dot: true }));
@@ -79,7 +91,9 @@ beforeAll(async () => {
   for (const { path, contents } of await Effect.runPromise(pipe(renderTemplate({ files, inputs: NAMES }), Effect.provide(BunFileSystem.layer))))
     await Bun.write(join(created, path), contents);
   await install(created);
-  expect(await run(["git", "init", "--quiet", "."], created)).toEqual({ exitCode: 0, output: "" });
+  const built = await build(created);
+  expect({ exitCode: built.exitCode, output: built.exitCode === 0 ? "" : built.output }).toEqual({ exitCode: 0, output: "" });
+  expect(await run(["git", "init", "--quiet", "-b", "main", "."], created)).toEqual({ exitCode: 0, output: "" });
   expect((await run(["git", "add", "--all"], created)).exitCode).toBe(0);
 });
 
@@ -141,7 +155,7 @@ describe("an organization fails", () => {
     const { exitCode, output } = await audit(organization);
     expect(exitCode).toBe(1);
     for (const each of says) expect(output).toContain(each);
-    expect(output.split("\n").filter((line) => line.startsWith("✗"))).toEqual([expect.stringContaining(`✗ ${check}`)]);
+    expect(output.split("\n").filter((line) => line.startsWith("✗"))).toEqual([expect.stringContaining(`✗ ${check}`), "✗ jive-library cicd audit exited 1"]);
     expect(output).toContain("jive-library cicd audit exited 1");
   });
 });
@@ -152,6 +166,43 @@ test("the template extends this package's tsconfig and depends on what the audit
   });
   expect(manifest.jive.library.copy).toContain("tsconfig.package.json");
   expect(Schema.is(Schema.Struct({ "jive-abstract-library": Schema.String }))(manifest.dependencies)).toBe(true);
+});
+
+test("build writes Draft-07 package.schema.json and audit rejects missing, stale, or mismatched schema declarations", async () => {
+  const schemaPath = join(created, PACKAGE_SCHEMA_FILE);
+  expect(existsSync(schemaPath)).toBe(true);
+  expect(readFileSync(schemaPath, "utf8")).toBe(renderPackageSchema(PackageJsonSchema));
+
+  const missingSchema = mkdtempSync(join(scratch, "schema-missing-"));
+  cpSync(created, missingSchema, { recursive: true, verbatimSymlinks: true });
+  rmSync(join(missingSchema, PACKAGE_SCHEMA_FILE));
+  const missingResult = await audit(missingSchema);
+  expect(missingResult.exitCode).toBe(1);
+  expect(missingResult.output).toContain(`${PACKAGE_SCHEMA_FILE} is missing`);
+  expect(missingResult.output).toContain("bun run jive:cicd:build");
+  expect(missingResult.output).toContain("bun run dev");
+
+  writeFileSync(join(missingSchema, PACKAGE_SCHEMA_FILE), '{"$schema":"http://json-schema.org/draft-07/schema#"}\n');
+  const staleResult = await audit(missingSchema);
+  expect(staleResult.exitCode).toBe(1);
+  expect(staleResult.output).toContain(`${PACKAGE_SCHEMA_FILE} is out of date`);
+
+  writeFileSync(join(missingSchema, PACKAGE_SCHEMA_FILE), renderPackageSchema(PackageJsonSchema));
+  const originalPackageJson = readFileSync(join(missingSchema, "package.json"), "utf8");
+  writeFileSync(join(missingSchema, "package.json"), originalPackageJson.replace(PACKAGE_SCHEMA_REF, "./other.schema.json"));
+  const wrongRefResult = await audit(missingSchema);
+  expect(wrongRefResult.exitCode).toBe(1);
+  expect(wrongRefResult.output).toContain(`package.json must declare "$schema": "${PACKAGE_SCHEMA_REF}"`);
+});
+
+test("audit does not re-run buildOrganization and fails cleanly when dist/convex/tsconfig.json is missing", async () => {
+  const unbuilt = mkdtempSync(join(scratch, "unbuilt-"));
+  cpSync(created, unbuilt, { recursive: true, verbatimSymlinks: true });
+  rmSync(join(unbuilt, "dist"), { recursive: true, force: true });
+  const result = await audit(unbuilt);
+  expect(result.exitCode).toBe(1);
+  expect(result.output).toContain("dist/convex/tsconfig.json is missing: run `bun run jive:cicd:build` first");
+  expect(existsSync(join(unbuilt, "dist/convex/tsconfig.json"))).toBe(false);
 });
 
 test("audit validates exported organizationDefinition and rejects mismatched organization names or missing exports", async () => {
@@ -177,26 +228,65 @@ test("audit validates exported organizationDefinition and rejects mismatched org
   expect(wrongResult.output).toContain("wrong-org-name");
 
   const missingExport = mkdtempSync(join(scratch, "orgdef-missing-"));
-  await Bun.write(
-    join(missingExport, "package.json"),
-    JSON.stringify({ name: NAMES.name, type: "module", jive: { organization: { name: NAMES.organization } } }),
-  );
-  await Bun.write(join(missingExport, "tsconfig.json"), JSON.stringify({ extends: "jive-abstract-organization/tsconfig.package.json" }));
-  await Bun.write(join(missingExport, "renovate.json"), await Bun.file(join(checkout, "src/template/renovate.json")).text());
+  cpSync(created, missingExport, { recursive: true, verbatimSymlinks: true });
   await Bun.write(join(missingExport, "src/index.ts"), `export const somethingElse = 1;\n`);
-  await install(missingExport);
-  expect(await run(["git", "init", "--quiet", "."], missingExport)).toEqual({ exitCode: 0, output: "" });
-  expect((await run(["git", "add", "--all"], missingExport)).exitCode).toBe(0);
+  await run(["git", "add", "--all"], missingExport);
   const missingResult = await audit(missingExport);
   expect(missingResult.exitCode).not.toBe(0);
   expect(missingResult.output).toContain("must export");
 });
 
-test("audit handles JIVE_BUILD_TARGET=base cleanly and rejects unknown targets", async () => {
+test("audit skips organization domain phases on README-only edits against origin/main and runs them with --all", async () => {
+  const scoped = mkdtempSync(join(scratch, "scoped-"));
+  cpSync(created, scoped, { recursive: true, verbatimSymlinks: true });
+  const git = (args: ReadonlyArray<string>) =>
+    run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args], scoped);
+  expect((await git(["commit", "--quiet", "-m", "initial"])).exitCode).toBe(0);
+  expect((await git(["update-ref", "refs/remotes/origin/main", "HEAD"])).exitCode).toBe(0);
+
+  writeFileSync(join(scoped, "README.md"), `${readFileSync(join(scoped, "README.md"), "utf8")}\n`);
+  const skipped = await audit(scoped);
+  expect({ exitCode: skipped.exitCode, output: skipped.exitCode === 0 ? "" : skipped.output }).toEqual({ exitCode: 0, output: "" });
+  expect(skipped.output).toContain('Skipping lint extension "convex-scans": no matching affected files');
+  expect(skipped.output).toContain('Skipping audit phase "generated-convex-typecheck": no matching affected files');
+  expect(skipped.output).toContain('Skipping audit phase "organization-definition": no matching affected files');
+
+  const forced = await audit(scoped, {}, ["--all"]);
+  expect({ exitCode: forced.exitCode, output: forced.exitCode === 0 ? "" : forced.output }).toEqual({ exitCode: 0, output: "" });
+  expect(forced.output).not.toContain('Skipping audit phase "organization-definition"');
+  expect(forced.output).not.toContain('Skipping audit phase "generated-convex-typecheck"');
+  expect(forced.output).toContain("Running Convex query scan rules");
+});
+
+test("dev writes package.schema.json matching cicd build byte-for-byte", async () => {
+  const devOrg = mkdtempSync(join(scratch, "dev-"));
+  cpSync(created, devOrg, { recursive: true, verbatimSymlinks: true });
+  const schemaPath = join(devOrg, PACKAGE_SCHEMA_FILE);
+  const builtSchema = readFileSync(schemaPath, "utf8");
+  rmSync(schemaPath);
+
+  const dev = Bun.spawn([process.execPath, cliEntrypoint, "dev"], { cwd: devOrg, env, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+  try {
+    const deadline = Date.now() + 15_000;
+    while (!existsSync(schemaPath) && Date.now() < deadline) {
+      await Bun.sleep(50);
+    }
+  } finally {
+    dev.kill();
+    await dev.exited;
+  }
+  expect(existsSync(schemaPath)).toBe(true);
+  expect(readFileSync(schemaPath, "utf8")).toBe(builtSchema);
+  expect(await new Response(dev.stderr).text()).toContain(`Watching ${devOrg} (package.json)`);
+});
+
+test("audit handles JIVE_BUILD_TARGET=base cleanly and rejects platform and unknown targets", async () => {
   const baseResult = await audit(created, { JIVE_BUILD_TARGET: "base" });
   expect({ exitCode: baseResult.exitCode, output: baseResult.exitCode === 0 ? "" : baseResult.output }).toEqual({ exitCode: 0, output: "" });
 
-  const unknownResult = await audit(created, { JIVE_BUILD_TARGET: "darwin-arm64" });
-  expect(unknownResult.exitCode).not.toBe(0);
-  expect(unknownResult.output).toContain('Unknown JIVE_BUILD_TARGET "darwin-arm64". Expected "base".');
+  for (const target of ["darwin-arm64", "linux-x64", "windows-x64"]) {
+    const unknownResult = await audit(created, { JIVE_BUILD_TARGET: target });
+    expect(unknownResult.exitCode).not.toBe(0);
+    expect(unknownResult.output).toContain(`Unknown JIVE_BUILD_TARGET "${target}". Expected "base".`);
+  }
 });

@@ -26,6 +26,7 @@
     "jive:cicd:deploy:plan": "jive-organization cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-organization cicd upload-artifacts",
     "jive:cicd:deploy": "jive-organization cicd deploy",
+    "dev": "jive-organization dev",
     "test:deploy": "jive-organization cicd build && bun test ./test/deploy.local.ts"
   },
   "jive": {

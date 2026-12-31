@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Option, Schema } from "effect";
-import { BuildPlan, UnifiedDeployPlan, type PipelineContext } from "jive-abstract-library";
+import { BuildPlan, PACKAGE_SCHEMA_FILE, PACKAGE_SCHEMA_REF, renderPackageSchema, UnifiedDeployPlan, type PipelineContext } from "jive-abstract-library";
+import { PackageJsonSchema } from "../src/deploy/manifest";
 
 /**
  * The real CLI's hooks, run as the shared pipeline runs them. The pipeline reads `build-plan`'s, legacy `get-config`'s,
@@ -327,7 +328,7 @@ test("an unknown hook's usage error is on stderr", async () => {
   const result = await runHook({ hook: "unknown", cwd: withPlanManifest, env: {} });
   expect(result.exitCode).not.toBe(0);
   expect(result.stdout).toBe("");
-  expect(result.stderr).toContain("usage: jive-organization cicd");
+  expect(result.stderr).toContain("Unknown command 'unknown' for 'jive-organization cicd'.");
 });
 
 test("get-config prints only the jive block on stdout for legacy manifests with jive.cicd", async () => {
@@ -349,16 +350,41 @@ test.each([{ hook: "build" }, { hook: "upload-artifacts" }])("$hook logs on stde
   expect(result.stderr).toContain("Nothing to");
 });
 
-test("build accepts JIVE_BUILD_TARGET=base and rejects unknown targets", async () => {
+test("build writes package.schema.json, inserts $schema when absent, and rejects invalid manifests while keeping schema up to date", async () => {
+  const noSchemaDir = resolve(scratch, "build-no-schema");
+  mkdirSync(noSchemaDir, { recursive: true });
+  const { $schema: _omit, ...withoutSchema } = basePackageFields;
+  writeFileSync(resolve(noSchemaDir, "package.json"), JSON.stringify({ ...withoutSchema, scripts: PLAN_SCRIPTS, jive: { organization: { name: "acme" } } }));
+
+  const built = await runHook({ hook: "build", cwd: noSchemaDir, env: {} });
+  expect(built.exitCode).toBe(0);
+  expect(built.stdout).toBe("");
+  expect(existsSync(resolve(noSchemaDir, PACKAGE_SCHEMA_FILE))).toBe(true);
+  expect(readFileSync(resolve(noSchemaDir, PACKAGE_SCHEMA_FILE), "utf8")).toBe(renderPackageSchema(PackageJsonSchema));
+  expect(readFileSync(resolve(noSchemaDir, "package.json"), "utf8")).toContain(`"$schema": "${PACKAGE_SCHEMA_REF}"`);
+
+  const invalidDir = resolve(scratch, "build-invalid-manifest");
+  mkdirSync(invalidDir, { recursive: true });
+  writeFileSync(resolve(invalidDir, "package.json"), JSON.stringify({ ...basePackageFields, scripts: PLAN_SCRIPTS, jive: { organization: { name: "" } } }));
+  const failed = await runHook({ hook: "build", cwd: invalidDir, env: {} });
+  expect(failed.exitCode).not.toBe(0);
+  expect(failed.stdout).toBe("");
+  expect(failed.stderr).toContain("package.json does not match the abstract's schema");
+  expect(readFileSync(resolve(invalidDir, PACKAGE_SCHEMA_FILE), "utf8")).toBe(renderPackageSchema(PackageJsonSchema));
+});
+
+test("build accepts JIVE_BUILD_TARGET=base and rejects platform and unknown targets", async () => {
   const baseResult = await runHook({ hook: "build", cwd: withPlanManifest, env: { JIVE_BUILD_TARGET: "base" } });
   expect(baseResult.exitCode).toBe(0);
   expect(baseResult.stdout).toBe("");
   expect(baseResult.stderr).toContain("Nothing to build");
 
-  const unknownBuild = await runHook({ hook: "build", cwd: withPlanManifest, env: { JIVE_BUILD_TARGET: "linux-x64" } });
-  expect(unknownBuild.exitCode).not.toBe(0);
-  expect(unknownBuild.stdout).toBe("");
-  expect(unknownBuild.stderr).toContain('Unknown JIVE_BUILD_TARGET "linux-x64". Expected "base".');
+  for (const target of ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-x64"]) {
+    const unknownBuild = await runHook({ hook: "build", cwd: withPlanManifest, env: { JIVE_BUILD_TARGET: target } });
+    expect(unknownBuild.exitCode).not.toBe(0);
+    expect(unknownBuild.stdout).toBe("");
+    expect(unknownBuild.stderr).toContain(`Unknown JIVE_BUILD_TARGET "${target}". Expected "base".`);
+  }
 
   const unknownAudit = await runHook({ hook: "audit", cwd: withPlanManifest, env: { JIVE_BUILD_TARGET: "windows-x64" } });
   expect(unknownAudit.exitCode).not.toBe(0);

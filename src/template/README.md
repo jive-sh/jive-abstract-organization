@@ -21,8 +21,10 @@ generated backend under `dist/`, and `bun run jive:cicd:deploy` deploys `dist/` 
 
 ## Audit & Tests
 
-- `bun run jive:cicd:build` compiles `src/index.ts` into `dist/`.
-- `bun run jive:cicd:audit` builds `dist/`, type-checks both your declaration and the generated backend, scans the
-  generated backend, validates `organizationDefinition`, and runs lint, formatting, and unit tests.
+- `bun run dev` watches `package.json` and keeps the generated Draft-07 `package.schema.json` current for your editor.
+- `bun run jive:cicd:build` validates `package.json`, writes `package.schema.json`, and compiles `src/index.ts` into `dist/`.
+- `bun run jive:cicd:audit` (pass `--all` to force a full run) validates `package.json` and `package.schema.json`,
+  type-checks both your declaration and the built backend under `dist/`, scans the backend for unbounded Convex queries,
+  validates `organizationDefinition`, and runs lint, formatting, and affected unit tests.
 - `bun run test:deploy` pushes the generated backend to a local anonymous Convex deployment
   (`CONVEX_AGENT_MODE=anonymous bunx convex dev` inside `dist/`) and verifies access boundaries.

@@ -1,8 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { Effect, Exit, Layer, Option, Schema, pipe } from "effect";
-import { BuildPlan, DeployPlan, UnifiedDeployPlan, type CicdConfig, type PipelineContext } from "jive-abstract-library";
+import {
+  BuildPlan,
+  DeployPlan,
+  PACKAGE_SCHEMA_REF,
+  renderPackageSchema,
+  UnifiedDeployPlan,
+  type CicdConfig,
+  type PipelineContext,
+} from "jive-abstract-library";
 import { deployPlan, unifiedDeployPlan } from "../src/deploy/hooks";
-import { decodeOrganizationManifest, decodePackageJson } from "../src/deploy/manifest";
+import { decodeOrganizationManifest, decodePackageJson, PackageJsonSchema } from "../src/deploy/manifest";
 import { NoConvexServer, OrganizationDirectory, type IOrganizationDirectory } from "../src/deploy/organization-directory";
 import {
   computeBuildPlan,
@@ -131,6 +139,26 @@ describe("PackageJsonSchema", () => {
   test("rejects an empty organization name", async () => {
     const exit = await Effect.runPromiseExit(decodePackageJson(JSON.stringify({ ...BASE_PACKAGE_JSON, jive: { organization: { name: "" } } })));
     expect(Exit.isFailure(exit)).toBe(true);
+  });
+
+  test("requires exact $schema literal and renders valid Draft-07 package.schema.json", async () => {
+    const wrongSchemaExit = await Effect.runPromiseExit(decodePackageJson(JSON.stringify({ ...BASE_PACKAGE_JSON, $schema: "./other.schema.json" })));
+    expect(Exit.isFailure(wrongSchemaExit)).toBe(true);
+
+    const rendered = renderPackageSchema(PackageJsonSchema);
+    const parsed = Schema.decodeUnknownSync(
+      Schema.fromJsonString(
+        Schema.Struct({
+          $schema: Schema.String,
+          additionalProperties: Schema.Boolean,
+          properties: Schema.Record(Schema.String, Schema.Unknown),
+        }),
+      ),
+    )(rendered);
+    expect(parsed.$schema).toBe("http://json-schema.org/draft-07/schema#");
+    expect(parsed.additionalProperties).toBe(true);
+    expect(JSON.stringify(parsed.properties["$schema"])).toContain(PACKAGE_SCHEMA_REF);
+    expect(rendered).toContain('"organization"');
   });
 });
 
@@ -289,13 +317,15 @@ describe("unifiedDeployPlan & legacy deployPlan", () => {
 });
 
 describe("validateBuildTarget & pipeline context decoders", () => {
-  test("accepts unset, blank, and base targets, and rejects unknown targets", async () => {
+  test("accepts unset, blank, and base targets, and rejects platform and unknown targets", async () => {
     for (const maybeTarget of [Option.none(), Option.some(""), Option.some("  "), Option.some("base"), Option.some(" base ")]) {
       expect(Exit.isSuccess(await Effect.runPromiseExit(validateBuildTarget(maybeTarget)))).toBe(true);
     }
-    const exit = await Effect.runPromiseExit(validateBuildTarget(Option.some("linux-x64")));
-    expect(Exit.isFailure(exit)).toBe(true);
-    expect(String(Exit.isFailure(exit) ? exit.cause : "")).toContain('Unknown JIVE_BUILD_TARGET "linux-x64". Expected "base".');
+    for (const target of ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-x64", "unknown"]) {
+      const exit = await Effect.runPromiseExit(validateBuildTarget(Option.some(target)));
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(String(Exit.isFailure(exit) ? exit.cause : "")).toContain(`Unknown JIVE_BUILD_TARGET "${target}". Expected "base".`);
+    }
   });
 
   test("decodes valid optional and required pipeline contexts and rejects malformed or missing ones", async () => {

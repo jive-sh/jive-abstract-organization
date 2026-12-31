@@ -37,10 +37,17 @@ export const organizationDefinition = createOrganization({
 export default organizationDefinition;
 ```
 
-- `jive-organization cicd build` evaluates `src/index.ts`, validates the declaration, and emits the full Convex backend
-  into `dist/convex/` plus `dist/convex.json`.
-- `jive-organization cicd audit` builds `dist/`, runs the shared library audit on `src/` and `test/`, type-checks
-  `dist/convex/tsconfig.json`, runs Convex scan linting on `dist/`, and validates `organizationDefinition`.
+- `jive-organization cicd build` validates `package.json` against `PackageJsonSchema` (writing Draft-07
+  `package.schema.json` and setting `"$schema": "./package.schema.json"` via `buildPackageManifest`), evaluates
+  `src/index.ts`, validates the declaration, and emits the full Convex backend into `dist/convex/` plus
+  `dist/convex.json`.
+- `jive-organization cicd audit` (supporting `--all` / `JIVE_AUDIT_FULL=1`) is built on `defineAuditCommand`: it
+  validates `package.json` and verifies `package.schema.json` is present and up to date, delegates core library checks
+  (`tsc`, affected `bun test`, `renovate.json`, `bun lint`, type-aware lint, `bun fmt`) to `jive-library cicd audit`,
+  type-checks `dist/convex/tsconfig.json` without re-running `buildOrganization`, runs scoped Convex query scan linting,
+  and validates `organizationDefinition`.
+- `jive-organization dev` (`bun run dev`) runs `runDevServer` to watch `package.json` and keep `package.schema.json`
+  current for editors while working.
 - `jive-organization cicd deploy` builds `dist/` and deploys `dist/` to the organization's managed or self-hosted Convex
   server. Legacy organizations with hand-written `src/convex/` continue to work during migration.
 - Organizations with custom Convex modules can pass `maybeExtensions: Option.some({ ...ORGANIZATION_EXTENSIONS_DEFAULTS, directory: "src/extensions", ... })`
@@ -123,7 +130,12 @@ identity or a missing argument cannot authorize a request. Keep GitHub Actions j
 
 ## What it provides
 
-- The CLI `jive-organization cicd <hook>`, which runs an organization package's six CI/CD hooks (below).
+- The CLI `jive-organization` (built with `jive-abstract-library`'s `Cli`), exposing `jive-organization cicd <hook>`
+  (an organization package's CI/CD hooks, below), `jive-organization dev` (watches `package.json` to keep
+  `package.schema.json` up to date via `runDevServer`), and `jive-organization bootstrap` (initializes a fresh Convex
+  deployment from the published template).
+- Reusable audit phases and lint extensions exported from the package root (`organizationDefinitionAuditPhase`,
+  `generatedConvexTypecheckPhase`, `convexScansLintExtension`) for composing onto `defineAuditCommand`.
 - For `convex.config.ts`:
   - `connectorAppEnv(components)` derives the Convex app's environment declaration
     (`defineApp({ env: connectorAppEnv(components) })`) from each mounted connector's `manifest`
@@ -1244,21 +1256,45 @@ An organization package names its Jive organization in `jive.organization.name`,
      failing soft when unavailable or refused);
   9. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
      unless the gate lets it in.
-- `build` and `audit` accept `JIVE_BUILD_TARGET=base` or unset and fail on unknown build targets; `build` and
-  `upload-artifacts` have nothing to emit because deploy pushes Convex source directly.
+- `build` validates `package.json` and writes Draft-07 `package.schema.json` via `buildPackageManifest`, then compiles
+  `src/index.ts` into `dist/convex/` when present (logging a no-op for legacy `src/convex/` organizations). `build` and
+  `audit` accept `JIVE_BUILD_TARGET=base` or unset and fail on platform or unknown build targets; `upload-artifacts` has
+  nothing to emit because deploy pushes Convex source directly.
+- `dev` (`jive-organization dev` / `bun run dev`) runs `jive-abstract-library`'s `runDevServer` to watch `package.json`
+  and keep `package.schema.json` current while editing.
 - Transitional `get-config` prints the validated `jive` block for unmigrated repositories that still carry `jive.cicd`,
   and fails with a migration message when `jive.cicd` is omitted.
-- `audit` checks the organization's own code ([below](#what-the-audit-needs)). It deploys nothing.
+- `audit` (`jive-organization cicd audit [--all]`) checks the organization's manifest, `package.schema.json`, source
+  code, generated Convex backend, and `organizationDefinition` ([below](#what-the-audit-needs)). It deploys nothing and
+  does not re-run `buildOrganization`.
 
 ### What the audit needs
 
-`jive-organization cicd audit` is
-[jive-abstract-library's audit](https://github.com/jive-sh/jive-abstract-library#the-shared-lint-and-format-settings) since
-0.60.0, run on the organization: the type check, the test files a change can affect, the lint that bans `null` and
-`undefined`, and the format check, on every TypeScript and JavaScript file git tracks. Every check runs whatever the others
-find, and the audit ends by listing each that failed. Before 0.60.0 it only type-checked. The template is set up for it. An
+`jive-organization cicd audit` is built on `jive-abstract-library`'s `defineAuditCommand`: it validates `package.json`
+against `PackageJsonSchema` (requiring exact `"$schema": "./package.schema.json"`) and verifies `package.schema.json`
+exists and matches the rendered Draft-07 schema, delegates
+[jive-abstract-library's audit](https://github.com/jive-sh/jive-abstract-library#the-shared-lint-and-format-settings)
+(the type check, the test files a change can affect, `renovate.json`, the lint that bans `null` and `undefined`,
+type-aware lint, and the format check, forwarding `--all` as `JIVE_AUDIT_FULL=1`), and runs three scoped domain checks
+via `AuditContext`:
+
+- `generatedConvexTypecheckPhase` (`audit:generated-convex-typecheck`): for declarative organizations (`src/index.ts`),
+  type-checks `dist/convex/tsconfig.json` without re-running `buildOrganization` (failing cleanly if `dist/` has not
+  been built via `bun run jive:cicd:build`). Skipped on scoped audits when neither `package.json` nor non-test `src/`
+  files are affected.
+- `convexScansLintExtension` (`audit:lint-scans`): runs the shared Convex query-scan rules
+  (`no-convex-full-table-scan`, `no-convex-unbounded-read`) from `jive-abstract-backend-convex` over generated
+  `dist/convex/` (or scoped affected TypeScript files on legacy `src/convex/` organizations).
+- `organizationDefinitionAuditPhase` (`audit:organization-definition`): validates `organizationDefinition` in
+  `src/index.ts` (or legacy `src/convex/organizationDefinition.ts`) against `jive.organization.name`. Skipped on scoped
+  audits when neither `package.json` nor non-test `src/` files are affected.
+
+Every check runs whatever the others find, and the audit ends by listing each that failed. Pass `--all` (or set
+`JIVE_AUDIT_FULL=1`) to force every check and phase to run regardless of git diff. The template is set up for it. An
 organization made earlier needs:
 
+- **`"$schema": "./package.schema.json"` and a current `package.schema.json`.** Run `bun run jive:cicd:build` or
+  `bun run dev` to generate `package.schema.json` (which stays gitignored in `.gitignore`) and set `"$schema"`.
 - **a `tsconfig.json` that reads its TypeScript.** Since 0.67.0 a file it leaves out is type-checked too, with the options of the
   nearest `tsconfig.json` above it. The template's is
   `{ "extends": "jive-abstract-organization/tsconfig.package.json" }`: the library's strict settings and the web's types, for
@@ -1267,9 +1303,8 @@ organization made earlier needs:
   formats them. Add connector and Add workflow then write their lines formatted too.
 - **a value that may be absent as an [`Option`](https://effect.website/docs/data-types/option/)**, made where it arrives:
   `Option.fromNullOr(await ctx.db.get(id))`.
-- **indexed, bounded Convex database queries.** After `jive-library cicd audit`, `jive-organization cicd audit` runs the
-  shared Convex query-scan rules (`no-convex-full-table-scan`, `no-convex-unbounded-read`) from
-  `jive-abstract-backend-convex` across the organization's TypeScript files.
+- **indexed, bounded Convex database queries.** Checked automatically by `convexScansLintExtension`
+  (`no-convex-full-table-scan`, `no-convex-unbounded-read`).
 - **neither `bun test` nor `jive-library cicd audit` in its own `jive:cicd:audit` script**, or its checks run twice. The
   audit runs every test file `bun test` finds. A check of another kind runs after it:
   `"jive:cicd:audit": "jive-organization cicd audit && bash ci/check.test.sh"`.
