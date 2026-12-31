@@ -46,6 +46,7 @@ export const syncedSessionPayloadValidator = v.object({
   accountId: v.string(),
   orgTokenHash: v.string(),
   deviceId: v.optional(v.string()),
+  deviceName: v.optional(v.string()),
   expiresAt: v.number(),
   passkeys: v.optional(v.array(syncedPasskeyPayloadValidator)),
 });
@@ -70,6 +71,7 @@ const resolvedSessionValidator = v.union(
       sessionId: v.string(),
       accountId: v.string(),
       deviceId: v.optional(v.string()),
+      deviceName: v.optional(v.string()),
       expiresAt: v.number(),
     }),
   }),
@@ -171,12 +173,14 @@ const upsertSessionRow = async (db: GenericDatabaseWriter<SessionSyncModel>, org
       .withIndex("by_session_id", (q) => q.eq("sessionId", session.sessionId))
       .unique(),
   );
+  const maybeTrimmedDeviceName = Option.map(Option.fromUndefinedOr(session.deviceName), (s) => s.trim());
+  const maybeDeviceName = Option.filter(maybeTrimmedDeviceName, (s) => s.length > 0);
   const row = {
     organization,
     sessionId: session.sessionId,
     accountId: session.accountId,
     orgTokenHash: session.orgTokenHash,
-    ...Record.getSomes({ deviceId: Option.fromUndefinedOr(session.deviceId) }),
+    ...Record.getSomes({ deviceId: Option.fromUndefinedOr(session.deviceId), deviceName: maybeDeviceName }),
     expiresAt: session.expiresAt,
     syncedAt,
   };
@@ -375,7 +379,7 @@ export const sessionSyncFunctions = (input: { readonly organization: string }, o
           session: {
             sessionId: resolved.session.sessionId,
             accountId: resolved.session.accountId,
-            ...Record.getSomes({ deviceId: resolved.session.maybeDeviceId }),
+            ...Record.getSomes({ deviceId: resolved.session.maybeDeviceId, deviceName: resolved.session.maybeDeviceName }),
             expiresAt: resolved.session.expiresAt,
           },
         };

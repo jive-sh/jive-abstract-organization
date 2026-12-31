@@ -187,6 +187,7 @@ export const connectorFunctions = (
         maybeProvider: Option.none(),
         maybeResourceType: Option.none(),
         maybeDeviceId: who.caller.maybeDeviceId,
+        maybeDeviceName: who.caller.maybeDeviceName,
         maybeWorkflow: Option.none(),
         maybeStep: Option.none(),
         maybeRun: Option.none(),

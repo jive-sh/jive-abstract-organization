@@ -71,6 +71,8 @@ export const twoFactorTables = {
     targetLabel: v.optional(v.string()),
     /** Optional originating device ID from `syncedSessions` for human requests. */
     deviceId: v.optional(v.string()),
+    /** Optional human-readable originating device name from `syncedSessions` for human requests. */
+    deviceName: v.optional(v.string()),
     workflow: v.optional(v.string()),
     step: v.optional(v.string()),
     run: v.optional(v.string()),
@@ -128,6 +130,7 @@ export const twoFactorChallengeSummaryValidator = v.object({
   resourceTypeLabel: v.string(),
   targetLabel: v.string(),
   deviceId: v.optional(v.string()),
+  deviceName: v.optional(v.string()),
   workflow: v.optional(v.string()),
   step: v.optional(v.string()),
   run: v.optional(v.string()),

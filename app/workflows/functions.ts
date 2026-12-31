@@ -143,6 +143,7 @@ export const workflowFunctions = (
           maybeProvider: Option.some(bound.provider),
           maybeResourceType: Option.some(bound.type),
           maybeDeviceId: Option.none(),
+          maybeDeviceName: Option.none(),
           maybeWorkflow: Option.some(asked.workflow),
           maybeStep: Option.some(asked.step),
           maybeRun,

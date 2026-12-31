@@ -289,6 +289,7 @@ const makeTestOrganization = async () => {
     accountId: "acct-owner",
     isAdmin: true,
     maybeDeviceId: Option.some("dev-laptop"),
+    maybeDeviceName: Option.some("Owner's MacBook"),
   });
 
   return { app, calls, ownerToken };
@@ -443,6 +444,7 @@ describe("typed connectors:on client contract and codecs", () => {
       resourceTypeLabel: "Repository",
       targetLabel: "acme/api",
       deviceId: Option.none(),
+      deviceName: Option.none(),
       expiresAt: 1_900_000_000_000,
       description: Option.none(),
       connection,
@@ -700,6 +702,7 @@ describe("typed connectors:on client against a convex-test organization", () => 
     expect(gated.functionName).toBe("commitSource");
     expect(Option.isSome(gated.webAuthnChallenge)).toBe(true);
     expect(gated.deviceId).toEqual(Option.some("dev-laptop"));
+    expect(gated.deviceName).toEqual(Option.some("Owner's MacBook"));
     expect(gated.description).toEqual(Option.some("Confirm source commits"));
     expect(gated.connection).toEqual({
       ref: "github.default",

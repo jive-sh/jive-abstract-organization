@@ -12,6 +12,7 @@ export interface SyncedSession {
   readonly sessionId: string;
   readonly accountId: string;
   readonly maybeDeviceId: Option.Option<string>;
+  readonly maybeDeviceName: Option.Option<string>;
   readonly expiresAt: number;
 }
 
@@ -35,6 +36,7 @@ const ResolvedSessionWire = Schema.Union([
       sessionId: Schema.String,
       accountId: Schema.String,
       deviceId: Schema.OptionFromOptionalKey(Schema.String),
+      deviceName: Schema.OptionFromOptionalKey(Schema.String),
       expiresAt: Schema.Number,
     }),
   }),
@@ -105,6 +107,7 @@ export const resolveSyncedSessionHashInDb = async (
         sessionId: session.sessionId,
         accountId: session.accountId,
         maybeDeviceId: Option.fromUndefinedOr(session.deviceId),
+        maybeDeviceName: Option.fromUndefinedOr(session.deviceName),
         expiresAt: session.expiresAt,
       },
     };
@@ -161,6 +164,7 @@ export const resolveSyncedSession = async (
         sessionId: decoded.session.sessionId,
         accountId: decoded.session.accountId,
         maybeDeviceId: decoded.session.deviceId,
+        maybeDeviceName: decoded.session.deviceName,
         expiresAt: decoded.session.expiresAt,
       },
     };

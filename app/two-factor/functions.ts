@@ -238,6 +238,7 @@ const summarizeChallenge = async (
     targetLabel,
     ...Record.getSomes({
       deviceId: Option.fromUndefinedOr(row.deviceId),
+      deviceName: Option.fromUndefinedOr(row.deviceName),
       workflow: Option.fromUndefinedOr(row.workflow),
       step: maybeStep,
       run: Option.fromUndefinedOr(row.run),
@@ -730,6 +731,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
         resourceTypeLabel: v.string(),
         targetLabel: v.string(),
         deviceId: v.optional(v.string()),
+        deviceName: v.optional(v.string()),
         workflow: v.optional(v.string()),
         step: v.optional(v.string()),
         run: v.optional(v.string()),
@@ -754,6 +756,8 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
       handler: async (ctx, args) => {
         const now = Date.now();
         const maybeDeviceId = Option.fromUndefinedOr(args.deviceId);
+        const maybeTrimmedDeviceName = Option.map(Option.fromUndefinedOr(args.deviceName), (s) => s.trim());
+        const maybeDeviceName = Option.filter(maybeTrimmedDeviceName, (s) => s.length > 0);
         const maybeWorkflow = Option.fromUndefinedOr(args.workflow);
         const maybeStep = Option.fromUndefinedOr(args.step);
         const maybeRun = Option.fromUndefinedOr(args.run);
@@ -946,6 +950,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
           targetLabel: args.targetLabel,
           ...Record.getSomes({
             deviceId: maybeDeviceId,
+            deviceName: maybeDeviceName,
             workflow: maybeWorkflow,
             step: maybeStep,
             run: maybeRun,

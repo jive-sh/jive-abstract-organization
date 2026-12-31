@@ -109,8 +109,8 @@ when different rules need distinct `maybeFunctions` filters or `maybeDescription
 - **Cryptographic WebAuthn / passkey verification (`0.97.0+`)**: every pending challenge stores a 32-byte
   cryptographically random base64url `challengeNonce`, a canonical SHA-256 `argsHash` of the exact action arguments
   (bound into `twoFactorFingerprint` alongside workflow `step` and `run`), and server-generated, secret-free approval
-  screen fields (`changeSummary`, `actionLabel`, `resourceTypeLabel`, `targetLabel`, and optional `deviceId` for human
-  requests). `twoFactor:getChallenge`, `twoFactor:listPending` (indexed by `by_org_status_expires` to skip expired
+  screen fields (`changeSummary`, `actionLabel`, `resourceTypeLabel`, `targetLabel`, and optional `deviceId` /
+  `deviceName` for human requests). `twoFactor:getChallenge`, `twoFactor:listPending` (indexed by `by_org_status_expires` to skip expired
   rows), `twoFactor:approve`, and `twoFactor:deny` include `serverNow` alongside `expiresAt`, and return both
   `challengeNonce` and a deterministic `webAuthnChallenge` (`base64url(SHA-256("jive-2fa-v1:" +
   canonicalJson(...)))`) binding organization, challenge ID and nonce, actor, requester, approving account, action,
