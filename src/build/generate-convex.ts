@@ -243,6 +243,7 @@ const renderSchema = (spec: BuildOrganizationSpec): string => {
     "sessionSyncTables",
     "spendingLimitTables",
     "teamTables",
+    "twoFactorTables",
     "workflowAdmissionTables",
   ];
   const spreads: Array<string> = [
@@ -253,6 +254,7 @@ const renderSchema = (spec: BuildOrganizationSpec): string => {
     "  ...workflowAdmissionTables,",
     "  ...keyTables,",
     "  ...teamTables,",
+    "  ...twoFactorTables,",
     "  ...sessionSyncTables,",
   ];
   if (Option.isSome(spec.maybeWorkers) || Option.isSome(spec.maybeCompute)) {
@@ -344,7 +346,7 @@ const renderConnectors = (spec: BuildOrganizationSpec): string => {
     HEADER,
     'import { componentsGeneric } from "convex/server";',
     ...(hasRepoAccounts ? ['import { Option } from "effect";'] : []),
-    'import { CONNECTOR_DEFAULTS, connectorFunctions, teamAuth } from "jive-abstract-organization/app/index.js";',
+    'import { CONNECTOR_DEFAULTS, connectorFunctions, teamAuth, twoFactorAuth } from "jive-abstract-organization/app/index.js";',
     'import { requiredRepositoryFunctions } from "jive-abstract-organization/app/connectors/required-repositories.js";',
     'import { connectors, organization } from "./installed";',
     'import { organizationDefinition } from "./organizationDefinition";',
@@ -355,6 +357,7 @@ const renderConnectors = (spec: BuildOrganizationSpec): string => {
     "} = connectorFunctions({",
     "  ...CONNECTOR_DEFAULTS,",
     "  ...teamAuth(organizationDefinition.policy),",
+    "  ...twoFactorAuth(organizationDefinition.twoFactorPolicy),",
     "  organization,",
     "  installed: connectors,",
     "  declaredResources: organizationDefinition.resources,",
@@ -416,6 +419,21 @@ const renderTeams = (): string =>
     "",
   ].join("\n");
 
+const renderTwoFactor = (): string =>
+  [
+    HEADER,
+    'import { TWO_FACTOR_FUNCTIONS_DEFAULTS, teamAuth, twoFactorFunctions } from "jive-abstract-organization/app/index.js";',
+    'import { organizationDefinition } from "./organizationDefinition";',
+    "",
+    "export const { listRules, listPending, getChallenge, approve, deny, _recordOrConsume } = twoFactorFunctions({",
+    "  ...TWO_FACTOR_FUNCTIONS_DEFAULTS,",
+    "  organization: organizationDefinition.name,",
+    "  policy: organizationDefinition.twoFactorPolicy,",
+    "  teams: teamAuth(organizationDefinition.policy),",
+    "});",
+    "",
+  ].join("\n");
+
 const renderSessionSync = (): string =>
   [
     HEADER,
@@ -468,7 +486,7 @@ const renderWorkflows = (spec: BuildOrganizationSpec): string => {
   return [
     HEADER,
     'import { componentsGeneric } from "convex/server";',
-    `import { ${hasComputeLauncher ? "machineLaunchUses, " : ""}teamAuth, workflowFunctions } from "jive-abstract-organization/app/index.js";`,
+    `import { ${hasComputeLauncher ? "machineLaunchUses, " : ""}teamAuth, twoFactorAuth, workflowFunctions } from "jive-abstract-organization/app/index.js";`,
     `import { connectors, organization, ${hasWorkers ? "workerModelResources, " : ""}workflowNames } from "./installed";`,
     'import { workflows } from "./installedWorkflows";',
     'import { organizationDefinition } from "./organizationDefinition";',
@@ -517,6 +535,7 @@ const renderWorkflows = (spec: BuildOrganizationSpec): string => {
     "  sweepSubWorkflowTasks,",
     "  resourceOfRun,",
     "  callResource,",
+    "  _platformCallResource,",
     "  bindingImmutableIds,",
     "} = workflowFunctions(",
     "  {",
@@ -528,6 +547,7 @@ const renderWorkflows = (spec: BuildOrganizationSpec): string => {
     `    otherUses: ${hasComputeLauncher ? "[machineLaunchUses]" : "[]"},`,
     "  },",
     "  teamAuth(organizationDefinition.policy),",
+    "  twoFactorAuth(organizationDefinition.twoFactorPolicy),",
     ");",
     "",
   ].join("\n");
@@ -870,6 +890,7 @@ export const generateConvexApp = (spec: BuildOrganizationSpec): ReadonlyArray<Ge
   emit("connectors", renderConnectors(spec));
   emit("keys", renderKeys());
   emit("teams", renderTeams());
+  emit("twoFactor", renderTwoFactor());
   emit("sessionSync", renderSessionSync());
   emit("dependencies", renderDependencies(spec));
   emit("workflows", renderWorkflows(spec));

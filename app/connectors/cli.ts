@@ -4,6 +4,7 @@ import { v, type Infer } from "convex/values";
 import { Array, Option, Record, Schema } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { authorizePersonCapability, type OrganizationResource, type TeamAuthCtx, type TeamAuthSettings } from "../teams/index";
+import type { TwoFactorSettings } from "../two-factor/index";
 import { discoveredConnectorValidator, providerDefaultValidator, readCatalog, type ActiveConnection } from "./catalog";
 import { cliCallerOf, type CliCaller } from "./cli-caller";
 import { CliState, findNamed, readCliState, readStoredCliState, type CliModel } from "./cli-state";
@@ -63,18 +64,19 @@ const summarizeDeclaredResource = (resource: OrganizationResource): DeclaredReso
 
 /** The functions `jive org <org> connect|disconnect|on` calls, and the ones a CI job reaches by their routes. */
 export const cliFunctions = (
-  input: TeamAuthSettings & {
-    readonly organization: string;
-    readonly installed: ReadonlyArray<InstalledConnector>;
-    readonly components: Readonly<Record<string, object>>;
-    /** The Convex module that exports these functions, for references to its internal ones. */
-    readonly module: string;
-    readonly dependenciesModule: string;
-    readonly workflows: ReadonlyArray<OrganizationWorkflow>;
-    readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
-    readonly maybeInstallConnector: Option.Option<InstallConnector>;
-    readonly declaredResources: ReadonlyArray<OrganizationResource>;
-  },
+  input: TeamAuthSettings &
+    TwoFactorSettings & {
+      readonly organization: string;
+      readonly installed: ReadonlyArray<InstalledConnector>;
+      readonly components: Readonly<Record<string, object>>;
+      /** The Convex module that exports these functions, for references to its internal ones. */
+      readonly module: string;
+      readonly dependenciesModule: string;
+      readonly workflows: ReadonlyArray<OrganizationWorkflow>;
+      readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
+      readonly maybeInstallConnector: Option.Option<InstallConnector>;
+      readonly declaredResources: ReadonlyArray<OrganizationResource>;
+    },
 ) => {
   const { organization, module } = input;
   const declaredResources = input.declaredResources.map(summarizeDeclaredResource);

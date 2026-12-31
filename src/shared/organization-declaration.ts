@@ -595,6 +595,160 @@ export const ORGANIZATION_EXTENSIONS_DEFAULTS: Omit<OrganizationExtensionsConfig
   overrideModules: [],
 };
 
+/**
+ * Caller category evaluated by declarative 2FA rules.
+ *
+ * TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
+ */
+export type TwoFactorActor = "human" | "agent";
+
+/**
+ * Caller-scope configuration for `require2FA(...)`.
+ *
+ * TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
+ */
+export interface TwoFactorRequirementConfig {
+  /** Whether human-initiated resource actions (`connectors:on`, `connectors:call`) require 2FA approval. */
+  readonly human: boolean;
+  /** Whether agent/workflow-initiated resource actions (`workflows:callResource`, `workers:resourceCall`) require 2FA approval. */
+  readonly agent: boolean;
+  // TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
+  /** Optional restriction to specific connector function/operation names (e.g. `["commitSource", "remove"]`); none guards all actions for the permissions. */
+  readonly maybeFunctions: Option.Option<ReadonlyArray<string>>;
+  /** Optional human-readable description shown on 2FA approval prompts. */
+  readonly maybeDescription: Option.Option<string>;
+}
+
+/**
+ * Standard defaults for `require2FA(target, { ...REQUIRE_2FA_DEFAULTS, human: true, agent: false })`.
+ *
+ * TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
+ */
+export const REQUIRE_2FA_DEFAULTS: TwoFactorRequirementConfig = {
+  human: true,
+  agent: true,
+  // TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
+  maybeFunctions: Option.none(),
+  maybeDescription: Option.none(),
+};
+
+/** Resource action target accepted by `require2FA(...)` (from `provider.permissions.<type>.<perm>(target)` or `provider.grant(target, [...])`). */
+export type TwoFactorTarget = ResourceGrantPermission | ReadonlyArray<ResourceGrantPermission | ReadonlyArray<ResourceGrantPermission>>;
+
+/** A declarative rule requiring 2FA approval before a resource provider action executes. */
+export interface ResourceTwoFactorRule {
+  readonly _tag: "ResourceTwoFactorRule";
+  readonly provider: string;
+  readonly resourceType: string;
+  /** Resource module name on the connector (e.g. `"repositories"`, `"workers"`). */
+  readonly module: string;
+  /** Installed connector mount name (e.g. `"github"`, `"computeDigitalOcean"`). */
+  readonly connectorMount: string;
+  /** Canonical resource instance ID (e.g. `"jive-sh/organization"`, or `"*"`). */
+  readonly instance: string;
+  readonly maybeImmutableId: Option.Option<string>;
+  readonly maybeResourceName: Option.Option<string>;
+  readonly permissions: ReadonlyArray<string>;
+  readonly maybeFunctions: Option.Option<ReadonlyArray<string>>;
+  readonly human: boolean;
+  readonly agent: boolean;
+  // TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
+  readonly maybeDescription: Option.Option<string>;
+}
+
+export type TwoFactorRuleEntry = ResourceTwoFactorRule | ReadonlyArray<ResourceTwoFactorRule>;
+
+const flattenTwoFactorTarget = (target: TwoFactorTarget): ReadonlyArray<ResourceGrantPermission> => {
+  if (!Array.isArray(target)) return [target];
+  const flat: Array<ResourceGrantPermission> = [];
+  for (const item of target) {
+    if (Array.isArray(item)) flat.push(...item);
+    else flat.push(item);
+  }
+  return flat;
+};
+
+const flattenTwoFactorRuleEntries = (entries: ReadonlyArray<TwoFactorRuleEntry>): ReadonlyArray<ResourceTwoFactorRule> => {
+  const flat: Array<ResourceTwoFactorRule> = [];
+  for (const entry of entries) {
+    if (Array.isArray(entry)) flat.push(...entry);
+    else flat.push(entry);
+  }
+  return flat;
+};
+
+/**
+ * Declares that resource provider actions require 2FA approval before executing, configurable per actor (`human` vs
+ * `agent`). Pass resource permission grants produced by `provider.permissions.<type>.<perm>(target)` or
+ * `provider.grant(target, [...])`.
+ */
+export const require2FA = (target: TwoFactorTarget, config: TwoFactorRequirementConfig = REQUIRE_2FA_DEFAULTS): ReadonlyArray<ResourceTwoFactorRule> => {
+  if (!config.human && !config.agent) {
+    throw new Error("A 2FA rule must enable at least one of `human` or `agent`.");
+  }
+  const maybeFunctions = Option.map(config.maybeFunctions, (fns): ReadonlyArray<string> => {
+    const unique = [...new Set(fns)];
+    if (unique.length === 0) {
+      throw new Error("`maybeFunctions` in `require2FA(...)` must name at least one function.");
+    }
+    for (const fn of unique) {
+      if (fn.trim().length === 0 || fn !== fn.trim()) {
+        throw new Error(`Invalid function name ${JSON.stringify(fn)} in \`require2FA(...)\`.`);
+      }
+    }
+    return Object.freeze(unique.sort());
+  });
+  const grants = mergeResourceGrants(flattenTwoFactorTarget(target));
+  if (grants.length === 0) {
+    throw new Error("`require2FA(...)` requires at least one resource action target.");
+  }
+  return Object.freeze(
+    grants.map((grant) =>
+      Object.freeze({
+        _tag: "ResourceTwoFactorRule" as const,
+        provider: grant.provider,
+        resourceType: grant.resourceType,
+        module: grant.module,
+        connectorMount: grant.connectorMount,
+        instance: grant.instance,
+        maybeImmutableId: grant.maybeImmutableId,
+        maybeResourceName: grant.maybeResourceName,
+        permissions: grant.permissions,
+        maybeFunctions,
+        human: config.human,
+        agent: config.agent,
+        maybeDescription: config.maybeDescription,
+      }),
+    ),
+  );
+};
+
+/** Serializable 2FA policy passed into organization Convex function modules (`connectors`, `workflows`, `twoFactor`). */
+export interface TwoFactorPolicy {
+  readonly _tag: "TwoFactorPolicy";
+  readonly organization: string;
+  readonly rules: ReadonlyArray<ResourceTwoFactorRule>;
+}
+
+export const createTwoFactorPolicy = (organization: string, rules: ReadonlyArray<TwoFactorRuleEntry> = []): TwoFactorPolicy => {
+  const flat = flattenTwoFactorRuleEntries(rules);
+  for (const rule of flat) {
+    if (!rule.human && !rule.agent) {
+      throw new Error(
+        `2FA rule on ${rule.provider}/${rule.resourceType} (${JSON.stringify(rule.instance)}) must enable at least one of \`human\` or \`agent\`.`,
+      );
+    }
+    if (rule.permissions.length === 0) {
+      throw new Error(`2FA rule on ${rule.provider}/${rule.resourceType} (${JSON.stringify(rule.instance)}) must name at least one permission.`);
+    }
+  }
+  return Object.freeze({
+    _tag: "TwoFactorPolicy" as const,
+    organization,
+    rules: Object.freeze([...flat]),
+  });
+};
+
 export interface CreateOrganizationInput<
   Connectors extends ReadonlyArray<InstalledConnector> = ReadonlyArray<InstalledConnector>,
   Workflows extends ReadonlyArray<OrganizationWorkflow> = ReadonlyArray<OrganizationWorkflow>,
@@ -605,6 +759,7 @@ export interface CreateOrganizationInput<
   readonly workflows: Workflows;
   readonly resources: ReadonlyArray<OrganizationResource | OrganizationResourceGroup>;
   readonly teams: ReadonlyArray<TeamDefinition>;
+  readonly twoFactorRules: ReadonlyArray<TwoFactorRuleEntry>;
   readonly maybeWorkers: Option.Option<OrganizationWorkersConfig>;
   readonly maybeCompute: Option.Option<OrganizationComputeConfig>;
   readonly maybeRepositoryAccounts: Option.Option<OrganizationRepositoryAccountsConfig>;
@@ -621,6 +776,7 @@ export const ORGANIZATION_DEFAULTS: Omit<CreateOrganizationInput, "name"> = {
   workflows: [],
   resources: [],
   teams: [],
+  twoFactorRules: [],
   maybeWorkers: Option.none(),
   maybeCompute: Option.none(),
   maybeRepositoryAccounts: Option.none(),
@@ -643,6 +799,8 @@ export interface OrganizationDefinition<
   readonly teams: ReadonlyArray<TeamDefinition>;
   readonly teamNames: ReadonlyArray<string>;
   readonly policy: TeamPolicy;
+  readonly twoFactorRules: ReadonlyArray<ResourceTwoFactorRule>;
+  readonly twoFactorPolicy: TwoFactorPolicy;
   readonly maybeWorkers: Option.Option<OrganizationWorkersConfig>;
   readonly maybeCompute: Option.Option<OrganizationComputeConfig>;
   readonly maybeRepositoryAccounts: Option.Option<OrganizationRepositoryAccountsConfig>;
@@ -654,7 +812,7 @@ export interface OrganizationDefinition<
 }
 
 /**
- * Declares an organization as Infrastructure as Code: its connectors, workflows, resources, and teams.
+ * Declares an organization as Infrastructure as Code: its connectors, workflows, resources, teams, and 2FA rules.
  *
  * Every organization automatically includes the default `admin` team (`ADMIN_TEAM`) with full organization capabilities.
  * Export the returned value as `organizationDefinition` so `jive-organization cicd audit` validates it.
@@ -721,6 +879,15 @@ export const createOrganization = <
     }
   }
 
+  const twoFactorPolicy = createTwoFactorPolicy(input.name, input.twoFactorRules);
+  for (const rule of twoFactorPolicy.rules) {
+    if (input.connectors.length > 0 && !connectorMounts.has(rule.connectorMount)) {
+      throw new Error(
+        `2FA rule on ${rule.provider}/${rule.resourceType} (${JSON.stringify(rule.instance)}) references connector mount ${JSON.stringify(rule.connectorMount)}, which is not installed in ${JSON.stringify(input.name)}.`,
+      );
+    }
+  }
+
   return Object.freeze({
     _tag: "OrganizationDefinition" as const,
     name: input.name,
@@ -731,6 +898,8 @@ export const createOrganization = <
     teams: policy.teams,
     teamNames: policy.teamNames,
     policy,
+    twoFactorRules: twoFactorPolicy.rules,
+    twoFactorPolicy,
     maybeWorkers: input.maybeWorkers,
     maybeCompute: input.maybeCompute,
     maybeRepositoryAccounts: input.maybeRepositoryAccounts,
@@ -777,11 +946,31 @@ export interface SerializedTeamDefinition {
   readonly resourceGrants: ReadonlyArray<SerializedResourceGrant>;
 }
 
+export interface SerializedTwoFactorRule {
+  readonly provider: string;
+  readonly resourceType: string;
+  readonly module: string;
+  readonly connectorMount: string;
+  readonly instance: string;
+  readonly immutableId: string;
+  readonly hasImmutableId: boolean;
+  readonly resourceName: string;
+  readonly hasResourceName: boolean;
+  readonly permissions: ReadonlyArray<string>;
+  readonly functions: ReadonlyArray<string>;
+  readonly hasFunctions: boolean;
+  readonly human: boolean;
+  readonly agent: boolean;
+  readonly description: string;
+  readonly hasDescription: boolean;
+}
+
 export interface SerializedOrganizationSnapshot {
   readonly name: string;
   readonly workflowNames: ReadonlyArray<string>;
   readonly resources: ReadonlyArray<SerializedDeclaredResource>;
   readonly teams: ReadonlyArray<SerializedTeamDefinition>;
+  readonly twoFactorRules: ReadonlyArray<SerializedTwoFactorRule>;
 }
 
 /**
@@ -839,6 +1028,23 @@ export const hydrateOrganizationDefinition = (input: {
       ),
     }),
   );
+  const twoFactorRules: ReadonlyArray<ResourceTwoFactorRule> = input.snapshot.twoFactorRules.map((rule) =>
+    Object.freeze({
+      _tag: "ResourceTwoFactorRule" as const,
+      provider: rule.provider,
+      resourceType: rule.resourceType,
+      module: rule.module,
+      connectorMount: rule.connectorMount,
+      instance: rule.instance,
+      maybeImmutableId: rule.hasImmutableId ? Option.some(rule.immutableId) : Option.none(),
+      maybeResourceName: rule.hasResourceName ? Option.some(rule.resourceName) : Option.none(),
+      permissions: Object.freeze([...rule.permissions]),
+      maybeFunctions: rule.hasFunctions ? Option.some(Object.freeze([...rule.functions])) : Option.none(),
+      human: rule.human,
+      agent: rule.agent,
+      maybeDescription: rule.hasDescription ? Option.some(rule.description) : Option.none(),
+    }),
+  );
   return createOrganization({
     ...ORGANIZATION_DEFAULTS,
     name: input.snapshot.name,
@@ -847,6 +1053,7 @@ export const hydrateOrganizationDefinition = (input: {
     workflows: input.workflows,
     resources,
     teams,
+    twoFactorRules,
   });
 };
 

@@ -46,6 +46,68 @@ export default organizationDefinition;
 - Organizations with custom Convex modules can pass `maybeExtensions: Option.some({ ...ORGANIZATION_EXTENSIONS_DEFAULTS, directory: "src/extensions", ... })`
   in `createOrganization(...)` without owning any of the generated core platform files.
 
+### Declarative 2FA on resource provider actions (`require2FA`, 0.90.0+)
+
+Organizations can guard sensitive resource provider actions with 2FA approval directly in `src/index.ts` using
+`require2FA(...)` and `twoFactorRules` on `createOrganization(...)`, configuring `human` and `agent` enforcement
+independently:
+
+```ts
+import { Option } from "effect";
+import {
+  CONNECTOR_SPEC_DEFAULTS,
+  ORGANIZATION_DEFAULTS,
+  REQUIRE_2FA_DEFAULTS,
+  connector,
+  createOrganization,
+  require2FA,
+  resourceGroup,
+  resourceProvider,
+} from "jive-abstract-organization";
+import { githubIdentity } from "jive-connector-github";
+import { gitHost } from "jive-resource-provider-git-host";
+
+const github = connector({ ...CONNECTOR_SPEC_DEFAULTS, mount: "github", identity: githubIdentity });
+const git = resourceProvider(gitHost);
+const apiRepo = git.resource("repository", { connector: github, id: "acme/api" });
+const coreRepos = resourceGroup("core-repos", [apiRepo]);
+
+export const organizationDefinition = createOrganization({
+  ...ORGANIZATION_DEFAULTS,
+  name: "my-org",
+  connectors: [github],
+  resources: [coreRepos],
+  twoFactorRules: [
+    // Require 2FA for both humans and agents on source writes to core repositories:
+    require2FA(git.permissions.repository["write-source"](coreRepos), {
+      ...REQUIRE_2FA_DEFAULTS,
+      human: true,
+      agent: true,
+      maybeDescription: Option.some("Confirm source writes to core repositories"),
+    }),
+    // Or restrict to specific operations / one actor category:
+    require2FA(git.permissions.repository.administer(coreRepos), {
+      ...REQUIRE_2FA_DEFAULTS,
+      human: false,
+      agent: true,
+      maybeFunctions: Option.some(["remove"]),
+    }),
+  ],
+});
+```
+
+- **Human actions** (`connectors:on`, `connectors:call`): when a matching rule has `human: true`, calls without a
+  fresh approved challenge fail closed with `{ status: "two_factor_required", challengeId, ... }` and record a pending
+  challenge in `twoFactorChallenges`. Once approved via `twoFactor:approve` with a verified 2FA proof (`passkey`,
+  `webauthn`, or `totp`), retrying the action consumes the single-use approval and executes.
+- **Agent actions** (`workflows:callResource`, `workers:resourceCall`): when a matching rule has `agent: true`, calls
+  fail closed with `{ status: "two_factor_required", challengeId, ... }` until an authorized human approves the pending
+  challenge via `twoFactor:approve`; retrying the same call then consumes the approval and proceeds.
+- **CI actions**: left as a `TODO(ci-2fa)` (expected to integrate with GitHub Actions human approvals / environments).
+- Organizations with `twoFactorRules: []` (the default) experience no behavioral change. `jive-organization cicd build`
+  automatically emits `convex/twoFactor.ts`, includes `twoFactorTables` in `convex/schema.ts`, and wires
+  `twoFactorAuth(organizationDefinition.twoFactorPolicy)` into `connectors` and `workflows`.
+
 ## Upgrading to 0.83.0
 
 Use `@jive-sh/workflow-platform` 6 and regenerate the Convex API after updating the organization modules.
@@ -153,8 +215,9 @@ identity or a missing argument cannot authorize a request. Keep GitHub Actions j
   `commentTables` (workflow comments and their reactions), `spendingLimitTables` (the organization's spending limit,
   0.15.0), `workflowAdmissionTables` (the organization's workflow pause, 0.18.0), `keyTables` (sealed organization
   P-256 passkey root key, per-`rpId` passkey credentials, which connector each signing key belongs to, and sealed
-  Ed25519 SSH key), and `teamTables` (`organizationTeamMemberships`, per-user `0..N` team assignments inside the
-  organization's Convex database).
+  Ed25519 SSH key), `teamTables` (`organizationTeamMemberships`, per-user `0..N` team assignments inside the
+  organization's Convex database), and `twoFactorTables` (`twoFactorChallenges`, pending/approved/denied/consumed
+  resource-action 2FA approval records).
 
 `bun test ./test` checks these over fakes in memory, and sub-workflows and workflow comments over the workflow
 platform's real component under `convex-test`; `bun run test:integration` runs three fixtures on local Convex

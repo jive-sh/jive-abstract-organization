@@ -29,6 +29,9 @@ if (!hasDefault && !hasNamed) {
       resourceGrants: Array.isArray(t?.resourceGrants) ? t.resourceGrants.map((g) => ({ connectorMount: g?.connectorMount })) : [],
     })) : [],
     teamNames: Array.isArray(def.teamNames) ? [...def.teamNames] : [],
+    twoFactorRules: Array.isArray(def.twoFactorRules)
+      ? def.twoFactorRules.map((r) => ({ connectorMount: r?.connectorMount, human: Boolean(r?.human), agent: Boolean(r?.agent) }))
+      : [],
   } : def;
   process.stdout.write(JSON.stringify({ missing: false, definition: serialized }));
 }

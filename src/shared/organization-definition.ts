@@ -20,6 +20,15 @@ export const ValidatableOrganizationDefinitionSchema = Schema.Struct({
     }),
   ),
   teamNames: Schema.Array(Schema.String),
+  twoFactorRules: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        connectorMount: Schema.String,
+        human: Schema.Boolean,
+        agent: Schema.Boolean,
+      }),
+    ),
+  ),
 });
 
 export type ValidatableOrganizationDefinition = typeof ValidatableOrganizationDefinitionSchema.Type;
@@ -51,6 +60,15 @@ export const validateOrganizationDefinition = (value: unknown, maybeExpectedName
       if (mounts.size > 0 && !mounts.has(grant.connectorMount)) {
         problems.push(`Team ${JSON.stringify(team.name)} references uninstalled connector mount ${JSON.stringify(grant.connectorMount)}.`);
       }
+    }
+  }
+  const twoFactorRules = Option.getOrElse(Option.fromUndefinedOr(value.twoFactorRules), () => []);
+  for (const rule of twoFactorRules) {
+    if (!rule.human && !rule.agent) {
+      problems.push(`A 2FA rule on connector mount ${JSON.stringify(rule.connectorMount)} must enable at least one of \`human\` or \`agent\`.`);
+    }
+    if (mounts.size > 0 && !mounts.has(rule.connectorMount)) {
+      problems.push(`A 2FA rule references uninstalled connector mount ${JSON.stringify(rule.connectorMount)}.`);
     }
   }
   return problems;

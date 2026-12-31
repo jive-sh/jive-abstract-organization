@@ -16,6 +16,7 @@ import type {
   SerializedOrganizationSnapshot,
   SerializedResourceGrant,
   SerializedTeamDefinition,
+  SerializedTwoFactorRule,
 } from "../shared/organization-declaration";
 import { validateOrganizationDefinition } from "../shared/organization-definition";
 import { isOrgCapability, type OrgCapability } from "../shared/organization-permissions";
@@ -135,6 +136,33 @@ const teams = Array.isArray(def.teams)
     })
   : [];
 
+const twoFactorRules = Array.isArray(def.twoFactorRules)
+  ? def.twoFactorRules.map((r) => {
+      const imm = optStr(r.maybeImmutableId);
+      const rname = optStr(r.maybeResourceName);
+      const desc = optStr(r.maybeDescription);
+      const fns = optVal(r.maybeFunctions);
+      return {
+        provider: r.provider,
+        resourceType: r.resourceType,
+        module: r.module,
+        connectorMount: r.connectorMount,
+        instance: r.instance,
+        immutableId: imm.value,
+        hasImmutableId: imm.present,
+        resourceName: rname.value,
+        hasResourceName: rname.present,
+        permissions: Array.isArray(r.permissions) ? [...r.permissions] : [],
+        functions: fns.present && Array.isArray(fns.value) ? [...fns.value] : [],
+        hasFunctions: fns.present && Array.isArray(fns.value),
+        human: Boolean(r.human),
+        agent: Boolean(r.agent),
+        description: desc.value,
+        hasDescription: desc.present,
+      };
+    })
+  : [];
+
 const serializeWorkers = (opt) => {
   const unwrapped = optVal(opt);
   if (!unwrapped.present) return { present: false };
@@ -227,6 +255,7 @@ process.stdout.write(
         resourceGrants: t.resourceGrants.map((g) => ({ connectorMount: g.connectorMount })),
       })),
       teamNames: Array.isArray(def.teamNames) ? [...def.teamNames] : [],
+      twoFactorRules: twoFactorRules.map((r) => ({ connectorMount: r.connectorMount, human: r.human, agent: r.agent })),
     },
     extracted: {
       name: def.name,
@@ -235,6 +264,7 @@ process.stdout.write(
       workflowEntries,
       resources,
       teams,
+      twoFactorRules,
       workers: serializeWorkers(def.maybeWorkers),
       compute: serializeCompute(def.maybeCompute),
       repositoryAccounts: serializeRepoAccounts(def.maybeRepositoryAccounts),
@@ -358,6 +388,25 @@ const ExtractedTeamSchema = Schema.Struct({
   resourceGrants: Schema.Array(ExtractedGrantSchema),
 });
 
+const ExtractedTwoFactorRuleSchema = Schema.Struct({
+  provider: Schema.String,
+  resourceType: Schema.String,
+  module: Schema.String,
+  connectorMount: Schema.String,
+  instance: Schema.String,
+  immutableId: Schema.String,
+  hasImmutableId: Schema.Boolean,
+  resourceName: Schema.String,
+  hasResourceName: Schema.Boolean,
+  permissions: Schema.Array(Schema.String),
+  functions: Schema.Array(Schema.String),
+  hasFunctions: Schema.Boolean,
+  human: Schema.Boolean,
+  agent: Schema.Boolean,
+  description: Schema.String,
+  hasDescription: Schema.Boolean,
+});
+
 const WorkflowReviewOptSchema = Schema.Union([
   Schema.Struct({ present: Schema.Literal(false) }),
   Schema.Struct({
@@ -382,6 +431,7 @@ const ExtractOutputSchema = Schema.Union([
       workflowEntries: Schema.Array(Schema.Struct({ name: Schema.String, packageName: Schema.String, review: WorkflowReviewOptSchema })),
       resources: Schema.Array(ExtractedResourceSchema),
       teams: Schema.Array(ExtractedTeamSchema),
+      twoFactorRules: Schema.Array(ExtractedTwoFactorRuleSchema),
       workers: WorkersOptSchema,
       compute: ComputeOptSchema,
       repositoryAccounts: RepoAccountsOptSchema,
@@ -584,11 +634,14 @@ export const buildOrganization = (input: {
       });
     }
 
+    const twoFactorRules: ReadonlyArray<SerializedTwoFactorRule> = extracted.twoFactorRules.map((rule) => ({ ...rule }));
+
     const snapshot: SerializedOrganizationSnapshot = {
       name: extracted.name,
       workflowNames: extracted.workflowNames,
       resources,
       teams,
+      twoFactorRules,
     };
 
     const maybeWorkers: Option.Option<OrganizationWorkersConfig> = extracted.workers.present

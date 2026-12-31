@@ -8,15 +8,30 @@ import {
   type ResourceUseRecords,
   type WorkerModelResources,
 } from "@jive-sh/workflow-platform";
-import { Option } from "effect";
+import { internalActionGeneric, makeFunctionReference, type ActionBuilder, type GenericDataModel } from "convex/server";
+import { v } from "convex/values";
+import { Option, Record, Schema } from "effect";
 import { DEFAULT_CONNECTORS_MODULE } from "../connectors/cli-tables";
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory";
 import { resourceFunctionOf } from "../connectors/resource-function";
 import { TEAM_AUTH_DEFAULTS, type TeamAuthSettings } from "../teams/index";
+import { TWO_FACTOR_DEFAULTS, enforceResolvedActionTwoFactor, type TwoFactorSettings } from "../two-factor/index";
 import { bindingImmutableIdsFunction } from "./binding-immutable-ids";
 import { authorizeWorkflowPerson } from "./person";
 import { ORGANIZATION_BOUND_CALL_PROVIDERS } from "./resource-call";
 import { createObservabilityStepTelemetryEmitter } from "./telemetry";
+
+const internalAction: ActionBuilder<GenericDataModel, "internal"> = internalActionGeneric;
+
+const BoundResourceOfRunSchema = Schema.Struct({
+  status: Schema.Literal("bound"),
+  bound: Schema.Struct({
+    connection: Schema.String,
+    provider: Schema.String,
+    type: Schema.String,
+    instance: Schema.String,
+  }),
+});
 
 export interface OrganizationWorkflowFunctionsInput {
   /** The model resources each workflow's own workers provide, by the workflow's name: `{}` where every model is a connector's. */
@@ -34,10 +49,14 @@ export interface OrganizationWorkflowFunctionsInput {
 
 /**
  * Organization wiring around `@jive-sh/workflow-platform`'s `workflowFunctions`: connects the organization's
- * `ConnectorInventory`, `resourceFunctionOf` call guard, provider registry, and person/team authorization, and adds
- * `bindingImmutableIds`, which the deploy reads each binding's immutable id through before it binds.
+ * `ConnectorInventory`, `resourceFunctionOf` call guard, provider registry, person/team authorization, optional
+ * declarative 2FA enforcement for agent resource calls, and `bindingImmutableIds`.
  */
-export const workflowFunctions = (input: OrganizationWorkflowFunctionsInput, teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS) => {
+export const workflowFunctions = (
+  input: OrganizationWorkflowFunctionsInput,
+  teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS,
+  twoFactor: TwoFactorSettings = TWO_FACTOR_DEFAULTS,
+) => {
   const { connectors, components } = input;
   const inventory = new ConnectorInventory({ ...connectors, components });
   const bindingImmutableIds = bindingImmutableIdsFunction({
@@ -74,7 +93,70 @@ export const workflowFunctions = (input: OrganizationWorkflowFunctionsInput, tea
         args,
       }),
   });
-  return { ...platform, bindingImmutableIds };
+
+  const hasTwoFactorRules = Option.exists(twoFactor.maybeTwoFactor, (policy) => policy.rules.length > 0);
+  const resourceOfRunRef = makeFunctionReference<"query">("workflows:resourceOfRun");
+  const platformCallResourceRef = makeFunctionReference<"action">("workflows:_platformCallResource");
+
+  const callResource = internalAction({
+    args: {
+      workflow: v.string(),
+      step: v.string(),
+      run: v.optional(v.string()),
+      resource: v.string(),
+      module: v.string(),
+      function: v.string(),
+      args: v.optional(v.any()),
+      twoFactorApprovalId: v.optional(v.string()),
+    },
+    handler: async (ctx, asked): Promise<unknown> => {
+      const maybeRun = Option.fromUndefinedOr(asked.run);
+      if (hasTwoFactorRules && Option.isSome(maybeRun)) {
+        const rawBound = await ctx.runQuery(resourceOfRunRef, {
+          workflow: asked.workflow,
+          step: asked.step,
+          run: maybeRun.value,
+          resource: asked.resource,
+        });
+        const maybeBound = Schema.decodeUnknownOption(BoundResourceOfRunSchema)(rawBound);
+        if (Option.isSome(maybeBound)) {
+          const { bound } = maybeBound.value;
+          const maybeAddress = inventory.findAddress(bound.connection);
+          if (Option.isSome(maybeAddress)) {
+            const gate = await enforceResolvedActionTwoFactor(ctx, {
+              settings: twoFactor,
+              components,
+              actor: "agent",
+              requestedBy: `workflow:${asked.workflow}`,
+              connectorMount: maybeAddress.value.connector.mount,
+              module: asked.module,
+              functionName: asked.function,
+              instance: bound.instance,
+              maybeProvider: Option.some(bound.provider),
+              maybeResourceType: Option.some(bound.type),
+              maybeWorkflow: Option.some(asked.workflow),
+              maybeStep: Option.some(asked.step),
+              maybeRun,
+              maybeApprovalId: Option.fromUndefinedOr(asked.twoFactorApprovalId),
+            });
+            if (gate.status === "two_factor_required") return gate.response;
+            if (gate.status === "refused") return { status: "refused" as const, reason: gate.reason };
+          }
+        }
+      }
+      return await ctx.runAction(platformCallResourceRef, {
+        workflow: asked.workflow,
+        step: asked.step,
+        ...Record.getSomes({ run: maybeRun }),
+        resource: asked.resource,
+        module: asked.module,
+        function: asked.function,
+        ...Record.getSomes({ args: Option.fromUndefinedOr(asked.args) }),
+      });
+    },
+  });
+
+  return { ...platform, callResource, _platformCallResource: platform.callResource, bindingImmutableIds };
 };
 
 /** Organization wiring around `@jive-sh/workflow-platform`'s `workflowViewFunctions`. */
