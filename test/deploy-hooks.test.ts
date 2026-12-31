@@ -1137,6 +1137,6 @@ describe("post-deploy readback", () => {
       }),
     });
     expect(Exit.isFailure(unregistered.exit)).toBe(true);
-    expect(String(Exit.isFailure(unregistered.exit) ? Cause.squash(unregistered.cause) : "")).toContain("workflow review: not registered");
+    expect(String(Exit.isFailure(unregistered.exit) ? Cause.squash(unregistered.exit.cause) : "")).toContain("workflow review: not registered");
   });
 });

@@ -70,15 +70,14 @@ describe("verifyWorkflowReadbackAnswer", () => {
     expect(verifyWorkflowReadbackAnswer(COMPUTE_CHECK, registeredSummary("computeCheck", Option.none()))).toEqual(
       Option.some("workflow computeCheck: expected jive-agentic-workflow-compute-check@0.10.0, but registration recorded no package"),
     );
-    expect(
-      verifyWorkflowReadbackAnswer(
-        COMPUTE_CHECK,
-        registeredSummary("computeCheck", Option.some({ name: "jive-agentic-workflow-compute-check", version: "0.9.0" })),
-      ),
-    ).toEqual(Option.some("workflow computeCheck: expected jive-agentic-workflow-compute-check@0.10.0, got jive-agentic-workflow-compute-check@0.9.0"));
-    expect(
-      verifyWorkflowReadbackAnswer(COMPUTE_CHECK, registeredSummary("computeCheck", Option.some({ name: "other-workflow", version: "0.10.0" }))),
-    ).toEqual(Option.some("workflow computeCheck: expected jive-agentic-workflow-compute-check@0.10.0, got other-workflow@0.10.0"));
+    const wrongVersion = registeredSummary("computeCheck", Option.some({ name: "jive-agentic-workflow-compute-check", version: "0.9.0" }));
+    expect(verifyWorkflowReadbackAnswer(COMPUTE_CHECK, wrongVersion)).toEqual(
+      Option.some("workflow computeCheck: expected jive-agentic-workflow-compute-check@0.10.0, got jive-agentic-workflow-compute-check@0.9.0"),
+    );
+    const wrongName = registeredSummary("computeCheck", Option.some({ name: "other-workflow", version: "0.10.0" }));
+    expect(verifyWorkflowReadbackAnswer(COMPUTE_CHECK, wrongName)).toEqual(
+      Option.some("workflow computeCheck: expected jive-agentic-workflow-compute-check@0.10.0, got other-workflow@0.10.0"),
+    );
   });
 });
 
