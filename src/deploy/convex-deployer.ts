@@ -1,10 +1,4 @@
-import {
-  bindingsByWorkflow,
-  encodeDeploySetup,
-  encodeWorkflowBindings,
-  type BoundResource,
-  type DeploySetupResource,
-} from "./named-resources";
+import { bindingsByWorkflow, encodeDeploySetup, encodeWorkflowBindings, type BoundResource, type DeploySetupResource } from "./named-resources";
 import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE, sourceRepositoryOf } from "../shared/source-repository";
 import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";

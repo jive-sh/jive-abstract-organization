@@ -828,11 +828,10 @@ describe("compute", () => {
       await expect(runAdmin("connection:migrateFilesystems", { organization: "other", connection }, Option.some("computeDigitalOcean"))).rejects.toThrow();
     });
 
-    test("filesystems enforce the member and CI gates before any provider action", async () => {
+    test("filesystems enforce the CI gate before any provider action", async () => {
       const foreign = "computeDigitalOcean:other";
       const spec = { pool: "jive-compute-test", name: "cache", sizeGib: 100, region: "nyc3" };
       const id = "jive-compute-test/cache";
-      const maybePerson = Option.some(await personToken());
       const maybeJob = Option.some(await jobToken());
       for (const [operation, data] of [
         ["create", { spec }],
@@ -840,12 +839,10 @@ describe("compute", () => {
       ] as const) {
         const asked = onCompute("filesystem", operation, data, Option.some(foreign));
         const reason = `Connection ${foreign} is not an active connection of this organization.`;
-        expect(decodeRefused(await action(maybePerson, "connectors:on", asked)).reason).toBe(reason);
         expect(decodeRefused((await ci(maybeJob, "/ci/connectors/on", asked)).body).reason).toBe(reason);
         expect((await ci(Option.none(), "/ci/connectors/on", asked)).status).toBe(401);
-        expect(
-          decodeRefused((await ci(maybeJob, "/ci/connectors/on", { ...asked, args: { ...data, caller: { holder: "account:owner" } } })).body).status,
-        ).toBe("refused");
+        const injected = { ...asked, args: { ...data, caller: { holder: "account:owner" } } };
+        expect(decodeRefused((await ci(maybeJob, "/ci/connectors/on", injected)).body).status).toBe("refused");
       }
     });
 

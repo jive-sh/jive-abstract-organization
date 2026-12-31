@@ -4,12 +4,7 @@ import { Cause, Effect, Exit, Layer, Logger, pipe, Redacted, Result, Schema } fr
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS, type DeploySetup } from "../src/deploy/convex-deployer";
 import { decodeOrganizationManifest, resolveDeploySetupPlan } from "../src/deploy/manifest";
-import {
-  BoundResource,
-  DeploySetupResource,
-  type ManifestResources,
-  resolveBindings,
-} from "../src/deploy/named-resources";
+import { BoundResource, DeploySetupResource, type ManifestResources, resolveBindings } from "../src/deploy/named-resources";
 import { SIGNATURE_WARNINGS } from "../src/shared/repository-signatures";
 import { ranNames } from "./cli-calls";
 

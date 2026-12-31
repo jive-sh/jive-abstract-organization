@@ -1,4 +1,4 @@
-import { Array, Option, pipe, Predicate, Record, Result, Schema } from "effect";
+import { Array, Effect, Option, pipe, Predicate, Record, Result, Schema } from "effect";
 
 /** The surrounding package allows unrelated keys. Resource declarations must not discard a misspelled field. */
 function exact<Fields extends Schema.Struct.Fields>(fields: Fields) {
@@ -196,16 +196,10 @@ const RemovedComputeBinding = Schema.Struct({
   name: Schema.String,
   type: Schema.String,
 });
-const ManifestLists = Schema.fromJsonString(
-  Schema.Struct({
-    jive: Schema.Struct({
-      organization: Schema.Struct({
-        namedResources: Schema.optionalKey(Schema.Array(Schema.Unknown)),
-        resources: Schema.optionalKey(Schema.Array(Schema.Unknown)),
-      }),
-    }),
-  }),
-);
+/** A list of the manifest's, read as anything, and empty when it is left out. */
+const AnyEntries = Schema.Array(Schema.Unknown).pipe(Schema.withDecodingDefaultKey(Effect.succeed([])));
+const OrganizationLists = Schema.Struct({ namedResources: AnyEntries, resources: AnyEntries });
+const ManifestLists = Schema.fromJsonString(Schema.Struct({ jive: Schema.Struct({ organization: OrganizationLists }) }));
 const isRemovedComputeNamedResource = Schema.is(RemovedComputeNamedResource);
 const isRemovedComputeBinding = Schema.is(RemovedComputeBinding);
 
@@ -215,24 +209,18 @@ const isRemovedComputeBinding = Schema.is(RemovedComputeBinding);
  */
 export const findRemovedComputeForm = (text: string): Option.Option<string> => {
   const maybeOrganization = Option.map(Schema.decodeUnknownOption(ManifestLists)(text), ({ jive }) => jive.organization);
-  const maybeNamed = Option.flatMap(maybeOrganization, ({ namedResources }) =>
-    Array.findFirst(Option.getOrElse(Option.fromUndefinedOr(namedResources), () => []), isRemovedComputeNamedResource),
-  );
-  const maybeBinding = Option.flatMap(maybeOrganization, ({ resources }) =>
-    Array.findFirst(Option.getOrElse(Option.fromUndefinedOr(resources), () => []), isRemovedComputeBinding),
-  );
-  return Option.orElse(
-    Option.map(maybeNamed, ({ name, provider, type, connection, instance }) => {
-      const separator = connection.indexOf(":");
-      const written = JSON.stringify({ name, provider, resourceType: type, id: instance, connector: `<system>.${connection.slice(separator + 1)}` });
-      return `namedResources entry "${name}" uses the compute-only form { name, provider, type, connection, instance }, which jive-abstract-organization 0.98.0 removed. Write it as ${written}, where <system> is the system the connector mounted as ${connection.slice(0, Math.max(separator, 0))} connects to (digitalocean for jive-connector-digitalocean).`;
-    }),
-    () =>
-      Option.map(maybeBinding, ({ workflow, resource, name }) => {
-        const written = JSON.stringify({ workflow, resource, name });
-        return `resources entry ${workflow}.${resource} uses the compute-only form { workflow, resource, provider, name, type }, which jive-abstract-organization 0.98.0 removed. Write it as ${written}: the named resource gives the provider, type, connector and id.`;
-      }),
-  );
+  const maybeNamed = Option.flatMap(maybeOrganization, ({ namedResources }) => Array.findFirst(namedResources, isRemovedComputeNamedResource));
+  const maybeBinding = Option.flatMap(maybeOrganization, ({ resources }) => Array.findFirst(resources, isRemovedComputeBinding));
+  const maybeNamedReason = Option.map(maybeNamed, ({ name, provider, type, connection, instance }) => {
+    const separator = connection.indexOf(":");
+    const written = JSON.stringify({ name, provider, resourceType: type, id: instance, connector: `<system>.${connection.slice(separator + 1)}` });
+    return `namedResources entry "${name}" uses the compute-only form { name, provider, type, connection, instance }, which jive-abstract-organization 0.98.0 removed. Write it as ${written}, where <system> is the system the connector mounted as ${connection.slice(0, Math.max(separator, 0))} connects to (digitalocean for jive-connector-digitalocean).`;
+  });
+  const maybeBindingReason = Option.map(maybeBinding, ({ workflow, resource, name }) => {
+    const written = JSON.stringify({ workflow, resource, name });
+    return `resources entry ${workflow}.${resource} uses the compute-only form { workflow, resource, provider, name, type }, which jive-abstract-organization 0.98.0 removed. Write it as ${written}: the named resource gives the provider, type, connector and id.`;
+  });
+  return Option.orElse(maybeNamedReason, () => maybeBindingReason);
 };
 
 /** A resource another one's setup acts on, as `connectors:runDeploySetup` takes it. */
@@ -391,17 +379,18 @@ export const connectionOfConnector = (connector: string, installed: ReadonlyArra
   const name = connector.slice(0, separator);
   const id = connector.slice(separator + 1);
   const matching = installed.filter(({ mount, system }) => system.toLowerCase() === name.toLowerCase() || mount === name);
-  const listed = (connectors: ReadonlyArray<InstalledConnectorName>) =>
-    connectors.length === 0 ? "none" : connectors.map(({ mount, system }) => `${system} (mounted as ${mount})`).join(", ");
-  return Option.match(Option.filter(Array.head(matching), () => matching.length === 1), {
-    onSome: ({ mount }) => Result.succeed(`${mount}:${id}`),
-    onNone: () =>
-      Result.fail(
-        matching.length === 0
-          ? `Connector ${connector} names ${name}, which no connector this organization installs connects to. Installed: ${listed(installed)}.`
-          : `Connector ${connector} names ${name}, which several installed connectors connect to: ${listed(matching)}. Install one connector for each system a resource is bound through.`,
-      ),
-  });
+  const listed = (connectors: ReadonlyArray<InstalledConnectorName>): string => {
+    if (connectors.length === 0) return "none";
+    return connectors.map(({ mount, system }) => `${system} (mounted as ${mount})`).join(", ");
+  };
+  const maybeOne = Option.filter(Array.head(matching), () => matching.length === 1);
+  if (Option.isSome(maybeOne)) return Result.succeed(`${maybeOne.value.mount}:${id}`);
+  if (matching.length === 0) {
+    return Result.fail(`Connector ${connector} names ${name}, which no connector this organization installs connects to. Installed: ${listed(installed)}.`);
+  }
+  return Result.fail(
+    `Connector ${connector} names ${name}, which several installed connectors connect to: ${listed(matching)}. Install one connector for each system a resource is bound through.`,
+  );
 };
 
 /**
