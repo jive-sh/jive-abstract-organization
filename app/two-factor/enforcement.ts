@@ -1,4 +1,4 @@
-import { makeFunctionReference, type GenericActionCtx, type GenericDataModel } from "convex/server";
+import { makeFunctionReference, type DefaultFunctionArgs, type GenericActionCtx, type GenericDataModel } from "convex/server";
 import { Array, Option, Predicate, Record, Schema } from "effect";
 import type { ResourceTwoFactorRule, TwoFactorActor, TwoFactorPolicy } from "../../src/shared/organization-declaration";
 import { findComponentFunction } from "../connectors/component-function";
@@ -104,13 +104,18 @@ const permissionFromProviderType = (typeDef: unknown, actionName: string): Optio
   const maybeOps = Option.fromUndefinedOr(info.operations);
   if (Option.isNone(maybeOps)) return Option.none();
   const ops = maybeOps.value;
-  if (globalThis.Array.isArray(ops)) {
+  const maybeOpsArray = Schema.decodeUnknownOption(ProviderOperationArraySchema)(ops);
+  if (Option.isSome(maybeOpsArray)) {
     return Option.flatMap(
-      Array.findFirst(ops, (op) => op.name === actionName),
+      Array.findFirst(maybeOpsArray.value, (op) => op.name === actionName),
       (op) => Option.filter(Option.some(op.requires), (p) => p !== ""),
     );
   }
-  return Option.flatMap(Record.get(ops, actionName), (op) => Option.filter(Option.some(op.requires), (p) => p !== ""));
+  const maybeOpsRecord = Schema.decodeUnknownOption(ProviderOperationRecordSchema)(ops);
+  return Option.flatMap(
+    Option.flatMap(maybeOpsRecord, (record) => Record.get(record, actionName)),
+    (op) => Option.filter(Option.some(op.requires), (p) => p !== ""),
+  );
 };
 
 const PROVIDERS: ReadonlyArray<{ readonly kind: string; readonly resourceTypes: Readonly<Record<string, { readonly module: string }>> }> =
@@ -191,6 +196,18 @@ const firstRuleDescription = (rules: ReadonlyArray<ResourceTwoFactorRule>): Opti
     (rule) => rule.maybeDescription,
   );
 
+const runTwoFactorMutation = async (
+  ctx: GenericActionCtx<GenericDataModel>,
+  ref: ReturnType<typeof makeFunctionReference<"mutation", DefaultFunctionArgs, unknown>>,
+  args: DefaultFunctionArgs,
+): Promise<Option.Option<unknown>> => {
+  try {
+    return Option.some(await ctx.runMutation(ref, args));
+  } catch {
+    return Option.none();
+  }
+};
+
 const checkAndRecordChallenge = async (
   ctx: GenericActionCtx<GenericDataModel>,
   input: {
@@ -211,34 +228,33 @@ const checkAndRecordChallenge = async (
     readonly maybeApprovalId: Option.Option<string>;
   },
 ): Promise<TwoFactorEnforcementOutcome> => {
-  const ref = makeFunctionReference<"mutation">(`${input.settings.twoFactorModule}:_recordOrConsume`);
-  let raw: unknown = Option.none();
-  try {
-    raw = await ctx.runMutation(ref, {
-      actor: input.actor,
-      requestedBy: input.requestedBy,
-      provider: input.provider,
-      resourceType: input.resourceType,
-      module: input.module,
-      connectorMount: input.connectorMount,
-      instance: input.instance,
-      permission: input.permission,
-      functionName: input.functionName,
-      ...Record.getSomes({
-        workflow: input.maybeWorkflow,
-        step: input.maybeStep,
-        run: input.maybeRun,
-        description: input.maybeDescription,
-        approvalId: input.maybeApprovalId,
-      }),
-      ttlMs: input.settings.twoFactorChallengeTtlMs,
-    });
-  } catch {
+  const ref = makeFunctionReference<"mutation", DefaultFunctionArgs, unknown>(`${input.settings.twoFactorModule}:_recordOrConsume`);
+  const maybeRaw = await runTwoFactorMutation(ctx, ref, {
+    actor: input.actor,
+    requestedBy: input.requestedBy,
+    provider: input.provider,
+    resourceType: input.resourceType,
+    module: input.module,
+    connectorMount: input.connectorMount,
+    instance: input.instance,
+    permission: input.permission,
+    functionName: input.functionName,
+    ...Record.getSomes({
+      workflow: input.maybeWorkflow,
+      step: input.maybeStep,
+      run: input.maybeRun,
+      description: input.maybeDescription,
+      approvalId: input.maybeApprovalId,
+    }),
+    ttlMs: input.settings.twoFactorChallengeTtlMs,
+  });
+  if (Option.isNone(maybeRaw)) {
     return {
       status: "refused",
       reason: `Two-factor approval is required for ${input.provider}.${input.resourceType} ${input.functionName}, but the ${input.settings.twoFactorModule} module is unavailable.`,
     };
   }
+  const raw: unknown = maybeRaw.value;
   const maybeAnswer = Schema.decodeUnknownOption(RecordOrConsumeAnswer)(raw);
   if (Option.isNone(maybeAnswer)) {
     return {

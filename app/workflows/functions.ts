@@ -8,7 +8,7 @@ import {
   type ResourceUseRecords,
   type WorkerModelResources,
 } from "@jive-sh/workflow-platform";
-import { internalActionGeneric, makeFunctionReference, type ActionBuilder, type GenericDataModel } from "convex/server";
+import { internalActionGeneric, makeFunctionReference, type ActionBuilder, type DefaultFunctionArgs, type GenericDataModel } from "convex/server";
 import { v } from "convex/values";
 import { Option, Record, Schema } from "effect";
 import { DEFAULT_CONNECTORS_MODULE } from "../connectors/cli-tables";
@@ -95,8 +95,8 @@ export const workflowFunctions = (
   });
 
   const hasTwoFactorRules = Option.exists(twoFactor.maybeTwoFactor, (policy) => policy.rules.length > 0);
-  const resourceOfRunRef = makeFunctionReference<"query">("workflows:resourceOfRun");
-  const platformCallResourceRef = makeFunctionReference<"action">("workflows:_platformCallResource");
+  const resourceOfRunRef = makeFunctionReference<"query", DefaultFunctionArgs, unknown>("workflows:resourceOfRun");
+  const platformCallResourceRef = makeFunctionReference<"action", DefaultFunctionArgs, unknown>("workflows:_platformCallResource");
 
   const callResource = internalAction({
     args: {

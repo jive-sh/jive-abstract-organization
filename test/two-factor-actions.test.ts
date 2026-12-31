@@ -215,9 +215,9 @@ const makeRuntimeServer = async (twoFactorRules: ReadonlyArray<TwoFactorRuleEntr
   const orgDef = createOrganization({
     ...ORGANIZATION_DEFAULTS,
     name: ORGANIZATION,
-    connectors: [github, doCompute],
+    connectors: [github],
     workflows: [reviewWorkflow],
-    resources: [coreRepos, workerPool],
+    resources: [coreRepos],
     teams: [engineering],
     twoFactorRules,
   });

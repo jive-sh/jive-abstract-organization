@@ -94,8 +94,10 @@ const summarizeChallenge = (row: TwoFactorModel["twoFactorChallenges"]["document
   expiresAt: row.expiresAt,
   ...Record.getSomes({
     decidedBy: Option.fromUndefinedOr(row.decidedBy),
-    decidedAt: Option.fromUndefinedOr(row.decidedAt),
     verificationMethod: Option.fromUndefinedOr(row.verificationMethod),
+  }),
+  ...Record.getSomes({
+    decidedAt: Option.fromUndefinedOr(row.decidedAt),
     consumedAt: Option.fromUndefinedOr(row.consumedAt),
   }),
 });
