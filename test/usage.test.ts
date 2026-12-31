@@ -1,7 +1,11 @@
 import { expect, test } from "bun:test";
-import { Option } from "effect";
-import { usedByConnection, usedByItemsConnection } from "../app/connectors/usage";
-import { WITH_GITHUB } from "./github-pipeline";
+import { TaskSchema, Workflow, type OrganizationWorkflow } from "@jive-sh/workflow-platform";
+import { Option, Schema } from "effect";
+import { githubIdentity } from "jive-connector-github";
+import { gitHost } from "jive-resource-provider-git-host";
+import { neededByResource, neededForByResource, ORGANIZATION_REPOSITORY_LABEL, usedByConnection, usedByItemsConnection } from "../app/connectors/usage";
+import { connector, RESOURCE_METADATA_DEFAULTS, resourceProvider } from "../app/teams/index";
+import { PLAIN, WITH_GITHUB } from "./github-pipeline";
 
 const connectionId = "github:one";
 const source = {
@@ -145,4 +149,120 @@ test("malformed repository names omit GitHub links", () => {
     ],
   };
   expect(usedByItemsConnection(usage)(connectionId)).toStrictEqual([{ kind: "repository", label: "not a slug", repository: "not a slug" }]);
+});
+
+const noopStep = {
+  ...Workflow.STEP_DEFAULTS,
+  endStates: ["done"],
+  run: function* () {
+    return Workflow.outcome("done");
+  },
+} as const;
+
+const workflowWithResources = (
+  name: string,
+  resources: Readonly<Record<string, { readonly provider: string; readonly type: string; readonly permissions: ReadonlyArray<string> }>>,
+): OrganizationWorkflow => {
+  const base = Workflow.make({
+    ...Workflow.WORKFLOW_DEFAULTS,
+    name,
+    task: TaskSchema.make({ fields: Schema.Struct({}) }),
+    endStates: ["done"],
+    budgets: { agents: 0, cpu: 1 },
+    events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
+    steps: (steps) => ({ run: steps.code(noopStep) }),
+    lines: [
+      { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "run" } },
+      { ...Workflow.LINE_DEFAULTS, from: { step: "run", endState: "done" }, to: { end: "done" } },
+    ],
+  });
+  return {
+    ...base,
+    graph: {
+      ...base.graph,
+      resources: Object.fromEntries(
+        Object.entries(resources).map(([key, value]) => [key, { provider: value.provider, type: value.type, permissions: [...value.permissions] }]),
+      ),
+    },
+  };
+};
+
+test("neededByResource resolves workflows and repositories across required resources, declared resources, and CLI bindings", () => {
+  const primaryGithub = connector({ ...PLAIN, mount: "github", identity: githubIdentity, requestedResources: true });
+  const secondaryGithub = connector({ ...PLAIN, mount: "githubSecondary", identity: githubIdentity, requestedResources: true });
+  const git = resourceProvider(gitHost);
+  const declaredResources = [
+    git.resource("organization", { connector: primaryGithub, id: "jive-sh" }, RESOURCE_METADATA_DEFAULTS),
+    git.resource("repository", { connector: primaryGithub, id: "*" }, RESOURCE_METADATA_DEFAULTS),
+    git.resource("repository", { connector: primaryGithub, id: "jive-sh/site" }, RESOURCE_METADATA_DEFAULTS),
+    git.resource("repository", { connector: secondaryGithub, id: "jive-sh/secondary" }, RESOURCE_METADATA_DEFAULTS),
+  ];
+  const reviewWorkflow = workflowWithResources("codeReview", {
+    repo: { provider: "git-host", type: "repository", permissions: ["read"] },
+  });
+  const metricsWorkflow = workflowWithResources("metricsSync", {
+    metric: { provider: "observability", type: "metric", permissions: ["write"] },
+  });
+  const workflowResourceBindings = [
+    { workflow: "releaseFlow", provider: "git-host", type: "repository" },
+    { workflow: "metricsSync", provider: "observability", type: "metric" },
+  ];
+  const cliBindings = [
+    { scopeKind: "workflow" as const, scopeId: "auditFlow", provider: "observability", maybeResource: Option.none() },
+    { scopeKind: "workflow" as const, scopeId: "metricOnlyFlow", provider: "observability", maybeResource: Option.some("metric") },
+    { scopeKind: "repository" as const, scopeId: "9901", provider: "git-host", maybeResource: Option.none() },
+    { scopeKind: "repository" as const, scopeId: "1444982662", provider: "git-host", maybeResource: Option.some("repository") },
+    { scopeKind: "repository" as const, scopeId: "JIVE-SH/Docs", provider: "git-host", maybeResource: Option.some("repository") },
+    { scopeKind: "repository" as const, scopeId: "12345", provider: "git-host", maybeResource: Option.none() },
+    { scopeKind: "repository" as const, scopeId: "jive-sh/..", provider: "git-host", maybeResource: Option.none() },
+    { scopeKind: "repository" as const, scopeId: "jive-sh/library", provider: "observability", maybeResource: Option.some("metric") },
+  ];
+
+  const neededBy = neededByResource({
+    workflows: [reviewWorkflow, metricsWorkflow],
+    workflowResourceBindings,
+    cliBindings,
+    declaredResources,
+    knownRepositories: [{ id: "1444982662", name: "jive-sh/Docs" }],
+    repositoryAccounts: [],
+    maybeSourceRepository: Option.some(source),
+  });
+
+  expect(neededBy("git-host", "repository", Option.some("github"))).toEqual({
+    workflows: ["codeReview", "releaseFlow"],
+    repositories: ["jive-sh/Docs", "jive-sh/organization", "jive-sh/site"],
+  });
+  expect(neededBy("git-host", "repository", Option.some("githubSecondary"))).toEqual({
+    workflows: ["codeReview", "releaseFlow"],
+    repositories: ["jive-sh/Docs", "jive-sh/organization", "jive-sh/secondary"],
+  });
+  expect(neededBy("git-host", "repository")).toEqual({
+    workflows: ["codeReview", "releaseFlow"],
+    repositories: ["jive-sh/Docs", "jive-sh/organization", "jive-sh/secondary", "jive-sh/site"],
+  });
+  expect(neededBy("observability", "metric")).toEqual({
+    workflows: ["auditFlow", "metricOnlyFlow", "metricsSync"],
+    repositories: ["jive-sh/library"],
+  });
+  expect(neededBy("observability", "monitor")).toEqual({
+    workflows: ["auditFlow"],
+    repositories: [],
+  });
+
+  const withoutSource = neededByResource({
+    workflows: [reviewWorkflow],
+    workflowResourceBindings: [],
+    cliBindings: [],
+    declaredResources: [],
+    knownRepositories: [],
+    repositoryAccounts: [],
+    maybeSourceRepository: Option.none(),
+  });
+  expect(withoutSource("git-host", "repository")).toEqual({
+    workflows: ["codeReview"],
+    repositories: [ORGANIZATION_REPOSITORY_LABEL],
+  });
+
+  const neededFor = neededForByResource({ workflows: [reviewWorkflow], workflowResourceBindings });
+  expect(neededFor("git-host", "repository")).toEqual([ORGANIZATION_REPOSITORY_LABEL, "codeReview", "releaseFlow"]);
 });

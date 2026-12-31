@@ -10,23 +10,28 @@ import {
   type SchemaDefinition,
 } from "convex/server";
 import { v, type Infer } from "convex/values";
-import { accountStatus, setupStepState } from "jive-abstract-connector";
+import { accountStatus, flatSetupStepDescriptor, setupStepState, type SetupStepDescriptor } from "jive-abstract-connector";
 import { Array, Option, Record, Result, Schema } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { sourceRepositoryOf } from "../dependencies/source-repository";
 import type { keyTables } from "../keys/index";
 import type { SessionSyncAuthCtx, sessionSyncTables } from "../session-sync/index";
-import { authorizePersonCapability, type TeamAuthCtx, type TeamAuthSettings, type teamTables } from "../teams/index";
+import { authorizePersonCapability, type OrganizationResource, type TeamAuthCtx, type TeamAuthSettings, type teamTables } from "../teams/index";
 import { callerOfCall } from "./caller";
 import { readStoredCliState } from "./cli-state";
 import type { connectorCliTables } from "./cli-tables";
 import { componentFunction, findComponentFunction } from "./component-function";
 import {
+  canonicalConnectionIdOf,
   connectDeclarationValidator,
   connectOptionValidator,
+  flatStepsForOption,
+  matchConnectOption,
   NO_SIGN_IN,
   readConnectOptions,
+  readSetupStepDescriptors,
   resolveConnectOption,
+  setupStepsForOption,
   singleDeclarationOf,
   validInputs,
   type ConnectDeclaration,
@@ -39,7 +44,15 @@ import type { InstalledConnector } from "./inventory";
 import { passkeySetupOf, passkeySetupValidator, SetupStep } from "./passkey";
 import { signInReachOf } from "./reach";
 import type { RepositoryAccounts } from "./repository-accounts";
-import { neededForByResource, usedByItem, usedByItemsConnection, type ConnectionUsageTarget, type UsedByItem } from "./usage";
+import {
+  neededByResource,
+  neededByValidator,
+  neededForByResource,
+  usedByItem,
+  usedByItemsConnection,
+  type ConnectionUsageTarget,
+  type UsedByItem,
+} from "./usage";
 
 /**
  * THE APP'S CONNECTORS FLOW on the organization's own server, for a person whose access token Jive's server signed: the
@@ -70,10 +83,13 @@ const resourcePermission = v.object({
   label: v.string(),
   description: v.string(),
   permissions: v.array(v.string()),
+  permissionCapabilities: v.optional(v.record(v.string(), v.array(v.string()))),
   neededFor: v.array(v.string()),
+  neededBy: v.optional(neededByValidator),
 });
 const linkedConnector = v.object({
   connectionId: v.string(),
+  canonicalId: v.optional(v.string()),
   method: v.optional(v.string()),
   accountName: v.union(v.string(), v.null()),
   /** The connection's resources, or null while nothing lists them: no connector's listing runs here yet, so the app shows them as unknown. */
@@ -97,6 +113,7 @@ const linkedConnector = v.object({
   /** What a person does at the connector's own system after signing in, and whether it is done. */
   setup: v.optional(v.array(setupStepState)),
   passkeySetup: v.optional(passkeySetupValidator),
+  flatSteps: v.optional(v.array(flatSetupStepDescriptor)),
 });
 const groupedConnector = v.object({
   mount: v.string(),
@@ -137,7 +154,7 @@ type ResourcePermission = Infer<typeof resourcePermission>;
 /** One account as its connector lists it (`connection.forOrganization`). One older than jive-abstract-connector 0.14.0 says no status and no setup. */
 const AttachedAccount = Schema.Struct({
   ...ListedConnection.fields,
-  account: Schema.Struct({ name: Schema.String }),
+  account: Schema.Struct({ id: Schema.OptionFromOptionalKey(Schema.String), name: Schema.String }),
   status: Schema.OptionFromOptionalKey(
     Schema.Union([
       Schema.Struct({ _tag: Schema.Literal("Connected") }),
@@ -150,6 +167,7 @@ const AttachedAccount = Schema.Struct({
   ),
   setup: Schema.OptionFromOptionalKey(Schema.Array(SetupStep)),
 });
+const PermissionCapabilities = Schema.Record(Schema.String, Schema.mutable(Schema.Array(Schema.String)));
 const SchemaResourcePermissions = Schema.Array(
   Schema.Struct({
     provider: Schema.String,
@@ -159,6 +177,7 @@ const SchemaResourcePermissions = Schema.Array(
         label: Schema.String,
         description: Schema.String,
         permissions: Schema.Array(Schema.String),
+        permissionCapabilities: Schema.optionalKey(PermissionCapabilities),
       }),
     ),
   }),
@@ -169,17 +188,58 @@ const encodeSetup = Schema.encodeSync(Schema.mutable(Schema.Array(SetupStep)));
 /** The app shows null as unknown. */
 const encodeUnknownResources = Schema.encodeSync(Schema.Struct({ resources: Schema.OptionFromNullOr(Schema.Never) }));
 
-const linkedConnectorOf = (
-  mount: string,
-  { connection, account, method, resources, status, setup }: typeof AttachedAccount.Type,
-  maybeOrgSshPublicKey: Option.Option<string>,
-  usedByItems: Array<UsedByItem>,
-): LinkedConnector => {
+const setupStepToDescriptor = (step: SetupStep): SetupStepDescriptor =>
+  step._tag === "OrganizationPasskey"
+    ? { _tag: "OrganizationPasskey", step: step.step, rpId: step.rpId }
+    : {
+        _tag: "OrganizationSshKey",
+        step: step.step,
+        ...Record.getSomes({ canAutomate: step.canAutomate }),
+      };
+
+const linkedConnectorOf = (input: {
+  readonly mount: string;
+  readonly connectorName: string;
+  readonly connectOptions: ReadonlyArray<ConnectOption>;
+  readonly hasPermissions: boolean;
+  readonly attached: typeof AttachedAccount.Type;
+  readonly maybeOrgSshPublicKey: Option.Option<string>;
+  readonly usedByItems: Array<UsedByItem>;
+}): LinkedConnector => {
+  const {
+    mount,
+    connectorName,
+    connectOptions,
+    hasPermissions,
+    attached: { connection, account, method, resources, status, setup },
+    maybeOrgSshPublicKey,
+    usedByItems,
+  } = input;
   const maybeSetup = Option.map(Option.filter(setup, Array.isReadonlyArrayNonEmpty), (steps) =>
     steps.map((step) => (step._tag === "OrganizationSshKey" && Option.isNone(step.sshPublicKey) ? { ...step, sshPublicKey: maybeOrgSshPublicKey } : step)),
   );
+  const maybeCanonicalId = canonicalConnectionIdOf({
+    options: connectOptions,
+    maybeMethod: method,
+    maybeVendorId: account.id,
+    fallbackVendorId: account.name,
+  });
+  const maybeMatchedOption = matchConnectOption(connectOptions, method);
+  const liveSetupDescriptors = Option.match(maybeSetup, {
+    onNone: () => [],
+    onSome: (steps) => steps.map(setupStepToDescriptor),
+  });
+  const maybeFlatSteps = Option.map(maybeMatchedOption, (option) =>
+    flatStepsForOption({
+      connectorName,
+      option,
+      hasPermissions,
+      setupSteps: liveSetupDescriptors,
+    }),
+  );
   return {
     connectionId: `${mount}:${connection}`,
+    ...Record.getSomes({ canonicalId: maybeCanonicalId }),
     accountName: account.name,
     ...encodeUnknownResources({ resources: Option.none() }),
     enabled: [...Option.getOrElse(resources, () => [])],
@@ -193,6 +253,7 @@ const linkedConnectorOf = (
     ...Record.getSomes({
       passkeySetup: Option.flatMap(maybeSetup, passkeySetupOf),
     }),
+    ...Record.getSomes({ flatSteps: maybeFlatSteps }),
   };
 };
 const oauthStep = v.object({
@@ -237,6 +298,7 @@ export const signInFunctions = (
     readonly organization: string;
     readonly installed: ReadonlyArray<InstalledConnector>;
     readonly components: Readonly<Record<string, object>>;
+    readonly declaredResources: ReadonlyArray<OrganizationResource>;
     readonly workflows: ReadonlyArray<OrganizationWorkflow>;
     readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
     /** Why this organization takes no new connector, for the app to show. */
@@ -307,13 +369,14 @@ export const signInFunctions = (
         const maybeDecoded = Schema.decodeUnknownOption(SchemaResourcePermissions)(await ctx.runQuery(maybeSchema.value, {}));
         if (Option.isSome(maybeDecoded)) {
           return maybeDecoded.value.flatMap(({ provider, resourceTypes }) =>
-            resourceTypes.map(({ name, label, description, permissions }) => ({
+            resourceTypes.map((resourceType) => ({
               provider,
-              resourceType: name,
-              label,
-              description,
-              permissions: [...permissions],
-              neededFor: neededForOf(provider, name),
+              resourceType: resourceType.name,
+              label: resourceType.label,
+              description: resourceType.description,
+              permissions: [...resourceType.permissions],
+              ...Record.getSomes({ permissionCapabilities: Option.fromUndefinedOr(resourceType.permissionCapabilities) }),
+              neededFor: neededForOf(provider, resourceType.name),
             })),
           );
         }
@@ -369,6 +432,7 @@ export const signInFunctions = (
         const described: Array<{
           readonly connector: InstalledConnector;
           readonly connectOptions: Array<ConnectOption>;
+          readonly setupStepDescriptors: Array<SetupStepDescriptor>;
           readonly types: typeof ProvidedTypesWithPermissions.Type;
           readonly accounts: ReadonlyArray<typeof AttachedAccount.Type>;
           readonly maybeOrgSshPublicKey: Option.Option<string>;
@@ -385,6 +449,7 @@ export const signInFunctions = (
             }),
           );
           const connectOptions = await readConnectOptions(ctx, components, connector, organization);
+          const setupStepDescriptors = connectOptions.some(signsInHere) ? await readSetupStepDescriptors(ctx, components, connector) : [];
           const needsSshKey = accounts.some(({ setup }) =>
             Option.exists(setup, (steps) => steps.some((step) => step._tag === "OrganizationSshKey" && Option.isNone(step.sshPublicKey))),
           );
@@ -420,6 +485,7 @@ export const signInFunctions = (
           described.push({
             connector,
             connectOptions,
+            setupStepDescriptors,
             types,
             accounts,
             maybeOrgSshPublicKey,
@@ -428,6 +494,7 @@ export const signInFunctions = (
           });
         }
 
+        const maybeSourceRepository = Result.getSuccess(sourceRepositoryOf(process.env));
         const usedByItemsOf = usedByItemsConnection({
           installed: input.installed,
           connections: usageTargets,
@@ -437,16 +504,55 @@ export const signInFunctions = (
           knownRepositories,
           repositoryAccounts: allRepositoryAccounts,
           hasRepositoryAccounts: Option.isSome(maybeRepositoryAccounts),
-          maybeSourceRepository: Result.getSuccess(sourceRepositoryOf(process.env)),
+          maybeSourceRepository,
+        });
+        const neededByOf = neededByResource({
+          workflows: input.workflows,
+          workflowResourceBindings: state.workflowResourceBindings,
+          cliBindings: state.bindings,
+          declaredResources: input.declaredResources,
+          knownRepositories,
+          repositoryAccounts: allRepositoryAccounts,
+          maybeSourceRepository,
         });
 
         const categories = new Map<string, Category>();
-        for (const { connector, connectOptions, types, accounts, maybeOrgSshPublicKey, resourcePermissions, maybeRepositories } of described) {
+        for (const {
+          connector,
+          connectOptions,
+          setupStepDescriptors,
+          types,
+          accounts,
+          maybeOrgSshPublicKey,
+          resourcePermissions,
+          maybeRepositories,
+        } of described) {
           const { mount, identity } = connector;
-          const appOptions = connectOptions.filter(signsInHere);
+          const enrichedResourcePermissions: Array<ResourcePermission> = resourcePermissions.map((permission) => ({
+            ...permission,
+            neededBy: neededByOf(permission.provider, permission.resourceType, Option.some(mount)),
+          }));
+          const hasPermissions = enrichedResourcePermissions.length > 0;
+          const appOptions: Array<ConnectOption> = connectOptions.filter(signsInHere).map((option) => ({
+            ...option,
+            flatSteps: flatStepsForOption({
+              connectorName: identity.name,
+              option,
+              hasPermissions,
+              setupSteps: setupStepsForOption(option, setupStepDescriptors),
+            }),
+          }));
           const maybeConnect = Option.filter(singleDeclarationOf(connectOptions), signsInHere);
-          const connections = accounts.map((account) =>
-            linkedConnectorOf(mount, account, maybeOrgSshPublicKey, usedByItemsOf(`${mount}:${account.connection}`)),
+          const connections = accounts.map((attached) =>
+            linkedConnectorOf({
+              mount,
+              connectorName: identity.name,
+              connectOptions,
+              hasPermissions,
+              attached,
+              maybeOrgSshPublicKey,
+              usedByItems: usedByItemsOf(`${mount}:${attached.connection}`),
+            }),
           );
           for (const kind of [...new Set(types.map(({ provider }) => provider))]) {
             const listed: GroupedConnector = {
@@ -461,7 +567,7 @@ export const signInFunctions = (
               }),
               connectOptions: appOptions,
               resourceTypes: [...new Set(types.filter(({ provider }) => provider === kind).map(({ type }) => type))].sort(),
-              resourcePermissions,
+              resourcePermissions: enrichedResourcePermissions,
               connections,
             };
             const category = Option.getOrElse(Option.fromUndefinedOr(categories.get(kind)), (): Category => ({ kind, name: kindName(kind), connectors: [] }));

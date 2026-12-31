@@ -57,9 +57,28 @@ describe("what a person is told", () => {
           connect: NULL,
           connectOptions: githubIdentity.signIn.options.map(({ declaration, ...option }) => ({ ...option, ...declaration })),
           schemaAvailable: true,
-          providers: [{ provider: "git-host", resourceTypes: [{ ...resourceType("repository", "repositories"), neededFor: ["Organization repository"] }] }],
+          providers: [
+            {
+              provider: "git-host",
+              resourceTypes: [
+                {
+                  ...resourceType("repository", "repositories"),
+                  neededFor: ["Organization repository"],
+                  neededBy: { workflows: [], repositories: ["Organization repository"] },
+                },
+              ],
+            },
+          ],
           connections: [
-            { ...connection, id: "gh-1", account: { id: "id-gh-1", name: "name-gh-1" }, expiresAt: 1_900_000_000_000, enabled: [repository], usedBy: [] },
+            {
+              ...connection,
+              id: "gh-1",
+              canonicalId: "account.id-gh-1",
+              account: { id: "id-gh-1", name: "name-gh-1" },
+              expiresAt: 1_900_000_000_000,
+              enabled: [repository],
+              usedBy: [],
+            },
           ],
         },
       ],
@@ -261,6 +280,7 @@ describe("what a person is told", () => {
       parent: NULL,
       operations: [],
       neededFor: [],
+      neededBy: { workflows: [], repositories: [] },
     });
     const server = await start({ ...withMaple({ ...maple, types, maybeSchema }), installed: [MAPLE] });
     expect(await server.owner.discover()).toMatchObject({
@@ -275,6 +295,101 @@ describe("what a person is told", () => {
       ],
       defaults: { observability: { ref: "maple.m-1" }, alerting: { ref: "maple.m-1" } },
     });
+  });
+
+  test("forwards permissionCapabilities, neededBy, canonicalId, and 0.34 option metadata on discover", async () => {
+    const liveOptions = [
+      {
+        id: "personal-account",
+        label: "Personal account",
+        description: "Personal OAuth",
+        signInHost: "github.com",
+        inputs: [],
+        steps: [{ kind: "device-code" }, { kind: "done" }],
+        setupSteps: [{ _tag: "OrganizationSshKey", step: "ssh-key", canAutomate: true, methods: ["personal-account"] }],
+      },
+      {
+        id: "jive-app",
+        label: "Jive GitHub App",
+        description: "App install",
+        canonicalType: "github-app",
+        signInHost: "github.com",
+        deviceCodeHasUserCode: false,
+        inputs: [],
+        steps: [{ kind: "device-code" }, { kind: "done" }],
+      },
+    ];
+    const capabilities = { read: ["Read repositories"], write: ["Push commits"] };
+    const githubConnector = connector(GITHUB);
+    const git = resourceProvider(gitHost);
+    const siteRepo = git.resource("repository", { connector: githubConnector, id: "jive-sh/site" }, RESOURCE_METADATA_DEFAULTS);
+    const running = await start({
+      ...SERVER,
+      installed: [GITHUB, MAPLE],
+      settings: { ...SERVER.settings, declaredResources: [siteRepo] },
+      connectors: {
+        ...SERVER.connectors,
+        github: {
+          ...SERVER.connectors.github,
+          maybeOptions: Option.some(() => liveOptions),
+          maybeSchema: Option.some(() => [
+            {
+              provider: "git-host",
+              resourceTypes: [{ ...resourceType("repository", "repositories"), permissionCapabilities: capabilities }],
+            },
+          ]),
+          accounts: [
+            { ...account("gh-1"), method: "personal-account" },
+            { ...account("gh-2"), method: "jive-app" },
+          ],
+        },
+      },
+    });
+
+    const discovered = await running.owner.discover();
+    expect(discovered).toMatchObject({
+      status: "discovered",
+      connectors: [
+        {
+          connector: "github",
+          connectOptions: liveOptions,
+          providers: [
+            {
+              provider: "git-host",
+              resourceTypes: [
+                {
+                  name: "repository",
+                  permissionCapabilities: capabilities,
+                  neededFor: ["Organization repository"],
+                  neededBy: { workflows: [], repositories: ["jive-sh/site", "Organization repository"] },
+                },
+              ],
+            },
+          ],
+          connections: [
+            { id: "gh-1", method: "personal-account", canonicalId: "personal-account.id-gh-1" },
+            { id: "gh-2", method: "jive-app", canonicalId: "github-app.id-gh-2" },
+          ],
+        },
+        {
+          connector: "maple",
+          providers: [
+            {
+              provider: "observability",
+              resourceTypes: [
+                { name: "monitor", neededFor: [], neededBy: { workflows: [], repositories: [] } },
+                { name: "metric", neededFor: [], neededBy: { workflows: [], repositories: [] } },
+              ],
+            },
+          ],
+          connections: [
+            { id: "m-1", canonicalId: "account.id-m-1" },
+            { id: "m-2", canonicalId: "account.id-m-2" },
+          ],
+        },
+      ],
+    });
+    expect(discovered).not.toHaveProperty("connectors.1.providers.0.resourceTypes.0.permissionCapabilities");
   });
 });
 

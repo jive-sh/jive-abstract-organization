@@ -175,6 +175,7 @@ export const cliFunctions = (
           }
           return await discoverFor(ctx, who.caller, await readStoredCliState(ctx.db, organization), {
             workflows: input.workflows,
+            declaredResources: who.caller.kind === "person" ? input.declaredResources : [],
             knownRepositories,
             repositoryAccounts,
             hasRepositoryAccounts: Option.isSome(maybeRepositoryAccounts),

@@ -269,7 +269,7 @@ export {
   type PendingGitHostHandoffTarget,
   type PendingHandoffImport,
 } from "./connectors/handoff";
-export { ORGANIZATION_REPOSITORY_LABEL } from "./connectors/usage";
+export { neededByValidator, ORGANIZATION_REPOSITORY_LABEL, type NeededBy } from "./connectors/usage";
 export { connectorGroupsValidator, signInResultValidator } from "./connectors/sign-in";
 export {
   completeSetupStepResultValidator,
