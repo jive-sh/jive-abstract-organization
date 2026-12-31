@@ -713,7 +713,7 @@ describe("a binding whose provider pins a permission", () => {
   const pinning: CliRun = { ...CLI_RUN, functionSpec: specOf([PIN_EXPORT, BIND_EXPORT]) };
   const answer = (more: object) => JSON.stringify([{ workflow: "review", resource: "source", ...more }]);
   const read = answer({ status: "read", provider: "git-host", immutableId: "1515672628" });
-  const PINNED_JSON = `{"workflow":"review","bindings":[{"resource":"source","immutableId":"1515672628","connection":"gitHostGithub:second","instance":"acme/repo"}]}`;
+  const PINNED_JSON = SOURCE_BINDING_JSON.replace(`"resource":"source",`, `"resource":"source","immutableId":"1515672628",`);
 
   test("is bound with the immutable id its connector answered, read before anything is bound, without the compute launcher", async () => {
     const asked = `{"workflow":"review","resource":"source","connection":"gitHostGithub:second","instance":"acme/repo"`;
