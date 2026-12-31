@@ -1,4 +1,5 @@
 import type { OrganizationWorkflow } from "@jive-sh/workflow-platform";
+import { v, type Infer } from "convex/values";
 import { Array, Option } from "effect";
 import { ORGANIZATION_REQUIRED_RESOURCES } from "../required-resources";
 import type { SourceRepository } from "../dependencies/source-repository";
@@ -76,12 +77,24 @@ export interface ConnectionUsageTarget {
   }>;
 }
 
-/**
- * Derives human-readable consumer labels currently using each active `connectionId`: live workflow `resourceBindings`,
- * explicit `connectorRepositoryBindings`, pinned `repositoryAccounts`, and the active connection serving the
- * organization's deploying repository when no explicit pin overrides it.
- */
-export const usedByConnection = (input: {
+export const usedByItem = v.union(
+  v.object({
+    kind: v.literal("workflow"),
+    label: v.string(),
+    workflow: v.string(),
+  }),
+  v.object({
+    kind: v.literal("repository"),
+    label: v.string(),
+    repository: v.string(),
+    url: v.optional(v.string()),
+  }),
+);
+export type UsedByItem = Readonly<Infer<typeof usedByItem>>;
+
+const repositorySlug = /^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/;
+
+interface ConnectionUsage {
   readonly installed: ReadonlyArray<InstalledConnector>;
   readonly connections: ReadonlyArray<ConnectionUsageTarget>;
   readonly workflowResourceBindings: ReadonlyArray<{
@@ -105,36 +118,57 @@ export const usedByConnection = (input: {
   }>;
   readonly hasRepositoryAccounts: boolean;
   readonly maybeSourceRepository: Option.Option<SourceRepository>;
-}): ((connectionId: string) => Array<string>) => {
-  const byConnection = new Map<string, Set<string>>();
-  const activeIds = new Set(input.connections.map(({ connectionId }) => connectionId));
-  const priorityLabels = ORGANIZATION_REQUIRED_RESOURCES.map(requiredResourceLabel);
+}
 
-  const record = (connectionId: string, label: string) => {
-    const maybeExisting = Option.fromUndefinedOr(byConnection.get(connectionId));
-    const bucket = Option.getOrElse(maybeExisting, () => new Set<string>());
-    bucket.add(label);
+/** Resolve live bindings, account pins and the deploying repository once for both connector queries. */
+export const usedByItemsConnection = (input: ConnectionUsage): ((connectionId: string) => Array<UsedByItem>) => {
+  const byConnection = new Map<string, Map<string, UsedByItem>>();
+  const activeIds = new Set(input.connections.map(({ connectionId }) => connectionId));
+
+  const record = (connectionId: string, item: UsedByItem) => {
+    const bucket = Option.getOrElse(Option.fromUndefinedOr(byConnection.get(connectionId)), () => new Map<string, UsedByItem>());
+    bucket.set(`${item.kind}:${item.label.toLowerCase()}`, item);
     byConnection.set(connectionId, bucket);
   };
+  const recordWorkflow = (connectionId: string, workflow: string) => record(connectionId, { kind: "workflow", label: workflow, workflow });
+  const recordRepository = (connectionId: string, repository: string, label = repository) =>
+    record(connectionId, {
+      kind: "repository",
+      label,
+      repository,
+      ...(repositorySlug.test(repository) ? { url: `https://github.com/${repository}` } : {}),
+    });
 
+  const { maybeSourceRepository } = input;
   const isSourceRepoScope = (scopeId: string): boolean =>
-    Option.exists(input.maybeSourceRepository, (source) => scopeId === source.immutableId || scopeId.toLowerCase() === source.id);
-  const isSourceRepoId = (repositoryId: string): boolean => Option.exists(input.maybeSourceRepository, (source) => repositoryId === source.immutableId);
+    Option.exists(maybeSourceRepository, (source) => scopeId === source.immutableId || scopeId.toLowerCase() === source.id);
 
   for (const binding of input.workflowResourceBindings) {
-    record(binding.connection, binding.workflow);
+    recordWorkflow(binding.connection, binding.workflow);
   }
-  for (const binding of input.cliBindings) {
-    const label = binding.scopeKind === "workflow" ? binding.scopeId : isSourceRepoScope(binding.scopeId) ? ORGANIZATION_REPOSITORY_LABEL : binding.scopeId;
-    record(binding.connectionId, label);
+  const byId = new Map(input.repositoryAccounts.map(({ id, name }) => [id, name]));
+  const byName = new Map(input.repositoryAccounts.map(({ name }) => [name.toLowerCase(), name]));
+  for (const { scopeKind, scopeId, connectionId } of input.cliBindings) {
+    if (scopeKind === "workflow") {
+      recordWorkflow(connectionId, scopeId);
+    } else if (Option.isSome(maybeSourceRepository) && isSourceRepoScope(scopeId)) {
+      recordRepository(connectionId, maybeSourceRepository.value.id, ORGANIZATION_REPOSITORY_LABEL);
+    } else {
+      const maybeName = Option.orElse(Option.fromUndefinedOr(byId.get(scopeId)), () => Option.fromUndefinedOr(byName.get(scopeId.toLowerCase())));
+      if (Option.isSome(maybeName)) recordRepository(connectionId, maybeName.value);
+      else if (repositorySlug.test(scopeId)) recordRepository(connectionId, scopeId);
+    }
   }
-  for (const repository of input.repositoryAccounts) {
-    if (Option.isSome(repository.connectionId)) {
-      record(repository.connectionId.value, isSourceRepoId(repository.id) ? ORGANIZATION_REPOSITORY_LABEL : repository.name);
+  for (const { id, name, connectionId } of input.repositoryAccounts) {
+    if (Option.isNone(connectionId)) continue;
+    if (Option.isSome(maybeSourceRepository) && id === maybeSourceRepository.value.immutableId) {
+      recordRepository(connectionId.value, maybeSourceRepository.value.id, ORGANIZATION_REPOSITORY_LABEL);
+    } else {
+      recordRepository(connectionId.value, name);
     }
   }
 
-  if (Option.isSome(input.maybeSourceRepository) && !input.hasRepositoryAccounts) {
+  if (Option.isSome(maybeSourceRepository) && !input.hasRepositoryAccounts) {
     const activeMounts = new Set(input.connections.map(({ mount }) => mount));
     const replacedMounts = new Set(
       input.installed.flatMap((connector) => (activeMounts.has(connector.mount) ? connector.movesFrom.map(({ mount }) => mount) : [])),
@@ -160,13 +194,21 @@ export const usedByConnection = (input: {
         (choice) => Array.findFirst(eligible, ({ connectionId }) => connectionId === choice.connectionId),
       );
       const maybeServing = Option.orElse(maybeConfiguredDefault, () => (eligible.length === 1 ? Array.head(eligible) : Option.none()));
-      if (Option.isSome(maybeServing)) record(maybeServing.value.connectionId, requiredResourceLabel(required));
+      if (Option.isSome(maybeServing)) recordRepository(maybeServing.value.connectionId, maybeSourceRepository.value.id, requiredResourceLabel(required));
     }
   }
 
-  return (connectionId: string): Array<string> =>
+  return (connectionId) =>
     Option.match(Option.fromUndefinedOr(byConnection.get(connectionId)), {
       onNone: () => [],
-      onSome: (labels) => orderLabels(labels, priorityLabels),
+      onSome: (items) =>
+        [...items.values()].sort(
+          (a, b) => Number(b.label === ORGANIZATION_REPOSITORY_LABEL) - Number(a.label === ORGANIZATION_REPOSITORY_LABEL) || a.label.localeCompare(b.label),
+        ),
     });
+};
+
+export const usedByConnection = (input: ConnectionUsage): ((connectionId: string) => Array<string>) => {
+  const itemsOf = usedByItemsConnection(input);
+  return (connectionId) => itemsOf(connectionId).map(({ label }) => label);
 };

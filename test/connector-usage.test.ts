@@ -211,6 +211,19 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
                 {
                   connectionId: "github:gh-1",
                   usedBy: ["Organization repository", "skillRefinement"],
+                  usedByItems: [
+                    {
+                      kind: "repository",
+                      label: "Organization repository",
+                      repository: "jive-sh/organization",
+                      url: "https://github.com/jive-sh/organization",
+                    },
+                    {
+                      kind: "workflow",
+                      label: "skillRefinement",
+                      workflow: "skillRefinement",
+                    },
+                  ],
                 },
                 { connectionId: "github:gh-unused", usedBy: [] },
               ],
@@ -398,8 +411,28 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
         }),
       },
       connectors: { ...SERVER.connectors, github: multiProviderGithub },
+      maybeRows: Option.some({
+        ...NO_ROWS,
+        connectorRepositoryBindings: [
+          {
+            organization: ORGANIZATION,
+            scopeKind: "repository",
+            scopeId: "42",
+            provider: "git-host",
+            connectionId: "github:gh-unused",
+            updatedAt: 0,
+          },
+        ],
+      }),
     };
     const running = await start(server);
+    expect(await running.owner.discover()).toMatchObject({
+      connectors: [
+        {
+          connections: [{ usedBy: ["Organization repository"] }, { usedBy: ["jive-sh/site"] }],
+        },
+      ],
+    });
     expect(
       await running.app.query(makeFunctionReference<"query">("connectors:groups"), {
         sessionToken: await seedSyncedCallerToken(running.app.run, owner, owner.organization),

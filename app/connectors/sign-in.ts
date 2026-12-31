@@ -38,7 +38,7 @@ import type { InstalledConnector } from "./inventory";
 import { passkeySetupOf, passkeySetupValidator, SetupStep } from "./passkey";
 import { signInReachOf } from "./reach";
 import type { RepositoryAccounts } from "./repository-accounts";
-import { neededForByResource, usedByConnection, type ConnectionUsageTarget } from "./usage";
+import { neededForByResource, usedByItem, usedByItemsConnection, type ConnectionUsageTarget, type UsedByItem } from "./usage";
 
 /**
  * THE APP'S CONNECTORS FLOW on the organization's own server, for a person whose access token Jive's server signed: the
@@ -90,6 +90,7 @@ const linkedConnector = v.object({
   enabled: v.array(requestedResource),
   /** Human-readable consumer labels (e.g. `"Organization repository"`, workflow names) currently bound to this connection. */
   usedBy: v.array(v.string()),
+  usedByItems: v.optional(v.array(usedByItem)),
   /** Whether the account works, as its connector says. Absent for a connector older than jive-abstract-connector 0.14.0, which says nothing. */
   status: v.optional(accountStatus),
   /** What a person does at the connector's own system after signing in, and whether it is done. */
@@ -171,7 +172,7 @@ const linkedConnectorOf = (
   mount: string,
   { connection, account, method, resources, status, setup }: typeof AttachedAccount.Type,
   maybeOrgSshPublicKey: Option.Option<string>,
-  usedBy: Array<string>,
+  usedByItems: Array<UsedByItem>,
 ): LinkedConnector => {
   const maybeSetup = Option.map(Option.filter(setup, Array.isReadonlyArrayNonEmpty), (steps) =>
     steps.map((step) => (step._tag === "OrganizationSshKey" && Option.isNone(step.sshPublicKey) ? { ...step, sshPublicKey: maybeOrgSshPublicKey } : step)),
@@ -181,7 +182,8 @@ const linkedConnectorOf = (
     accountName: account.name,
     ...encodeUnknownResources({ resources: Option.none() }),
     enabled: [...Option.getOrElse(resources, () => [])],
-    usedBy,
+    usedBy: usedByItems.map(({ label }) => label),
+    usedByItems,
     ...Record.getSomes({ method }),
     ...Record.getSomes({ status }),
     ...Record.getSomes({
@@ -423,7 +425,7 @@ export const signInFunctions = (
           });
         }
 
-        const usedByOf = usedByConnection({
+        const usedByItemsOf = usedByItemsConnection({
           installed: input.installed,
           connections: usageTargets,
           workflowResourceBindings: state.workflowResourceBindings,
@@ -439,7 +441,9 @@ export const signInFunctions = (
           const { mount, identity } = connector;
           const appOptions = connectOptions.filter(signsInHere);
           const maybeConnect = Option.filter(singleDeclarationOf(connectOptions), signsInHere);
-          const connections = accounts.map((account) => linkedConnectorOf(mount, account, maybeOrgSshPublicKey, usedByOf(`${mount}:${account.connection}`)));
+          const connections = accounts.map((account) =>
+            linkedConnectorOf(mount, account, maybeOrgSshPublicKey, usedByItemsOf(`${mount}:${account.connection}`)),
+          );
           for (const kind of [...new Set(types.map(({ provider }) => provider))]) {
             const listed: GroupedConnector = {
               ...Record.getSomes({ repositories: maybeRepositories }),

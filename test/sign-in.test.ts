@@ -293,7 +293,7 @@ describe("the organization's connectors, grouped", () => {
             ],
             resourceTypes: ["organization", "repository"],
             resourcePermissions: [],
-            connections: [{ connectionId: "gitHostGithub:g1", accountName: "alex-gh", resources: NULL, enabled: [repository], usedBy: [] }],
+            connections: [{ connectionId: "gitHostGithub:g1", accountName: "alex-gh", resources: NULL, enabled: [repository], usedBy: [], usedByItems: [] }],
           },
         ],
       },
