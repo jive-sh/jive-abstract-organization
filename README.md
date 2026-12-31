@@ -135,7 +135,8 @@ identity or a missing argument cannot authorize a request. Keep GitHub Actions j
   `package.schema.json` up to date via `runDevServer`), and `jive-organization bootstrap` (initializes a fresh Convex
   deployment from the published template).
 - Reusable audit phases and lint extensions exported from the package root (`organizationDefinitionAuditPhase`,
-  `generatedConvexTypecheckPhase`, `convexScansLintExtension`) for composing onto `defineAuditCommand`.
+  `generatedConvexTypecheckPhase`, `localDeployTestAuditPhase`, `convexScansLintExtension`) for composing onto
+  `defineAuditCommand`.
 - For `convex.config.ts`:
   - `connectorAppEnv(components)` derives the Convex app's environment declaration
     (`defineApp({ env: connectorAppEnv(components) })`) from each mounted connector's `manifest`
@@ -1332,7 +1333,7 @@ against `PackageJsonSchema` (requiring exact `"$schema": "./package.schema.json"
 exists and matches the rendered Draft-07 schema, delegates
 [jive-abstract-library's audit](https://github.com/jive-sh/jive-abstract-library#the-shared-lint-and-format-settings)
 (the type check, the test files a change can affect, `renovate.json`, the lint that bans `null` and `undefined`,
-type-aware lint, and the format check, forwarding `--all` as `JIVE_AUDIT_FULL=1`), and runs three scoped domain checks
+type-aware lint, and the format check, forwarding `--all` as `JIVE_AUDIT_FULL=1`), and runs four scoped domain checks
 via `AuditContext`:
 
 - `generatedConvexTypecheckPhase` (`audit:generated-convex-typecheck`): for declarative organizations (`src/index.ts`),
@@ -1345,6 +1346,10 @@ via `AuditContext`:
 - `organizationDefinitionAuditPhase` (`audit:organization-definition`): validates `organizationDefinition` in
   `src/index.ts` (or legacy `src/convex/organizationDefinition.ts`) against `jive.organization.name`. Skipped on scoped
   audits when neither `package.json` nor non-test `src/` files are affected.
+- `localDeployTestAuditPhase` (`audit:local-deploy-test`): when `test/deploy.local.ts` is present, starts a fresh
+  anonymous local Convex backend on `127.0.0.1` using ephemeral ports, runs `bun test ./test/deploy.local.ts`, and stops
+  the backend cleanly even on failure. Skipped when `test/deploy.local.ts` is absent or on scoped audits where no
+  organization source, Convex config, or deploy-test files are affected.
 
 Every check runs whatever the others find, and the audit ends by listing each that failed. Pass `--all` (or set
 `JIVE_AUDIT_FULL=1`) to force every check and phase to run regardless of git diff. The template is set up for it. An
@@ -1365,8 +1370,9 @@ organization made earlier needs:
 - **neither `bun test` nor `jive-library cicd audit` in its own `jive:cicd:audit` script**, or its checks run twice. The
   audit runs every test file `bun test` finds. A check of another kind runs after it:
   `"jive:cicd:audit": "jive-organization cicd audit && bash ci/check.test.sh"`.
-- **a name `bun test` doesn't find for a test that needs a server**, since the audit starts none. The template's
-  `test/deploy.local.ts` is one. It runs by its path, with `bun test ./test/deploy.local.ts`, once `convex dev` runs.
+- **a name `bun test` doesn't find for a test that needs a server**, such as the template's `test/deploy.local.ts`.
+  `localDeployTestAuditPhase` runs `test/deploy.local.ts` against a fresh local Convex backend on `127.0.0.1` and stops
+  it afterward, while keeping ordinary `bun test` runs independent of any running server.
 
 ### Generic organization resource wiring and deploy-time `setup`
 
