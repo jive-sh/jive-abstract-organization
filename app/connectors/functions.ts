@@ -12,7 +12,7 @@ import {
   type QueryBuilder,
   type SchemaDefinition,
 } from "convex/server";
-import { v } from "convex/values";
+import { v, type Infer } from "convex/values";
 import { Array, Option, Predicate, Record, Schema } from "effect";
 import { sealCredential } from "jive-abstract-connector";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
@@ -32,7 +32,8 @@ import { TWO_FACTOR_DEFAULTS, enforceResolvedActionTwoFactor, extractInstanceFro
 import { callerArgument, callerOfCall } from "./caller";
 import { cliFunctions } from "./cli";
 import { DEFAULT_CONNECTORS_MODULE, DEFAULT_DEPENDENCIES_MODULE } from "./cli-tables";
-import { componentFunction } from "./component-function";
+import { componentFunction, findComponentFunction } from "./component-function";
+import { ProvidedTypes } from "./connection-answers";
 import { connectionMoveFunctions } from "./connection-moves";
 import { reconcileDeclaredResources } from "./declared-resources";
 import { handoffFunctions } from "./handoff";
@@ -55,6 +56,23 @@ const internalQuery: QueryBuilder<GenericDataModel, "internal"> = internalQueryG
 
 const refused = (reason: string) => ({ status: "refused" as const, reason });
 const encodeIdToken = Schema.encodeSync(Schema.Struct({ idToken: Schema.OptionFromNullOr(Schema.String) }));
+
+/** One connector mount's read-back answer from `connectors:readback`. */
+export const connectorReadbackEntryValidator = v.union(
+  v.object({
+    status: v.literal("ok"),
+    mount: v.string(),
+    system: v.string(),
+    types: v.array(v.object({ provider: v.string(), type: v.string() })),
+  }),
+  v.object({
+    status: v.literal("failed"),
+    mount: v.string(),
+    system: v.string(),
+    reason: v.string(),
+  }),
+);
+export type ConnectorReadbackEntry = Infer<typeof connectorReadbackEntryValidator>;
 
 /** What an organization's app may say of its connectors beside their list. `CONNECTOR_DEFAULTS` is what one says that says nothing. */
 export interface ConnectorSettings extends TeamAuthSettings, TwoFactorSettings {
@@ -348,6 +366,42 @@ export const connectorFunctions = (
         return Array.fromOption(maybeSite).flatMap((site) =>
           compute.map(({ identity }) => ({ name: "WORKER_REPORT_URL", value: `${site.replace(/\/+$/, "")}${workerReportPath(identity.system)}` })),
         );
+      },
+    }),
+    /**
+     * Reads back every installed connector mount after a deploy by querying its `connection:types`.
+     * Reads zero database documents and runs as an internal action so a scoped deploy key can invoke it directly
+     * and each mount's component query runs under its own execution limit.
+     */
+    readback: internalAction({
+      args: {},
+      returns: v.array(connectorReadbackEntryValidator),
+      handler: async (ctx) => {
+        const results: Array<ConnectorReadbackEntry> = [];
+        for (const { mount, identity } of input.installed) {
+          const maybeTypes = findComponentFunction<"query">(components, { mount, module: "connection", name: "types" });
+          if (Option.isNone(maybeTypes)) {
+            results.push({ status: "failed", mount, system: identity.system, reason: "connection:types is not mounted" });
+            continue;
+          }
+          try {
+            const raw = await ctx.runQuery(maybeTypes.value, {});
+            const maybeDecoded = Schema.decodeUnknownOption(ProvidedTypes)(raw);
+            if (Option.isNone(maybeDecoded)) {
+              results.push({ status: "failed", mount, system: identity.system, reason: "connection:types returned an unreadable response" });
+              continue;
+            }
+            results.push({
+              status: "ok",
+              mount,
+              system: identity.system,
+              types: maybeDecoded.value.map(({ provider, type }) => ({ provider, type })),
+            });
+          } catch {
+            results.push({ status: "failed", mount, system: identity.system, reason: "connection:types did not answer" });
+          }
+        }
+        return results;
       },
     }),
     /**

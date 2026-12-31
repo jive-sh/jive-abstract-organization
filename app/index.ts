@@ -157,7 +157,13 @@ export {
 } from "./dependencies/index";
 export { lockCallback } from "./dependencies/lock-callback";
 export { PREPARATION_CALLBACK } from "./dependencies/lock-preparation";
-export { CONNECTOR_DEFAULTS, connectorFunctions, type ConnectorSettings } from "./connectors/functions";
+export {
+  CONNECTOR_DEFAULTS,
+  connectorFunctions,
+  connectorReadbackEntryValidator,
+  type ConnectorReadbackEntry,
+  type ConnectorSettings,
+} from "./connectors/functions";
 export {
   CONNECTOR_INVOCATION_COUNT_METRIC,
   CONNECTOR_INVOCATION_DURATION_METRIC,

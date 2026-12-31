@@ -15,7 +15,14 @@ export {
   type DuplicateAbstractFinding,
   type DuplicateAbstractSource,
 } from "./deploy/duplicate-abstracts";
-export { ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS, type DeploymentTarget, type DeploySetup } from "./deploy/convex-deployer";
+export {
+  ConvexCliDeployer,
+  DEPLOY_SETUP_DEFAULTS,
+  type DeploymentTarget,
+  type DeploySetup,
+  type ExpectedConnector,
+  type ExpectedWorkflow,
+} from "./deploy/convex-deployer";
 export { OrganizationSchema, PackageJsonSchema, type OrganizationConfig, type PackageJson } from "./deploy/manifest";
 export {
   CONNECTORS_ON_ACTION,

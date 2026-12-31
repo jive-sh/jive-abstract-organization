@@ -72,6 +72,7 @@ const workflowEntries = Array.isArray(def.workflows)
       return {
         name: w.name,
         packageName: pkg.present && pkg.value && typeof pkg.value.name === "string" ? pkg.value.name : "",
+        packageVersion: pkg.present && pkg.value && typeof pkg.value.version === "string" ? pkg.value.version : "",
         review:
           rev.present && rev.value && typeof rev.value.step === "string"
             ? {
@@ -429,7 +430,9 @@ const ExtractOutputSchema = Schema.Union([
       name: Schema.String,
       connectors: Schema.Array(ExtractedConnectorSchema),
       workflowNames: Schema.Array(Schema.String),
-      workflowEntries: Schema.Array(Schema.Struct({ name: Schema.String, packageName: Schema.String, review: WorkflowReviewOptSchema })),
+      workflowEntries: Schema.Array(
+        Schema.Struct({ name: Schema.String, packageName: Schema.String, packageVersion: Schema.String, review: WorkflowReviewOptSchema }),
+      ),
       resources: Schema.Array(ExtractedResourceSchema),
       teams: Schema.Array(ExtractedTeamSchema),
       twoFactorRules: Schema.Array(ExtractedTwoFactorRuleSchema),
@@ -504,12 +507,20 @@ const removeStaleGeneratedFiles = (convexDir: string, keepRelativePaths: Readonl
   walk(convexDir);
 };
 
+/** One workflow an organization installs, with the package name and version its definition declares. */
+export interface InstalledWorkflowSpec {
+  readonly name: string;
+  readonly maybePackage: Option.Option<{ readonly name: string; readonly version: string }>;
+}
+
 export interface BuiltOrganization {
   readonly generated: boolean;
   readonly outputDirectory: string;
   readonly fileCount: number;
   /** The connectors `src/index.ts` installs, by mount and the system each connects to: none for a legacy organization. */
   readonly connectors: ReadonlyArray<InstalledConnectorName>;
+  /** The workflows `src/index.ts` installs, with each definition's pinned package provenance: none for a legacy organization. */
+  readonly workflows: ReadonlyArray<InstalledWorkflowSpec>;
 }
 
 /** The system a connector's identity names, which a named resource's `<connector>.<connection id>` names it by. */
@@ -544,7 +555,7 @@ export const buildOrganization = (input: {
     const entrypoint = resolve(input.root, ORGANIZATION_ENTRYPOINT_PATH);
     const distDir = resolve(input.root, GENERATED_DIST_DIRECTORY);
     if (!existsSync(entrypoint)) {
-      return { generated: false, outputDirectory: input.root, fileCount: 0, connectors: [] };
+      return { generated: false, outputDirectory: input.root, fileCount: 0, connectors: [], workflows: [] };
     }
     const url = pathToFileURL(entrypoint).href;
     const result = yield* runCommand({
@@ -751,5 +762,12 @@ export const buildOrganization = (input: {
     const installed = extracted.connectors.flatMap(({ mount, identity }) =>
       Option.match(Schema.decodeUnknownOption(ConnectorSystem)(identity), { onNone: () => [], onSome: ({ system }) => [{ mount, system }] }),
     );
-    return { generated: true, outputDirectory: distDir, fileCount: writtenPaths.size, connectors: installed };
+    const workflows: ReadonlyArray<InstalledWorkflowSpec> = extracted.workflowEntries.map((entry) => ({
+      name: entry.name,
+      maybePackage:
+        entry.packageName.trim() !== "" && entry.packageVersion.trim() !== ""
+          ? Option.some({ name: entry.packageName, version: entry.packageVersion })
+          : Option.none(),
+    }));
+    return { generated: true, outputDirectory: distDir, fileCount: writtenPaths.size, connectors: installed, workflows };
   });

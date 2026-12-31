@@ -326,6 +326,8 @@ export const cicd = {
             bindings: bindings.success,
             setupResources: resolveDeploySetupPlan(config),
             connect: fromVariables,
+            connectors: built.connectors,
+            workflows: built.workflows,
           }),
         ),
         Effect.provide(services),
