@@ -26,6 +26,7 @@ import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci
 import { resourceTables } from "@jive-sh/workflow-platform";
 import { buildJob, deployJob, GITHUB_OWNER_ID, member, NULL, ORGANIZATION, owner, pullRequestJob, STRANGERS } from "./callers";
 import {
+  account,
   alias,
   chosenDefault,
   DATADOG,
@@ -259,7 +260,7 @@ describe("which connection it runs on", () => {
         settings: {
           ...SERVER.settings,
           maybeRepositoryAccounts: Option.some({
-            supportsMultipleAccounts: () => false,
+            supportsMultipleAccounts: () => true,
             knownRepositories: unused,
             list: unused,
             observeJob: unused,
@@ -933,5 +934,54 @@ describe("CI telemetry single-call grant on observability.metric ingestBatch (id
       args: { namespace: "cicd" },
     });
     expect(ownerAfterGrant).toMatchObject({ status: "answered", result: { status: "listed", metrics: [] } });
+  });
+});
+
+describe("what a job's call reads of the accounts of the connector it runs on", () => {
+  const TELEMETRY = { provider: "observability", resource: "metric", action: "ingestBatch", args: { id: "cicd", metrics: [] } };
+  /** An organization that keeps its own repository accounts, with no Datadog and Maple's accounts as given. */
+  const keeping = (additionalAccountMounts: ReadonlyArray<string>, ...connections: ReadonlyArray<string>): Server => ({
+    ...withMaple({ ...maple, accounts: connections.map((connection) => account(connection)) }),
+    installed: [GITHUB, MAPLE],
+    maybeAdditionalAccountMounts: Option.some(additionalAccountMounts),
+  });
+  /** One telemetry batch as a deploy job sends it, and what it asked, read and remembered. */
+  const send = async (server: Server) => {
+    const { as, app, calls, reads } = await start(server);
+    const answer = await as(Option.some(deployJob)).act("on", TELEMETRY);
+    const remembered = await app.run(({ db }) => db.query("automationRepositories").withIndex("by_creation_time").take(16));
+    return {
+      answer,
+      asked: calls.map(({ mount, name }) => ({ mount, name })),
+      accountReads: reads.filter(({ mount }) => mount === MAPLE.mount).length,
+      remembered: remembered.map(({ id, name }) => ({ id, name })),
+    };
+  };
+  const SINGLE_CALL_GRANT = [
+    { mount: MAPLE.mount, name: "allow" },
+    { mount: MAPLE.mount, name: "metrics.ingestBatch" },
+    { mount: MAPLE.mount, name: "allow" },
+  ];
+  const JOB_REPOSITORY = [{ id: "42", name: "jive-sh/jive" }];
+
+  test.each([
+    { name: "its sole account, as the repository's", connections: ["m-1"], answer: answered(PROD, "binding") },
+    { name: "the default while it has two", connections: ["m-1", "m-2"], answer: answered(PROD, "default") },
+  ])("is the catalog's alone for a connector whose repositories all use one account: $name", async ({ connections, answer }) => {
+    expect(await send(keeping([GITHUB.mount], ...connections))).toEqual({
+      answer,
+      asked: SINGLE_CALL_GRANT,
+      accountReads: 1,
+      remembered: JOB_REPOSITORY,
+    });
+  });
+
+  test("is read again where a repository can keep its own account of the connector", async () => {
+    expect(await send(keeping([GITHUB.mount, MAPLE.mount], "m-1"))).toEqual({
+      answer: answered(PROD, "binding"),
+      asked: SINGLE_CALL_GRANT,
+      accountReads: 2,
+      remembered: JOB_REPOSITORY,
+    });
   });
 });
