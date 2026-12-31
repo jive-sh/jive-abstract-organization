@@ -22,6 +22,7 @@ import type { InstalledConnector } from "./inventory";
 import { findSoleAccount, type RepositoryAccounts } from "./repository-accounts";
 import { resourceFunctionOf } from "./resource-function";
 import { withSingleGrant } from "./single-grant";
+import { NOOP_CONNECTOR_TELEMETRY_EMITTER, type ConnectorInvocationOutcome, type ConnectorTelemetryEmitter } from "./telemetry";
 
 const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric;
 
@@ -95,6 +96,7 @@ export const onFunction = (
       readonly module: string;
       readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
     },
+  emitTelemetry: ConnectorTelemetryEmitter = NOOP_CONNECTOR_TELEMETRY_EMITTER,
 ) => {
   const { organization, components } = input;
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
@@ -243,116 +245,156 @@ export const onFunction = (
       return refused("CI metric telemetry is temporarily paused.");
     }
 
-    const chosen = await choose(ctx, request, who.caller);
-    if (Result.isFailure(chosen)) return refused(chosen.failure);
-    const {
-      connection: { connector, componentConnection, connectionId, id, ref, maybeProviders },
-      source,
-    } = chosen.success;
-    const { system } = connector.identity;
-    const connection: ResolvedConnection = { ref, connector: system, id, mount: connector.mount, connectionId, source };
-    const refusedOn = (reason: string): OnResult => ({ status: "refused", reason, connection });
-
-    if (Option.isNone(maybeProviders))
-      return refusedOn(`Connector ${system} does not expose connection.schema; upgrade it to jive-abstract-connector 0.12.0 or later.`);
-    const maybeType = Option.flatMap(
-      Array.findFirst(maybeProviders.value, (one) => one.provider === provider),
-      ({ resourceTypes }) => Array.findFirst(resourceTypes, ({ name }) => name === resource),
-    );
-    if (Option.isNone(maybeType)) return refusedOn(`Connector ${system} does not provide ${provider}.${resource}.`);
-    const { module, operations } = maybeType.value;
-    const { action: name } = request;
-    if (!STANDARD_CRUD_ACTIONS.has(name) && !operations.some((one) => one.name === name))
-      return refusedOn(`${provider}.${resource} has no action ${name} on ${system}.`);
-
-    const target = await resourceFunctionOf({
-      findAddress: () => Promise.resolve(Option.some({ connector, componentConnection })),
-      components,
-      module,
-      function: name,
-      args: request.args,
-    });
-    if (target.status === "refused") return refusedOn(target.reason);
-    // TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
-    if (who.caller.kind === "person" && Option.isSome(input.maybeTwoFactor)) {
-      const gate = await enforceKnownActionTwoFactor(ctx, {
-        settings: input,
-        actor: "human",
-        requestedBy: who.caller.holder,
-        provider,
-        resourceType: resource,
-        module,
-        connectorMount: connector.mount,
-        instance: extractInstanceFromArgs(target.args),
-        maybePermission: permissionForSchemaAction(maybeType.value, name),
-        functionName: name,
-        actionArgs: target.args,
-        maybeResourceTypeLabel: Option.filter(Option.some(maybeType.value.label), (value) => value.trim().length > 0),
-        maybeDeviceId: who.caller.maybeDeviceId,
-        maybeWorkflow: Option.none(),
-        maybeStep: Option.none(),
-        maybeRun: Option.none(),
-        maybeApprovalId: request.maybeTwoFactorApprovalId,
-      });
-      if (gate.status === "two_factor_required") return { ...gate.response, connection };
-      if (gate.status === "refused") return refusedOn(gate.reason);
-    }
-    const runTarget = async (holder: string): Promise<unknown> =>
-      await ctx.runAction(target.reference, {
-        ...target.args,
-        connection: componentConnection,
-        caller: { holder, organization },
-      });
-    let result: unknown = Option.none();
-    let answered = false;
-    if (
-      isCiTelemetryIngest({
-        caller: who.caller,
+    const startedAt = Date.now();
+    let connectorSystem = "";
+    let connectorMount = "";
+    let source: "explicit" | "binding" | "default" | "none" = "none";
+    let callerHolder = who.caller.holder;
+    const emit = async (outcome: ConnectorInvocationOutcome, maybeReason: Option.Option<string>): Promise<void> => {
+      await emitTelemetry(ctx, {
+        kind: "invocation",
+        surface: "on",
+        connectorSystem,
+        connectorMount,
         provider,
         resource,
-        action: name,
+        action: request.action,
+        callerKind: who.caller.kind,
+        callerHolder,
         source,
-        args: target.args,
-      })
-    ) {
-      result = await withSingleGrant(
-        ctx,
-        {
-          organization,
-          components,
-          connection: { connector, componentConnection },
-          holderPrefix: CI_TELEMETRY_HOLDER_PREFIX,
-          grant: {
-            resourceType: OBSERVABILITY_METRIC_RESOURCE,
-            instance: CICD_TELEMETRY_NAMESPACE,
-            permission: CICD_TELEMETRY_PERMISSION,
-          },
-        },
-        ({ holder }) => runTarget(holder),
-      );
-      answered = true;
-    } else if (who.caller.kind === "person" && Option.isSome(input.maybeTeams)) {
-      const teamHolders = await teamHoldersForConnector(ctx, {
-        organization,
-        person: who.caller,
-        teams: input,
-        connectorMount: connector.mount,
-        maybeModule: Option.some(module),
+        outcome,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        maybeWorkflow,
+        maybeReason,
       });
-      for (const holder of teamHolders) {
-        const candidate = await runTarget(holder);
-        if (!isMissingGrantRefusal(candidate, holder)) {
-          result = candidate;
-          answered = true;
-          break;
+    };
+    const finish = async (result: OnResult, outcome: ConnectorInvocationOutcome, maybeReason: Option.Option<string>): Promise<OnResult> => {
+      await emit(outcome, maybeReason);
+      return result;
+    };
+
+    try {
+      const chosen = await choose(ctx, request, who.caller);
+      if (Result.isFailure(chosen)) return await finish(refused(chosen.failure), "refused", Option.some(chosen.failure));
+      const {
+        connection: { connector, componentConnection, connectionId, id, ref, maybeProviders },
+        source: chosenSource,
+      } = chosen.success;
+      const { system } = connector.identity;
+      connectorSystem = system;
+      connectorMount = connector.mount;
+      source = chosenSource;
+      const connection: ResolvedConnection = { ref, connector: system, id, mount: connector.mount, connectionId, source: chosenSource };
+      const refusedOn = (reason: string): OnResult => ({ status: "refused", reason, connection });
+      const finishRefusedOn = (reason: string): Promise<OnResult> => finish(refusedOn(reason), "refused", Option.some(reason));
+
+      if (Option.isNone(maybeProviders))
+        return await finishRefusedOn(`Connector ${system} does not expose connection.schema; upgrade it to jive-abstract-connector 0.12.0 or later.`);
+      const maybeType = Option.flatMap(
+        Array.findFirst(maybeProviders.value, (one) => one.provider === provider),
+        ({ resourceTypes }) => Array.findFirst(resourceTypes, ({ name }) => name === resource),
+      );
+      if (Option.isNone(maybeType)) return await finishRefusedOn(`Connector ${system} does not provide ${provider}.${resource}.`);
+      const { module, operations } = maybeType.value;
+      const { action: name } = request;
+      if (!STANDARD_CRUD_ACTIONS.has(name) && !operations.some((one) => one.name === name))
+        return await finishRefusedOn(`${provider}.${resource} has no action ${name} on ${system}.`);
+
+      const target = await resourceFunctionOf({
+        findAddress: () => Promise.resolve(Option.some({ connector, componentConnection })),
+        components,
+        module,
+        function: name,
+        args: request.args,
+      });
+      if (target.status === "refused") return await finishRefusedOn(target.reason);
+      // TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
+      if (who.caller.kind === "person" && Option.isSome(input.maybeTwoFactor)) {
+        const gate = await enforceKnownActionTwoFactor(ctx, {
+          settings: input,
+          actor: "human",
+          requestedBy: who.caller.holder,
+          provider,
+          resourceType: resource,
+          module,
+          connectorMount: connector.mount,
+          instance: extractInstanceFromArgs(target.args),
+          maybePermission: permissionForSchemaAction(maybeType.value, name),
+          functionName: name,
+          actionArgs: target.args,
+          maybeResourceTypeLabel: Option.filter(Option.some(maybeType.value.label), (value) => value.trim().length > 0),
+          maybeDeviceId: who.caller.maybeDeviceId,
+          maybeWorkflow: Option.none(),
+          maybeStep: Option.none(),
+          maybeRun: Option.none(),
+          maybeApprovalId: request.maybeTwoFactorApprovalId,
+        });
+        if (gate.status === "two_factor_required") return await finish({ ...gate.response, connection }, "two_factor_required", Option.none());
+        if (gate.status === "refused") return await finishRefusedOn(gate.reason);
+      }
+      const runTarget = async (holder: string): Promise<unknown> =>
+        await ctx.runAction(target.reference, {
+          ...target.args,
+          connection: componentConnection,
+          caller: { holder, organization },
+        });
+      let result: unknown = Option.none();
+      let answered = false;
+      if (
+        isCiTelemetryIngest({
+          caller: who.caller,
+          provider,
+          resource,
+          action: name,
+          source: chosenSource,
+          args: target.args,
+        })
+      ) {
+        result = await withSingleGrant(
+          ctx,
+          {
+            organization,
+            components,
+            connection: { connector, componentConnection },
+            holderPrefix: CI_TELEMETRY_HOLDER_PREFIX,
+            grant: {
+              resourceType: OBSERVABILITY_METRIC_RESOURCE,
+              instance: CICD_TELEMETRY_NAMESPACE,
+              permission: CICD_TELEMETRY_PERMISSION,
+            },
+          },
+          ({ holder }) => {
+            callerHolder = holder;
+            return runTarget(holder);
+          },
+        );
+        answered = true;
+      } else if (who.caller.kind === "person" && Option.isSome(input.maybeTeams)) {
+        const teamHolders = await teamHoldersForConnector(ctx, {
+          organization,
+          person: who.caller,
+          teams: input,
+          connectorMount: connector.mount,
+          maybeModule: Option.some(module),
+        });
+        for (const holder of teamHolders) {
+          const candidate = await runTarget(holder);
+          if (!isMissingGrantRefusal(candidate, holder)) {
+            callerHolder = holder;
+            result = candidate;
+            answered = true;
+            break;
+          }
         }
       }
+      if (!answered) result = await runTarget(who.caller.holder);
+      const maybeRefused = Schema.decodeUnknownOption(Refused)(result);
+      if (Option.isSome(maybeRefused)) return await finishRefusedOn(maybeRefused.value.reason);
+      return await finish({ status: "answered" as const, connection, result }, "answered", Option.none());
+    } catch (error) {
+      await emit("error", Option.none());
+      throw error;
     }
-    if (!answered) result = await runTarget(who.caller.holder);
-    return Option.match(Schema.decodeUnknownOption(Refused)(result), {
-      onNone: () => ({ status: "answered" as const, connection, result }),
-      onSome: ({ reason }) => refusedOn(reason),
-    });
   };
 
   return {
