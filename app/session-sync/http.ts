@@ -28,6 +28,7 @@ const SyncedSessionSchema = Schema.Struct({
   accountId: Schema.String.check(Schema.isMinLength(1)),
   orgTokenHash: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
   deviceId: Schema.OptionFromOptionalKey(Schema.String.check(Schema.isMinLength(1))),
+  deviceName: Schema.OptionFromOptionalKey(Schema.String.check(Schema.isMinLength(1))),
   expiresAt: Schema.Number,
   passkeys: Schema.OptionFromOptionalKey(Schema.Array(SyncedPasskeySchema)),
 });
@@ -67,7 +68,7 @@ const toWireSession = (session: typeof SyncedSessionSchema.Type): SyncedSessionP
   sessionId: session.sessionId,
   accountId: session.accountId,
   orgTokenHash: session.orgTokenHash,
-  ...Record.getSomes({ deviceId: session.deviceId }),
+  ...Record.getSomes({ deviceId: session.deviceId, deviceName: session.deviceName }),
   expiresAt: session.expiresAt,
   ...Record.getSomes({ passkeys: Option.map(session.passkeys, (list) => [...list]) }),
 });

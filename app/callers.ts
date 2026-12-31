@@ -11,6 +11,7 @@ export type Caller =
       readonly account: string;
       readonly sessionId: string;
       readonly maybeDeviceId: Option.Option<string>;
+      readonly maybeDeviceName: Option.Option<string>;
     };
 
 export type PersonCaller = Extract<Caller, { readonly kind: "person" }>;
@@ -36,6 +37,7 @@ export const personCallerFromSession = (session: SyncedSession): PersonCaller =>
   account: session.accountId,
   sessionId: session.sessionId,
   maybeDeviceId: session.maybeDeviceId,
+  maybeDeviceName: session.maybeDeviceName,
 });
 
 /** Classify a verified pipeline identity. Only synced sessions can identify people. */

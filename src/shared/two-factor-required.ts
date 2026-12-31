@@ -22,6 +22,7 @@ export const twoFactorRequiredFields = {
   resourceTypeLabel: v.string(),
   targetLabel: v.string(),
   deviceId: v.optional(v.string()),
+  deviceName: v.optional(v.string()),
   expiresAt: v.number(),
   description: v.optional(v.string()),
 };
@@ -50,6 +51,7 @@ export const TwoFactorRequiredSchema = Schema.Struct({
   resourceTypeLabel: Schema.String,
   targetLabel: Schema.String,
   deviceId: Schema.OptionFromOptionalKey(Schema.String),
+  deviceName: Schema.OptionFromOptionalKey(Schema.String),
   expiresAt: Schema.Number,
   description: Schema.OptionFromOptionalKey(Schema.String),
 });
