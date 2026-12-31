@@ -35,6 +35,7 @@ import {
 } from "./webauthn";
 
 type TwoFactorAppModel = TwoFactorModel & TeamModel & SessionSyncModel;
+type TwoFactorChallengeRow = TwoFactorModel["twoFactorChallenges"]["document"];
 
 const query: QueryBuilder<TwoFactorAppModel, "public"> = queryGeneric;
 const mutation: MutationBuilder<TwoFactorAppModel, "public"> = mutationGeneric;
@@ -106,41 +107,45 @@ const summarizeRule = (rule: ResourceTwoFactorRule): TwoFactorRuleSummary => ({
   ...Record.getSomes({ description: rule.maybeDescription }),
 });
 
-const summarizeChallenge = async (row: TwoFactorModel["twoFactorChallenges"]["document"], approverAccountId: string): Promise<TwoFactorChallengeSummary> => {
+const computeBoundChallengeForRow = async (row: TwoFactorChallengeRow, challengeNonce: string, approverAccountId: string): Promise<string> =>
+  await computeBoundWebAuthnChallenge({
+    organization: row.organization,
+    challengeId: row.challengeId,
+    challengeNonce,
+    actor: row.actor,
+    requestedBy: row.requestedBy,
+    approverAccountId,
+    provider: row.provider,
+    resourceType: row.resourceType,
+    connectorMount: row.connectorMount,
+    instance: row.instance,
+    permission: row.permission,
+    functionName: row.functionName,
+    maybeStep: Option.fromUndefinedOr(row.step),
+    argsHash: Option.getOrElse(Option.fromUndefinedOr(row.argsHash), () => ""),
+    expiresAt: row.expiresAt,
+  });
+
+const resolveTargetLabel = (row: TwoFactorChallengeRow, resourceTypeLabel: string): string => {
+  const maybeTargetLabel = Option.fromUndefinedOr(row.targetLabel);
+  if (Option.isSome(maybeTargetLabel)) return maybeTargetLabel.value;
+  return humanizeTargetLabel({
+    instance: row.instance,
+    resourceTypeLabel,
+    connectorMount: row.connectorMount,
+    maybeResourceName: Option.none(),
+  });
+};
+
+const summarizeChallenge = async (row: TwoFactorChallengeRow, approverAccountId: string): Promise<TwoFactorChallengeSummary> => {
   const challengeNonce = Option.getOrElse(Option.fromUndefinedOr(row.challengeNonce), () => "");
   const argsHash = Option.getOrElse(Option.fromUndefinedOr(row.argsHash), () => "");
   const maybeStep = Option.fromUndefinedOr(row.step);
-  const webAuthnChallenge =
-    challengeNonce.length > 0
-      ? await computeBoundWebAuthnChallenge({
-          organization: row.organization,
-          challengeId: row.challengeId,
-          challengeNonce,
-          actor: row.actor,
-          requestedBy: row.requestedBy,
-          approverAccountId,
-          provider: row.provider,
-          resourceType: row.resourceType,
-          connectorMount: row.connectorMount,
-          instance: row.instance,
-          permission: row.permission,
-          functionName: row.functionName,
-          maybeStep,
-          argsHash,
-          expiresAt: row.expiresAt,
-        })
-      : "";
+  const webAuthnChallenge = challengeNonce.length > 0 ? await computeBoundChallengeForRow(row, challengeNonce, approverAccountId) : "";
   const actionLabel = Option.getOrElse(Option.fromUndefinedOr(row.actionLabel), () => humanizeActionLabel(row.functionName, row.permission));
-  const resourceTypeLabel = Option.getOrElse(Option.fromUndefinedOr(row.resourceTypeLabel), () => humanizeResourceTypeLabel(row.resourceType, Option.none()));
-  const maybeTargetLabel = Option.fromUndefinedOr(row.targetLabel);
-  const targetLabel = Option.isSome(maybeTargetLabel)
-    ? maybeTargetLabel.value
-    : humanizeTargetLabel({
-        instance: row.instance,
-        resourceTypeLabel,
-        connectorMount: row.connectorMount,
-        maybeResourceName: Option.none(),
-      });
+  const maybeResourceTypeLabel = Option.fromUndefinedOr(row.resourceTypeLabel);
+  const resourceTypeLabel = Option.getOrElse(maybeResourceTypeLabel, () => humanizeResourceTypeLabel(row.resourceType, Option.none()));
+  const targetLabel = resolveTargetLabel(row, resourceTypeLabel);
   const changeSummary = Option.getOrElse(Option.fromUndefinedOr(row.changeSummary), () => "No arguments");
   return {
     challengeId: row.challengeId,
@@ -352,23 +357,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
         const maybeChallengeNonce = Option.filter(Option.fromUndefinedOr(row.challengeNonce), (value) => value.trim().length > 0);
         const argsHash = Option.getOrElse(Option.fromUndefinedOr(row.argsHash), () => "");
         const expectedWebAuthnChallenge = Option.isSome(maybeChallengeNonce)
-          ? await computeBoundWebAuthnChallenge({
-              organization,
-              challengeId: row.challengeId,
-              challengeNonce: maybeChallengeNonce.value,
-              actor: row.actor,
-              requestedBy: row.requestedBy,
-              approverAccountId: caller.account,
-              provider: row.provider,
-              resourceType: row.resourceType,
-              connectorMount: row.connectorMount,
-              instance: row.instance,
-              permission: row.permission,
-              functionName: row.functionName,
-              maybeStep: Option.fromUndefinedOr(row.step),
-              argsHash,
-              expiresAt: row.expiresAt,
-            })
+          ? await computeBoundChallengeForRow(row, maybeChallengeNonce.value, caller.account)
           : "";
         let maybeVerifiedCredentialId: Option.Option<string> = Option.map(maybeRawAssertion, (assertion) => assertion.id);
 
@@ -454,17 +443,15 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
           ...Record.getSomes({ verificationCredentialId: maybeVerifiedCredentialId }),
           verificationProof: storedProof,
         });
-        return await summarizeChallenge(
-          {
-            ...row,
-            status: "approved",
-            decidedBy: caller.account,
-            decidedAt: now,
-            verificationMethod: args.verification.method,
-            ...Record.getSomes({ verificationCredentialId: maybeVerifiedCredentialId }),
-          },
-          caller.account,
-        );
+        const approvedRow: TwoFactorChallengeRow = {
+          ...row,
+          status: "approved",
+          decidedBy: caller.account,
+          decidedAt: now,
+          verificationMethod: args.verification.method,
+          ...Record.getSomes({ verificationCredentialId: maybeVerifiedCredentialId }),
+        };
+        return await summarizeChallenge(approvedRow, caller.account);
       },
     }),
 
@@ -504,15 +491,13 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
           decidedBy: caller.account,
           decidedAt: now,
         });
-        return await summarizeChallenge(
-          {
-            ...row,
-            status: "denied",
-            decidedBy: caller.account,
-            decidedAt: now,
-          },
-          caller.account,
-        );
+        const deniedRow: TwoFactorChallengeRow = {
+          ...row,
+          status: "denied",
+          decidedBy: caller.account,
+          decidedAt: now,
+        };
+        return await summarizeChallenge(deniedRow, caller.account);
       },
     }),
 
@@ -587,25 +572,24 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
           if (args.actor !== "human" || !args.requestedBy.startsWith("account:")) return Option.none();
           const approverAccountId = args.requestedBy.slice("account:".length);
           if (approverAccountId.length === 0) return Option.none();
-          return Option.some(
-            await computeBoundWebAuthnChallenge({
-              organization,
-              challengeId: pending.challengeId,
-              challengeNonce: pending.challengeNonce,
-              actor: args.actor,
-              requestedBy: args.requestedBy,
-              approverAccountId,
-              provider: args.provider,
-              resourceType: args.resourceType,
-              connectorMount: args.connectorMount,
-              instance: args.instance,
-              permission: args.permission,
-              functionName: args.functionName,
-              maybeStep: pending.maybeStep,
-              argsHash: pending.argsHash,
-              expiresAt: pending.expiresAt,
-            }),
-          );
+          const challenge = await computeBoundWebAuthnChallenge({
+            organization,
+            challengeId: pending.challengeId,
+            challengeNonce: pending.challengeNonce,
+            actor: args.actor,
+            requestedBy: args.requestedBy,
+            approverAccountId,
+            provider: args.provider,
+            resourceType: args.resourceType,
+            connectorMount: args.connectorMount,
+            instance: args.instance,
+            permission: args.permission,
+            functionName: args.functionName,
+            maybeStep: pending.maybeStep,
+            argsHash: pending.argsHash,
+            expiresAt: pending.expiresAt,
+          });
+          return Option.some(challenge);
         };
         const fingerprint = twoFactorFingerprint({
           actor: args.actor,
@@ -717,7 +701,8 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
           };
         }
 
-        const denialCooldownMs = Math.max(0, Option.getOrElse(Option.fromUndefinedOr(args.denialCooldownMs), () => DEFAULT_TWO_FACTOR_DENIAL_COOLDOWN_MS));
+        const rawDenialCooldownMs = Option.getOrElse(Option.fromUndefinedOr(args.denialCooldownMs), () => DEFAULT_TWO_FACTOR_DENIAL_COOLDOWN_MS);
+        const denialCooldownMs = Math.max(0, rawDenialCooldownMs);
         const deniedRows = await ctx.db
           .query("twoFactorChallenges")
           .withIndex("by_org_fingerprint_status", (q) => q.eq("organization", organization).eq("fingerprint", fingerprint).eq("status", "denied"))

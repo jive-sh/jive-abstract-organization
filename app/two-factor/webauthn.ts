@@ -107,7 +107,7 @@ const constantTimeBytesEqual = (a: Uint8Array, b: Uint8Array): boolean => {
 export const toBase64Url = (bytes: Uint8Array): string => {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+  return btoa(binary).replace(/[+/=]/g, (char) => (char === "+" ? "-" : char === "/" ? "_" : ""));
 };
 
 /** Decodes a base64url string (padded or unpadded) into bytes, or none if malformed. */
@@ -251,11 +251,11 @@ const readCborUint = (bytes: Uint8Array, offset: number, additionalInfo: number)
   if (additionalInfo === 24) return Option.map(byteAt(bytes, offset), (b0) => ({ value: b0, nextOffset: offset + 1 }));
   if (additionalInfo === 25) {
     const maybePair = Option.all([byteAt(bytes, offset), byteAt(bytes, offset + 1)]);
-    return Option.map(maybePair, ([b0, b1]) => ({ value: (b0 << 8) | b1, nextOffset: offset + 2 }));
+    return Option.map(maybePair, ([b0, b1]) => ({ value: b0 * 0x100 + b1, nextOffset: offset + 2 }));
   }
   if (additionalInfo === 26) {
     const maybeQuad = Option.all([byteAt(bytes, offset), byteAt(bytes, offset + 1), byteAt(bytes, offset + 2), byteAt(bytes, offset + 3)]);
-    return Option.map(maybeQuad, ([b0, b1, b2, b3]) => ({ value: b0 * 0x1000000 + ((b1 << 16) | (b2 << 8) | b3), nextOffset: offset + 4 }));
+    return Option.map(maybeQuad, ([b0, b1, b2, b3]) => ({ value: b0 * 0x1000000 + b1 * 0x10000 + b2 * 0x100 + b3, nextOffset: offset + 4 }));
   }
   return Option.none();
 };
