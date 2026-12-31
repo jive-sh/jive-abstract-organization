@@ -485,23 +485,7 @@ describe("CI telemetry single-call grant on observability.metric ingestBatch (id
     action: "ingestBatch",
     args: { id: "cicd", metrics: [{ name: "cicd.step.duration", unit: "ms", samples: [] }] },
   };
-  const AllowArgs = Schema.Struct({
-    organization: Schema.String,
-    connection: Schema.String,
-    holder: Schema.String,
-    grants: Schema.Array(
-      Schema.Struct({
-        resourceType: Schema.String,
-        instance: Schema.String,
-        permission: Schema.String,
-      }),
-    ),
-  });
-  const IngestCallArgs = Schema.Struct({
-    id: Schema.String,
-    connection: Schema.String,
-    caller: Schema.Struct({ holder: Schema.String, organization: Schema.String }),
-  });
+  const PAUSED_REASON = "CI metric telemetry is temporarily paused.";
 
   const binding = (scopeId: string, connectionId: string) => ({
     organization: ORGANIZATION,
@@ -516,56 +500,24 @@ describe("CI telemetry single-call grant on observability.metric ingestBatch (id
     { name: "a deploy job", identity: deployJob },
     { name: "a build job", identity: buildJob },
     { name: "a pull request job", identity: pullRequestJob },
-  ])("grants ephemeral cicd metric ingest and revokes it for $name on org default", async ({ identity }) => {
+  ])("temporarily pauses cicd metric ingest without connector calls for $name on org default", async ({ identity }) => {
     const { answer, calls } = await on(NAMED, identity, CICD_INGEST);
-    expect(answer).toEqual(answered(PROD, "default"));
-    expect(calls).toHaveLength(3);
-    const [grantCall, ingestCall, revokeCall] = [
-      Option.getOrThrow(Arr.get(calls, 0)),
-      Option.getOrThrow(Arr.get(calls, 1)),
-      Option.getOrThrow(Arr.get(calls, 2)),
-    ];
-    expect(grantCall.mount).toBe("observabilityMaple");
-    expect(grantCall.name).toBe("allow");
-    const granted = Schema.decodeUnknownSync(AllowArgs)(grantCall.args);
-    expect(granted.holder.startsWith("ci-telemetry:")).toBe(true);
-    expect(granted.organization).toBe(ORGANIZATION);
-    expect(granted.connection).toBe("m-1");
-    expect(granted.grants).toEqual([{ resourceType: "metric", instance: "cicd", permission: "ingest" }]);
-
-    expect(ingestCall.mount).toBe("observabilityMaple");
-    expect(ingestCall.name).toBe("metrics.ingestBatch");
-    const invoked = Schema.decodeUnknownSync(IngestCallArgs)(ingestCall.args);
-    expect(invoked.id).toBe("cicd");
-    expect(invoked.connection).toBe("m-1");
-    expect(invoked.caller).toEqual({ holder: granted.holder, organization: ORGANIZATION });
-
-    expect(revokeCall.mount).toBe("observabilityMaple");
-    expect(revokeCall.name).toBe("allow");
-    const revoked = Schema.decodeUnknownSync(AllowArgs)(revokeCall.args);
-    expect(revoked).toEqual({ organization: ORGANIZATION, connection: "m-1", holder: granted.holder, grants: [] });
+    expect(answer).toEqual(refusal(PAUSED_REASON));
+    expect(calls).toEqual([]);
   });
 
-  test("grants ephemeral cicd metric ingest when connection is resolved via repository binding", async () => {
+  test("temporarily pauses cicd metric ingest without connector calls when a repository binding exists", async () => {
     const server = withRows({
       ...NO_ROWS,
       connectorRepositoryBindings: [binding("42", STAGING.connectionId)],
       connectorProviderDefaults: [chosenDefault("observability", MAIN.connectionId)],
     });
     const { answer, calls } = await on(server, deployJob, CICD_INGEST);
-    expect(answer).toEqual(answered(STAGING, "binding"));
-    expect(calls).toHaveLength(3);
-    const granted = Schema.decodeUnknownSync(AllowArgs)(Option.getOrThrow(Arr.get(calls, 0)).args);
-    const invoked = Schema.decodeUnknownSync(IngestCallArgs)(Option.getOrThrow(Arr.get(calls, 1)).args);
-    const revoked = Schema.decodeUnknownSync(AllowArgs)(Option.getOrThrow(Arr.get(calls, 2)).args);
-    expect(granted.holder.startsWith("ci-telemetry:")).toBe(true);
-    expect(granted.connection).toBe("m-2");
-    expect(granted.grants).toEqual([{ resourceType: "metric", instance: "cicd", permission: "ingest" }]);
-    expect(invoked.caller.holder).toBe(granted.holder);
-    expect(revoked).toEqual({ organization: ORGANIZATION, connection: "m-2", holder: granted.holder, grants: [] });
+    expect(answer).toEqual(refusal(PAUSED_REASON));
+    expect(calls).toEqual([]);
   });
 
-  test("works over POST /ci/connectors/on for verified CI jobs", async () => {
+  test("temporarily pauses cicd metric ingest over POST /ci/connectors/on for verified CI jobs", async () => {
     const { app, calls } = await start(NAMED);
     const response = await app.fetch(CI_ON_PATH, {
       method: "POST",
@@ -573,8 +525,8 @@ describe("CI telemetry single-call grant on observability.metric ingestBatch (id
       body: JSON.stringify(CICD_INGEST),
     });
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual(answered(PROD, "default"));
-    expect(calls.map((c) => c.name)).toEqual(["allow", "metrics.ingestBatch", "allow"]);
+    expect(await response.json()).toEqual(refusal(PAUSED_REASON));
+    expect(calls).toEqual([]);
   });
 
   test.each([
@@ -660,14 +612,11 @@ describe("CI telemetry single-call grant on observability.metric ingestBatch (id
     expect(Schema.decodeUnknownSync(Schema.Struct({ caller: Schema.Struct({ holder: Schema.String }) }))(callArgs).caller.holder).toBe(holder);
   });
 
-  test("revokes the ephemeral grant even when the connector refuses ingestBatch", async () => {
+  test("pauses cicd metric ingest before calling the connector even if it would refuse", async () => {
     const reason = "upstream observability backend unavailable";
     const { answer, calls } = await on(withMaple({ ...maple, answer: refusal(reason) }), deployJob, CICD_INGEST);
-    expect(answer).toEqual({ ...refusal(reason), connection: { ...PROD, source: "default" } });
-    expect(calls.map((c) => c.name)).toEqual(["allow", "metrics.ingestBatch", "allow"]);
-    const granted = Schema.decodeUnknownSync(AllowArgs)(Option.getOrThrow(Arr.get(calls, 0)).args);
-    const revoked = Schema.decodeUnknownSync(AllowArgs)(Option.getOrThrow(Arr.get(calls, 2)).args);
-    expect(revoked).toEqual({ organization: ORGANIZATION, connection: "m-1", holder: granted.holder, grants: [] });
+    expect(answer).toEqual(refusal(PAUSED_REASON));
+    expect(calls).toEqual([]);
   });
 
   test("refuses strangers and pull_request_target without issuing any grant", async () => {
@@ -875,22 +824,9 @@ describe("CI telemetry single-call grant on observability.metric ingestBatch (id
     };
     const sessionToken = await seedSyncedCallerToken(app.run, owner, ORGANIZATION);
     const deployResult = await ciOn(deployJob, CICD_INGEST);
-    expect(deployResult).toMatchObject({
-      status: "answered",
-      result: { status: "ingested", id: "cicd" },
-    });
+    expect(deployResult).toEqual(refusal(PAUSED_REASON));
     const buildResult = await ciOn(buildJob, CICD_INGEST);
-    expect(buildResult).toMatchObject({
-      status: "answered",
-      result: { status: "ingested", id: "cicd" },
-    });
-    // Even if ingestBatch throws mid-flight, the ephemeral grant is still revoked in finally.
-    await expect(
-      ciOn(deployJob, {
-        ...CICD_INGEST,
-        args: { id: "cicd", shouldThrow: true },
-      }),
-    ).rejects.toThrow(/upstream ingest exploded/);
+    expect(buildResult).toEqual(refusal(PAUSED_REASON));
     const remainingAfterCi = await app.run(
       async (ctx) =>
         await ctx.runQuery(componentFunction<"query">(componentsGeneric(), { mount: "observabilityMaple", module: "connection", name: "allGrants" }), {}),
@@ -938,7 +874,7 @@ describe("CI telemetry single-call grant on observability.metric ingestBatch (id
 });
 
 describe("what a job's call reads of the accounts of the connector it runs on", () => {
-  const TELEMETRY = { provider: "observability", resource: "metric", action: "ingestBatch", args: { id: "cicd", metrics: [] } };
+  const TELEMETRY = { provider: "observability", resource: "metric", action: "ingestBatch", args: { id: "prod", metrics: [] } };
   /** An organization that keeps its own repository accounts, with no Datadog and Maple's accounts as given. */
   const keeping = (additionalAccountMounts: ReadonlyArray<string>, ...connections: ReadonlyArray<string>): Server => ({
     ...withMaple({ ...maple, accounts: connections.map((connection) => account(connection)) }),
@@ -957,11 +893,7 @@ describe("what a job's call reads of the accounts of the connector it runs on", 
       remembered: remembered.map(({ id, name }) => ({ id, name })),
     };
   };
-  const SINGLE_CALL_GRANT = [
-    { mount: MAPLE.mount, name: "allow" },
-    { mount: MAPLE.mount, name: "metrics.ingestBatch" },
-    { mount: MAPLE.mount, name: "allow" },
-  ];
+  const INGEST_CALL = [{ mount: MAPLE.mount, name: "metrics.ingestBatch" }];
   const JOB_REPOSITORY = [{ id: "42", name: "jive-sh/jive" }];
 
   test.each([
@@ -970,7 +902,7 @@ describe("what a job's call reads of the accounts of the connector it runs on", 
   ])("is the catalog's alone for a connector whose repositories all use one account: $name", async ({ connections, answer }) => {
     expect(await send(keeping([GITHUB.mount], ...connections))).toEqual({
       answer,
-      asked: SINGLE_CALL_GRANT,
+      asked: INGEST_CALL,
       accountReads: 1,
       remembered: JOB_REPOSITORY,
     });
@@ -979,7 +911,7 @@ describe("what a job's call reads of the accounts of the connector it runs on", 
   test("is read again where a repository can keep its own account of the connector", async () => {
     expect(await send(keeping([GITHUB.mount, MAPLE.mount], "m-1"))).toEqual({
       answer: answered(PROD, "binding"),
-      asked: SINGLE_CALL_GRANT,
+      asked: INGEST_CALL,
       accountReads: 2,
       remembered: JOB_REPOSITORY,
     });

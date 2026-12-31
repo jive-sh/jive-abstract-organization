@@ -23,6 +23,7 @@ import type { InstalledConnector, InventoryReader } from "./inventory";
 import type { InstallConnector } from "./missing-connector";
 import { onFunction } from "./on";
 import type { RepositoryAccounts } from "./repository-accounts";
+import { NOOP_CONNECTOR_TELEMETRY_EMITTER, type ConnectorTelemetryEmitter } from "./telemetry";
 
 const query: QueryBuilder<CliModel, "public"> = queryGeneric;
 const internalQuery: QueryBuilder<CliModel, "internal"> = internalQueryGeneric;
@@ -84,6 +85,7 @@ export const cliFunctions = (
       readonly maybeInstallConnector: Option.Option<InstallConnector>;
       readonly declaredResources: ReadonlyArray<OrganizationResource>;
     },
+  emitTelemetry: ConnectorTelemetryEmitter = NOOP_CONNECTOR_TELEMETRY_EMITTER,
 ) => {
   const { organization, module } = input;
   const declaredResources = input.declaredResources.map(summarizeDeclaredResource);
@@ -136,7 +138,7 @@ export const cliFunctions = (
     };
   };
   const records = connectRecords(input);
-  const { on, dispatchOn } = onFunction(input);
+  const { on, dispatchOn } = onFunction(input, emitTelemetry);
 
   return {
     functions: {
@@ -175,6 +177,7 @@ export const cliFunctions = (
           }
           return await discoverFor(ctx, who.caller, await readStoredCliState(ctx.db, organization), {
             workflows: input.workflows,
+            declaredResources: who.caller.kind === "person" ? input.declaredResources : [],
             knownRepositories,
             repositoryAccounts,
             hasRepositoryAccounts: Option.isSome(maybeRepositoryAccounts),

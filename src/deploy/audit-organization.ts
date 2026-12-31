@@ -1,13 +1,15 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Effect, FileSystem, Option, pipe, Schema } from "effect";
+import { Effect, FileSystem, Option, pipe, Result, Schema } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 import { findConvexScanProblems, formatConvexScanFindings } from "jive-abstract-backend-convex";
 import { AuditPhaseTrigger, loadPackageJsonIn, TEST_FILE, type AuditLintExtension, type AuditPhase } from "jive-abstract-library";
 import { GENERATED_DIST_DIRECTORY, hasDeclarativeEntrypoint, ORGANIZATION_ENTRYPOINT_PATH } from "../build/build-organization";
 import { validateOrganizationDefinition } from "../shared/organization-definition";
 import { runCommand } from "./command";
+import { findDuplicateAbstracts, formatDuplicateAbstractFindings } from "./duplicate-abstracts";
+import { DEFAULT_LOCAL_DEPLOY_TEST_DEPS, LOCAL_DEPLOY_TEST_PATH, runLocalDeployTest } from "./local-deploy-test";
 import { PackageJsonSchema } from "./manifest";
 
 /** Legacy path where older organizations export `organizationDefinition` before migrating to `src/index.ts`. */
@@ -18,6 +20,10 @@ const DECLARATION_FILE = /\.d\.[cm]?ts$/;
 const SKIP_SCAN_DIRS: ReadonlySet<string> = new Set([".git", "node_modules", "dist", "_generated", ".convex", "build", "coverage"]);
 
 const isOrganizationSourceFile = (path: string): boolean => path === "package.json" || (path.startsWith("src/") && !TEST_FILE.test(path));
+const isDependencyManifestFile = (path: string): boolean => path === "package.json" || path === "bun.lock";
+
+const isLocalDeployTestInput = (path: string): boolean =>
+  path === LOCAL_DEPLOY_TEST_PATH || path === "convex.json" || path.startsWith("convex/") || isOrganizationSourceFile(path);
 
 const isConvexScanSourceFile = (path: string): boolean => {
   if (!CONVEX_SCAN_FILE.test(path) || DECLARATION_FILE.test(path)) return false;
@@ -110,6 +116,28 @@ export const auditOrganizationDefinition = (input: {
   });
 
 /**
+ * Reusable `AuditPhase` that fails an organization's audit when `bun.lock` or `node_modules` ships multiple copies
+ * of any Jive abstract package (`jive-abstract-*` or `@jive-sh/abstract-*`).
+ *
+ * Runs on full audits and on scoped audits whenever `package.json` or `bun.lock` changed.
+ */
+export const duplicateAbstractsAuditPhase: AuditPhase = {
+  id: "duplicate-abstracts",
+  timingStep: "audit:duplicate-abstracts",
+  trigger: AuditPhaseTrigger.OnChangedFiles({ match: isDependencyManifestFile }),
+  run: ({ context }) =>
+    Effect.gen(function* () {
+      const checked = findDuplicateAbstracts(context.rootDir);
+      if (Result.isFailure(checked)) {
+        return yield* Effect.fail(checked.failure.message);
+      }
+      if (checked.success.length > 0) {
+        return yield* Effect.fail(formatDuplicateAbstractFindings(checked.success));
+      }
+    }),
+};
+
+/**
  * Reusable `AuditPhase` that validates an organization's exported `organizationDefinition` (in `src/index.ts` or
  * legacy `src/convex/organizationDefinition.ts`) against `jive.organization.name` whenever `package.json` or non-test
  * `src/` files are affected (or on a full audit).
@@ -158,6 +186,28 @@ export const generatedConvexTypecheckPhase: AuditPhase<ChildProcessSpawner.Child
         stdoutMayBeShown: true,
         maybeStdin: Option.none(),
       }).pipe(Effect.mapError((cause) => `Generated Convex app failed type-checking:\n${cause.message}`));
+    }),
+};
+
+/**
+ * Reusable `AuditPhase` that starts a fresh local Convex backend on `127.0.0.1`, runs `test/deploy.local.ts`
+ * against it, and stops the backend cleanly (even on failure).
+ *
+ * Skips when `test/deploy.local.ts` is absent or on scoped audits where no organization source, Convex config, or
+ * deploy-test files are affected.
+ */
+export const localDeployTestAuditPhase: AuditPhase<ChildProcessSpawner.ChildProcessSpawner> = {
+  id: "local-deploy-test",
+  timingStep: "audit:local-deploy-test",
+  trigger: AuditPhaseTrigger.OnAffectedFiles({ match: isLocalDeployTestInput }),
+  run: ({ context }) =>
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      yield* pipe(
+        runLocalDeployTest({ spawner, root: context.rootDir, env: baseCommandEnv(), deps: DEFAULT_LOCAL_DEPLOY_TEST_DEPS }),
+        Effect.asVoid,
+        Effect.mapError((error) => error.message),
+      );
     }),
 };
 

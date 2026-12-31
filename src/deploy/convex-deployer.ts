@@ -15,6 +15,9 @@ import { resolveConvexDirectory } from "../build/build-organization";
 import { runCommand } from "./command";
 import { type DeploymentAccess, moveConnections } from "./connection-moves";
 import { importPendingGitHostHandoff, NO_PENDING_HANDOFF, type IPendingConnectorHandoff } from "./pending-handoff";
+import { runPostDeployReadback, type ExpectedConnector, type ExpectedWorkflow } from "./readback";
+
+export type { ExpectedConnector, ExpectedWorkflow };
 
 export class DeployFailed extends Data.TaggedError("DeployFailed")<{ readonly url: string; readonly cause: unknown }> {
   override get message() {
@@ -44,6 +47,10 @@ export interface DeploySetup {
   readonly bindings: ReadonlyArray<BoundResource>;
   /** The connectors connected from the job's pipeline variables, each with the variable's value, after the push. */
   readonly connect: ReadonlyArray<{ readonly mount: string; readonly reach: ReadonlyArray<string>; readonly value: Redacted.Redacted<string> }>;
+  /** The connector mounts the organization installs, read back after registration. */
+  readonly connectors: ReadonlyArray<ExpectedConnector>;
+  /** The workflows the organization installs, read back after registration at their pinned package versions. */
+  readonly workflows: ReadonlyArray<ExpectedWorkflow>;
 }
 
 /** A deploy that sets up nothing the manifest could ask for. A caller spreads it before what it does set up. */
@@ -52,6 +59,8 @@ export const DEPLOY_SETUP_DEFAULTS: Omit<DeploySetup, "organization" | "githubOw
   setupResources: [],
   bindings: [],
   connect: [],
+  connectors: [],
+  workflows: [],
 };
 
 export interface IConvexDeployer {
@@ -666,6 +675,18 @@ export class ConvexCliDeployer implements IConvexDeployer {
           ),
         );
         yield* activate;
+      }
+      const readback = yield* runPostDeployReadback({
+        runConvex: (args) => convex(args),
+        connectors: setup.connectors,
+        workflows: setup.workflows,
+        hasConnectorReadbackAction: exportsInternal({ identifier: "connectors.js:readback", functionType: "Action" }),
+        hasWorkflowModuleExports: functions.some((fn) => fn.identifier.startsWith(`${WORKFLOW_FUNCTIONS_MODULE}.js:`)),
+        hasWorkflowQuery: exportsInternal({ identifier: `${WORKFLOW_FUNCTIONS_MODULE}.js:workflow`, functionType: "Query" }),
+        hasWorkflowBudgetsQuery: exportsInternal({ identifier: `${WORKFLOW_FUNCTIONS_MODULE}.js:budgets`, functionType: "Query" }),
+      });
+      if (readback.connectors > 0 || readback.workflows > 0) {
+        yield* Effect.logInfo(`Post-deploy readback verified ${readback.connectors} connector mount(s) and ${readback.workflows} workflow(s).`);
       }
       yield* Effect.gen(() => pendingHandoff.markOrganizationDeployed({ organization: setup.organization }));
     });

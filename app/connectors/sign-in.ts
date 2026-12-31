@@ -10,23 +10,28 @@ import {
   type SchemaDefinition,
 } from "convex/server";
 import { v, type Infer } from "convex/values";
-import { accountStatus, setupStepState } from "jive-abstract-connector";
+import { accountStatus, flatSetupStepDescriptor, setupStepState, type SetupStepDescriptor } from "jive-abstract-connector";
 import { Array, Option, Record, Result, Schema } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { sourceRepositoryOf } from "../dependencies/source-repository";
 import type { keyTables } from "../keys/index";
 import type { SessionSyncAuthCtx, sessionSyncTables } from "../session-sync/index";
-import { authorizePersonCapability, type TeamAuthCtx, type TeamAuthSettings, type teamTables } from "../teams/index";
+import { authorizePersonCapability, type OrganizationResource, type TeamAuthCtx, type TeamAuthSettings, type teamTables } from "../teams/index";
 import { callerOfCall } from "./caller";
 import { readStoredCliState } from "./cli-state";
 import type { connectorCliTables } from "./cli-tables";
 import { componentFunction, findComponentFunction } from "./component-function";
 import {
+  canonicalConnectionIdOf,
   connectDeclarationValidator,
   connectOptionValidator,
+  flatStepsForOption,
+  matchConnectOption,
   NO_SIGN_IN,
   readConnectOptions,
+  readSetupStepDescriptors,
   resolveConnectOption,
+  setupStepsForOption,
   singleDeclarationOf,
   validInputs,
   type ConnectDeclaration,
@@ -39,7 +44,16 @@ import type { InstalledConnector } from "./inventory";
 import { passkeySetupOf, passkeySetupValidator, SetupStep } from "./passkey";
 import { signInReachOf } from "./reach";
 import type { RepositoryAccounts } from "./repository-accounts";
-import { neededForByResource, usedByItem, usedByItemsConnection, type ConnectionUsageTarget, type UsedByItem } from "./usage";
+import { NOOP_CONNECTOR_TELEMETRY_EMITTER, type ConnectorSignInOutcome, type ConnectorTelemetryEmitter } from "./telemetry";
+import {
+  neededByResource,
+  neededByValidator,
+  neededForByResource,
+  usedByItem,
+  usedByItemsConnection,
+  type ConnectionUsageTarget,
+  type UsedByItem,
+} from "./usage";
 
 /**
  * THE APP'S CONNECTORS FLOW on the organization's own server, for a person whose access token Jive's server signed: the
@@ -70,10 +84,13 @@ const resourcePermission = v.object({
   label: v.string(),
   description: v.string(),
   permissions: v.array(v.string()),
+  permissionCapabilities: v.optional(v.record(v.string(), v.array(v.string()))),
   neededFor: v.array(v.string()),
+  neededBy: v.optional(neededByValidator),
 });
 const linkedConnector = v.object({
   connectionId: v.string(),
+  canonicalId: v.optional(v.string()),
   method: v.optional(v.string()),
   accountName: v.union(v.string(), v.null()),
   /** The connection's resources, or null while nothing lists them: no connector's listing runs here yet, so the app shows them as unknown. */
@@ -97,6 +114,7 @@ const linkedConnector = v.object({
   /** What a person does at the connector's own system after signing in, and whether it is done. */
   setup: v.optional(v.array(setupStepState)),
   passkeySetup: v.optional(passkeySetupValidator),
+  flatSteps: v.optional(v.array(flatSetupStepDescriptor)),
 });
 const groupedConnector = v.object({
   mount: v.string(),
@@ -137,7 +155,7 @@ type ResourcePermission = Infer<typeof resourcePermission>;
 /** One account as its connector lists it (`connection.forOrganization`). One older than jive-abstract-connector 0.14.0 says no status and no setup. */
 const AttachedAccount = Schema.Struct({
   ...ListedConnection.fields,
-  account: Schema.Struct({ name: Schema.String }),
+  account: Schema.Struct({ id: Schema.OptionFromOptionalKey(Schema.String), name: Schema.String }),
   status: Schema.OptionFromOptionalKey(
     Schema.Union([
       Schema.Struct({ _tag: Schema.Literal("Connected") }),
@@ -150,6 +168,7 @@ const AttachedAccount = Schema.Struct({
   ),
   setup: Schema.OptionFromOptionalKey(Schema.Array(SetupStep)),
 });
+const PermissionCapabilities = Schema.Record(Schema.String, Schema.mutable(Schema.Array(Schema.String)));
 const SchemaResourcePermissions = Schema.Array(
   Schema.Struct({
     provider: Schema.String,
@@ -159,6 +178,7 @@ const SchemaResourcePermissions = Schema.Array(
         label: Schema.String,
         description: Schema.String,
         permissions: Schema.Array(Schema.String),
+        permissionCapabilities: Schema.optionalKey(PermissionCapabilities),
       }),
     ),
   }),
@@ -169,17 +189,58 @@ const encodeSetup = Schema.encodeSync(Schema.mutable(Schema.Array(SetupStep)));
 /** The app shows null as unknown. */
 const encodeUnknownResources = Schema.encodeSync(Schema.Struct({ resources: Schema.OptionFromNullOr(Schema.Never) }));
 
-const linkedConnectorOf = (
-  mount: string,
-  { connection, account, method, resources, status, setup }: typeof AttachedAccount.Type,
-  maybeOrgSshPublicKey: Option.Option<string>,
-  usedByItems: Array<UsedByItem>,
-): LinkedConnector => {
+const setupStepToDescriptor = (step: SetupStep): SetupStepDescriptor =>
+  step._tag === "OrganizationPasskey"
+    ? { _tag: "OrganizationPasskey", step: step.step, rpId: step.rpId }
+    : {
+        _tag: "OrganizationSshKey",
+        step: step.step,
+        ...Record.getSomes({ canAutomate: step.canAutomate }),
+      };
+
+const linkedConnectorOf = (input: {
+  readonly mount: string;
+  readonly connectorName: string;
+  readonly connectOptions: ReadonlyArray<ConnectOption>;
+  readonly hasPermissions: boolean;
+  readonly attached: typeof AttachedAccount.Type;
+  readonly maybeOrgSshPublicKey: Option.Option<string>;
+  readonly usedByItems: Array<UsedByItem>;
+}): LinkedConnector => {
+  const {
+    mount,
+    connectorName,
+    connectOptions,
+    hasPermissions,
+    attached: { connection, account, method, resources, status, setup },
+    maybeOrgSshPublicKey,
+    usedByItems,
+  } = input;
   const maybeSetup = Option.map(Option.filter(setup, Array.isReadonlyArrayNonEmpty), (steps) =>
     steps.map((step) => (step._tag === "OrganizationSshKey" && Option.isNone(step.sshPublicKey) ? { ...step, sshPublicKey: maybeOrgSshPublicKey } : step)),
   );
+  const maybeCanonicalId = canonicalConnectionIdOf({
+    options: connectOptions,
+    maybeMethod: method,
+    maybeVendorId: account.id,
+    fallbackVendorId: account.name,
+  });
+  const maybeMatchedOption = matchConnectOption(connectOptions, method);
+  const liveSetupDescriptors = Option.match(maybeSetup, {
+    onNone: () => [],
+    onSome: (steps) => steps.map(setupStepToDescriptor),
+  });
+  const maybeFlatSteps = Option.map(maybeMatchedOption, (option) =>
+    flatStepsForOption({
+      connectorName,
+      option,
+      hasPermissions,
+      setupSteps: liveSetupDescriptors,
+    }),
+  );
   return {
     connectionId: `${mount}:${connection}`,
+    ...Record.getSomes({ canonicalId: maybeCanonicalId }),
     accountName: account.name,
     ...encodeUnknownResources({ resources: Option.none() }),
     enabled: [...Option.getOrElse(resources, () => [])],
@@ -193,6 +254,7 @@ const linkedConnectorOf = (
     ...Record.getSomes({
       passkeySetup: Option.flatMap(maybeSetup, passkeySetupOf),
     }),
+    ...Record.getSomes({ flatSteps: maybeFlatSteps }),
   };
 };
 const oauthStep = v.object({
@@ -229,6 +291,12 @@ const usesDeviceCode = ({ steps }: ConnectDeclaration): boolean => Option.exists
 const takesCredential = ({ steps }: ConnectDeclaration): boolean => Option.exists(Array.head(steps), ({ kind }) => kind === "done");
 const signsInHere = (option: ConnectDeclaration): boolean => usesDeviceCode(option) || takesCredential(option);
 const awaitsRedirect = ({ steps }: ConnectDeclaration): boolean => Option.exists(Array.head(steps), ({ kind }) => kind === "oauth-pkce");
+const methodKindOf = (option: ConnectDeclaration): string => {
+  if (takesCredential(option)) return "credential";
+  if (usesDeviceCode(option)) return "device-code";
+  if (awaitsRedirect(option)) return "oauth-pkce";
+  return "unknown";
+};
 
 const kindName = (kind: string) => kind.charAt(0).toUpperCase() + kind.slice(1).replaceAll("-", " ");
 
@@ -237,11 +305,13 @@ export const signInFunctions = (
     readonly organization: string;
     readonly installed: ReadonlyArray<InstalledConnector>;
     readonly components: Readonly<Record<string, object>>;
+    readonly declaredResources: ReadonlyArray<OrganizationResource>;
     readonly workflows: ReadonlyArray<OrganizationWorkflow>;
     readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
     /** Why this organization takes no new connector, for the app to show. */
     readonly maybeInstallBlocked: Option.Option<string>;
   },
+  emitTelemetry: ConnectorTelemetryEmitter = NOOP_CONNECTOR_TELEMETRY_EMITTER,
 ) => {
   const { organization, components, maybeRepositoryAccounts } = input;
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
@@ -307,13 +377,14 @@ export const signInFunctions = (
         const maybeDecoded = Schema.decodeUnknownOption(SchemaResourcePermissions)(await ctx.runQuery(maybeSchema.value, {}));
         if (Option.isSome(maybeDecoded)) {
           return maybeDecoded.value.flatMap(({ provider, resourceTypes }) =>
-            resourceTypes.map(({ name, label, description, permissions }) => ({
+            resourceTypes.map((resourceType) => ({
               provider,
-              resourceType: name,
-              label,
-              description,
-              permissions: [...permissions],
-              neededFor: neededForOf(provider, name),
+              resourceType: resourceType.name,
+              label: resourceType.label,
+              description: resourceType.description,
+              permissions: [...resourceType.permissions],
+              ...Record.getSomes({ permissionCapabilities: Option.fromUndefinedOr(resourceType.permissionCapabilities) }),
+              neededFor: neededForOf(provider, resourceType.name),
             })),
           );
         }
@@ -369,6 +440,7 @@ export const signInFunctions = (
         const described: Array<{
           readonly connector: InstalledConnector;
           readonly connectOptions: Array<ConnectOption>;
+          readonly setupStepDescriptors: Array<SetupStepDescriptor>;
           readonly types: typeof ProvidedTypesWithPermissions.Type;
           readonly accounts: ReadonlyArray<typeof AttachedAccount.Type>;
           readonly maybeOrgSshPublicKey: Option.Option<string>;
@@ -385,6 +457,7 @@ export const signInFunctions = (
             }),
           );
           const connectOptions = await readConnectOptions(ctx, components, connector, organization);
+          const setupStepDescriptors = connectOptions.some(signsInHere) ? await readSetupStepDescriptors(ctx, components, connector) : [];
           const needsSshKey = accounts.some(({ setup }) =>
             Option.exists(setup, (steps) => steps.some((step) => step._tag === "OrganizationSshKey" && Option.isNone(step.sshPublicKey))),
           );
@@ -420,6 +493,7 @@ export const signInFunctions = (
           described.push({
             connector,
             connectOptions,
+            setupStepDescriptors,
             types,
             accounts,
             maybeOrgSshPublicKey,
@@ -428,6 +502,7 @@ export const signInFunctions = (
           });
         }
 
+        const maybeSourceRepository = Result.getSuccess(sourceRepositoryOf(process.env));
         const usedByItemsOf = usedByItemsConnection({
           installed: input.installed,
           connections: usageTargets,
@@ -437,16 +512,55 @@ export const signInFunctions = (
           knownRepositories,
           repositoryAccounts: allRepositoryAccounts,
           hasRepositoryAccounts: Option.isSome(maybeRepositoryAccounts),
-          maybeSourceRepository: Result.getSuccess(sourceRepositoryOf(process.env)),
+          maybeSourceRepository,
+        });
+        const neededByOf = neededByResource({
+          workflows: input.workflows,
+          workflowResourceBindings: state.workflowResourceBindings,
+          cliBindings: state.bindings,
+          declaredResources: input.declaredResources,
+          knownRepositories,
+          repositoryAccounts: allRepositoryAccounts,
+          maybeSourceRepository,
         });
 
         const categories = new Map<string, Category>();
-        for (const { connector, connectOptions, types, accounts, maybeOrgSshPublicKey, resourcePermissions, maybeRepositories } of described) {
+        for (const {
+          connector,
+          connectOptions,
+          setupStepDescriptors,
+          types,
+          accounts,
+          maybeOrgSshPublicKey,
+          resourcePermissions,
+          maybeRepositories,
+        } of described) {
           const { mount, identity } = connector;
-          const appOptions = connectOptions.filter(signsInHere);
+          const enrichedResourcePermissions: Array<ResourcePermission> = resourcePermissions.map((permission) => ({
+            ...permission,
+            neededBy: neededByOf(permission.provider, permission.resourceType, Option.some(mount)),
+          }));
+          const hasPermissions = enrichedResourcePermissions.length > 0;
+          const appOptions: Array<ConnectOption> = connectOptions.filter(signsInHere).map((option) => ({
+            ...option,
+            flatSteps: flatStepsForOption({
+              connectorName: identity.name,
+              option,
+              hasPermissions,
+              setupSteps: setupStepsForOption(option, setupStepDescriptors),
+            }),
+          }));
           const maybeConnect = Option.filter(singleDeclarationOf(connectOptions), signsInHere);
-          const connections = accounts.map((account) =>
-            linkedConnectorOf(mount, account, maybeOrgSshPublicKey, usedByItemsOf(`${mount}:${account.connection}`)),
+          const connections = accounts.map((attached) =>
+            linkedConnectorOf({
+              mount,
+              connectorName: identity.name,
+              connectOptions,
+              hasPermissions,
+              attached,
+              maybeOrgSshPublicKey,
+              usedByItems: usedByItemsOf(`${mount}:${attached.connection}`),
+            }),
           );
           for (const kind of [...new Set(types.map(({ provider }) => provider))]) {
             const listed: GroupedConnector = {
@@ -461,7 +575,7 @@ export const signInFunctions = (
               }),
               connectOptions: appOptions,
               resourceTypes: [...new Set(types.filter(({ provider }) => provider === kind).map(({ type }) => type))].sort(),
-              resourcePermissions,
+              resourcePermissions: enrichedResourcePermissions,
               connections,
             };
             const category = Option.getOrElse(Option.fromUndefinedOr(categories.get(kind)), (): Category => ({ kind, name: kindName(kind), connectors: [] }));
@@ -527,60 +641,93 @@ export const signInFunctions = (
         const { mount, inputs } = args;
         const owner = await ownerOf(ctx, args.sessionToken);
         if (Result.isFailure(owner)) return owner.failure;
-        const maybeConnector = findInstalled(mount);
-        if (Option.isNone(maybeConnector)) return UNAVAILABLE;
-        const connector = maybeConnector.value;
-        const options = await readConnectOptions(ctx, components, connector, organization);
-        if (options.length === 0) return UNAVAILABLE;
-        const resolved = resolveConnectOption(connector, options, Option.fromUndefinedOr(args.method));
-        if (Result.isFailure(resolved)) return refused(resolved.failure);
-        const { option, maybeForwardMethod } = resolved.success;
-        if (awaitsRedirect(option)) return AWAITS_REDIRECT;
-        if (!signsInHere(option)) return UNAVAILABLE;
-        if (!validInputs(option, inputs)) return refused("Enter the requested connector inputs.");
-        const requested = Option.getOrElse(Option.fromUndefinedOr(args.requested), () => []);
-        if (connector.requestedResources && requested.length === 0) return refused("Select at least one resource to enable.");
-        if (!connector.requestedResources && requested.length > 0) return refused("This connector does not support resource selection.");
-        const reach = signInReachOf(connector);
-        if (reach.status === "refused") return refused(reach.reason);
-        const direct = takesCredential(option);
-        const maybeStart = findComponentFunction<"action">(
-          components,
-          direct ? { mount, module: "connection", name: "connect" } : { mount, module: "deviceSignIn", name: "start" },
-        );
-        if (Option.isNone(maybeStart)) return UNAVAILABLE;
-        const selection = {
-          organization,
-          ...(connector.requestedResources ? { requested } : {}),
-          ...Record.getSomes({ method: maybeForwardMethod }),
+        const startedAt = Date.now();
+        const maybeCallerHolder = Option.some(`account:${owner.success}`);
+        let connectorSystem = "";
+        let method = "unknown";
+        const emit = async (outcome: ConnectorSignInOutcome, maybeReason: Option.Option<string>): Promise<void> => {
+          await emitTelemetry(ctx, {
+            kind: "signin",
+            operation: "startSignIn",
+            connectorSystem,
+            connectorMount: mount,
+            method,
+            outcome,
+            durationMs: Math.max(0, Date.now() - startedAt),
+            maybeCallerHolder,
+            maybeReason,
+          });
         };
-        if (Option.isSome(maybeRepositoryAccounts)) await maybeRepositoryAccounts.value.reconcileSignIn(ctx, mount, true);
-        if (direct) {
-          const answer = Schema.decodeUnknownSync(ConnectAnswer)(
+        const finish = async (result: SignInResult, outcome: ConnectorSignInOutcome, maybeReason: Option.Option<string>): Promise<SignInResult> => {
+          await emit(outcome, maybeReason);
+          return result;
+        };
+        const finishRefused = (result: SignInRefused): Promise<SignInResult> => finish(result, "refused", Option.some(result.reason));
+
+        try {
+          const maybeConnector = findInstalled(mount);
+          if (Option.isNone(maybeConnector)) return await finishRefused(UNAVAILABLE);
+          const connector = maybeConnector.value;
+          connectorSystem = connector.identity.system;
+          const options = await readConnectOptions(ctx, components, connector, organization);
+          if (options.length === 0) return await finishRefused(UNAVAILABLE);
+          const resolved = resolveConnectOption(connector, options, Option.fromUndefinedOr(args.method));
+          if (Result.isFailure(resolved)) return await finishRefused(refused(resolved.failure));
+          const { option, maybeForwardMethod } = resolved.success;
+          method = methodKindOf(option);
+          if (awaitsRedirect(option)) return await finishRefused(AWAITS_REDIRECT);
+          if (!signsInHere(option)) return await finishRefused(UNAVAILABLE);
+          if (!validInputs(option, inputs)) return await finishRefused(refused("Enter the requested connector inputs."));
+          const requested = Option.getOrElse(Option.fromUndefinedOr(args.requested), () => []);
+          if (connector.requestedResources && requested.length === 0) return await finishRefused(refused("Select at least one resource to enable."));
+          if (!connector.requestedResources && requested.length > 0) return await finishRefused(refused("This connector does not support resource selection."));
+          const reach = signInReachOf(connector);
+          if (reach.status === "refused") return await finishRefused(refused(reach.reason));
+          const direct = takesCredential(option);
+          const maybeStart = findComponentFunction<"action">(
+            components,
+            direct ? { mount, module: "connection", name: "connect" } : { mount, module: "deviceSignIn", name: "start" },
+          );
+          if (Option.isNone(maybeStart)) return await finishRefused(UNAVAILABLE);
+          const selection = {
+            organization,
+            ...(connector.requestedResources ? { requested } : {}),
+            ...Record.getSomes({ method: maybeForwardMethod }),
+          };
+          if (Option.isSome(maybeRepositoryAccounts)) await maybeRepositoryAccounts.value.reconcileSignIn(ctx, mount, true);
+          if (direct) {
+            const answer = Schema.decodeUnknownSync(ConnectAnswer)(
+              await ctx.runAction(maybeStart.value, {
+                ...selection,
+                reach: connector.identity.reach === "account" ? [organization] : reach.reach,
+                blob: JSON.stringify(inputs),
+              }),
+            );
+            if (answer.status === "refused") return await finishRefused(refused(answer.reason));
+            if (Option.isSome(maybeRepositoryAccounts)) await maybeRepositoryAccounts.value.reconcileSignIn(ctx, mount, false);
+            return await finish({ status: "completed", step: { kind: "done", connectionId: `${mount}:${answer.connection}` } }, "completed", Option.none());
+          }
+          const started = Schema.decodeUnknownSync(DeviceStart)(
             await ctx.runAction(maybeStart.value, {
               ...selection,
-              reach: connector.identity.reach === "account" ? [organization] : reach.reach,
-              blob: JSON.stringify(inputs),
+              owner: owner.success,
+              ...(Object.keys(inputs).length === 0 ? {} : { inputs }),
             }),
           );
-          if (answer.status === "refused") return refused(answer.reason);
-          if (Option.isSome(maybeRepositoryAccounts)) await maybeRepositoryAccounts.value.reconcileSignIn(ctx, mount, false);
-          return { status: "completed", step: { kind: "done", connectionId: `${mount}:${answer.connection}` } };
-        }
-        const started = Schema.decodeUnknownSync(DeviceStart)(
-          await ctx.runAction(maybeStart.value, {
-            ...selection,
-            owner: owner.success,
-            ...(Object.keys(inputs).length === 0 ? {} : { inputs }),
-          }),
-        );
-        return started.status === "refused"
-          ? refused(started.reason)
-          : {
+          if (started.status === "refused") return await finishRefused(refused(started.reason));
+          return await finish(
+            {
               status: "waiting",
               requestId: started.requestId,
               step: deviceStepOf(started, started.pollAfterMs),
-            };
+            },
+            "waiting",
+            Option.none(),
+          );
+        } catch (error) {
+          await emit("error", Option.none());
+          throw error;
+        }
       },
     }),
     /** Where an owner's sign-in is: still waiting on the device code, connected, or ended. */
@@ -596,85 +743,125 @@ export const signInFunctions = (
         const { mount, requestId } = args;
         const owner = await ownerOf(ctx, args.sessionToken);
         if (Result.isFailure(owner)) return owner.failure;
-        const maybeConnector = findInstalled(mount);
-        const maybeDeviceFns = Option.all({
-          poll: findComponentFunction<"action">(components, { mount, module: "deviceSignIn", name: "poll" }),
-          present: findComponentFunction<"query">(components, { mount, module: "deviceSignIn", name: "present" }),
-        });
-        if (Option.isNone(maybeConnector) || Option.isNone(maybeDeviceFns)) return UNAVAILABLE;
-        const connector = maybeConnector.value;
-        const options = await readConnectOptions(ctx, components, connector, organization);
-        if (options.length === 0) return UNAVAILABLE;
-        const maybeMethod = Option.fromUndefinedOr(args.method);
-        if (Option.isSome(maybeMethod)) {
-          const resolved = resolveConnectOption(connector, options, maybeMethod);
-          if (Result.isFailure(resolved)) return refused(resolved.failure);
-          if (awaitsRedirect(resolved.success.option)) return AWAITS_REDIRECT;
-          if (!usesDeviceCode(resolved.success.option)) return UNAVAILABLE;
-        } else if (!options.some(usesDeviceCode)) {
-          return options.some(awaitsRedirect) ? AWAITS_REDIRECT : UNAVAILABLE;
-        }
-        const reach = signInReachOf(connector);
-        if (reach.status === "refused") return refused(reach.reason);
-        const result = Schema.decodeUnknownSync(DevicePoll)(
-          await ctx.runAction(maybeDeviceFns.value.poll, {
-            owner: owner.success,
-            requestId,
-            organization,
-            uses: [{ organization, reach: reach.reach }],
-          }),
-        );
-        switch (result.status) {
-          case "pending": {
-            const presented = await ctx.runQuery(maybeDeviceFns.value.present, {
+        const startedAt = Date.now();
+        const maybeCallerHolder = Option.some(`account:${owner.success}`);
+        let connectorSystem = "";
+        let method = "device-code";
+        const emit = async (outcome: ConnectorSignInOutcome, maybeReason: Option.Option<string>): Promise<void> => {
+          await emitTelemetry(ctx, {
+            kind: "signin",
+            operation: "pollSignIn",
+            connectorSystem,
+            connectorMount: mount,
+            method,
+            outcome,
+            durationMs: Math.max(0, Date.now() - startedAt),
+            maybeCallerHolder,
+            maybeReason,
+          });
+        };
+        const finish = async (result: SignInResult, outcome: ConnectorSignInOutcome, maybeReason: Option.Option<string>): Promise<SignInResult> => {
+          await emit(outcome, maybeReason);
+          return result;
+        };
+        const finishRefused = (result: SignInRefused): Promise<SignInResult> => finish(result, "refused", Option.some(result.reason));
+
+        try {
+          const maybeConnector = findInstalled(mount);
+          const maybeDeviceFns = Option.all({
+            poll: findComponentFunction<"action">(components, { mount, module: "deviceSignIn", name: "poll" }),
+            present: findComponentFunction<"query">(components, { mount, module: "deviceSignIn", name: "present" }),
+          });
+          if (Option.isNone(maybeConnector) || Option.isNone(maybeDeviceFns)) return await finishRefused(UNAVAILABLE);
+          const connector = maybeConnector.value;
+          connectorSystem = connector.identity.system;
+          const options = await readConnectOptions(ctx, components, connector, organization);
+          if (options.length === 0) return await finishRefused(UNAVAILABLE);
+          const maybeMethod = Option.fromUndefinedOr(args.method);
+          if (Option.isSome(maybeMethod)) {
+            const resolved = resolveConnectOption(connector, options, maybeMethod);
+            if (Result.isFailure(resolved)) return await finishRefused(refused(resolved.failure));
+            method = methodKindOf(resolved.success.option);
+            if (awaitsRedirect(resolved.success.option)) return await finishRefused(AWAITS_REDIRECT);
+            if (!usesDeviceCode(resolved.success.option)) return await finishRefused(UNAVAILABLE);
+          } else if (!options.some(usesDeviceCode)) {
+            if (options.some(awaitsRedirect)) {
+              method = "oauth-pkce";
+              return await finishRefused(AWAITS_REDIRECT);
+            }
+            return await finishRefused(UNAVAILABLE);
+          }
+          const reach = signInReachOf(connector);
+          if (reach.status === "refused") return await finishRefused(refused(reach.reason));
+          const result = Schema.decodeUnknownSync(DevicePoll)(
+            await ctx.runAction(maybeDeviceFns.value.poll, {
               owner: owner.success,
-              organization,
               requestId,
-            });
-            const maybeWaiting = Option.filter(Schema.decodeUnknownOption(DeviceStarted)(presented), (instructions) => instructions.requestId === requestId);
-            return Option.match(maybeWaiting, {
-              onNone: () => EXPIRED,
-              onSome: (instructions): SignInResult => ({
-                status: "waiting",
+              organization,
+              uses: [{ organization, reach: reach.reach }],
+            }),
+          );
+          switch (result.status) {
+            case "pending": {
+              const presented = await ctx.runQuery(maybeDeviceFns.value.present, {
+                owner: owner.success,
+                organization,
                 requestId,
-                step: deviceStepOf(instructions, result.pollAfterMs),
-              }),
-            });
-          }
-          case "connected": {
-            if (Option.isNone(result.connectionId)) return UNAVAILABLE;
-            const componentConnection = result.connectionId.value;
-            const connectionId = `${mount}:${componentConnection}`;
-            if (Option.isSome(maybeRepositoryAccounts)) await maybeRepositoryAccounts.value.reconcileSignIn(ctx, mount, false);
-            const maybeAccounts = Schema.decodeUnknownOption(
-              Schema.Array(Schema.Struct({ connection: Schema.String, account: Schema.Struct({ id: Schema.String, name: Schema.String }) })),
-            )(await ctx.runQuery(connection(mount, "forOrganization"), { organization }));
-            const maybeAccount = Option.flatMap(maybeAccounts, (accounts) =>
-              Option.map(
-                Array.findFirst(accounts, ({ connection: id }) => id === componentConnection),
-                ({ account }) => account,
-              ),
-            );
-            await registerEdgeWebhookRoute({
-              connector,
-              connectionId,
-              account: Option.getOrElse(maybeAccount, () => ({ id: result.account, name: result.account })),
-              maybeFetch: Option.none(),
-            });
-            return {
-              status: "completed",
-              step: {
-                kind: "done",
+              });
+              const maybeWaiting = Option.filter(Schema.decodeUnknownOption(DeviceStarted)(presented), (instructions) => instructions.requestId === requestId);
+              if (Option.isNone(maybeWaiting)) return await finish(EXPIRED, "expired", Option.some(EXPIRED.reason));
+              return await finish(
+                {
+                  status: "waiting",
+                  requestId,
+                  step: deviceStepOf(maybeWaiting.value, result.pollAfterMs),
+                },
+                "waiting",
+                Option.none(),
+              );
+            }
+            case "connected": {
+              if (Option.isNone(result.connectionId)) return await finishRefused(UNAVAILABLE);
+              const componentConnection = result.connectionId.value;
+              const connectionId = `${mount}:${componentConnection}`;
+              if (Option.isSome(maybeRepositoryAccounts)) await maybeRepositoryAccounts.value.reconcileSignIn(ctx, mount, false);
+              const maybeAccounts = Schema.decodeUnknownOption(
+                Schema.Array(Schema.Struct({ connection: Schema.String, account: Schema.Struct({ id: Schema.String, name: Schema.String }) })),
+              )(await ctx.runQuery(connection(mount, "forOrganization"), { organization }));
+              const maybeAccount = Option.flatMap(maybeAccounts, (accounts) =>
+                Option.map(
+                  Array.findFirst(accounts, ({ connection: id }) => id === componentConnection),
+                  ({ account }) => account,
+                ),
+              );
+              await registerEdgeWebhookRoute({
+                connector,
                 connectionId,
-              },
-            };
+                account: Option.getOrElse(maybeAccount, () => ({ id: result.account, name: result.account })),
+                maybeFetch: Option.none(),
+              });
+              return await finish(
+                {
+                  status: "completed",
+                  step: {
+                    kind: "done",
+                    connectionId,
+                  },
+                },
+                "completed",
+                Option.none(),
+              );
+            }
+            case "expired":
+              return await finish(EXPIRED, "expired", Option.some(EXPIRED.reason));
+            case "denied":
+              return await finish(refused(result.reason), "denied", Option.some(result.reason));
+            case "refused":
+              return await finishRefused(refused(result.reason));
           }
-          case "expired":
-            return EXPIRED;
-          case "denied":
-            return refused(result.reason);
-          case "refused":
-            return refused(result.reason);
+        } catch (error) {
+          await emit("error", Option.none());
+          throw error;
         }
       },
     }),

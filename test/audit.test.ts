@@ -103,6 +103,10 @@ test("a new organization passes, with every file of it read by every check", asy
   expect(output).toContain("--noEmit -p tsconfig.json");
   // Its deploy test needs a server on this machine, so it has a name `bun test` doesn't find.
   expect(output).toContain("Nothing to test: the package has no test file");
+  expect(output).toContain("Running test/deploy.local.ts against fresh local Convex backend at http://127.0.0.1:");
+  expect(output).toContain("Local deploy test (test/deploy.local.ts) passed");
+  expect(existsSync(join(created, "dist/.convex"))).toBe(false);
+  expect(existsSync(join(created, "dist/.env.local"))).toBe(false);
   const files = [...new Bun.Glob("{src,test}/**/*.ts").scanSync(created)].length;
   expect(output).toContain(`0 problem(s) in ${files} files`);
   expect(output).not.toContain("leave out");
@@ -248,14 +252,100 @@ test("audit skips organization domain phases on README-only edits against origin
   const skipped = await audit(scoped);
   expect({ exitCode: skipped.exitCode, output: skipped.exitCode === 0 ? "" : skipped.output }).toEqual({ exitCode: 0, output: "" });
   expect(skipped.output).toContain('Skipping lint extension "convex-scans": no matching affected files');
+  expect(skipped.output).toContain('Skipping audit phase "duplicate-abstracts": no matching changed files');
   expect(skipped.output).toContain('Skipping audit phase "generated-convex-typecheck": no matching affected files');
   expect(skipped.output).toContain('Skipping audit phase "organization-definition": no matching affected files');
+  expect(skipped.output).toContain('Skipping audit phase "local-deploy-test": no matching affected files');
 
   const forced = await audit(scoped, {}, ["--all"]);
   expect({ exitCode: forced.exitCode, output: forced.exitCode === 0 ? "" : forced.output }).toEqual({ exitCode: 0, output: "" });
+  expect(forced.output).not.toContain('Skipping audit phase "duplicate-abstracts"');
   expect(forced.output).not.toContain('Skipping audit phase "organization-definition"');
   expect(forced.output).not.toContain('Skipping audit phase "generated-convex-typecheck"');
+  expect(forced.output).not.toContain('Skipping audit phase "local-deploy-test"');
+  expect(forced.output).toContain("Local deploy test (test/deploy.local.ts) passed");
   expect(forced.output).toContain("Running Convex query scan rules");
+});
+
+const isReachable = async (targetUrl: string): Promise<boolean> => {
+  try {
+    await fetch(targetUrl, { signal: AbortSignal.timeout(1_000) });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+test("audit stops the local Convex backend and cleans up state when test/deploy.local.ts fails", async () => {
+  const failingDeploy = mkdtempSync(join(scratch, "failing-deploy-"));
+  cpSync(created, failingDeploy, { recursive: true, verbatimSymlinks: true });
+  const recordedUrlFile = join(scratch, "recorded-backend-url.txt");
+  await Bun.write(
+    join(failingDeploy, "test/deploy.local.ts"),
+    [
+      'import { expect, test } from "bun:test";',
+      'import { writeFileSync } from "node:fs";',
+      'import { url } from "./harness";',
+      "",
+      'test("records backend url and fails", async () => {',
+      `  writeFileSync(${JSON.stringify(recordedUrlFile)}, url);`,
+      "  const response = await fetch(`${url}/instance_name`);",
+      "  expect(response.ok).toBe(true);",
+      '  expect("deploy-failed").toBe("ok");',
+      "});",
+      "",
+    ].join("\n"),
+  );
+  await run(["git", "add", "--all"], failingDeploy);
+  const result = await audit(failingDeploy);
+  expect(result.exitCode).toBe(1);
+  expect(result.output).toContain("Local deploy test (test/deploy.local.ts) failed");
+  const recordedUrl = readFileSync(recordedUrlFile, "utf8").trim();
+  expect(recordedUrl.startsWith("http://127.0.0.1:")).toBe(true);
+  expect(await isReachable(`${recordedUrl}/instance_name`)).toBe(false);
+  expect(existsSync(join(failingDeploy, "dist/.convex"))).toBe(false);
+  expect(existsSync(join(failingDeploy, "dist/.env.local"))).toBe(false);
+});
+
+test("audit passes with a single copy of each Jive abstract in bun.lock and fails when a nested duplicate abstract is present", async () => {
+  const org = mkdtempSync(join(scratch, "dup-abstracts-"));
+  cpSync(created, org, { recursive: true, verbatimSymlinks: true });
+  const git = (args: ReadonlyArray<string>) =>
+    run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args], org);
+
+  const singleLock = `{
+    "lockfileVersion": 2,
+    "packages": {
+      "jive-abstract-organization": ["jive-abstract-organization@0.98.0", "", {}, "sha512-org"],
+      "jive-abstract-connector": ["jive-abstract-connector@0.32.0", "", {}, "sha512-conn"],
+      "jive-abstract-connector-linux-x64": ["jive-abstract-connector@0.32.0-latest-linux-x64", "", { "os": "linux", "cpu": "x64" }, "sha512-bin"],
+      "ws": ["ws@8.21.0", "", {}, "sha512-ws1"],
+      "@effect/platform-node-shared/ws": ["ws@8.23.1", "", {}, "sha512-ws2"],
+    },
+  }\n`;
+  writeFileSync(join(org, "bun.lock"), singleLock);
+  expect((await git(["add", "--all"])).exitCode).toBe(0);
+  expect((await git(["commit", "--quiet", "-m", "initial"])).exitCode).toBe(0);
+  expect((await git(["update-ref", "refs/remotes/origin/main", "HEAD"])).exitCode).toBe(0);
+
+  const passing = await audit(org, {}, ["--all"]);
+  expect({ exitCode: passing.exitCode, output: passing.exitCode === 0 ? "" : passing.output }).toEqual({ exitCode: 0, output: "" });
+
+  const duplicateLock = `{
+    "lockfileVersion": 2,
+    "packages": {
+      "jive-abstract-organization": ["jive-abstract-organization@0.98.0", "", {}, "sha512-org"],
+      "jive-abstract-connector": ["jive-abstract-connector@0.32.0", "", {}, "sha512-conn"],
+      "jive-connector-convex/jive-abstract-connector": ["jive-abstract-connector@0.28.0", "", {}, "sha512-nested"],
+    },
+  }\n`;
+  writeFileSync(join(org, "bun.lock"), duplicateLock);
+
+  const failing = await audit(org);
+  expect(failing.exitCode).toBe(1);
+  expect(failing.output).toContain("jive-abstract-connector");
+  expect(failing.output).toContain("0.32.0 (top-level in bun.lock)");
+  expect(failing.output).toContain("0.28.0 (nested under jive-connector-convex in bun.lock)");
 });
 
 test("dev writes package.schema.json matching cicd build byte-for-byte", async () => {

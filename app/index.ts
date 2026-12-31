@@ -157,7 +157,43 @@ export {
 } from "./dependencies/index";
 export { lockCallback } from "./dependencies/lock-callback";
 export { PREPARATION_CALLBACK } from "./dependencies/lock-preparation";
-export { CONNECTOR_DEFAULTS, connectorFunctions, type ConnectorSettings } from "./connectors/functions";
+export {
+  CONNECTOR_DEFAULTS,
+  connectorFunctions,
+  connectorReadbackEntryValidator,
+  type ConnectorReadbackEntry,
+  type ConnectorSettings,
+} from "./connectors/functions";
+export {
+  CONNECTOR_INVOCATION_COUNT_METRIC,
+  CONNECTOR_INVOCATION_DURATION_METRIC,
+  CONNECTOR_RECONCILE_COUNT_METRIC,
+  CONNECTOR_SETUP_STEP_COUNT_METRIC,
+  CONNECTOR_SETUP_STEP_DURATION_METRIC,
+  CONNECTOR_SIGNIN_COUNT_METRIC,
+  CONNECTOR_SIGNIN_DURATION_METRIC,
+  CONNECTOR_TELEMETRY_HOLDER_PREFIX,
+  CONNECTOR_TELEMETRY_NAMESPACE,
+  NOOP_CONNECTOR_TELEMETRY_EMITTER,
+  connectorLogStream,
+  createConnectorTelemetryEmitter,
+  sanitizeReason,
+  selectConnectorObservabilityConnection,
+  type ActiveConnectorObservabilityConnection,
+  type ConnectorInvocationOutcome,
+  type ConnectorInvocationTelemetryEvent,
+  type ConnectorReconcileOutcome,
+  type ConnectorReconcileTelemetryEvent,
+  type ConnectorSetupStepOutcome,
+  type ConnectorSetupStepTelemetryEvent,
+  type ConnectorSignInOutcome,
+  type ConnectorSignInTelemetryEvent,
+  type ConnectorTelemetryActionCtx,
+  type ConnectorTelemetryEmitter,
+  type ConnectorTelemetryEvent,
+  type ConnectorTelemetryInput,
+  type ObservabilityIngestSpec,
+} from "./connectors/telemetry";
 export {
   CONNECTOR_EVENTS_CONNECTION_ID_HEADER,
   CONNECTOR_EVENTS_HTTP_DEFAULTS,
@@ -269,7 +305,7 @@ export {
   type PendingGitHostHandoffTarget,
   type PendingHandoffImport,
 } from "./connectors/handoff";
-export { ORGANIZATION_REPOSITORY_LABEL } from "./connectors/usage";
+export { neededByValidator, ORGANIZATION_REPOSITORY_LABEL, type NeededBy } from "./connectors/usage";
 export { connectorGroupsValidator, signInResultValidator } from "./connectors/sign-in";
 export {
   completeSetupStepResultValidator,

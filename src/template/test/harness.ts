@@ -6,11 +6,11 @@ import { Array, Option, pipe } from "effect";
  * test can write to a cloud deployment.
  */
 const localDeploymentUrl = async (): Promise<string> => {
-  const env = await Bun.file(new URL("../.env.local", import.meta.url)).text();
+  const env = await Bun.file(new URL("../dist/.env.local", import.meta.url)).text();
   const valueOf = (name: string): string =>
     pipe(
       Array.findFirst(env.split("\n"), (line) => line.startsWith(`${name}=`)),
-      Option.map((line) => line.slice(name.length + 1)),
+      Option.map((line) => line.slice(name.length + 1).trimEnd()),
       Option.getOrElse(() => ""),
     );
   const deployment = valueOf("CONVEX_DEPLOYMENT");

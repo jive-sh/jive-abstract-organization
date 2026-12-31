@@ -1,6 +1,29 @@
 export { abstractCreate } from "./create/abstract-create";
-export { convexScansLintExtension, generatedConvexTypecheckPhase, organizationDefinitionAuditPhase } from "./deploy/audit-organization";
-export { ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS, type DeploymentTarget, type DeploySetup } from "./deploy/convex-deployer";
+export {
+  convexScansLintExtension,
+  duplicateAbstractsAuditPhase,
+  generatedConvexTypecheckPhase,
+  localDeployTestAuditPhase,
+  organizationDefinitionAuditPhase,
+} from "./deploy/audit-organization";
+export {
+  findDuplicateAbstracts,
+  findDuplicateAbstractsInBunLock,
+  findDuplicateAbstractsInNodeModules,
+  formatDuplicateAbstractFindings,
+  isJiveAbstractPackage,
+  type AbstractCopyLocation,
+  type DuplicateAbstractFinding,
+  type DuplicateAbstractSource,
+} from "./deploy/duplicate-abstracts";
+export {
+  ConvexCliDeployer,
+  DEPLOY_SETUP_DEFAULTS,
+  type DeploymentTarget,
+  type DeploySetup,
+  type ExpectedConnector,
+  type ExpectedWorkflow,
+} from "./deploy/convex-deployer";
 export { OrganizationSchema, PackageJsonSchema, type OrganizationConfig, type PackageJson } from "./deploy/manifest";
 export {
   CONNECTORS_ON_ACTION,

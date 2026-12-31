@@ -214,8 +214,10 @@ interface CliRun {
   readonly setup: DeploySetup;
   /** What `workflows:bindingImmutableIds` prints. */
   readonly bindingImmutableIds: string;
+  /** Optional override for any `convex run` call's stdout. */
+  readonly runAnswer: (args: ReadonlyArray<string>) => Option.Option<string>;
   /** Whether a call, the `call`th (from 1) with its first two arguments, exits non-zero, as a refused or failing server function does. */
-  readonly fails: (command: { readonly words: string; readonly call: number }) => boolean;
+  readonly fails: (command: { readonly words: string; readonly call: number; readonly args: ReadonlyArray<string> }) => boolean;
 }
 /** The workflows module's internal `bindResources`, which every deploy with bindings calls, from `@jive-sh/workflow-platform` 6.12.0. */
 const BIND_EXPORT = { identifier: "workflows.js:bindResources", functionType: "Mutation", visibility: { kind: "internal" } };
@@ -227,6 +229,7 @@ const CLI_RUN: CliRun = {
   answersOnlyTable: Option.none(),
   setup: { ...acme, bindings: [sourceBinding] },
   bindingImmutableIds: "[]",
+  runAnswer: () => Option.none(),
   fails: () => false,
 };
 const lastArgs = (calls: ReadonlyArray<{ readonly args: ReadonlyArray<string> }>) => calls.slice(-1).flatMap(({ args }) => args);
@@ -238,7 +241,7 @@ const cliRun = async (input: CliRun) => {
   const calls: Array<{ readonly args: ReadonlyArray<string>; readonly stdin: string }> = [];
   const failsThisRun = (args: ReadonlyArray<string>) => {
     const words = args.slice(0, 2).join(" ");
-    return input.fails({ words, call: calls.filter((earlier) => earlier.args.slice(0, 2).join(" ") === words).length });
+    return input.fails({ words, call: calls.filter((earlier) => earlier.args.slice(0, 2).join(" ") === words).length, args });
   };
   const exit = await Effect.runPromiseExit(
     pipe(
@@ -266,6 +269,7 @@ const cliRun = async (input: CliRun) => {
             if (second === "workflows:bindingImmutableIds") answer = input.bindingImmutableIds;
             if (first === "function-spec") answer = input.functionSpec;
             if (first === "data" && Option.getOrElse(input.answersOnlyTable, () => second) === second) answer = input.componentData;
+            if (first === "run") answer = Option.getOrElse(input.runAnswer(args), () => answer);
             return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]));
           }),
         );
@@ -999,5 +1003,140 @@ describe("a deploy that binds a workflow's resources together", () => {
     for (const args of sent) await expect(change("bindResources", args)).rejects.toMatchObject(refusedAs("ResourcePinConflict"));
     expect(await rows()).toEqual(stored);
     expect(asked("allow")).toEqual([]);
+  });
+});
+
+describe("post-deploy readback", () => {
+  const CONNECTOR_READBACK_EXPORT = { identifier: "connectors.js:readback", functionType: "Action", visibility: { kind: "internal" } };
+  const WORKFLOW_QUERY_EXPORT = { identifier: "workflows.js:workflow", functionType: "Query", visibility: { kind: "internal" } };
+  const WORKFLOW_BUDGETS_EXPORT = { identifier: "workflows.js:budgets", functionType: "Query", visibility: { kind: "internal" } };
+  const expectedConnectors = [
+    { mount: "github", system: "github" },
+    { mount: "computeDigitalOcean", system: "digitalocean" },
+  ];
+  const expectedWorkflows = [
+    { name: "computeCheck", maybePackage: Option.some({ name: "jive-agentic-workflow-compute-check", version: "0.10.0" }) },
+    { name: "commentAnswering", maybePackage: Option.some({ name: "jive-agentic-workflow-comment-answering", version: "0.4.0" }) },
+  ];
+  const okConnectorReport = JSON.stringify([
+    { status: "ok", mount: "github", system: "github", types: [{ provider: "git-host", type: "repository" }] },
+    { status: "ok", mount: "computeDigitalOcean", system: "digitalocean", types: [{ provider: "compute", type: "worker" }] },
+  ]);
+  const workflowReply = (name: string, pkg: { readonly name: string; readonly version: string }) =>
+    JSON.stringify({ graph: { name }, version: "v1", budgets: { agents: 0, cpu: 1 }, package: pkg });
+  const answeringAll = (overrides: Readonly<Record<string, string>> = {}): CliRun["runAnswer"] => {
+    const defaults: Record<string, string> = {
+      "run connectors:readback {}": okConnectorReport,
+      "run --component github connection:types {}": JSON.stringify([{ provider: "git-host", type: "repository" }]),
+      "run --component computeDigitalOcean connection:types {}": JSON.stringify([{ provider: "compute", type: "worker" }]),
+      [`run workflows:workflow ${JSON.stringify({ workflow: "computeCheck" })}`]: workflowReply("computeCheck", {
+        name: "jive-agentic-workflow-compute-check",
+        version: "0.10.0",
+      }),
+      [`run workflows:workflow ${JSON.stringify({ workflow: "commentAnswering" })}`]: workflowReply("commentAnswering", {
+        name: "jive-agentic-workflow-comment-answering",
+        version: "0.4.0",
+      }),
+      ...overrides,
+    };
+    return (args) => Option.fromUndefinedOr(defaults[args.join(" ")]);
+  };
+
+  test("reads back every connector mount and workflow at its pinned version after registration and compute activation", async () => {
+    const { calls, exit } = await cliRun({
+      ...computeRun,
+      functionSpec: specOf([...LAUNCHER, BIND_EXPORT, CONNECTOR_READBACK_EXPORT, WORKFLOW_QUERY_EXPORT]),
+      setup: { ...computeRun.setup, connectors: expectedConnectors, workflows: expectedWorkflows },
+      runAnswer: answeringAll(),
+    });
+    expect(Exit.isSuccess(exit)).toBe(true);
+    expect(ranNames(calls)).toEqual([
+      "connectors:serverEnvironment",
+      "computeLauncher:prepare",
+      "workflows:bindResources",
+      "workflows:register",
+      "computeLauncher:prepare",
+      "connectors:readback",
+      "workflows:workflow",
+      "workflows:workflow",
+    ]);
+  });
+
+  test("falls back to per-mount connection:types when connectors:readback is absent or public", async () => {
+    for (const functionSpec of [
+      specOf([BIND_EXPORT, WORKFLOW_QUERY_EXPORT]),
+      specOf([BIND_EXPORT, WORKFLOW_QUERY_EXPORT, { ...CONNECTOR_READBACK_EXPORT, visibility: { kind: "public" } }]),
+    ]) {
+      const { calls, exit } = await cliRun({
+        ...CLI_RUN,
+        functionSpec,
+        setup: { ...CLI_RUN.setup, connectors: expectedConnectors, workflows: expectedWorkflows },
+        runAnswer: answeringAll(),
+      });
+      expect(Exit.isSuccess(exit)).toBe(true);
+      expect(callsOf(calls, "run").slice(-4)).toEqual([
+        ["--component", "github", "connection:types", "{}"],
+        ["--component", "computeDigitalOcean", "connection:types", "{}"],
+        ["workflows:workflow", JSON.stringify({ workflow: "computeCheck" })],
+        ["workflows:workflow", JSON.stringify({ workflow: "commentAnswering" })],
+      ]);
+    }
+  });
+
+  test("fails cleanly on a workflow version mismatch while leaving compute starts activated", async () => {
+    const { calls, exit } = await cliRun({
+      ...computeRun,
+      functionSpec: specOf([...LAUNCHER, BIND_EXPORT, CONNECTOR_READBACK_EXPORT, WORKFLOW_QUERY_EXPORT]),
+      setup: { ...computeRun.setup, connectors: expectedConnectors, workflows: expectedWorkflows },
+      runAnswer: answeringAll({
+        [`run workflows:workflow ${JSON.stringify({ workflow: "computeCheck" })}`]: workflowReply("computeCheck", {
+          name: "jive-agentic-workflow-compute-check",
+          version: "0.9.0",
+        }),
+      }),
+    });
+    expect(Exit.isFailure(exit)).toBe(true);
+    expect(String(Exit.isFailure(exit) ? Cause.squash(exit.cause) : "")).toContain(
+      "workflow computeCheck: expected jive-agentic-workflow-compute-check@0.10.0, got jive-agentic-workflow-compute-check@0.9.0",
+    );
+    expect(callsOf(calls, "run")).toContainEqual(ACTIVATION);
+  });
+
+  test("fails cleanly when a connector mount does not answer or a workflow is unregistered", async () => {
+    const { exit } = await cliRun({
+      ...CLI_RUN,
+      functionSpec: specOf([BIND_EXPORT, WORKFLOW_QUERY_EXPORT]),
+      setup: { ...CLI_RUN.setup, connectors: expectedConnectors, workflows: expectedWorkflows },
+      runAnswer: answeringAll({
+        [`run workflows:workflow ${JSON.stringify({ workflow: "commentAnswering" })}`]: "null",
+      }),
+      fails: ({ args }) => args.includes("computeDigitalOcean"),
+    });
+    expect(Exit.isFailure(exit)).toBe(true);
+    const message = String(Exit.isFailure(exit) ? Cause.squash(exit.cause) : "");
+    expect(message).toContain("connector computeDigitalOcean (digitalocean): connection:types did not answer");
+    expect(message).toContain("workflow commentAnswering: not registered");
+  });
+
+  test("reads back legacy organizations via connectors:readback and workflows:budgets when setup lists none", async () => {
+    const ok = await cliRun({
+      ...CLI_RUN,
+      functionSpec: specOf([BIND_EXPORT, CONNECTOR_READBACK_EXPORT, WORKFLOW_BUDGETS_EXPORT]),
+      runAnswer: answeringAll({
+        "run workflows:budgets {}": JSON.stringify([{ workflow: "review", budgets: { agents: 1, cpu: 1 } }]),
+      }),
+    });
+    expect(Exit.isSuccess(ok.exit)).toBe(true);
+    expect(ranNames(ok.calls).slice(-2)).toEqual(["connectors:readback", "workflows:budgets"]);
+
+    const unregistered = await cliRun({
+      ...CLI_RUN,
+      functionSpec: specOf([BIND_EXPORT, CONNECTOR_READBACK_EXPORT, WORKFLOW_BUDGETS_EXPORT]),
+      runAnswer: answeringAll({
+        "run workflows:budgets {}": `[{"workflow":"review","budgets":null}]`,
+      }),
+    });
+    expect(Exit.isFailure(unregistered.exit)).toBe(true);
+    expect(String(Exit.isFailure(unregistered.exit) ? Cause.squash(unregistered.exit.cause) : "")).toContain("workflow review: not registered");
   });
 });

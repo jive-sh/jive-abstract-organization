@@ -16,7 +16,13 @@ import {
 } from "jive-abstract-library";
 import { name as PACKAGE_NAME } from "../../package.json";
 import { buildOrganization, hasDeclarativeEntrypoint } from "../build/build-organization";
-import { convexScansLintExtension, generatedConvexTypecheckPhase, organizationDefinitionAuditPhase } from "./audit-organization";
+import {
+  convexScansLintExtension,
+  duplicateAbstractsAuditPhase,
+  generatedConvexTypecheckPhase,
+  localDeployTestAuditPhase,
+  organizationDefinitionAuditPhase,
+} from "./audit-organization";
 import { ConvexCliDeployer, ConvexDeployer } from "./convex-deployer";
 import { DeploymentProvisioner, JiveCliDeploymentProvisioner } from "./deployment-provisioner";
 import { GitHubActionsIdTokenRequester, GitHubActionsIdTokens } from "./github-actions-id-token";
@@ -117,7 +123,8 @@ function makeDeployServices(input: DeployServicesInput) {
  *   `src/index.ts` into `dist/convex/` when present.
  * - `audit` uses `defineAuditCommand` to validate `package.json` and `package.schema.json`, delegate core library
  *   checks (with `--all` / `JIVE_AUDIT_FULL=1` forwarding), type-check `dist/convex/tsconfig.json` without re-running
- *   `buildOrganization`, run scoped Convex query scan rules, and validate `organizationDefinition`.
+ *   `buildOrganization`, run scoped Convex query scan rules, validate `organizationDefinition`, and run
+ *   `test/deploy.local.ts` against a fresh local Convex backend on `127.0.0.1` when present.
  * - `upload-artifacts` is a no-op because `deploy` pushes the Convex app directly.
  * - `deploy` builds `dist/` if declarative, provisions/verifies the Convex server, pushes the app, configures
  *   connectors/keys/resources, and verifies the CI gate.
@@ -197,12 +204,12 @@ export const cicd = {
   audit: defineAuditCommand({
     abstraction: PACKAGE_NAME,
     description:
-      "validate package.json and package.schema.json, run jive-abstract-library's audit (type-check, affected tests, lint, format-check, renovate.json), type-check the generated Convex app, run Convex query scan rules, and validate organizationDefinition",
+      "validate package.json and package.schema.json, run jive-abstract-library's audit (type-check, affected tests, lint, format-check, renovate.json), type-check the generated Convex app, run Convex query scan rules, validate organizationDefinition, and run test/deploy.local.ts against a fresh local Convex backend",
     layer: BunServices.layer,
     maybeManifest: Option.some({ schema: PackageJsonSchema, maybeJsonSchema: Option.none(), validate: () => Effect.void }),
     globalInputMatchers: [],
     lintExtensions: [convexScansLintExtension],
-    phases: [generatedConvexTypecheckPhase, organizationDefinitionAuditPhase],
+    phases: [duplicateAbstractsAuditPhase, generatedConvexTypecheckPhase, organizationDefinitionAuditPhase, localDeployTestAuditPhase],
     buildTargetMode: AuditBuildTargetMode.Custom({
       handle: (target) =>
         pipe(
@@ -326,6 +333,8 @@ export const cicd = {
             bindings: bindings.success,
             setupResources: resolveDeploySetupPlan(config),
             connect: fromVariables,
+            connectors: built.connectors,
+            workflows: built.workflows,
           }),
         ),
         Effect.provide(services),

@@ -19,8 +19,8 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
    * key, with only the variables a deploy job has: no stray `CONVEX_*` one, and `.env.local` left as it was.
    */
   test("the deploy pushes the app and registers its workflows, and no one without the deployment's key or a token the server trusts can call any of it", async () => {
-    const { adminKey } = readConfig(await Bun.file(new URL("../.convex/local/default/config.json", import.meta.url)).text());
-    const envBefore = await Bun.file(new URL("../.env.local", import.meta.url)).text();
+    const { adminKey } = readConfig(await Bun.file(new URL("../dist/.convex/local/default/config.json", import.meta.url)).text());
+    const envBefore = await Bun.file(new URL("../dist/.env.local", import.meta.url)).text();
     await Effect.runPromise(
       pipe(
         Effect.gen(function* () {
@@ -56,15 +56,24 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
       ])
         await expect(call()).rejects.toThrow("Could not find public function");
     }
-    for (const name of ["connections", "serverEnvironment", "configurePasskeySigners", "signPasskey", "runDeploySetup", "reconcileDeclaredResources"]) {
+    for (const name of [
+      "connections",
+      "serverEnvironment",
+      "readback",
+      "configurePasskeySigners",
+      "signPasskey",
+      "runDeploySetup",
+      "reconcileDeclaredResources",
+    ]) {
       await expect(newClient().query(makeFunctionReference<"query">(`connectors:${name}`), {})).rejects.toThrow("Could not find public function");
       await expect(newClient().action(makeFunctionReference<"action">(`connectors:${name}`), {})).rejects.toThrow("Could not find public function");
     }
-    // The CI gate's functions are public, and answer a caller with no token only that it may not.
+    // The CI gate's functions are public, and answer a caller with an unknown session only that it may not.
+    const sessionToken = "jive_org_unrecognized";
     const refused = { status: "refused" };
-    expect(await newClient().query(makeFunctionReference<"query">("connectors:caller"), {})).toMatchObject(refused);
-    const call = { connection: "x:1", module: "repositories", function: "get" };
+    expect(await newClient().query(makeFunctionReference<"query">("connectors:caller"), { sessionToken })).toMatchObject(refused);
+    const call = { sessionToken, connection: "x:1", module: "repositories", function: "get" };
     expect(await newClient().action(makeFunctionReference<"action">("connectors:call"), call)).toMatchObject(refused);
-    expect(await Bun.file(new URL("../.env.local", import.meta.url)).text()).toBe(envBefore);
+    expect(await Bun.file(new URL("../dist/.env.local", import.meta.url)).text()).toBe(envBefore);
   });
 });
