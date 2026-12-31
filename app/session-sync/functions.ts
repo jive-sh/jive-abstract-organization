@@ -20,6 +20,7 @@ const PRUNE_BATCH_SIZE = 50;
 const REVOKE_ACCOUNT_BATCH_SIZE = 100;
 const SNAPSHOT_CLEANUP_BATCH_SIZE = 200;
 const MAX_SNAPSHOT_CLEANUP_BATCHES = 10;
+const MAX_ACCOUNT_PASSKEYS = 64;
 
 export interface SessionSyncFunctionsOptions {
   readonly module: string;
@@ -31,6 +32,14 @@ export const SESSION_SYNC_FUNCTIONS_DEFAULTS: SessionSyncFunctionsOptions = {
   now: Date.now,
 };
 
+/** Wire shape of a synced account passkey pushed from `@jive-sh/server` (public metadata only). */
+export const syncedPasskeyPayloadValidator = v.object({
+  credentialId: v.string(),
+  publicKey: v.string(),
+});
+
+export type SyncedPasskeyPayload = Infer<typeof syncedPasskeyPayloadValidator>;
+
 /** Wire shape of a synced session pushed from `@jive-sh/server` (strictly zero `role` or permissions). */
 export const syncedSessionPayloadValidator = v.object({
   sessionId: v.string(),
@@ -38,6 +47,7 @@ export const syncedSessionPayloadValidator = v.object({
   orgTokenHash: v.string(),
   deviceId: v.optional(v.string()),
   expiresAt: v.number(),
+  passkeys: v.optional(v.array(syncedPasskeyPayloadValidator)),
 });
 
 export type SyncedSessionPayload = Infer<typeof syncedSessionPayloadValidator>;
@@ -48,6 +58,7 @@ export const sessionSyncEventValidator = v.union(
   v.object({ kind: v.literal("revokeAccount"), accountId: v.string(), revokedAt: v.number() }),
   v.object({ kind: v.literal("heartbeat") }),
   v.object({ kind: v.literal("snapshot"), sessions: v.array(syncedSessionPayloadValidator) }),
+  v.object({ kind: v.literal("syncPasskeys"), accountId: v.string(), passkeys: v.array(syncedPasskeyPayloadValidator) }),
 );
 
 export type SessionSyncEvent = Infer<typeof sessionSyncEventValidator>;
@@ -99,6 +110,51 @@ const touchSyncState = async (
   }
 };
 
+const replaceAccountPasskeys = async (
+  db: GenericDatabaseWriter<SessionSyncModel>,
+  organization: string,
+  accountId: string,
+  passkeys: ReadonlyArray<SyncedPasskeyPayload>,
+  syncedAt: number,
+): Promise<void> => {
+  const incomingById = new Map<string, string>();
+  for (const passkey of passkeys.slice(0, MAX_ACCOUNT_PASSKEYS)) {
+    if (passkey.credentialId.length > 0 && passkey.publicKey.length > 0) {
+      incomingById.set(passkey.credentialId, passkey.publicKey);
+    }
+  }
+  const existing = await db
+    .query("syncedPasskeys")
+    .withIndex("by_organization_account", (q) => q.eq("organization", organization).eq("accountId", accountId))
+    .take(MAX_ACCOUNT_PASSKEYS);
+  const kept = new Set<string>();
+  for (const row of existing) {
+    const maybeNextKey = Option.fromUndefinedOr(incomingById.get(row.credentialId));
+    if (Option.isNone(maybeNextKey)) {
+      await db.delete(row._id);
+    } else {
+      kept.add(row.credentialId);
+      if (row.publicKey !== maybeNextKey.value) {
+        await db.patch(row._id, { publicKey: maybeNextKey.value, syncedAt });
+      }
+    }
+  }
+  for (const [credentialId, publicKey] of incomingById) {
+    if (kept.has(credentialId)) continue;
+    const maybeOwner = Option.fromNullOr(
+      await db
+        .query("syncedPasskeys")
+        .withIndex("by_organization_credential", (q) => q.eq("organization", organization).eq("credentialId", credentialId))
+        .first(),
+    );
+    if (Option.isNone(maybeOwner)) {
+      await db.insert("syncedPasskeys", { organization, accountId, credentialId, publicKey, syncedAt });
+    } else if (maybeOwner.value.accountId === accountId) {
+      await db.patch(maybeOwner.value._id, { publicKey, syncedAt });
+    }
+  }
+};
+
 const upsertSessionRow = async (db: GenericDatabaseWriter<SessionSyncModel>, organization: string, session: SyncedSessionPayload, syncedAt: number) => {
   // Never resurrect a session that was already revoked.
   const maybeTombstone = Option.fromNullOr(
@@ -128,6 +184,10 @@ const upsertSessionRow = async (db: GenericDatabaseWriter<SessionSyncModel>, org
     await db.insert("syncedSessions", row);
   } else {
     await db.replace(maybeExisting.value._id, row);
+  }
+  const maybePasskeys = Option.fromUndefinedOr(session.passkeys);
+  if (Option.isSome(maybePasskeys)) {
+    await replaceAccountPasskeys(db, organization, session.accountId, maybePasskeys.value, syncedAt);
   }
 };
 
@@ -272,6 +332,10 @@ export const sessionSyncFunctions = (input: { readonly organization: string }, o
             if (hasMore) {
               await ctx.scheduler.runAfter(0, pruneStaleRef, { syncedBefore: snapshotSyncedAt });
             }
+            break;
+          }
+          case "syncPasskeys": {
+            await replaceAccountPasskeys(ctx.db, organization, event.accountId, event.passkeys, now);
             break;
           }
         }

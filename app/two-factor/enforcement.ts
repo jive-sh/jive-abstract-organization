@@ -4,7 +4,9 @@ import type { ResourceTwoFactorRule, TwoFactorActor, TwoFactorPolicy } from "../
 import { findComponentFunction } from "../connectors/component-function";
 import { ORGANIZATION_PROVIDERS } from "../workflows/resource-call";
 import { matchingTwoFactorRules, matchingTwoFactorRulesByModule, type TwoFactorSettings } from "./policy";
+import { hashActionArgs, humanizeActionLabel, humanizeResourceTypeLabel, humanizeTargetLabel, summarizeResourceAction } from "./summary";
 import type { TwoFactorRequiredResponse } from "./tables";
+import { generateWebAuthnChallengeNonce } from "./webauthn";
 
 const SchemaOperations = Schema.Array(
   Schema.Struct({
@@ -20,6 +22,7 @@ const ConnectorSchemaSummary = Schema.Array(
       Schema.Struct({
         name: Schema.String,
         module: Schema.String,
+        label: Schema.OptionFromOptionalKey(Schema.String),
         requires: Schema.Struct({
           create: Schema.String,
           get: Schema.String,
@@ -55,6 +58,8 @@ const RecordOrConsumeAnswer = Schema.Union([
   Schema.Struct({
     status: Schema.Literal("pending"),
     challengeId: Schema.String,
+    challengeNonce: Schema.String,
+    webAuthnChallenge: Schema.OptionFromOptionalKey(Schema.String),
     expiresAt: Schema.Number,
   }),
   Schema.Struct({
@@ -71,6 +76,7 @@ export interface ActionResourceDescriptor {
   readonly provider: string;
   readonly resourceType: string;
   readonly permission: string;
+  readonly maybeResourceTypeLabel: Option.Option<string>;
 }
 
 /** Extracts the permission required for `actionName` from a serialized connector resource type schema. */
@@ -134,7 +140,7 @@ const resolveFromBuiltinProviders = (input: {
       if (typeDef.module !== input.module) continue;
       const maybePerm = permissionFromProviderType(typeDef, input.actionName);
       if (Option.isSome(maybePerm)) {
-        return Option.some({ provider: provider.kind, resourceType: typeName, permission: maybePerm.value });
+        return Option.some({ provider: provider.kind, resourceType: typeName, permission: maybePerm.value, maybeResourceTypeLabel: Option.none() });
       }
     }
   }
@@ -169,7 +175,12 @@ const resolveFromConnectorSchema = async (
         if (rt.module !== input.module) continue;
         const maybePerm = permissionForSchemaAction(rt, input.actionName);
         if (Option.isSome(maybePerm)) {
-          return Option.some({ provider: providerSchema.provider, resourceType: rt.name, permission: maybePerm.value });
+          return Option.some({
+            provider: providerSchema.provider,
+            resourceType: rt.name,
+            permission: maybePerm.value,
+            maybeResourceTypeLabel: Option.filter(rt.label, (value) => value.trim().length > 0),
+          });
         }
       }
     }
@@ -194,6 +205,12 @@ const firstRuleDescription = (rules: ReadonlyArray<ResourceTwoFactorRule>): Opti
   Option.flatMap(
     Array.findFirst(rules, (rule) => Option.isSome(rule.maybeDescription)),
     (rule) => rule.maybeDescription,
+  );
+
+const firstRuleResourceName = (rules: ReadonlyArray<ResourceTwoFactorRule>): Option.Option<string> =>
+  Option.flatMap(
+    Array.findFirst(rules, (rule) => rule.instance !== "*" && Option.isSome(rule.maybeResourceName)),
+    (rule) => rule.maybeResourceName,
   );
 
 const runTwoFactorMutation = async (
@@ -221,6 +238,10 @@ const checkAndRecordChallenge = async (
     readonly instance: string;
     readonly permission: string;
     readonly functionName: string;
+    readonly actionArgs: unknown;
+    readonly maybeResourceTypeLabel: Option.Option<string>;
+    readonly maybeResourceName: Option.Option<string>;
+    readonly maybeDeviceId: Option.Option<string>;
     readonly maybeWorkflow: Option.Option<string>;
     readonly maybeStep: Option.Option<string>;
     readonly maybeRun: Option.Option<string>;
@@ -228,6 +249,23 @@ const checkAndRecordChallenge = async (
     readonly maybeApprovalId: Option.Option<string>;
   },
 ): Promise<TwoFactorEnforcementOutcome> => {
+  const argsHash = await hashActionArgs(input.actionArgs);
+  const actionLabel = humanizeActionLabel(input.functionName, input.permission);
+  const resourceTypeLabel = humanizeResourceTypeLabel(input.resourceType, input.maybeResourceTypeLabel);
+  const targetLabel = humanizeTargetLabel({
+    instance: input.instance,
+    resourceTypeLabel,
+    connectorMount: input.connectorMount,
+    maybeResourceName: input.maybeResourceName,
+  });
+  const changeSummary = summarizeResourceAction({
+    args: input.actionArgs,
+    functionName: input.functionName,
+    actionLabel,
+    resourceType: input.resourceType,
+    resourceTypeLabel,
+    targetLabel,
+  });
   const ref = makeFunctionReference<"mutation", DefaultFunctionArgs, unknown>(`${input.settings.twoFactorModule}:_recordOrConsume`);
   const maybeRaw = await runTwoFactorMutation(ctx, ref, {
     actor: input.actor,
@@ -239,14 +277,22 @@ const checkAndRecordChallenge = async (
     instance: input.instance,
     permission: input.permission,
     functionName: input.functionName,
+    argsHash,
+    changeSummary,
+    actionLabel,
+    resourceTypeLabel,
+    targetLabel,
     ...Record.getSomes({
+      deviceId: input.maybeDeviceId,
       workflow: input.maybeWorkflow,
       step: input.maybeStep,
       run: input.maybeRun,
       description: input.maybeDescription,
       approvalId: input.maybeApprovalId,
     }),
+    challengeNonce: generateWebAuthnChallengeNonce(),
     ttlMs: input.settings.twoFactorChallengeTtlMs,
+    denialCooldownMs: input.settings.twoFactorDenialCooldownMs,
   });
   if (Option.isNone(maybeRaw)) {
     return {
@@ -281,6 +327,8 @@ const checkAndRecordChallenge = async (
     response: {
       status: "two_factor_required",
       challengeId: answer.challengeId,
+      challengeNonce: answer.challengeNonce,
+      argsHash,
       reason: `${actorLabel} action ${input.provider}.${input.resourceType} ${input.functionName} on ${input.instance} requires 2FA approval (${answer.challengeId}).`,
       actor: input.actor,
       provider: input.provider,
@@ -289,8 +337,16 @@ const checkAndRecordChallenge = async (
       instance: input.instance,
       permission: input.permission,
       functionName: input.functionName,
+      changeSummary,
+      actionLabel,
+      resourceTypeLabel,
+      targetLabel,
       expiresAt: answer.expiresAt,
-      ...Record.getSomes({ description: input.maybeDescription }),
+      ...Record.getSomes({
+        webAuthnChallenge: answer.webAuthnChallenge,
+        deviceId: input.maybeDeviceId,
+        description: input.maybeDescription,
+      }),
     },
   };
 };
@@ -315,6 +371,9 @@ export const enforceKnownActionTwoFactor = async (
     readonly instance: string;
     readonly maybePermission: Option.Option<string>;
     readonly functionName: string;
+    readonly actionArgs: unknown;
+    readonly maybeResourceTypeLabel: Option.Option<string>;
+    readonly maybeDeviceId: Option.Option<string>;
     readonly maybeWorkflow: Option.Option<string>;
     readonly maybeStep: Option.Option<string>;
     readonly maybeRun: Option.Option<string>;
@@ -360,6 +419,10 @@ export const enforceKnownActionTwoFactor = async (
     instance: input.instance,
     permission,
     functionName: input.functionName,
+    actionArgs: input.actionArgs,
+    maybeResourceTypeLabel: input.maybeResourceTypeLabel,
+    maybeResourceName: firstRuleResourceName(matched),
+    maybeDeviceId: input.maybeDeviceId,
     maybeWorkflow: input.maybeWorkflow,
     maybeStep: input.maybeStep,
     maybeRun: input.maybeRun,
@@ -384,8 +447,10 @@ export const enforceResolvedActionTwoFactor = async (
     readonly module: string;
     readonly functionName: string;
     readonly instance: string;
+    readonly actionArgs: unknown;
     readonly maybeProvider: Option.Option<string>;
     readonly maybeResourceType: Option.Option<string>;
+    readonly maybeDeviceId: Option.Option<string>;
     readonly maybeWorkflow: Option.Option<string>;
     readonly maybeStep: Option.Option<string>;
     readonly maybeRun: Option.Option<string>;
@@ -424,6 +489,9 @@ export const enforceResolvedActionTwoFactor = async (
       instance: input.instance,
       maybePermission: Option.some(maybeDescriptor.value.permission),
       functionName: input.functionName,
+      actionArgs: input.actionArgs,
+      maybeResourceTypeLabel: maybeDescriptor.value.maybeResourceTypeLabel,
+      maybeDeviceId: input.maybeDeviceId,
       maybeWorkflow: input.maybeWorkflow,
       maybeStep: input.maybeStep,
       maybeRun: input.maybeRun,
@@ -453,6 +521,10 @@ export const enforceResolvedActionTwoFactor = async (
     instance: input.instance,
     permission: Option.getOrElse(Array.head(first.permissions), () => "*"),
     functionName: input.functionName,
+    actionArgs: input.actionArgs,
+    maybeResourceTypeLabel: Option.none(),
+    maybeResourceName: firstRuleResourceName(matched),
+    maybeDeviceId: input.maybeDeviceId,
     maybeWorkflow: input.maybeWorkflow,
     maybeStep: input.maybeStep,
     maybeRun: input.maybeRun,

@@ -99,12 +99,34 @@ Multiple `require2FA(...)` calls can also be composed as an array (`twoFactor: [
 when different rules need distinct `maybeFunctions` filters or `maybeDescription` messages.
 
 - **Human actions** (`connectors:on`, `connectors:call`): when a matching rule has `human: true`, calls without a
-  fresh approved challenge fail closed with `{ status: "two_factor_required", challengeId, ... }` and record a pending
-  challenge in `twoFactorChallenges`. Once approved via `twoFactor:approve` with a verified 2FA proof (`passkey`,
-  `webauthn`, or `totp`), retrying the action consumes the single-use approval and executes.
+  fresh approved challenge fail closed with `{ status: "two_factor_required", challengeId, challengeNonce, ... }` and
+  record a pending challenge in `twoFactorChallenges`. Once approved via `twoFactor:approve` with a cryptographically
+  verified passkey/WebAuthn assertion, retrying the action consumes the single-use approval and executes.
 - **Agent actions** (`workflows:callResource`, `workers:resourceCall`): when a matching rule has `agent: true`, calls
-  fail closed with `{ status: "two_factor_required", challengeId, ... }` until an authorized human approves the pending
-  challenge via `twoFactor:approve`; retrying the same call then consumes the approval and proceeds.
+  fail closed with `{ status: "two_factor_required", challengeId, challengeNonce, ... }` until an authorized human
+  approves the pending challenge via `twoFactor:approve`; retrying the same call then consumes the approval and
+  proceeds.
+- **Cryptographic WebAuthn / passkey verification (`0.97.0+`)**: every pending challenge stores a 32-byte
+  cryptographically random base64url `challengeNonce`, a canonical SHA-256 `argsHash` of the exact action arguments
+  (bound into `twoFactorFingerprint` alongside workflow `step` and `run`), and server-generated, secret-free approval
+  screen fields (`changeSummary`, `actionLabel`, `resourceTypeLabel`, `targetLabel`, and optional `deviceId` for human
+  requests). `twoFactor:getChallenge`, `twoFactor:listPending` (indexed by `by_org_status_expires` to skip expired
+  rows), `twoFactor:approve`, and `twoFactor:deny` include `serverNow` alongside `expiresAt`, and return both
+  `challengeNonce` and a deterministic `webAuthnChallenge` (`base64url(SHA-256("jive-2fa-v1:" +
+  canonicalJson(...)))`) binding organization, challenge ID and nonce, actor, requester, approving account, action,
+  resource, step, `argsHash`, and expiry. By default, `twoFactor:approve` (a Convex `action` backed by atomic internal
+  prepare/expire/commit helpers) verifies WebAuthn `AuthenticationResponseJSON` assertions (`verification.assertion` or
+  JSON-encoded `verification.proof`) for `method: "passkey" | "webauthn"` via Web Crypto (ES256, RS256, and Ed25519 in
+  COSE_Key or SPKI format) against the approving account's synced passkeys (`syncedPasskeys`, populated via
+  `sessionSync` `syncPasskeys` or optional `passkeys` on session upserts/snapshots), enforcing the exact bound
+  `webAuthnChallenge`, `rpId` hash, allowed `origin` (accepting Android `android:apk-key-hash:...` origins granted
+  `delegate_permission/common.get_login_creds` in `/.well-known/assetlinks.json` with zero fetches for browser
+  origins), `type === "webauthn.get"`, `crossOrigin !== true`, `UP` (`0x01`), and `UV` (`0x04`) flags. Denied challenges enforce a configurable denial
+  cooldown (`twoFactorDenialCooldownMs`, default 15 minutes) for the exact same fingerprint, and `workflows:callResource`
+  fails closed when an agent 2FA rule applies without a bound workflow run resource. Unverified proof strings and
+  unconfigured `totp` proofs fail closed unless a custom `maybeVerifyProof` hook is injected; relying-party defaults
+  resolve from `TWO_FACTOR_WEBAUTHN_RP_ID`, `TWO_FACTOR_WEBAUTHN_ORIGINS`, or `WEBSITE_DOMAIN` (defaulting to
+  `jive.sh` / `https://jive.sh`) or explicit `maybeWebAuthn` / `maybeLookupPasskeys` configuration.
 - **CI actions**: left as a `TODO(ci-2fa)` (expected to integrate with GitHub Actions human approvals / environments).
 - Organizations with the default `twoFactor: require2FA(REQUIRE_2FA_DEFAULTS)` (`[]`) experience no behavioral change.
   `jive-organization cicd build` automatically emits `convex/twoFactor.ts`, includes `twoFactorTables` in
@@ -386,8 +408,9 @@ Organizations spreading `...connectorCliTables` into `src/convex/schema.ts` and 
 - **Precedence on `on`:**
   1. Explicit `connector` override (`<connector>.<id>` or `<mount>:<id>`),
   2. Organization's declared binding for the calling repository (`connectorRepositoryBindings`, then `repositoryAccounts`
-     pin) or workflow (`connectorRepositoryBindings`, then `resourceBindings`) — failing closed if the bound connection
-     was disconnected,
+     pin; a connector outside `additionalAccountMounts` uses its sole connection as the catalog lists it, and the call
+     only records the repository, so it reads that connector's accounts once) or workflow (`connectorRepositoryBindings`,
+     then `resourceBindings`) — failing closed if the bound connection was disconnected,
   3. Organization's default connector for `<resource-provider>` (`connectorProviderDefaults`, defaulting to the first
      connected connector implementing `<resource-provider>`).
 - **Auth & CI gate invariants:** `connect`, `pollConnect`, `disconnect`, `setProviderDefault`, `clearProviderDefault`,
@@ -399,6 +422,53 @@ Organizations spreading `...connectorCliTables` into `src/convex/schema.ts` and 
   (`/ci/connectors/call`, `/ci/connectors/issue`, `/ci/caller`) remain
   gated solely by `pipelineJobOf`, and `pull_request_target`, `schedule`, self-hosted runners,
   other-org repositories, non-shared workflows, and tokens older than one hour are always refused.
+
+### Typed client for `connectors:on` (0.100.0+)
+
+Daemons, CLIs (such as `@jive-sh/jive` and `jive-daemon` consumers), and apps can invoke an organization's
+`connectors:on` action without hand-writing `makeFunctionReference("connectors:on")`, argument shapes, or response
+codecs by importing the shared client contract from `jive-abstract-organization/app/connectors/on-client.js` (zero
+server-runtime or Node/Bun imports — also re-exported from the package root `jive-abstract-organization` and
+`jive-abstract-organization/app/index.js`):
+
+```ts
+import { Option } from "effect";
+import { CONNECTOR_ACTION_CALL_DEFAULTS, createConnectorsOnClient } from "jive-abstract-organization/app/connectors/on-client.js";
+
+// Works with ConvexHttpClient, convex-test, or any proxy implementing { action(ref, args) }
+const connectors = createConnectorsOnClient(convexClient);
+
+const outcome = await connectors.on({
+  ...CONNECTOR_ACTION_CALL_DEFAULTS,
+  provider: "classifier",
+  resource: "classifier",
+  action: "classify",
+  maybeArgs: Option.some({ id: "skill-routing", text }),
+  sessionToken,
+});
+
+if (outcome.status === "answered") {
+  // outcome.connection, outcome.result
+} else if (outcome.status === "two_factor_required") {
+  // outcome.challengeId, outcome.challengeNonce, outcome.webAuthnChallenge, outcome.connection
+} else {
+  // outcome.reason, outcome.connection (Option<ResolvedConnection>)
+}
+```
+
+Exported symbols (sharing the exact `onActionArgsValidator` and `onResultValidator` used by `app/connectors/on.ts` so
+server and client stay in lockstep):
+
+- `DEFAULT_CONNECTORS_MODULE` (`"connectors"`), `CONNECTORS_ON_ACTION` (`"connectors:on"`), `connectorsOn`, and
+  `connectorsOnReference(module?)` returning a typed `FunctionReference<"action", "public", OnActionArgs, OnResult>`.
+- Convex validators and types: `onActionArgsFields`, `onActionArgsValidator` (`OnActionArgs`),
+  `resolvedConnectionValidator` (`ResolvedConnection`), `onResultValidator` (`OnResult`), and
+  `twoFactorRequiredValidator` (`TwoFactorRequiredResponse`).
+- Effect `Schema` codecs: `OnActionArgsSchema`, `OnResultSchema` (`OnAnsweredResultSchema`, `OnRefusedResultSchema`,
+  `OnTwoFactorRequiredResultSchema`), `ResolvedConnectionSchema`, `TwoFactorRequiredSchema`, and `encodeOnActionArgs`.
+- Runner helpers: `invokeConnectorAction(runner, call, options?)` and `createConnectorsOnClient(runner, options?)`
+  accepting any `ConnectorsOnRunner` (`{ action(reference, args): Promise<unknown> }`) alongside
+  `CONNECTOR_ACTION_CALL_DEFAULTS` and `CONNECTORS_ON_CLIENT_DEFAULTS`.
 
 An owner connects a connector from the Jive app's Connectors page through `startSignIn` and `pollSignIn`, which run the
 connector's own device sign-in inside its component. The sign-in serves this organization, with a reach in the

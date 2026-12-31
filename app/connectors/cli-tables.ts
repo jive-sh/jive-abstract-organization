@@ -3,7 +3,7 @@ import { v, type Infer } from "convex/values";
 import { Option } from "effect";
 
 /** Default Convex module name exporting `connectorFunctions` (matches `src/template/src/convex/connectors.ts`). */
-export const DEFAULT_CONNECTORS_MODULE = "connectors";
+export { DEFAULT_CONNECTORS_MODULE } from "../../src/shared/connectors-on";
 
 /** Default Convex module name exporting `dependencyFunctions` (matches `src/template/src/convex/dependencies.ts`). */
 export const DEFAULT_DEPENDENCIES_MODULE = "dependencies";

@@ -7,16 +7,21 @@ export const DEFAULT_TWO_FACTOR_MODULE = "twoFactor";
 /** Default lifetime of a pending/approved 2FA challenge (10 minutes). */
 export const DEFAULT_TWO_FACTOR_CHALLENGE_TTL_MS = 10 * 60 * 1000;
 
+/** Default cooldown after a 2FA challenge is denied before the exact same action may reopen a challenge (15 minutes). */
+export const DEFAULT_TWO_FACTOR_DENIAL_COOLDOWN_MS = 15 * 60 * 1000;
+
 export interface TwoFactorSettings {
   readonly maybeTwoFactor: Option.Option<TwoFactorPolicy>;
   readonly twoFactorModule: string;
   readonly twoFactorChallengeTtlMs: number;
+  readonly twoFactorDenialCooldownMs: number;
 }
 
 export const TWO_FACTOR_DEFAULTS: TwoFactorSettings = {
   maybeTwoFactor: Option.none(),
   twoFactorModule: DEFAULT_TWO_FACTOR_MODULE,
   twoFactorChallengeTtlMs: DEFAULT_TWO_FACTOR_CHALLENGE_TTL_MS,
+  twoFactorDenialCooldownMs: DEFAULT_TWO_FACTOR_DENIAL_COOLDOWN_MS,
 };
 
 /** Constructs `TwoFactorSettings` enabling declarative 2FA enforcement for `policy`. */
@@ -24,10 +29,12 @@ export const twoFactorAuth = (
   policy: TwoFactorPolicy,
   twoFactorModule: string = DEFAULT_TWO_FACTOR_MODULE,
   twoFactorChallengeTtlMs: number = DEFAULT_TWO_FACTOR_CHALLENGE_TTL_MS,
+  twoFactorDenialCooldownMs: number = DEFAULT_TWO_FACTOR_DENIAL_COOLDOWN_MS,
 ): TwoFactorSettings => ({
   maybeTwoFactor: Option.some(policy),
   twoFactorModule,
   twoFactorChallengeTtlMs,
+  twoFactorDenialCooldownMs,
 });
 
 /** Input for pure evaluation of declarative 2FA rules against a concrete resource action. */
@@ -90,7 +97,14 @@ export const matchingTwoFactorRulesByModule = (
     return true;
   });
 
-/** Deterministic fingerprint binding a 2FA challenge/approval to one caller, action, target, and (for agents) run. */
+/** Returns `true` when `policy` has any agent 2FA rule targeting `module` (and `functionName` when restricted). */
+export const hasAgentTwoFactorRuleForModule = (policy: TwoFactorPolicy, module: string, functionName: string): boolean =>
+  policy.rules.some((rule) => {
+    if (!rule.agent || rule.module !== module) return false;
+    return Option.isNone(rule.maybeFunctions) || rule.maybeFunctions.value.includes(functionName);
+  });
+
+/** Deterministic fingerprint binding a 2FA challenge/approval to one caller, action, target, step, args, and run. */
 export const twoFactorFingerprint = (input: {
   readonly actor: TwoFactorActor;
   readonly requestedBy: string;
@@ -102,7 +116,9 @@ export const twoFactorFingerprint = (input: {
   readonly permission: string;
   readonly functionName: string;
   readonly maybeWorkflow: Option.Option<string>;
+  readonly maybeStep: Option.Option<string>;
   readonly maybeRun: Option.Option<string>;
+  readonly argsHash: string;
 }): string =>
   JSON.stringify([
     input.actor,
@@ -115,5 +131,7 @@ export const twoFactorFingerprint = (input: {
     input.permission,
     input.functionName,
     Option.getOrElse(input.maybeWorkflow, () => ""),
+    Option.getOrElse(input.maybeStep, () => ""),
     Option.getOrElse(input.maybeRun, () => ""),
+    input.argsHash,
   ]);

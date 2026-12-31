@@ -16,7 +16,7 @@ import {
 } from "jive-abstract-library";
 import { name as PACKAGE_NAME } from "../../package.json";
 import { buildOrganization, hasDeclarativeEntrypoint } from "../build/build-organization";
-import { convexScansLintExtension, generatedConvexTypecheckPhase, organizationDefinitionAuditPhase } from "./audit-organization";
+import { convexScansLintExtension, duplicateAbstractsAuditPhase, generatedConvexTypecheckPhase, organizationDefinitionAuditPhase } from "./audit-organization";
 import { ConvexCliDeployer, ConvexDeployer } from "./convex-deployer";
 import { DeploymentProvisioner, JiveCliDeploymentProvisioner } from "./deployment-provisioner";
 import { GitHubActionsIdTokenRequester, GitHubActionsIdTokens } from "./github-actions-id-token";
@@ -202,7 +202,7 @@ export const cicd = {
     maybeManifest: Option.some({ schema: PackageJsonSchema, maybeJsonSchema: Option.none(), validate: () => Effect.void }),
     globalInputMatchers: [],
     lintExtensions: [convexScansLintExtension],
-    phases: [generatedConvexTypecheckPhase, organizationDefinitionAuditPhase],
+    phases: [duplicateAbstractsAuditPhase, generatedConvexTypecheckPhase, organizationDefinitionAuditPhase],
     buildTargetMode: AuditBuildTargetMode.Custom({
       handle: (target) =>
         pipe(

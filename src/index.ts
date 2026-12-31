@@ -1,5 +1,20 @@
 export { abstractCreate } from "./create/abstract-create";
-export { convexScansLintExtension, generatedConvexTypecheckPhase, organizationDefinitionAuditPhase } from "./deploy/audit-organization";
+export {
+  convexScansLintExtension,
+  duplicateAbstractsAuditPhase,
+  generatedConvexTypecheckPhase,
+  organizationDefinitionAuditPhase,
+} from "./deploy/audit-organization";
+export {
+  findDuplicateAbstracts,
+  findDuplicateAbstractsInBunLock,
+  findDuplicateAbstractsInNodeModules,
+  formatDuplicateAbstractFindings,
+  isJiveAbstractPackage,
+  type AbstractCopyLocation,
+  type DuplicateAbstractFinding,
+  type DuplicateAbstractSource,
+} from "./deploy/duplicate-abstracts";
 export {
   ConvexCliDeployer,
   DEPLOY_SETUP_DEFAULTS,
@@ -9,6 +24,48 @@ export {
   type ExpectedWorkflow,
 } from "./deploy/convex-deployer";
 export { OrganizationSchema, PackageJsonSchema, type OrganizationConfig, type PackageJson } from "./deploy/manifest";
+export {
+  CONNECTORS_ON_ACTION,
+  CONNECTORS_ON_CLIENT_DEFAULTS,
+  CONNECTOR_ACTION_CALL_DEFAULTS,
+  DEFAULT_CONNECTORS_MODULE,
+  OnActionArgsSchema,
+  OnAnsweredResultSchema,
+  OnRefusedResultSchema,
+  OnResultSchema,
+  OnTwoFactorRequiredResultSchema,
+  ResolvedConnectionSchema,
+  ResolvedConnectionSourceSchema,
+  TwoFactorActorSchema,
+  TwoFactorRequiredSchema,
+  connectorsOn,
+  connectorsOnReference,
+  createConnectorsOnClient,
+  encodeOnActionArgs,
+  invokeConnectorAction,
+  onActionArgsFields,
+  onActionArgsValidator,
+  onResultValidator,
+  resolvedConnectionValidator,
+  twoFactorActorValidator,
+  twoFactorRequiredFields,
+  twoFactorRequiredValidator,
+  type ConnectorActionCall,
+  type ConnectorsOnClient,
+  type ConnectorsOnClientOptions,
+  type ConnectorsOnReference,
+  type ConnectorsOnRunner,
+  type DecodedOnActionArgs,
+  type DecodedOnAnsweredResult,
+  type DecodedOnRefusedResult,
+  type DecodedOnResult,
+  type DecodedOnTwoFactorRequiredResult,
+  type DecodedTwoFactorRequired,
+  type OnActionArgs,
+  type OnResult,
+  type ResolvedConnection,
+  type TwoFactorRequiredResponse,
+} from "./shared/connectors-on";
 export {
   ADMIN_TEAM,
   ORG_CAPABILITIES,
