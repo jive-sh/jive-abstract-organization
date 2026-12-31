@@ -107,7 +107,8 @@ const constantTimeBytesEqual = (a: Uint8Array, b: Uint8Array): boolean => {
 export const toBase64Url = (bytes: Uint8Array): string => {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/[+/=]/g, (char) => (char === "+" ? "-" : char === "/" ? "_" : ""));
+  const urlSafe = btoa(binary).replaceAll("+", "-").replaceAll("/", "_");
+  return urlSafe.replaceAll("=", "");
 };
 
 /** Decodes a base64url string (padded or unpadded) into bytes, or none if malformed. */
@@ -162,11 +163,14 @@ const readEnvTrimmed = (name: string): Option.Option<string> => {
   return Option.filter(maybeTrimmed, (value) => value.length > 0);
 };
 
-const parseOriginsList = (value: string): ReadonlyArray<string> =>
-  value
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
+const parseOriginsList = (value: string): ReadonlyArray<string> => {
+  const origins: Array<string> = [];
+  for (const part of value.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed.length > 0) origins.push(trimmed);
+  }
+  return origins;
+};
 
 /**
  * Resolves the default WebAuthn relying-party configuration from deployment environment variables
@@ -177,7 +181,8 @@ export const resolveDefaultWebAuthnConfig = (): TwoFactorWebAuthnConfig => {
   const maybeWebsiteDomain = readEnvTrimmed("WEBSITE_DOMAIN");
   const maybeEnvRpId = readEnvTrimmed(TWO_FACTOR_WEBAUTHN_RP_ID_VARIABLE);
   const maybeRawOrigins = readEnvTrimmed(TWO_FACTOR_WEBAUTHN_ORIGINS_VARIABLE);
-  const maybeEnvOrigins = Option.filter(Option.map(maybeRawOrigins, parseOriginsList), (origins) => origins.length > 0);
+  const maybeParsedOrigins = Option.map(maybeRawOrigins, parseOriginsList);
+  const maybeEnvOrigins = Option.filter(maybeParsedOrigins, (origins) => origins.length > 0);
   const defaultRpId = Option.match(maybeWebsiteDomain, { onNone: () => DEFAULT_TWO_FACTOR_WEBAUTHN_RP_ID, onSome: rpIdForWebsiteDomain });
   const defaultOrigin = Option.match(maybeWebsiteDomain, { onNone: () => DEFAULT_TWO_FACTOR_WEBAUTHN_ORIGIN, onSome: originForWebsiteDomain });
   const rpId = Option.getOrElse(maybeEnvRpId, () => defaultRpId);
@@ -185,24 +190,16 @@ export const resolveDefaultWebAuthnConfig = (): TwoFactorWebAuthnConfig => {
   return { rpId, expectedOrigins, requireUserVerification: true };
 };
 
+export interface DecodeWebAuthnAssertionInput {
+  readonly maybeProof: Option.Option<string>;
+  readonly maybeAssertion: Option.Option<WebAuthnAssertion>;
+}
+
 /**
  * Extracts a structured `WebAuthnAssertion` from either the explicit `assertion` object or a JSON-encoded `proof`
  * string on a `TwoFactorVerification` payload.
  */
-export const decodeWebAuthnAssertion = (input: {
-  readonly maybeProof: Option.Option<string>;
-  readonly maybeAssertion: Option.Option<{
-    readonly id: string;
-    readonly maybeRawId: Option.Option<string>;
-    readonly type: "public-key";
-    readonly response: {
-      readonly clientDataJSON: string;
-      readonly authenticatorData: string;
-      readonly signature: string;
-      readonly maybeUserHandle: Option.Option<string>;
-    };
-  }>;
-}): Option.Option<WebAuthnAssertion> => {
+export const decodeWebAuthnAssertion = (input: DecodeWebAuthnAssertionInput): Option.Option<WebAuthnAssertion> => {
   if (Option.isSome(input.maybeAssertion)) {
     const raw = input.maybeAssertion.value;
     const { response } = raw;
@@ -481,19 +478,14 @@ const importCosePublicKey = async (keyBytes: Uint8Array<ArrayBuffer>): Promise<O
     const maybeE = Option.fromUndefinedOr(bytes.get(-2));
     if (Option.isNone(maybeN) || Option.isNone(maybeE) || maybeN.value.length === 0 || maybeE.value.length === 0) return Option.none();
     try {
-      const key = await crypto.subtle.importKey(
-        "jwk",
-        {
-          kty: "RSA",
-          n: toBase64Url(stripLeadingZeros(maybeN.value)),
-          e: toBase64Url(stripLeadingZeros(maybeE.value)),
-          alg: "RS256",
-          ext: true,
-        },
-        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-        false,
-        ["verify"],
-      );
+      const jwk: JsonWebKey = {
+        kty: "RSA",
+        n: toBase64Url(stripLeadingZeros(maybeN.value)),
+        e: toBase64Url(stripLeadingZeros(maybeE.value)),
+        alg: "RS256",
+        ext: true,
+      };
+      const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
       return Option.some({ algorithm: "RS256", key });
     } catch {
       return Option.none();
