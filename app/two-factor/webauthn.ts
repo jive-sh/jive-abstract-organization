@@ -63,8 +63,7 @@ export interface VerifyWebAuthnAssertionInput {
 
 /** Outcome of cryptographic WebAuthn assertion verification. */
 export type VerifyWebAuthnAssertionOutcome =
-  | { readonly verified: true; readonly credentialId: string; readonly signCount: number }
-  | { readonly verified: false; readonly reason: string };
+  { readonly verified: true; readonly credentialId: string; readonly signCount: number } | { readonly verified: false; readonly reason: string };
 
 const MIN_AUTHENTICATOR_DATA_BYTES = 37;
 const FLAG_USER_PRESENT = 0x01;

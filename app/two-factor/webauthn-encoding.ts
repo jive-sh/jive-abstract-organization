@@ -67,9 +67,7 @@ export const decodeBase64OrBase64Url = (value: string): Option.Option<Uint8Array
 // CBOR / COSE_Key decoding (RFC 8949 + RFC 9052)
 
 type CborValue =
-  | { readonly kind: "int"; readonly value: number }
-  | { readonly kind: "bytes"; readonly value: Uint8Array<ArrayBuffer> }
-  | { readonly kind: "other" };
+  { readonly kind: "int"; readonly value: number } | { readonly kind: "bytes"; readonly value: Uint8Array<ArrayBuffer> } | { readonly kind: "other" };
 
 interface CborRead<T> {
   readonly value: T;
