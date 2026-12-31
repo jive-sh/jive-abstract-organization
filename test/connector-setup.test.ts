@@ -3,10 +3,14 @@ import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, 
 import { v } from "convex/values";
 import { convexTest } from "convex-test";
 import { Array, Option, Record, Schema } from "effect";
+import { gitHost } from "jive-resource-provider-git-host";
 import { connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import type { InstalledConnector } from "../app/connectors/inventory";
+import { repositoryAccountFunctions, repositoryAccountTables } from "../app/connectors/repository-accounts";
 import type { DeploySetupReport, DeploySetupResourceInput } from "../app/connectors/setup";
+import { connector as declareConnector, resourceProvider, type OrganizationResource } from "../app/teams/index";
+import { SIGNATURE_WARNINGS } from "../src/shared/repository-signatures";
 import { NULL } from "./callers";
 import { PLAIN } from "./github-pipeline";
 
@@ -104,13 +108,15 @@ const VENDOR: FakeConnector = {
 /** One call a connector got while the deploy set resources up. */
 interface Call {
   readonly mount: string;
-  readonly name: "allow" | "get" | "setup" | "remove";
+  readonly name: "allow" | "get" | "setup" | "remove" | "update";
   readonly args: Readonly<Record<string, unknown>>;
 }
 const idOf = ({ args }: Call): unknown => args["id"];
 const COMPONENTS: Readonly<Record<string, object>> = componentsGeneric();
 const SERVER = {
   connectors: [GITHUB, NPM, VENDOR],
+  declaredResources: Array.empty<OrganizationResource>(),
+  maybePin: Option.none<{ mount: string; repositoryId: string; connection: string }>(),
   components: COMPONENTS,
   /** The names people gave connections, as `connect` stores them. */
   aliases: [
@@ -183,15 +189,22 @@ const start = async (server: typeof SERVER) => {
     }
     return reply;
   };
-  const connectors = connectorFunctions({
-    ...CONNECTOR_DEFAULTS,
+  const installation = {
     organization: ORGANIZATION,
     installed: server.connectors.map(installedOf),
     components: server.components,
+  };
+  const accounts = repositoryAccountFunctions({ ...installation, module: "repositoryAccounts", additionalAccountMounts: [GITHUB.mount] });
+  const connectors = connectorFunctions({
+    ...CONNECTOR_DEFAULTS,
+    ...installation,
+    declaredResources: server.declaredResources,
+    maybeRepositoryAccounts: Option.as(server.maybePin, accounts),
   });
-  const app = convexTest(defineSchema(connectorCliTables), {
+  const app = convexTest(defineSchema({ ...connectorCliTables, ...repositoryAccountTables }), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
     "./convex/connectors.ts": () => Promise.resolve(connectors),
+    "./convex/repositoryAccounts.ts": () => Promise.resolve(accounts),
   });
   for (const connector of server.connectors) {
     const { mount, module, provider, resourceType } = connector;
@@ -217,6 +230,7 @@ const start = async (server: typeof SERVER) => {
               Promise.resolve({
                 setup: actionGeneric((_ctx, args: Readonly<Record<string, unknown>>) => answer({ mount, name: "setup", args })),
                 remove: actionGeneric((_ctx, args: Readonly<Record<string, unknown>>) => answer({ mount, name: "remove", args })),
+                update: actionGeneric((_ctx, args: Readonly<Record<string, unknown>>) => answer({ mount, name: "update", args })),
                 ...(connector.exportsGet
                   ? { get: actionGeneric((_ctx, args: Readonly<Record<string, unknown>>) => answer({ mount, name: "get", args })) }
                   : {}),
@@ -225,6 +239,7 @@ const start = async (server: typeof SERVER) => {
     });
   }
   await app.run(async ({ db }) => {
+    if (Option.isSome(server.maybePin)) await db.insert("repositoryConnectorAccounts", server.maybePin.value);
     for (const alias of server.aliases) await db.insert("connectorConnectionAliases", { ...alias, organization: ORGANIZATION, createdAt: 0 });
     for (const one of server.defaults) await db.insert("connectorProviderDefaults", { ...one, organization: ORGANIZATION, updatedAt: 0 });
   });
@@ -249,6 +264,104 @@ const withContract = (contract: object, module = "targets") => ({
   connectors: [{ ...VENDOR, module, maybeSetup: Option.some({ ...TARGET_SETUP, args: {}, ...contract }) }],
 });
 const ONE = { name: "one", provider: "custom-service", resourceType: "target", id: "one" };
+
+describe("connectors:reconcileDeclaredResources", () => {
+  const action = makeFunctionReference<"action">("connectors:reconcileDeclaredResources");
+  const git = resourceProvider(gitHost);
+  const host = declareConnector(installedOf(GITHUB));
+  const repo = (id: string) => git.resource("repository", { connector: host, id });
+  const declared = repo("jive-sh/organization");
+  const counts = { applied: 0, alreadyEnabled: 0, skipped: 0, warnings: [] };
+  const ready = { status: "ready", resource: { requireSignedCommits: true } };
+
+  test.each([
+    { state: "disabled", fields: { requireSignedCommits: false } },
+    { state: "omitted", fields: {} },
+  ])("enables signed commits once when $state and revokes both grants", async ({ fields }) => {
+    let enabled = false;
+    const { app, connectors, calls, activeGrants } = await start({
+      ...SERVER,
+      declaredResources: [declared, repo("*"), git.resource("organization", { connector: host, id: "jive-sh" }), { ...declared, provider: "other" }],
+      answer: (call) => {
+        if (call.name === "update") enabled = true;
+        if (call.name === "get") return { status: "found", resource: { id: idOf(call), immutableId: "42", ...(enabled ? ready.resource : fields) } };
+        return ready;
+      },
+    });
+    expect(connectors.reconcileDeclaredResources).toHaveProperty("isInternal", true);
+    expect(connectors.reconcileDeclaredResources).not.toHaveProperty("isPublic", true);
+    expect(await app.action(action, {})).toEqual({ ...counts, applied: 1 });
+    expect(named(calls, "allow").map(({ args }) => args["grants"])).toEqual([
+      [{ resourceType: "repository", instance: declared.id, permission: "read" }],
+      [],
+      [{ resourceType: "repository", instance: declared.id, permission: "administer" }],
+      [],
+    ]);
+    const caller = { organization: ORGANIZATION, holder: expect.stringMatching(/^organization:repository-signatures:/) };
+    const args = { id: declared.id, connection: "gh-1", caller };
+    expect(named(calls, "get")).toEqual([{ mount: GITHUB.mount, name: "get", args }]);
+    expect(named(calls, "update")).toEqual([{ mount: GITHUB.mount, name: "update", args: { ...args, changes: { requireSignedCommits: true } } }]);
+    expect(await app.action(action, {})).toEqual({ ...counts, alreadyEnabled: 1 });
+    expect(named(calls, "get")).toHaveLength(2);
+    expect(named(calls, "update")).toHaveLength(1);
+    expect(activeGrants.size).toBe(0);
+  });
+
+  test("skips a disconnected mount even when another connector has an account", async () => {
+    const { app, calls } = await start({ ...SERVER, connectors: [{ ...GITHUB, connections: [] }, NPM], declaredResources: [declared] });
+    expect(await app.action(action, {})).toEqual({ ...counts, skipped: 1 });
+    expect(calls).toEqual([]);
+  });
+
+  test("never updates a replacement repository under the declared name", async () => {
+    const { app, calls } = await start({ ...SERVER, declaredResources: [{ ...declared, maybeImmutableId: Option.some("123") }] });
+    expect(await app.action(action, {})).toEqual({ ...counts, skipped: 1, warnings: [{ repository: declared.id, reason: SIGNATURE_WARNINGS.identity }] });
+    expect(named(calls, "update")).toEqual([]);
+  });
+
+  test.each([
+    { state: "connected", connections: ["gh-1", "gh-2"], writers: ["gh-2"] },
+    { state: "disconnected", connections: ["gh-1"], writers: [] },
+  ])("uses only the repository's assigned writer when it is $state", async ({ connections, writers }) => {
+    const { app, calls } = await start({
+      ...SERVER,
+      connectors: [{ ...GITHUB, connections }],
+      declaredResources: [declared],
+      maybePin: Option.some({ mount: GITHUB.mount, repositoryId: "987654321", connection: "gh-2" }),
+      answer: (call) => (call.name === "update" ? ready : SERVER.answer(call)),
+    });
+    const result = await app.action(action, {});
+    expect(named(calls, "update").map(({ args }) => args["connection"])).toEqual([...writers]);
+    const warning = { repository: declared.id, reason: SIGNATURE_WARNINGS.account };
+    expect(result).toEqual(writers.length === 0 ? { ...counts, skipped: 1, warnings: [warning] } : { ...counts, applied: 1 });
+  });
+
+  test("keeps processing after a refusal, an older validator and a missing repository, without echoing credentials", async () => {
+    const { app, calls, activeGrants } = await start({
+      ...SERVER,
+      declaredResources: [repo("org/private"), repo("org/legacy"), repo("org/missing"), declared],
+      answer: (call) => {
+        if (call.name === "get" && idOf(call) === "org/missing") return { status: "missing" };
+        if (call.name !== "update") return SERVER.answer(call);
+        if (idOf(call) === "org/private") return { status: "refused", reason: "plan denied, token=secret" };
+        if (idOf(call) === "org/legacy") throw new Error("ArgumentValidationError: requireSignedCommits, token=secret");
+        return ready;
+      },
+    });
+    expect(await app.action(action, {})).toEqual({
+      applied: 1,
+      alreadyEnabled: 0,
+      skipped: 3,
+      warnings: [
+        { repository: "org/private", reason: SIGNATURE_WARNINGS.refused },
+        { repository: "org/legacy", reason: SIGNATURE_WARNINGS.update },
+        { repository: "org/missing", reason: SIGNATURE_WARNINGS.read },
+      ],
+    });
+    expect(named(calls, "update").map(idOf)).toEqual(["org/private", "org/legacy", declared.id]);
+    expect(activeGrants.size).toBe(0);
+  });
+});
 
 describe("what a connector is asked", () => {
   test("only the deployment's admin can run it", async () => {

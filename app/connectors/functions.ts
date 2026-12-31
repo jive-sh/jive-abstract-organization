@@ -34,6 +34,7 @@ import { cliFunctions } from "./cli";
 import { DEFAULT_CONNECTORS_MODULE, DEFAULT_DEPENDENCIES_MODULE } from "./cli-tables";
 import { componentFunction } from "./component-function";
 import { connectionMoveFunctions } from "./connection-moves";
+import { reconcileDeclaredResources } from "./declared-resources";
 import { handoffFunctions } from "./handoff";
 import { connectionValidator, ConnectorInventory, type ConnectionAddress, type InstalledConnector, type InventoryReader } from "./inventory";
 import type { InstallConnector } from "./missing-connector";
@@ -76,7 +77,7 @@ export interface ConnectorSettings extends TeamAuthSettings, TwoFactorSettings {
   readonly dependenciesModule: string;
   /** The app's own way to add such a connector, in place of that module. */
   readonly maybeInstallConnector: Option.Option<InstallConnector>;
-  /** Resources declared in the organization's IaC (`organizationDefinition.resources`), surfaced on `connectors:discover`. */
+  /** Resources declared in the organization's IaC, reconciled on deploy and surfaced on `connectors:discover`. */
   readonly declaredResources: ReadonlyArray<OrganizationResource>;
   /** Workflows installed in the organization (`organizationDefinition.workflows`), used to derive `neededFor`. */
   readonly workflows: ReadonlyArray<OrganizationWorkflow>;
@@ -250,6 +251,7 @@ export const connectorFunctions = (
     ...handoffFunctions({ ...input, records: cli.records }),
     ...passkeyConnectorFunctions(input),
     ...deploySetupFunctions(input),
+    reconcileDeclaredResources: reconcileDeclaredResources(input),
     ...cli.functions,
     /**
      * Every connection of the organization's installed connectors, with the provider and type pairs its connector

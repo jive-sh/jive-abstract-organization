@@ -343,6 +343,7 @@ no function here.
 | `serverEnvironment` | internal action, `{}` | `[{ name, value }]`: the variables the connectors need from this server's own address (a compute connector's `WORKER_REPORT_URL`), which the deploy sets. An action, so on a server that has just started, each connector's first query runs under its own one-second limit |
 | `configurePasskeySigners` | internal action, `{}` | Gives each installed connector that declares a passkey site its signer and a new key (What a connector may sign, above), and answers `{ configured, skipped }`; run automatically during deploy right after `keys:initialize` |
 | `signPasskey` | internal action, `{ key, rpId, credentialId?, signedBytes }` | Signs for the connector the key belongs to, only for a site it declares. Connectors reach it through the handle they were given |
+| `reconcileDeclaredResources` | internal action, `{}` | Checks each named `git-host` repository in `organizationDefinition.resources` and enables signed commits where needed. Returns counts for `applied`, `alreadyEnabled` and `skipped`, plus `warnings` with the repository and a reason for each failed check or update. |
 | `runDeploySetup` | internal action, `{ resources }` | Generic deploy-time cross-resource `setup` runner: resolves each declared resource's connection (`<connector>.<id>` or configured/unique `<provider>` default), validates its `setup` contract from the connector's live `connection.schema`, reads each bound linked resource's authoritative `immutableId` via `<linkedMount>:<linkedModule>:get` under a single-resource ephemeral `requires.get` grant revoked in `finally` (failing closed on miss, refusal, invalid `immutableId`, or error; omitting `immutableId` only when the found resource carries no `immutableId` field), constructs `ResourceRef` arguments (`{ provider, resourceType, id, system?, parts?, immutableId? }`), grants and revokes a single-resource ephemeral `setup.requires` permission, and invokes `<mount>:<module>:setup` returning per-resource results (`ready`, `inProgress`, `personNeeded`, `passkeyApproval`, `refused`, or `skipped`) |
 | `removeResource` | internal action, `{ connection, provider, resourceType, id }` | Removes one resource through one of the organization's connections (`<connector>.<id>` or `<mount>:<id>`), as the organization: a holder made for this one call is granted the permission the connector's live `connection.schema` names in `requires.remove`, on that one resource, then `<mount>:<module>:remove` runs with `{ id }`, and the grant is revoked in `finally`. It answers what the connector answers, unchanged (npm's `packages.remove`: `removed`, `missing`, `personNeeded` or `refused`). Refused before any grant for a connection that isn't the organization's, a connector without `connection.schema`, or a type it doesn't provide |
 | `call` | public action, `{ connection, module, function, args? }` | One resource function of one of the organization's connections (`repositories.get`, `workers.create`), for a CI-gate job or a person, as the caller's holder; never `setup` (which runs only through `connectors:runDeploySetup`) or the connection's, sign-in's or `passkeyReference`'s own functions, and the caller never names the connection or the caller in `args` |
@@ -1259,15 +1260,20 @@ An organization package names its Jive organization in `jive.organization.name`,
      connector's live `connection.schema`: `ready` proceeds, `inProgress` / `personNeeded` / `passkeyApproval` logs a
      warning on stderr with its reason/URL and proceeds, and `refused` (or a missing internal `connectors:runDeploySetup`
      export) fails the deploy closed with per-resource diagnostics;
-  8. it reads, through `workflows:bindingImmutableIds` if exported, the immutable id of each binding whose provider pins a
+  8. if the app exports the internal action `connectors:reconcileDeclaredResources`, the deploy runs it for the
+     repositories declared in `src/index.ts`. It ignores wildcards and skips mounts without a connected account.
+     When a repository's `requireSignedCommits` is false or absent, the action asks its connector to set it to true.
+     If the host refuses or the connector lacks support, the deploy logs a warning and continues. The next deploy
+     checks the repository again.
+  9. it reads, through `workflows:bindingImmutableIds` if exported, the immutable id of each binding whose provider pins a
      permission the workflow declares, and fails naming each binding it can't read
      ([below](#a-binding-pinned-to-its-resources-immutable-id-0790)); then it prepares compute if installed, provisions
      only explicit creation requests, applies the direct and named bindings, moves any replaced connections, registers the
      workflows, activates compute (activating it as well when any of those steps fails, except while two or more bindings
      are being applied), and marks the organization deployed on `@jive-sh/server` (`organizationHandoff:markDeployed`,
      failing soft when unavailable or refused);
-  9. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
-     unless the gate lets it in.
+  10. it calls the server through the CI gate with its own ID token for `jive-organization:<organization>`, and fails
+      unless the gate lets it in.
 - `build` validates `package.json` and writes Draft-07 `package.schema.json` via `buildPackageManifest`, then compiles
   `src/index.ts` into `dist/convex/` when present (logging a no-op for legacy `src/convex/` organizations). `build` and
   `audit` accept `JIVE_BUILD_TARGET=base` or unset and fail on platform or unknown build targets; `upload-artifacts` has

@@ -13,6 +13,7 @@ import {
   NamedResource,
   resolveBindings,
 } from "../src/deploy/named-resources";
+import { SIGNATURE_WARNINGS } from "../src/shared/repository-signatures";
 import { ranNames } from "./cli-calls";
 
 const ORGANIZATION = "jive-sh";
@@ -387,12 +388,15 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
     setup: { ...DEPLOY_SETUP_DEFAULTS, organization: ORGANIZATION, githubOwner: { id: "1001", login: "jive-sh" } } satisfies DeploySetup,
     functionSpec: exportsOf("internal", "keys.js:initialize", "connectors.js:configurePasskeySigners", "connectors.js:runDeploySetup"),
     setupReply: JSON.stringify({ status: "ready", results: [] }),
+    reconciliationReply: JSON.stringify({ applied: 0, alreadyEnabled: 0, skipped: 0, warnings: [] }),
   };
-  const runDeployer = async (input: { readonly setup: DeploySetup; readonly functionSpec: string; readonly setupReply: string }) => {
+  const runDeployer = async (input: typeof DEPLOY) => {
     const calls: Array<{ readonly args: ReadonlyArray<string> }> = [];
     const warnings: Array<string> = [];
+    const info: Array<string> = [];
     const testLogger = Logger.make(({ logLevel, message }) => {
       if (logLevel === "Warn") warnings.push(String(message));
+      if (logLevel === "Info") info.push(String(message));
     });
 
     const exit = await Effect.runPromiseExit(
@@ -416,6 +420,7 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
               if (second === "connectors:runDeploySetup") {
                 answer = input.setupReply;
               }
+              if (second === "connectors:reconcileDeclaredResources") answer = input.reconciliationReply;
               return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]));
             }),
           );
@@ -432,7 +437,7 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
         Effect.provide(Layer.mergeAll(BunServices.layer, Logger.layer([testLogger]))),
       ),
     );
-    return { calls, exit, warnings };
+    return { calls, exit, warnings, info };
   };
 
   /** One resource's setup, as the deploy sends it. */
@@ -461,6 +466,48 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
     },
   ];
   const WITH_SETUP = { ...DEPLOY, setup: { ...DEPLOY.setup, setupResources: Schema.decodeSync(Schema.Array(DeploySetupResource))(sent) } };
+
+  const reconcile = "connectors.js:reconcileDeclaredResources";
+  test("reconciles through the root internal action after setup, logs the counts and continues after warnings", async () => {
+    const { calls, exit, warnings, info } = await runDeployer({
+      ...WITH_SETUP,
+      functionSpec: exportsOf("internal", "connectors.js:runDeploySetup", reconcile),
+      reconciliationReply: JSON.stringify({
+        applied: 2,
+        alreadyEnabled: 3,
+        skipped: 1,
+        warnings: [{ repository: "org/private", reason: SIGNATURE_WARNINGS.refused, detail: "secret-token" }],
+      }),
+    });
+    expect(Exit.isSuccess(exit)).toBe(true);
+    expect(ranNames(calls)).toEqual([
+      "connectors:serverEnvironment",
+      "connectors:runDeploySetup",
+      "connectors:reconcileDeclaredResources",
+      "workflows:register",
+    ]);
+    expect(calls).toContainEqual({ args: ["run", "connectors:reconcileDeclaredResources", "{}"] });
+    expect(warnings).toEqual([`org/private: ${SIGNATURE_WARNINGS.refused}`]);
+    expect(info).toContain("Signed commit requirements applied to 2, already enabled on 3, skipped 1.");
+    expect(JSON.stringify(info)).not.toContain("secret-token");
+  });
+
+  test("withholds unexpected warning text and continues registration without manifest setup", async () => {
+    const { calls, exit, warnings } = await runDeployer({
+      ...DEPLOY,
+      functionSpec: exportsOf("internal", reconcile),
+      reconciliationReply: JSON.stringify({ applied: 0, alreadyEnabled: 0, skipped: 1, warnings: [{ repository: "org/repo", reason: "secret-token" }] }),
+    });
+    expect(Exit.isSuccess(exit)).toBe(true);
+    expect(ranNames(calls)).toEqual(["connectors:serverEnvironment", "connectors:reconcileDeclaredResources", "workflows:register"]);
+    expect(warnings).toEqual(["Could not confirm signed commit requirements. Check the organization deployment and redeploy."]);
+  });
+
+  test("does not invoke a public reconciliation action", async () => {
+    const { calls, exit } = await runDeployer({ ...DEPLOY, functionSpec: exportsOf("public", reconcile) });
+    expect(Exit.isSuccess(exit)).toBe(true);
+    expect(ranNames(calls)).toEqual(["connectors:serverEnvironment", "workflows:register"]);
+  });
 
   test("no-op when no setupResources are declared, and generic namedResources do not trigger computeLauncher requirements", async () => {
     const { calls, exit } = await runDeployer({

@@ -307,6 +307,7 @@ const renderConnectors = (spec: BuildOrganizationSpec): string => {
     "configurePasskeySigners",
     "signPasskey",
     "runDeploySetup",
+    "reconcileDeclaredResources",
     "removeResource",
     "call",
     "issue",

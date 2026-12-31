@@ -12,8 +12,10 @@ import { makeFunctionReference } from "convex/server";
 import { ConvexError } from "convex/values";
 import { Array, Context, Data, Effect, Option, pipe, Predicate, Redacted, Result, Schema } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
+import { gitHost } from "jive-resource-provider-git-host";
 import { CONVEX_SELF_MOUNT, safeConvexRefusal } from "../shared/convex-self";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared/organization-ci";
+import { SIGNATURE_WARNINGS } from "../shared/repository-signatures";
 import { SESSION_SYNC_SECRET_VARIABLE } from "../shared/session-sync";
 import { WORKFLOW_FUNCTIONS_MODULE } from "../shared/organization-workflows";
 import { resolveConvexDirectory } from "../build/build-organization";
@@ -96,6 +98,20 @@ const ConvexSelfTarget = Schema.Union([
   Schema.Struct({ status: Schema.Literals(["notInstalled", "unsupported", "alreadyConnected"]) }),
 ]);
 const ConvexSelfResult = Schema.Union([Connected, Schema.Struct({ status: Schema.Literal("alreadyConnected") })]);
+
+const SignatureReport = Schema.fromJsonString(
+  Schema.Struct({
+    applied: Schema.Int,
+    alreadyEnabled: Schema.Int,
+    skipped: Schema.Int,
+    warnings: Schema.Array(
+      Schema.Struct({
+        repository: Schema.String.check(Schema.makeFilter((id: string) => Option.isSome(gitHost.resourceTypes.repository.id.parseId(id)))),
+        reason: Schema.Literals(Object.values(SIGNATURE_WARNINGS)),
+      }),
+    ),
+  }),
+);
 
 // Convex can echo the entire request in both the error message and its data.
 class AdminCallFailed extends Data.TaggedError("AdminCallFailed")<{ readonly message: string }> {}
@@ -584,6 +600,21 @@ export class ConvexCliDeployer implements IConvexDeployer {
             .map((item) => `${item.name} (${item.provider}.${item.resourceType} "${item.id}"): ${item.reason}`)
             .join("; ");
           return yield* Effect.fail(new Error(`Deploy resource setup refused: ${refusedDetails}`));
+        }
+      }
+      if (exportsInternal({ identifier: "connectors.js:reconcileDeclaredResources", functionType: "Action" })) {
+        const result = yield* Effect.result(
+          pipe(
+            convex(["run", "connectors:reconcileDeclaredResources", "{}"]),
+            Effect.flatMap(({ stdout }) => Schema.decodeUnknownEffect(SignatureReport)(stdout.trim())),
+          ),
+        );
+        if (Result.isFailure(result)) {
+          yield* Effect.logWarning("Could not confirm signed commit requirements. Check the organization deployment and redeploy.");
+        } else {
+          const { applied, alreadyEnabled, skipped, warnings } = result.success;
+          yield* Effect.logInfo(`Signed commit requirements applied to ${applied}, already enabled on ${alreadyEnabled}, skipped ${skipped}.`);
+          for (const { repository, reason } of warnings) yield* Effect.logWarning(`${repository}: ${reason}`);
         }
       }
       const bindings: ReadonlyArray<PinnedBinding> = exportsInternal({

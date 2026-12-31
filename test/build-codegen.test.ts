@@ -102,6 +102,7 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/connectors.ts")).toContain("importPendingHandoff");
     expect(contentOf(files, "convex/connectors.ts")).toContain("pendingConvexSelfConnectionTarget");
     expect(contentOf(files, "convex/connectors.ts")).toContain("connectConvexSelf");
+    expect(contentOf(files, "convex/connectors.ts")).toContain("  reconcileDeclaredResources,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  startSetupStep,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  pollSetupStep,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("declaredResources: organizationDefinition.resources");
