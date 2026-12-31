@@ -1,13 +1,14 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Effect, FileSystem, Option, pipe, Schema } from "effect";
+import { Effect, FileSystem, Option, pipe, Result, Schema } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 import { findConvexScanProblems, formatConvexScanFindings } from "jive-abstract-backend-convex";
 import { AuditPhaseTrigger, loadPackageJsonIn, TEST_FILE, type AuditLintExtension, type AuditPhase } from "jive-abstract-library";
 import { GENERATED_DIST_DIRECTORY, hasDeclarativeEntrypoint, ORGANIZATION_ENTRYPOINT_PATH } from "../build/build-organization";
 import { validateOrganizationDefinition } from "../shared/organization-definition";
 import { runCommand } from "./command";
+import { findDuplicateAbstracts, formatDuplicateAbstractFindings } from "./duplicate-abstracts";
 import { DEFAULT_LOCAL_DEPLOY_TEST_DEPS, LOCAL_DEPLOY_TEST_PATH, runLocalDeployTest } from "./local-deploy-test";
 import { PackageJsonSchema } from "./manifest";
 
@@ -19,6 +20,7 @@ const DECLARATION_FILE = /\.d\.[cm]?ts$/;
 const SKIP_SCAN_DIRS: ReadonlySet<string> = new Set([".git", "node_modules", "dist", "_generated", ".convex", "build", "coverage"]);
 
 const isOrganizationSourceFile = (path: string): boolean => path === "package.json" || (path.startsWith("src/") && !TEST_FILE.test(path));
+const isDependencyManifestFile = (path: string): boolean => path === "package.json" || path === "bun.lock";
 
 const isLocalDeployTestInput = (path: string): boolean =>
   path === LOCAL_DEPLOY_TEST_PATH || path === "convex.json" || path.startsWith("convex/") || isOrganizationSourceFile(path);
@@ -112,6 +114,28 @@ export const auditOrganizationDefinition = (input: {
     }
     return { validated: true };
   });
+
+/**
+ * Reusable `AuditPhase` that fails an organization's audit when `bun.lock` or `node_modules` ships multiple copies
+ * of any Jive abstract package (`jive-abstract-*` or `@jive-sh/abstract-*`).
+ *
+ * Runs on full audits and on scoped audits whenever `package.json` or `bun.lock` changed.
+ */
+export const duplicateAbstractsAuditPhase: AuditPhase = {
+  id: "duplicate-abstracts",
+  timingStep: "audit:duplicate-abstracts",
+  trigger: AuditPhaseTrigger.OnChangedFiles({ match: isDependencyManifestFile }),
+  run: ({ context }) =>
+    Effect.gen(function* () {
+      const checked = findDuplicateAbstracts(context.rootDir);
+      if (Result.isFailure(checked)) {
+        return yield* Effect.fail(checked.failure.message);
+      }
+      if (checked.success.length > 0) {
+        return yield* Effect.fail(formatDuplicateAbstractFindings(checked.success));
+      }
+    }),
+};
 
 /**
  * Reusable `AuditPhase` that validates an organization's exported `organizationDefinition` (in `src/index.ts` or

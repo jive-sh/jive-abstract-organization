@@ -9,6 +9,7 @@ import { ListedConnection } from "./connection-answers";
 import type { InstalledConnector } from "./inventory";
 import type { RepositoryAccounts } from "./repository-accounts";
 import { withSingleGrant } from "./single-grant";
+import { NOOP_CONNECTOR_TELEMETRY_EMITTER, type ConnectorTelemetryEmitter } from "./telemetry";
 
 const internalAction: ActionBuilder<GenericDataModel, "internal"> = internalActionGeneric;
 const repository = gitHost.resourceTypes.repository;
@@ -38,13 +39,16 @@ const report = v.object({
 type Outcome = "applied" | "alreadyEnabled" | keyof typeof SIGNATURE_WARNINGS;
 
 /** Only the deployed declaration chooses the mounts and repositories this action can administer. */
-export const reconcileDeclaredResources = (input: {
-  readonly organization: string;
-  readonly installed: ReadonlyArray<InstalledConnector>;
-  readonly components: Readonly<Record<string, object>>;
-  readonly declaredResources: ReadonlyArray<OrganizationResource>;
-  readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
-}) => {
+export const reconcileDeclaredResources = (
+  input: {
+    readonly organization: string;
+    readonly installed: ReadonlyArray<InstalledConnector>;
+    readonly components: Readonly<Record<string, object>>;
+    readonly declaredResources: ReadonlyArray<OrganizationResource>;
+    readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
+  },
+  emitTelemetry: ConnectorTelemetryEmitter = NOOP_CONNECTOR_TELEMETRY_EMITTER,
+) => {
   const { organization, components, maybeRepositoryAccounts } = input;
   const repositories = input.declaredResources.filter((resource) => isRepository(resource) && resource.id !== "*");
 
@@ -109,6 +113,7 @@ export const reconcileDeclaredResources = (input: {
       const summary: Infer<typeof report> = { applied: 0, alreadyEnabled: 0, skipped: 0, warnings: [] };
       for (const connector of input.installed) {
         const { mount } = connector;
+        const { system } = connector.identity;
         const declared = repositories.filter((resource) => resource.connector.mount === mount);
         if (declared.length === 0) continue;
         let connections: Connections;
@@ -120,18 +125,60 @@ export const reconcileDeclaredResources = (input: {
         } catch {
           for (const { id } of declared) summary.warnings.push({ repository: id, reason: SIGNATURE_WARNINGS.accounts });
           summary.skipped += declared.length;
+          await emitTelemetry(ctx, {
+            kind: "reconcile",
+            connectorSystem: system,
+            connectorMount: mount,
+            provider: gitHost.kind,
+            resourceType: "repository",
+            outcome: "error",
+            count: declared.length,
+            maybeReason: Option.some(SIGNATURE_WARNINGS.accounts),
+          });
           continue;
         }
         if (connections.length === 0) {
           summary.skipped += declared.length;
+          await emitTelemetry(ctx, {
+            kind: "reconcile",
+            connectorSystem: system,
+            connectorMount: mount,
+            provider: gitHost.kind,
+            resourceType: "repository",
+            outcome: "skipped",
+            count: declared.length,
+            maybeReason: Option.some("No connected account with repository access."),
+          });
           continue;
         }
         for (const resource of declared) {
           const outcome = await reconcile(ctx, resource, connections);
-          if (outcome === "applied" || outcome === "alreadyEnabled") summary[outcome]++;
-          else {
+          if (outcome === "applied" || outcome === "alreadyEnabled") {
+            summary[outcome]++;
+            await emitTelemetry(ctx, {
+              kind: "reconcile",
+              connectorSystem: system,
+              connectorMount: mount,
+              provider: resource.provider,
+              resourceType: resource.resourceType,
+              outcome,
+              count: 1,
+              maybeReason: Option.none(),
+            });
+          } else {
             summary.skipped++;
-            summary.warnings.push({ repository: resource.id, reason: SIGNATURE_WARNINGS[outcome] });
+            const reason = SIGNATURE_WARNINGS[outcome];
+            summary.warnings.push({ repository: resource.id, reason });
+            await emitTelemetry(ctx, {
+              kind: "reconcile",
+              connectorSystem: system,
+              connectorMount: mount,
+              provider: resource.provider,
+              resourceType: resource.resourceType,
+              outcome: "skipped",
+              count: 1,
+              maybeReason: Option.some(reason),
+            });
           }
         }
       }

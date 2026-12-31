@@ -5,6 +5,7 @@ import { connectors, organization } from "./installed";
 export const {
   connections,
   serverEnvironment,
+  readback,
   call,
   issue,
   caller,

@@ -34,7 +34,7 @@ const decodeAnswer = Schema.decodeUnknownEffect(Schema.fromJsonString(ProvisionA
 export const maskCommands = (input: { readonly secret: string; readonly inGitHubActions: boolean }): ReadonlyArray<string> =>
   input.inGitHubActions
     ? input.secret
-        .split(/\r?\n/)
+        .split(/\r\n|\r|\n/)
         .filter((line) => line !== "")
         .map((line) => `::add-mask::${line.replaceAll("%", "%25")}`)
     : [];
