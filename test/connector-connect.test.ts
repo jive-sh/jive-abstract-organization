@@ -715,12 +715,14 @@ test("a server without the tables that keep it goes by the name the poll gives",
   expect(await person.act("pollConnect", { connector: "maple", requestId: "req-1", id: "eu" })).toMatchObject({ status: "waiting", ref: "maple.eu" });
 });
 
-test("the repositories' accounts are brought up to date before a sign-in and after it", async () => {
+test("reconciles the connector before and after sign-in", async () => {
   const told: Array<unknown> = [];
   const unused = () => Promise.reject(new Error("connect asks for no such thing"));
   const settings: Server["settings"] = {
     ...SERVER.settings,
     maybeRepositoryAccounts: Option.some({
+      supportsMultipleAccounts: () => false,
+      knownRepositories: unused,
       list: unused,
       observeJob: unused,
       findAccount: unused,

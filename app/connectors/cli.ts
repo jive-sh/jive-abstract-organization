@@ -5,7 +5,14 @@ import { Array, Option, Record, Schema } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { authorizePersonCapability, type OrganizationResource, type TeamAuthCtx, type TeamAuthSettings } from "../teams/index";
 import type { TwoFactorSettings } from "../two-factor/index";
-import { discoveredConnectorValidator, providerDefaultValidator, readCatalog, type ActiveConnection } from "./catalog";
+import {
+  CATALOG_USAGE_DEFAULTS,
+  discoveredConnectorValidator,
+  providerDefaultValidator,
+  readCatalog,
+  type ActiveConnection,
+  type CatalogUsageContext,
+} from "./catalog";
 import { cliCallerOf, type CliCaller } from "./cli-caller";
 import { CliState, findNamed, readCliState, readStoredCliState, type CliModel } from "./cli-state";
 import { CI_DISCOVER_PATH, CI_ON_PATH } from "./cli-tables";
@@ -82,13 +89,7 @@ export const cliFunctions = (
   const declaredResources = input.declaredResources.map(summarizeDeclaredResource);
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
 
-  const discoverFor = async (
-    ctx: InventoryReader & TeamAuthCtx,
-    caller: CliCaller,
-    state: CliState,
-    repositoryAccounts: ReadonlyArray<{ readonly id: string; readonly name: string; readonly connectionId: Option.Option<string> }>,
-    hasRepositoryAccounts: boolean,
-  ): Promise<DiscoverResult> => {
+  const discoverFor = async (ctx: InventoryReader & TeamAuthCtx, caller: CliCaller, state: CliState, usage: CatalogUsageContext): Promise<DiscoverResult> => {
     if (caller.kind === "person") {
       const canRead = await authorizePersonCapability(ctx, {
         organization,
@@ -99,11 +100,7 @@ export const cliFunctions = (
       });
       if (!canRead) return { status: "refused", reason: "Only a member of this organization may read its connectors." };
     }
-    const { connectors, active, defaults } = await readCatalog(ctx, input, state, {
-      workflows: input.workflows,
-      repositoryAccounts,
-      hasRepositoryAccounts,
-    });
+    const { connectors, active, defaults } = await readCatalog(ctx, input, state, usage);
     /** A CI job is told only what its own repository is bound to. */
     const mayRead = ({ scopeKind, scopeId }: CliState["bindings"][number]): boolean => {
       if (caller.kind === "person") return true;
@@ -159,11 +156,15 @@ export const cliFunctions = (
             credential: { sessionToken: args.sessionToken },
           });
           if (who.status !== "allowed") return who;
+          const { maybeRepositoryAccounts } = input;
+          const knownRepositories = Option.isSome(maybeRepositoryAccounts) ? await maybeRepositoryAccounts.value.knownRepositories(ctx).catch(() => []) : [];
           const repositoryAccounts: Array<{ readonly id: string; readonly name: string; readonly connectionId: Option.Option<string> }> = [];
-          if (Option.isSome(input.maybeRepositoryAccounts)) {
+          if (Option.isSome(maybeRepositoryAccounts)) {
+            const known = maybeRepositoryAccounts.value;
             for (const { mount } of input.installed) {
+              if (!known.supportsMultipleAccounts(mount)) continue;
               try {
-                const listed = await input.maybeRepositoryAccounts.value.list(ctx, mount);
+                const listed = await known.list(ctx, mount, Option.some(knownRepositories));
                 for (const repo of listed) {
                   repositoryAccounts.push({ id: repo.id, name: repo.name, connectionId: Option.fromNullOr(repo.connectionId) });
                 }
@@ -172,13 +173,12 @@ export const cliFunctions = (
               }
             }
           }
-          return await discoverFor(
-            ctx,
-            who.caller,
-            await readStoredCliState(ctx.db, organization),
+          return await discoverFor(ctx, who.caller, await readStoredCliState(ctx.db, organization), {
+            workflows: input.workflows,
+            knownRepositories,
             repositoryAccounts,
-            Option.isSome(input.maybeRepositoryAccounts),
-          );
+            hasRepositoryAccounts: Option.isSome(maybeRepositoryAccounts),
+          });
         },
       }),
       ...connectFunctions({ ...input, records }),
@@ -199,7 +199,7 @@ export const cliFunctions = (
         credential: { ci: true },
       });
       if (who.status !== "allowed") return who;
-      return await discoverFor(ctx, who.caller, await readCliState(ctx, module), [], false);
+      return await discoverFor(ctx, who.caller, await readCliState(ctx, module), { ...CATALOG_USAGE_DEFAULTS, workflows: input.workflows });
     },
     dispatchOn,
     /** The connection a person names, as one of the organization's that is attached now. */

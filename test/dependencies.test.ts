@@ -423,7 +423,18 @@ describe("the account that commits", () => {
   const accounts = (maybeConnection: Option.Option<string>) => (usual: Parameters<Server["settings"]>[0]) => {
     const unused = () => Promise.reject(new Error("unused"));
     const findAccount = (_ctx: unknown, mount: string) => Promise.resolve(Option.filter(maybeConnection, () => mount === "github"));
-    return { ...usual, maybeRepositoryAccounts: Option.some({ list: unused, observeJob: unused, reconcileSignIn: unused, movePins: unused, findAccount }) };
+    return {
+      ...usual,
+      maybeRepositoryAccounts: Option.some({
+        supportsMultipleAccounts: () => false,
+        knownRepositories: unused,
+        list: unused,
+        observeJob: unused,
+        reconcileSignIn: unused,
+        movePins: unused,
+        findAccount,
+      }),
+    };
   };
   const two = { github: ["connection-1", "connection-2"] };
   const committedBy = ({ asked }: Started) =>

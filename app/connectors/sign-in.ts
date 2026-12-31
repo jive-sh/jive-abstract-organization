@@ -360,6 +360,7 @@ export const signInFunctions = (
         };
 
         const usageTargets: Array<ConnectionUsageTarget> = [];
+        const knownRepositories = Option.isSome(maybeRepositoryAccounts) ? await maybeRepositoryAccounts.value.knownRepositories(ctx) : [];
         const allRepositoryAccounts: Array<{
           readonly id: string;
           readonly name: string;
@@ -389,10 +390,11 @@ export const signInFunctions = (
           );
           const maybeOrgSshPublicKey = needsSshKey ? await readOrgSshPublicKey() : Option.none();
           const resourcePermissions = connector.requestedResources ? await readResourcePermissions(ctx, mount, types, neededForOf) : [];
-          const maybeRepositories = await Option.match(maybeRepositoryAccounts, {
+          const maybeManaged = Option.filter(maybeRepositoryAccounts, (known) => known.supportsMultipleAccounts(mount));
+          const maybeRepositories = await Option.match(maybeManaged, {
             onNone: () => Promise.resolve(Option.none<Awaited<ReturnType<RepositoryAccounts["list"]>>>()),
             onSome: async (known) => {
-              const listed = await known.list(ctx, mount);
+              const listed = await known.list(ctx, mount, Option.some(knownRepositories));
               for (const repo of listed) {
                 allRepositoryAccounts.push({
                   id: repo.id,
@@ -432,6 +434,7 @@ export const signInFunctions = (
           workflowResourceBindings: state.workflowResourceBindings,
           cliBindings: state.bindings,
           defaults: state.defaults,
+          knownRepositories,
           repositoryAccounts: allRepositoryAccounts,
           hasRepositoryAccounts: Option.isSome(maybeRepositoryAccounts),
           maybeSourceRepository: Result.getSuccess(sourceRepositoryOf(process.env)),

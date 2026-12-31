@@ -4,6 +4,7 @@ import { Array, Option } from "effect";
 import { ORGANIZATION_REQUIRED_RESOURCES } from "../required-resources";
 import type { SourceRepository } from "../dependencies/source-repository";
 import type { InstalledConnector } from "./inventory";
+import type { Repository } from "./repository-accounts";
 
 /** Consumer label for the organization's own deploying infrastructure repository. */
 export const ORGANIZATION_REPOSITORY_LABEL = "Organization repository";
@@ -94,7 +95,7 @@ export type UsedByItem = Readonly<Infer<typeof usedByItem>>;
 
 const repositorySlug = /^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/;
 
-interface ConnectionUsage {
+interface ConnectionBindings {
   readonly installed: ReadonlyArray<InstalledConnector>;
   readonly connections: ReadonlyArray<ConnectionUsageTarget>;
   readonly workflowResourceBindings: ReadonlyArray<{
@@ -119,6 +120,9 @@ interface ConnectionUsage {
   readonly hasRepositoryAccounts: boolean;
   readonly maybeSourceRepository: Option.Option<SourceRepository>;
 }
+
+/** Repository names can resolve CLI bindings independently of account pins. */
+type ConnectionUsage = ConnectionBindings | (ConnectionBindings & { readonly knownRepositories: ReadonlyArray<Repository> });
 
 /** Resolve live bindings, account pins and the deploying repository once for both connector queries. */
 export const usedByItemsConnection = (input: ConnectionUsage): ((connectionId: string) => Array<UsedByItem>) => {
@@ -146,8 +150,10 @@ export const usedByItemsConnection = (input: ConnectionUsage): ((connectionId: s
   for (const binding of input.workflowResourceBindings) {
     recordWorkflow(binding.connection, binding.workflow);
   }
-  const byId = new Map(input.repositoryAccounts.map(({ id, name }) => [id, name]));
-  const byName = new Map(input.repositoryAccounts.map(({ name }) => [name.toLowerCase(), name]));
+  const knownRepositories = "knownRepositories" in input ? input.knownRepositories : [];
+  const repositories = [...input.repositoryAccounts, ...knownRepositories];
+  const byId = new Map(repositories.map(({ id, name }) => [id, name]));
+  const byName = new Map(repositories.map(({ name }) => [name.toLowerCase(), name]));
   for (const { scopeKind, scopeId, connectionId } of input.cliBindings) {
     if (scopeKind === "workflow") {
       recordWorkflow(connectionId, scopeId);

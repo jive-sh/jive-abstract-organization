@@ -35,7 +35,7 @@ export type AccountModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof
 const mutation: MutationBuilder<AccountModel, "public"> = mutationGeneric;
 const internalMutation: MutationBuilder<AccountModel, "internal"> = internalMutationGeneric;
 
-type Repository = Infer<typeof repository>;
+export type Repository = Infer<typeof repository>;
 type Reader = InventoryReader & { readonly db: Pick<GenericDatabaseReader<AccountModel>, "query"> };
 type Writer = InventoryReader & { readonly db: Pick<GenericDatabaseWriter<AccountModel>, "query" | "insert" | "patch"> };
 type Action = Pick<GenericActionCtx<GenericDataModel>, "runMutation">;
@@ -75,16 +75,15 @@ const remember = async (ctx: Writer, { id, name }: Repository): Promise<void> =>
   if (Option.isNone(maybeKnown)) await ctx.db.insert("automationRepositories", { id, name });
   else if (maybeKnown.value.name !== name) await ctx.db.patch(maybeKnown.value._id, { name });
 };
-/** Every repository that may use an account: the organization's own first, then each a job was seen from. */
+/** The deploying repository comes first. Observing a job supplies a name, never an account assignment. */
 const repositories = async (ctx: Reader): Promise<ReadonlyArray<Repository>> => {
   const known = (await ctx.db.query("automationRepositories").withIndex("by_creation_time").take(512)).map(({ id, name }) => ({ id, name }));
   return Option.match(findSource(), { onNone: () => known, onSome: (own) => [own, ...known.filter(({ id }) => id !== own.id)] });
 };
 
 /**
- * Which account of each connector a repository uses, for an organization that connects several accounts of one. A repository
- * stays on the first account it had until an owner gives it another. Only the organization's deploy, its CI jobs and its
- * owners change that.
+ * A saved account stays assigned until an owner changes it, even if it disconnects.
+ * An unassigned repository can use a connector's sole account without saving a choice.
  */
 export const repositoryAccountFunctions = (
   input: {
@@ -93,13 +92,14 @@ export const repositoryAccountFunctions = (
     readonly components: Readonly<Record<string, object>>;
     /** The file of `src/convex` that exports `ensure`, `observe` and `reconcile`. */
     readonly module: string;
-    /** The connectors that take a second account once every repository is on the first. */
+    /** The connectors for which owners can assign repositories to different accounts. */
     readonly additionalAccountMounts: ReadonlyArray<string>;
   },
   teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS,
 ) => {
   const { organization, components, module, additionalAccountMounts } = input;
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
+  const isManagedMount = (mount: string): boolean => additionalAccountMounts.includes(mount);
 
   const findConnectionFunction = <Type extends "query" | "mutation">(mount: string, name: string): Option.Option<ComponentFunction<Type>> =>
     input.installed.some((connector) => connector.mount === mount)
@@ -114,17 +114,15 @@ export const repositoryAccountFunctions = (
     });
   const findOnly = (connections: ReadonlyArray<string>): Option.Option<string> => (connections.length === 1 ? Array.head(connections) : Option.none());
 
-  /** The account of `mount` a repository uses, which is its only one where it had none. */
+  /** A disconnected pin must never fall through to another account on a multi-account connector. */
   const findAccountInUse = async (ctx: Writer, mount: string, repo: Repository): Promise<Option.Option<string>> => {
     if (Option.isNone(findAttachedQuery(mount))) return Option.none();
     await remember(ctx, repo);
     const connections = await attached(ctx, mount);
-    const maybeOnly = findOnly(connections);
-    if (Option.isSome(maybeOnly)) await pinFirst(ctx, { mount, repositoryId: repo.id, connection: maybeOnly.value });
-    return Option.filter(
-      Option.map(await findPin(ctx, mount, repo.id), ({ connection }) => connection),
-      (connection) => connections.includes(connection),
-    );
+    if (!isManagedMount(mount)) return findOnly(connections);
+    const maybePin = Option.map(await findPin(ctx, mount, repo.id), ({ connection }) => connection);
+    if (Option.isNone(maybePin)) return findOnly(connections);
+    return Option.filter(maybePin, (connection) => connections.includes(connection));
   };
 
   const ensureRef = makeFunctionReference<"mutation", Repository & { mount: string }, Infer<typeof accountInUse>>(`${module}:ensure`);
@@ -157,29 +155,26 @@ export const repositoryAccountFunctions = (
         return Option.isNone(maybeAccount) ? answerNull() : maybeAccount.value;
       },
     }),
-    /** Gives the repository of a deploy job an account of each connector that has only one. */
+    /** Remember the repository for binding labels and future owner assignments. */
     observe: internalMutation({
       args: repository.fields,
       returns: v.null(),
       handler: async (ctx, repo) => {
         await remember(ctx, repo);
-        for (const { mount } of input.installed) {
-          const maybeOnly = findOnly(await attached(ctx, mount));
-          if (Option.isSome(maybeOnly)) await pinFirst(ctx, { mount, repositoryId: repo.id, connection: maybeOnly.value });
-        }
         return answerNull();
       },
     }),
-    /** Puts every repository on a connector's only account, after which the connector may take a second. */
+    /** Keep the deploying repository on its original account when the connector takes a second. */
     reconcile: internalMutation({
       args: { mount: v.string(), activate: v.boolean() },
       returns: v.null(),
       handler: async (ctx, { mount, activate }) => {
+        if (!isManagedMount(mount)) return answerNull();
         const maybeOnly = findOnly(await attached(ctx, mount));
         if (Option.isNone(maybeOnly)) return answerNull();
-        for (const { id } of await repositories(ctx)) await pinFirst(ctx, { mount, repositoryId: id, connection: maybeOnly.value });
-        const maybeActivate =
-          activate && additionalAccountMounts.includes(mount) ? findConnectionFunction<"mutation">(mount, "activateAdditionalAccounts") : Option.none();
+        const maybeSource = findSource();
+        if (Option.isSome(maybeSource)) await pinFirst(ctx, { mount, repositoryId: maybeSource.value.id, connection: maybeOnly.value });
+        const maybeActivate = activate ? findConnectionFunction<"mutation">(mount, "activateAdditionalAccounts") : Option.none();
         if (Option.isSome(maybeActivate)) await ctx.runMutation(maybeActivate.value, { organization });
         return answerNull();
       },
@@ -208,7 +203,7 @@ export const repositoryAccountFunctions = (
           capability: "connectors:manage",
           ownerOnlyFallback: true,
         });
-        if (!canManage) return false;
+        if (!canManage || !isManagedMount(mount)) return false;
         const isKnown = Option.exists(findSource(), ({ id }) => id === repositoryId) || Option.isSome(await findRepository(ctx, repositoryId));
         if (!isKnown) return false;
         const maybeConnection = Array.findFirst(await attached(ctx, mount), (connection) => `${mount}:${connection}` === connectionId);
@@ -220,14 +215,19 @@ export const repositoryAccountFunctions = (
         return true;
       },
     }),
-    /** Every repository with the account of `mount` it was given, as the app shows them: null for none. */
-    list: async (ctx: Reader, mount: string) =>
-      await Promise.all(
-        (await repositories(ctx)).map(async (repo) => ({
+    supportsMultipleAccounts: isManagedMount,
+    knownRepositories: repositories,
+    /** Only managed connectors offer a repository picker. A null account means the owner can make a first choice. */
+    list: async (ctx: Reader, mount: string, maybeKnown: Option.Option<ReadonlyArray<Repository>> = Option.none()) => {
+      if (!isManagedMount(mount)) return [];
+      const choices = Option.isSome(maybeKnown) ? maybeKnown.value : await repositories(ctx);
+      return Promise.all(
+        choices.map(async (repo) => ({
           ...repo,
           ...encodeAccount({ connectionId: Option.map(await findPin(ctx, mount, repo.id), ({ connection }) => `${mount}:${connection}`) }),
         })),
-      ),
+      );
+    },
     /** The component's id of the account a repository uses, for a server action. */
     findAccount: async (ctx: Action, mount: string, repo: Repository): Promise<Option.Option<string>> =>
       Option.fromNullOr(await ctx.runMutation(ensureRef, { mount, ...repo })),
@@ -237,4 +237,7 @@ export const repositoryAccountFunctions = (
 };
 
 /** What the connectors' and the dependencies' functions ask of it. */
-export type RepositoryAccounts = Pick<ReturnType<typeof repositoryAccountFunctions>, "list" | "findAccount" | "observeJob" | "reconcileSignIn" | "movePins">;
+export type RepositoryAccounts = Pick<
+  ReturnType<typeof repositoryAccountFunctions>,
+  "supportsMultipleAccounts" | "knownRepositories" | "list" | "findAccount" | "observeJob" | "reconcileSignIn" | "movePins"
+>;

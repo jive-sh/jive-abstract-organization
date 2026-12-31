@@ -70,6 +70,8 @@ const startHandoffApp = (mode: FakeGitHostMode, installed = [GITHUB, MAPLE]) => 
     installed,
     components: componentsGeneric(),
     maybeRepositoryAccounts: Option.some({
+      supportsMultipleAccounts: () => false,
+      knownRepositories: () => Promise.resolve([]),
       list: () => Promise.resolve([]),
       findAccount: unused,
       observeJob: unused,

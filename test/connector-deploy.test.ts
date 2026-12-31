@@ -26,6 +26,8 @@ describe("connecting from a pipeline variable", () => {
     const settled: Array<unknown> = [];
     const unused = () => Promise.reject(new Error("a deploy's connect asks for no such thing"));
     const accounts: RepositoryAccounts = {
+      supportsMultipleAccounts: () => false,
+      knownRepositories: unused,
       list: unused,
       findAccount: unused,
       observeJob: unused,

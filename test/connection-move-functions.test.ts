@@ -28,6 +28,8 @@ const start = () => {
     installed: [OLD, NEW],
     components: componentsGeneric(),
     maybeRepositoryAccounts: Option.some({
+      supportsMultipleAccounts: () => false,
+      knownRepositories: unused,
       list: unused,
       findAccount: unused,
       observeJob: unused,

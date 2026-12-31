@@ -259,6 +259,8 @@ describe("which connection it runs on", () => {
         settings: {
           ...SERVER.settings,
           maybeRepositoryAccounts: Option.some({
+            supportsMultipleAccounts: () => false,
+            knownRepositories: unused,
             list: unused,
             observeJob: unused,
             reconcileSignIn: unused,

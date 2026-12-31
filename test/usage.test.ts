@@ -81,6 +81,20 @@ test("a CLI binding resolves an unpinned account by ID or case-insensitive name"
   }
 });
 
+test("a CLI binding resolves a known repository by ID or case-insensitive name without any pins", () => {
+  for (const scopeId of ["1444982662", "JIVE-SH/docs"]) {
+    const usage = {
+      ...input,
+      cliBindings: [repositoryBinding(scopeId)],
+      knownRepositories: [
+        { id: "1444982662", name: "jive-sh/docs" },
+        { id: "43", name: "jive-sh/unbound" },
+      ],
+    };
+    expect(usedByConnection(usage)(connectionId)).toEqual(["jive-sh/docs"]);
+  }
+});
+
 test("the source comes first, followed by workflows from both binding sources", () => {
   const usage = {
     ...input,

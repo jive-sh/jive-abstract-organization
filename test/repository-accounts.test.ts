@@ -140,12 +140,12 @@ const start = async (connected: Readonly<Record<string, ReadonlyArray<string>>>,
 };
 
 describe("the account a repository uses", () => {
-  test("is a connector's only one, which it keeps when another is connected", async () => {
+  test("uses the sole account without saving a choice when another connects", async () => {
     const { ensure, connect, pins, repositories } = await start({ [mount]: ["first"] });
     expect(await ensure(ALPHA)).toBe("first");
     connect(mount, "second", "first");
-    expect(await ensure(ALPHA)).toBe("first");
-    expect(await pins()).toEqual([pin(ALPHA, "first")]);
+    expect(await ensure(ALPHA)).toEqual(NULL);
+    expect(await pins()).toEqual([]);
     expect(await repositories()).toEqual([ALPHA]);
   });
 
@@ -163,18 +163,27 @@ describe("the account a repository uses", () => {
     expect(await ensure(ALPHA)).toEqual(NULL);
     await change("observe", ALPHA);
     await change("reconcile", { mount, activate: true });
-    expect(await pins()).toEqual([pin(ALPHA, "first"), pin(BETA, "second")]);
+    expect(await pins()).toEqual([pin(ALPHA, "first")]);
     expect(await list()).toEqual([
       { ...ALPHA, connectionId: `${mount}:first` },
-      { ...BETA, connectionId: `${mount}:second` },
+      { ...BETA, connectionId: NULL },
     ]);
   });
 
-  test("is each connector's own", async () => {
+  test("uses each connector's sole account without pinning either", async () => {
     const { ensure, list, pins } = await start({ [mount]: ["first"], [maple]: ["m-1"] });
     expect([await ensure(ALPHA), await ensure(ALPHA, maple)]).toEqual(["first", "m-1"]);
-    expect(await pins()).toEqual([pin(ALPHA, "first"), pin(ALPHA, "m-1", maple)]);
-    expect(await list(maple)).toEqual([{ ...ALPHA, connectionId: `${maple}:m-1` }]);
+    expect(await pins()).toEqual([]);
+    expect(await list()).toEqual([{ ...ALPHA, connectionId: NULL }]);
+    expect(await list(maple)).toEqual([]);
+  });
+
+  test("keeps legacy pins on single-account connectors out of the picker and ignores disconnected ones", async () => {
+    const rows = { ...KNOWN, repositoryConnectorAccounts: [pin(ALPHA, "m-1", maple)] };
+    const { ensure, list, pins } = await start({ [maple]: ["m-2"] }, rows);
+    expect(await list(maple)).toEqual([]);
+    expect(await ensure(ALPHA, maple)).toBe("m-2");
+    expect(await pins()).toEqual(rows.repositoryConnectorAccounts);
   });
 
   test("is none of a connector the organization doesn't install, and nothing is kept of the question", async () => {
@@ -208,34 +217,48 @@ describe("the repositories", () => {
     expect(await list()).toEqual([OWN, ALPHA].map((one) => ({ ...one, connectionId: NULL })));
     await change("observe", { ...OWN, name: "jive-sh/before" });
     await change("reconcile", { mount, activate: false });
-    expect(await pins()).toEqual([pin(OWN, "first"), pin(ALPHA, "first")]);
-    expect(await list()).toEqual([OWN, ALPHA].map((one) => ({ ...one, connectionId: `${mount}:first` })));
+    expect(await pins()).toEqual([pin(OWN, "first")]);
+    expect(await list()).toEqual([
+      { ...OWN, connectionId: `${mount}:first` },
+      { ...ALPHA, connectionId: NULL },
+    ]);
   });
 });
 
-test("a job's repository is given the account of each connector that has only one", async () => {
-  const { change, connect, pins } = await start({ [mount]: ["first"], [maple]: ["m-1", "m-2"] });
+test("observing a job records its repository without assigning any account", async () => {
+  const { change, pins, repositories } = await start({ [mount]: ["first"], [maple]: ["m-1"] });
   await change("observe", ALPHA);
-  expect(await pins()).toEqual([pin(ALPHA, "first")]);
-  connect(maple, "m-2");
-  await change("observe", ALPHA);
-  expect(await pins()).toEqual([pin(ALPHA, "first"), pin(ALPHA, "m-2", maple)]);
+  expect(await repositories()).toEqual([ALPHA]);
+  expect(await pins()).toEqual([]);
 });
 
 describe("before a connector takes a second account", () => {
-  test("every repository is put on the first", async () => {
-    const { change, activated, pins } = await start({ [mount]: ["first"] }, KNOWN);
+  test("only the deploying repository keeps the first account", async () => {
+    nameSource();
+    const { change, activated, pins, connect, ensure } = await start({ [mount]: ["first"] }, KNOWN);
     await change("reconcile", { mount, activate: true });
-    expect(await pins()).toEqual([pin(ALPHA, "first"), pin(BETA, "first")]);
+    connect(mount, "second", "first");
+    expect(await ensure(OWN)).toBe("first");
+    expect(await ensure(ALPHA)).toEqual(NULL);
+    expect(await pins()).toEqual([pin(OWN, "first")]);
     expect(activated).toEqual([{ mount, organization: ORGANIZATION }]);
   });
 
+  test("reconciliation preserves a disconnected account assigned to the deploying repository", async () => {
+    nameSource();
+    const { change, ensure, pins } = await start({ [mount]: ["second"] }, { ...KNOWN, repositoryConnectorAccounts: [pin(OWN, "first")] });
+    await change("reconcile", { mount, activate: true });
+    expect(await ensure(OWN)).toEqual(NULL);
+    expect(await pins()).toEqual([pin(OWN, "first")]);
+  });
+
   test.each([
-    { name: "nobody asked for it", args: { mount, activate: false }, connections: ["first"], pinned: 2 },
-    { name: "the organization doesn't let that connector", args: { mount: maple, activate: true }, connections: ["first"], pinned: 2 },
+    { name: "nobody asked for it", args: { mount, activate: false }, connections: ["first"], pinned: 1 },
+    { name: "the organization doesn't let that connector", args: { mount: maple, activate: true }, connections: ["first"], pinned: 0 },
     { name: "it has several already", args: { mount, activate: true }, connections: ["first", "second"], pinned: 0 },
     { name: "it has none", args: { mount, activate: true }, connections: [], pinned: 0 },
   ])("nothing lets it where $name", async ({ args, connections, pinned }) => {
+    nameSource();
     const { change, activated, pins } = await start({ [args.mount]: connections }, KNOWN);
     expect(await change("reconcile", args)).toEqual(NULL);
     expect(activated).toEqual([]);
@@ -278,6 +301,7 @@ describe("another account for a repository", () => {
     { name: "an account that isn't connected", args: { connectionId: `${mount}:third` } },
     { name: "an account without its connector", args: { connectionId: "second" } },
     { name: "an account of another connector", args: { connectionId: `${maple}:m-1` } },
+    { name: "a single-account connector", args: { mount: maple, connectionId: `${maple}:m-1` } },
   ])("is not given for $name", async ({ args }) => {
     const { reassign, pins } = await start({ ...TWO, [maple]: ["m-1"] }, PINNED);
     expect(await reassign(Option.some(owner), { ...asked, ...args })).toBe(false);
@@ -323,7 +347,7 @@ test("the organization's other functions reach it by its own module", async () =
   await act("reconcileSignIn", { mount, activate: true });
   await act("reconcileSignIn", { mount: maple, activate: false });
   expect(activated).toEqual([{ mount, organization: ORGANIZATION }]);
-  expect(await pins()).toEqual([pin(ALPHA, "first"), pin(repository, "first"), pin(ALPHA, "m-1", maple), pin(repository, "m-1", maple)]);
+  expect(await pins()).toEqual([]);
 });
 
 test("a browser may call reassign alone", async () => {

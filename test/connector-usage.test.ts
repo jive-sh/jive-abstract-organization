@@ -5,7 +5,7 @@ import { makeFunctionReference } from "convex/server";
 import { Option, Schema } from "effect";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims";
 import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE } from "../app/dependencies/source-repository";
-import { GITHUB_OWNER_ID, ORGANIZATION, owner } from "./callers";
+import { GITHUB_OWNER_ID, NULL, ORGANIZATION, owner } from "./callers";
 import { account, GITHUB, MAPLE, NO_ROWS, resourceType, SERVER, start, type Server } from "./connector-server";
 
 /**
@@ -366,11 +366,59 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
     });
   });
 
+  test("a single-account connector shows only the bound repository by name and offers no picker", async () => {
+    const docs = { id: "1444982662", name: "jive-sh/docs" };
+    const unused = () => Promise.reject(new Error("no account assignments should be read"));
+    const running = await start({
+      ...SERVER,
+      installed: [MAPLE],
+      settings: {
+        ...SERVER.settings,
+        maybeRepositoryAccounts: Option.some({
+          supportsMultipleAccounts: () => false,
+          knownRepositories: () => Promise.resolve([docs, { id: "43", name: "jive-sh/unbound" }]),
+          list: unused,
+          findAccount: unused,
+          observeJob: unused,
+          reconcileSignIn: unused,
+          movePins: unused,
+        }),
+      },
+      connectors: { ...SERVER.connectors, observabilityMaple: { ...SERVER.connectors.observabilityMaple, accounts: [account("m-1")] } },
+      maybeRows: Option.some({
+        ...NO_ROWS,
+        connectorRepositoryBindings: [
+          {
+            organization: ORGANIZATION,
+            scopeKind: "repository",
+            scopeId: docs.id,
+            provider: "observability",
+            connectionId: "observabilityMaple:m-1",
+            updatedAt: 0,
+          },
+        ],
+      }),
+    });
+    const groups = await running.app.query(makeFunctionReference<"query">("connectors:groups"), {
+      sessionToken: await seedSyncedCallerToken(running.app.run, owner, owner.organization),
+    });
+    const connection = { connectionId: "observabilityMaple:m-1", usedBy: [docs.name] };
+    const usedByItems = [{ kind: "repository", label: docs.name, repository: docs.name, url: "https://github.com/jive-sh/docs" }];
+    expect(groups).toMatchObject({ categories: [{ connectors: [{ connections: [{ ...connection, usedByItems }] }] }] });
+    expect(groups).not.toHaveProperty("categories.0.connectors.0.repositories");
+    expect(await running.owner.discover()).toMatchObject({ connectors: [{ connections: [connection] }] });
+  });
+
   test("derives usedBy from repositoryAccounts pins when configured", async () => {
     process.env[SOURCE_REPOSITORY_VARIABLE] = "jive-sh/organization";
     process.env[SOURCE_REPOSITORY_ID_VARIABLE] = "9901";
 
     const encodeAccount = Schema.encodeSync(Schema.Struct({ connectionId: Schema.OptionFromNullOr(Schema.String) }));
+    const choices = [
+      { id: "9901", name: "jive-sh/organization", ...encodeAccount({ connectionId: Option.some("github:gh-1") }) },
+      { id: "42", name: "jive-sh/site", ...encodeAccount({ connectionId: Option.some("github:gh-unused") }) },
+      { id: "43", name: "jive-sh/unpinned", ...encodeAccount({ connectionId: Option.none() }) },
+    ];
     const unused = () => Promise.reject(new Error("unused"));
     const server: Server = {
       ...SERVER,
@@ -378,32 +426,9 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
       settings: {
         ...SERVER.settings,
         maybeRepositoryAccounts: Option.some({
-          list: (_ctx, mount) =>
-            Promise.resolve(
-              mount === "github"
-                ? [
-                    {
-                      id: "9901",
-                      name: "jive-sh/organization",
-                      ...encodeAccount({
-                        connectionId: Option.some("github:gh-1"),
-                      }),
-                    },
-                    {
-                      id: "42",
-                      name: "jive-sh/site",
-                      ...encodeAccount({
-                        connectionId: Option.some("github:gh-unused"),
-                      }),
-                    },
-                    {
-                      id: "43",
-                      name: "jive-sh/unpinned",
-                      ...encodeAccount({ connectionId: Option.none() }),
-                    },
-                  ]
-                : [],
-            ),
+          supportsMultipleAccounts: (mount) => mount === GITHUB.mount,
+          knownRepositories: () => Promise.resolve(choices.map(({ id, name }) => ({ id, name }))),
+          list: (_ctx, mount) => Promise.resolve(mount === GITHUB.mount ? choices : []),
           findAccount: unused,
           observeJob: unused,
           reconcileSignIn: unused,
@@ -443,6 +468,11 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
           kind: "git-host",
           connectors: [
             {
+              repositories: [
+                { id: "9901", name: "jive-sh/organization", connectionId: "github:gh-1" },
+                { id: "42", name: "jive-sh/site", connectionId: "github:gh-unused" },
+                { id: "43", name: "jive-sh/unpinned", connectionId: NULL },
+              ],
               connections: [
                 {
                   connectionId: "github:gh-1",

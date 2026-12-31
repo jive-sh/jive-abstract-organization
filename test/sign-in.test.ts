@@ -727,12 +727,14 @@ describe("an owner's sign-in", () => {
     );
   });
 
-  test("settles the account each repository uses before a sign-in starts and after it connects, and not otherwise", async () => {
+  test("reconciles the connector before sign-in starts and after it connects, and not otherwise", async () => {
     const settled: Array<{ readonly mount: string; readonly activate: boolean }> = [];
     const unused = () => Promise.reject(new Error("nothing here asks for this"));
     const settings: Settings = {
       ...CONNECTOR_DEFAULTS,
       maybeRepositoryAccounts: Option.some({
+        supportsMultipleAccounts: () => false,
+        knownRepositories: () => Promise.resolve([]),
         list: () => Promise.resolve([]),
         findAccount: unused,
         observeJob: unused,

@@ -15,6 +15,7 @@ import {
 } from "./connect-declaration";
 import { ListedConnection, ProvidedTypesWithPermissions, type ProvidedTypes } from "./connection-answers";
 import type { InstalledConnector, InventoryReader } from "./inventory";
+import type { Repository } from "./repository-accounts";
 import { neededForByResource, usedByConnection, type ConnectionUsageTarget } from "./usage";
 
 export const requestedResourceValidator = v.object({
@@ -222,6 +223,7 @@ const findDefault = (active: ReadonlyArray<ActiveConnection>, chosen: CliState["
 
 export interface CatalogUsageContext {
   readonly workflows: ReadonlyArray<OrganizationWorkflow>;
+  readonly knownRepositories: ReadonlyArray<Repository>;
   readonly repositoryAccounts: ReadonlyArray<{
     readonly id: string;
     readonly name: string;
@@ -232,6 +234,7 @@ export interface CatalogUsageContext {
 
 export const CATALOG_USAGE_DEFAULTS: CatalogUsageContext = {
   workflows: [],
+  knownRepositories: [],
   repositoryAccounts: [],
   hasRepositoryAccounts: false,
 };
@@ -346,6 +349,7 @@ export const readCatalog = async (
     workflowResourceBindings: state.workflowResourceBindings,
     cliBindings: state.bindings,
     defaults: state.defaults,
+    knownRepositories: usage.knownRepositories,
     repositoryAccounts: usage.repositoryAccounts,
     hasRepositoryAccounts: usage.hasRepositoryAccounts,
     maybeSourceRepository: Result.getSuccess(sourceRepositoryOf(process.env)),
