@@ -1,25 +1,16 @@
-import { Effect, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 import { CicdSchema, makeJivePackageJsonSchema } from "jive-abstract-library";
 import {
   consistentResources,
+  findRemovedComputeForm,
   ManifestBinding,
   NamedResource,
   resolveDeploySetupPlan,
   type BoundResource,
-  type ComputeNamedResource,
   type DeploySetupLinkedResource,
   type DeploySetupResource,
-  type OrgNamedResource,
 } from "./named-resources";
-export {
-  resolveDeploySetupPlan,
-  type BoundResource,
-  type ComputeNamedResource,
-  type DeploySetupLinkedResource,
-  type DeploySetupResource,
-  type NamedResource,
-  type OrgNamedResource,
-};
+export { resolveDeploySetupPlan, type BoundResource, type DeploySetupLinkedResource, type DeploySetupResource, type NamedResource };
 
 /**
  * A connector the deploy connects from one of its job's pipeline variables (`NPM_TOKEN`, which Jive's server hands the
@@ -46,7 +37,7 @@ export const OrganizationSchema = Schema.Struct({
   namedResources: listOf(NamedResource),
   resources: listOf(ManifestBinding),
   connect: listOf(ConnectFromVariable),
-}).check(Schema.makeFilter(consistentResources, { expected: "unique resource names, instances and workflow bindings with matching provider and type" }));
+}).check(Schema.makeFilter(consistentResources, { expected: "unique resource names, and workflow bindings made once, by declared names with connectors" }));
 export type OrganizationConfig = typeof OrganizationSchema.Type;
 
 /**
@@ -56,8 +47,17 @@ export type OrganizationConfig = typeof OrganizationSchema.Type;
 export const PackageJsonSchema = makeJivePackageJsonSchema({ organization: OrganizationSchema });
 export type PackageJson = typeof PackageJsonSchema.Type;
 
+/** Fails with how to write the first compute-only entry 0.98.0 removed, where the text still has one, before decoding it. */
+const refusingRemovedComputeForm =
+  <A, E>(decode: (text: string) => Effect.Effect<A, E>) =>
+  (text: string): Effect.Effect<A, E | Error> =>
+    Option.match(findRemovedComputeForm(text), {
+      onNone: () => decode(text),
+      onSome: (reason) => Effect.fail(new Error(reason)),
+    });
+
 /** Decodes a full organization `package.json` file's text. */
-export const decodePackageJson = Schema.decodeUnknownEffect(Schema.fromJsonString(PackageJsonSchema));
+export const decodePackageJson = refusingRemovedComputeForm(Schema.decodeUnknownEffect(Schema.fromJsonString(PackageJsonSchema)));
 
 /**
  * The `jive` portion of an organization package's `package.json` read by deploy and transitional hooks: optional
@@ -72,4 +72,4 @@ export const OrganizationManifest = Schema.Struct({
 export type OrganizationManifest = typeof OrganizationManifest.Type;
 
 /** Decodes a `package.json` file's text. */
-export const decodeOrganizationManifest = Schema.decodeUnknownEffect(Schema.fromJsonString(OrganizationManifest));
+export const decodeOrganizationManifest = refusingRemovedComputeForm(Schema.decodeUnknownEffect(Schema.fromJsonString(OrganizationManifest)));

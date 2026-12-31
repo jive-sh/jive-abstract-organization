@@ -1,22 +1,13 @@
 import { computeFunctions as platformComputeFunctions } from "@jive-sh/workflow-platform";
-import { actionGeneric, type ActionBuilder, type GenericActionCtx, type GenericDataModel } from "convex/server";
-import { v } from "convex/values";
-import { Array, Option, Schema } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
-import { callerArgument, callerOfCall } from "../connectors/caller";
-import { componentFunction } from "../connectors/component-function";
+import { callerOfCall } from "../connectors/caller";
 import type { InstalledConnector } from "../connectors/inventory";
-import { TEAM_AUTH_DEFAULTS, authorizePersonCapability, isMissingGrantRefusal, teamHoldersForConnector, type TeamAuthSettings } from "../teams/index";
-
-const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric;
-const refused = (reason: string) => ({ status: "refused" as const, reason });
-const Connections = Schema.Array(Schema.Struct({ connection: Schema.String }));
-
-type Context = GenericActionCtx<GenericDataModel>;
+import { TEAM_AUTH_DEFAULTS, authorizePersonCapability, type TeamAuthSettings } from "../teams/index";
 
 /**
- * Organization wiring around `@jive-sh/workflow-platform`'s `computeFunctions`: connects the organization's CI gate
- * (`callerOfCall`), and enforces IaC team permissions and `team:<name>` connector holders when `teams` is supplied.
+ * Organization wiring around `@jive-sh/workflow-platform`'s `computeFunctions`: an owner's `allow` (the IaC team
+ * permission `compute:grant` when `teams` is supplied) and the route a worker's machine reports its result on. Workers and
+ * filesystems run through the generic `connectors:on` (0.98.0), never through functions of their own here.
  */
 export const computeFunctions = (
   input: {
@@ -33,7 +24,7 @@ export const computeFunctions = (
   const { organization, mount, system, components } = input;
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
 
-  const platform = platformComputeFunctions({
+  const { allow, workerReportPath, workerReport } = platformComputeFunctions({
     organization,
     mount,
     system,
@@ -68,97 +59,5 @@ export const computeFunctions = (
     },
   });
 
-  if (Option.isNone(teams.maybeTeams)) return platform;
-
-  const asTeamOrCaller =
-    (module: "workers" | "filesystems", name: "create" | "get" | "remove") =>
-    async (ctx: Context, maybeNamed: Option.Option<string>, own: Readonly<Record<string, unknown>>, sessionToken: string): Promise<unknown> => {
-      const who = await callerOfCall(ctx, {
-        organization,
-        pipelineIdentities,
-        credential: { sessionToken },
-      });
-      if (who.status !== "allowed") return refused(who.reason);
-      const connections = Schema.decodeUnknownSync(Connections)(
-        await ctx.runQuery(
-          componentFunction<"query">(components, {
-            mount,
-            module: "connection",
-            name: "forOrganization",
-          }),
-          { organization },
-        ),
-      );
-      if (connections.length === 0) return refused(`The organization has no ${system} connection.`);
-      if (Option.isNone(maybeNamed) && connections.length > 1) return refused(`The organization has several ${system} connections; name one.`);
-      const maybeChosen = Option.match(maybeNamed, {
-        onNone: () => Array.head(connections),
-        onSome: (named) => Array.findFirst(connections, ({ connection }) => named === connection || named === `${mount}:${connection}`),
-      });
-      if (Option.isNone(maybeChosen)) return refused(`That isn't one of the organization's ${system} connections.`);
-      const { connection } = maybeChosen.value;
-      const reference = componentFunction<"action">(components, {
-        mount,
-        module,
-        name,
-      });
-      if (who.caller.kind === "person") {
-        const teamHolders = await teamHoldersForConnector(ctx, {
-          organization,
-          person: who.caller,
-          teams,
-          connectorMount: mount,
-          maybeModule: Option.some(module),
-        });
-        for (const holder of teamHolders) {
-          const answer: unknown = await ctx.runAction(reference, {
-            connection,
-            caller: { holder, organization },
-            ...own,
-          });
-          if (!isMissingGrantRefusal(answer, holder)) return answer;
-        }
-      }
-      return await ctx.runAction(reference, {
-        connection,
-        caller: callerArgument(who.caller, organization),
-        ...own,
-      });
-    };
-
-  const identity = {
-    connection: v.optional(v.string()),
-    sessionToken: v.string(),
-  };
-  const run = action({
-    args: { ...identity, spec: v.any() },
-    handler: (ctx, args) => asTeamOrCaller("workers", "create")(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }, args.sessionToken),
-  });
-  const get = action({
-    args: { ...identity, id: v.string() },
-    handler: (ctx, args) => asTeamOrCaller("workers", "get")(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, args.sessionToken),
-  });
-  const remove = action({
-    args: { ...identity, id: v.string() },
-    handler: (ctx, args) => asTeamOrCaller("workers", "remove")(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, args.sessionToken),
-  });
-  const createFilesystem = action({
-    args: { ...identity, spec: v.any() },
-    handler: (ctx, args) => asTeamOrCaller("filesystems", "create")(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }, args.sessionToken),
-  });
-  const removeFilesystem = action({
-    args: { ...identity, id: v.string() },
-    handler: (ctx, args) => asTeamOrCaller("filesystems", "remove")(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, args.sessionToken),
-  });
-
-  return {
-    ...platform,
-    run,
-    get,
-    remove,
-    createFilesystem,
-    removeFilesystem,
-    createVolume: createFilesystem,
-    removeVolume: removeFilesystem,
-  };
+  return { allow, workerReportPath, workerReport };
 };

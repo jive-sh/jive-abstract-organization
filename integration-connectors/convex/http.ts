@@ -17,7 +17,7 @@ installCiHttp(http, {
   ...CI_HTTP_DEFAULTS,
   organization,
   installed: connectors,
-  operations: { ...api.ci, ...compute.ci },
+  operations: api.ci,
   maybePipelineJwks: Option.fromUndefinedOr(process.env["CI_FIXTURE_JWKS"]),
 });
 export default http;

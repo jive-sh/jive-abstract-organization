@@ -339,9 +339,7 @@ const callerAs = async (maybeToken: Option.Option<string>) => (await ci(maybeTok
 const CI_ROUTES: Readonly<Record<string, string>> = {
   "connectors:call": "/ci/connectors/call",
   "connectors:issue": "/ci/connectors/issue",
-  "compute:get": "/ci/compute/get",
-  "compute:run": "/ci/compute/run",
-  "compute:remove": "/ci/compute/remove",
+  "connectors:on": "/ci/connectors/on",
 };
 const isGitHubToken = (token: string): boolean =>
   token.split(".").length === 3 &&
@@ -765,12 +763,37 @@ describe("the organization's connectors", () => {
 
 // ---- compute -------------------------------------------------------------------------------------------------------
 
+/** One compute action through the generic `connectors:on`, the only way workers and filesystems are run (0.98.0). */
+const onCompute = (
+  resource: "worker" | "filesystem",
+  name: "create" | "get" | "remove",
+  args: Record<string, unknown>,
+  maybeConnector: Option.Option<string>,
+) => ({
+  provider: "compute",
+  resource,
+  action: name,
+  args,
+  ...Rec.getSomes({ connector: maybeConnector }),
+});
+
 describe("compute", () => {
   test("refuses while the organization has no compute connection", async () => {
-    expect(await action(Option.some(await jobToken()), "compute:get", { id: "jive-compute-test/build" })).toEqual({
-      status: "refused",
-      reason: "The organization has no digitalocean connection.",
-    });
+    const asked = onCompute("worker", "get", { id: "jive-compute-test/build" }, Option.none());
+    expect(decodeRefused(await action(Option.some(await jobToken()), "connectors:on", asked)).reason).toBe(
+      "No connected connector provides compute.worker for this organization.",
+    );
+  });
+
+  test("has no compute functions or CI routes of its own for workers and filesystems", async () => {
+    for (const path of ["run", "get", "remove", "create-filesystem", "remove-filesystem", "create-volume", "remove-volume"]) {
+      const response = await fetch(`${site}/ci/compute/${path}`, { method: "POST", body: "{}" });
+      expect(response.status).toBe(404);
+    }
+    const caller = client(Option.some(await personToken()));
+    for (const name of ["run", "get", "remove", "createFilesystem", "removeFilesystem", "createVolume", "removeVolume"]) {
+      await expect(caller.action(makeFunctionReference<"action">(`compute:${name}`), {})).rejects.toThrow("Could not find public function");
+    }
   });
 
   describe("with a connection", () => {
@@ -805,28 +828,21 @@ describe("compute", () => {
       await expect(runAdmin("connection:migrateFilesystems", { organization: "other", connection }, Option.some("computeDigitalOcean"))).rejects.toThrow();
     });
 
-    test("the old and new filesystem routes enforce the member and CI gates before any provider action", async () => {
+    test("filesystems enforce the CI gate before any provider action", async () => {
       const foreign = "computeDigitalOcean:other";
       const spec = { pool: "jive-compute-test", name: "cache", sizeGib: 100, region: "nyc3" };
       const id = "jive-compute-test/cache";
-      const maybePerson = Option.some(await personToken());
       const maybeJob = Option.some(await jobToken());
-      for (const [name, route] of [
-        ["Filesystem", "filesystem"],
-        ["Volume", "volume"],
+      for (const [operation, data] of [
+        ["create", { spec }],
+        ["remove", { id }],
       ] as const) {
-        for (const [operation, data] of [
-          ["create", { spec }],
-          ["remove", { id }],
-        ] as const) {
-          const args = { ...data, connection: foreign };
-          const path = `/ci/compute/${operation}-${route}`;
-          const refusal = { status: "refused", reason: "That isn't one of the organization's digitalocean connections." };
-          expect(await action(maybePerson, `compute:${operation}${name}`, args)).toEqual(refusal);
-          expect(await ci(maybeJob, path, args)).toMatchObject({ status: 200, body: refusal });
-          expect((await ci(Option.none(), path, args)).status).toBe(401);
-          expect((await ci(maybeJob, path, { ...args, caller: { holder: "account:owner" } })).status).toBe(400);
-        }
+        const asked = onCompute("filesystem", operation, data, Option.some(foreign));
+        const reason = `Connection ${foreign} is not an active connection of this organization.`;
+        expect(decodeRefused((await ci(maybeJob, "/ci/connectors/on", asked)).body).reason).toBe(reason);
+        expect((await ci(Option.none(), "/ci/connectors/on", asked)).status).toBe(401);
+        const injected = { ...asked, args: { ...data, caller: { holder: "account:owner" } } };
+        expect(decodeRefused((await ci(maybeJob, "/ci/connectors/on", injected)).body).status).toBe("refused");
       }
     });
 
@@ -847,16 +863,16 @@ describe("compute", () => {
     });
 
     test("a job reads only a worker it holds a grant on, and DigitalOcean is asked nothing else", async () => {
-      const refused = decodeRefused(await action(Option.some(await jobToken()), "compute:get", { id: "jive-compute-test/build" }));
+      const asked = onCompute("worker", "get", { id: "jive-compute-test/build" }, Option.none());
+      const refused = decodeRefused(await action(Option.some(await jobToken()), "connectors:on", asked));
       expect(refused.status).toBe("refused");
       expect(refused.reason).toContain("has no grant");
     });
 
     test("a job of another organization runs nothing", async () => {
-      expect(
-        decodeRefused(await action(Option.some(await jobToken({ repository_owner_id: "2002", repository: "other-org/site" })), "compute:run", { spec: {} }))
-          .status,
-      ).toBe("refused");
+      const other = await jobToken({ repository_owner_id: "2002", repository: "other-org/site" });
+      const asked = onCompute("worker", "create", { spec: {} }, Option.none());
+      expect(decodeRefused(await action(Option.some(other), "connectors:on", asked)).status).toBe("refused");
     });
   });
 

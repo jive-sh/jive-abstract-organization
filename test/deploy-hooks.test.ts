@@ -609,19 +609,17 @@ const LAUNCHER = [
   })),
 ];
 const specOf = (functions: ReadonlyArray<object>) => JSON.stringify({ functions });
-const inputs = {
-  provider: "compute" as const,
-  name: "inputs",
-  type: "filesystem" as const,
+/** A binding of a named compute resource, as the deploy resolves one. */
+const machines = {
+  ...bound("machines", "jive-compute-test"),
+  provider: Option.some("compute"),
+  type: Option.some("worker"),
   connection: "computeDigitalOcean:owned",
-  instance: "jive-compute-test/inputs",
-  create: Option.none(),
 };
-const createdInputs = { ...inputs, create: Option.some({ sizeGib: 100, region: "nyc3" }) };
 const computeRun: CliRun = {
   ...CLI_RUN,
   functionSpec: specOf(LAUNCHER),
-  setup: { ...CLI_RUN.setup, maybeSource: Option.some({ name: "acme-gh/app", id: "42" }), namedResources: [inputs] },
+  setup: { ...CLI_RUN.setup, maybeSource: Option.some({ name: "acme-gh/app", id: "42" }), bindings: [sourceBinding, machines] },
 };
 const ACTIVATION = ["computeLauncher:prepare", JSON.stringify({ organization: "acme", activate: true })];
 
@@ -656,40 +654,22 @@ test("deploy migrates before grants, binds without creating the proof share and 
     "workflows:register",
     "computeLauncher:prepare",
   ]);
+  expect(callsOf(result.calls, "run")).toContainEqual(["computeLauncher:prepare", JSON.stringify({ organization: "acme" })]);
   expect(callsOf(result.calls, "run").slice(-1)).toEqual([ACTIVATION]);
-  const declared: CliRun = { ...computeRun, setup: { ...computeRun.setup, namedResources: [{ ...createdInputs, connection: "otherCompute:owned" }] } };
-  const explicit = await cliRun(declared);
-  expect(Exit.isSuccess(explicit.exit)).toBe(true);
-  expect(ranNames(explicit.calls)).toEqual([
-    "connectors:serverEnvironment",
-    "computeLauncher:prepare",
-    "workflows:provisionResource",
-    "workflows:bindResources",
-    "workflows:register",
-    "computeLauncher:prepare",
-  ]);
-  expect(callsOf(explicit.calls, "run")).toContainEqual([
-    "workflows:provisionResource",
-    JSON.stringify({
-      organization: "acme",
-      repository: "42",
-      connection: "otherCompute:owned",
-      instance: "jive-compute-test/inputs",
-      sizeGib: 100,
-      region: "nyc3",
-    }),
-  ]);
   for (const failed of [
-    { ...declared, fails: failing("run computeLauncher:prepare") },
-    { ...declared, functionSpec: specOf([]) },
-    { ...declared, functionSpec: specOf(LAUNCHER.filter((fn) => fn.identifier !== "computeLauncher.js:wake")) },
-    { ...declared, functionSpec: specOf(LAUNCHER.map((fn) => (fn.identifier === "computeLauncher.js:wake" ? { ...fn, visibility: { kind: "public" } } : fn))) },
-    { ...declared, functionSpec: specOf([{ ...prepareExport, visibility: { kind: "public" } }]) },
+    { ...computeRun, fails: failing("run computeLauncher:prepare") },
+    { ...computeRun, functionSpec: specOf([]) },
+    { ...computeRun, functionSpec: specOf(LAUNCHER.filter((fn) => fn.identifier !== "computeLauncher.js:wake")) },
+    {
+      ...computeRun,
+      functionSpec: specOf(LAUNCHER.map((fn) => (fn.identifier === "computeLauncher.js:wake" ? { ...fn, visibility: { kind: "public" } } : fn))),
+    },
+    { ...computeRun, functionSpec: specOf([{ ...prepareExport, visibility: { kind: "public" } }]) },
     // A launcher without a warm machine's two public functions, or with either one internal.
     ...["renew", "waiting"].flatMap((name) => [
-      { ...declared, functionSpec: specOf(LAUNCHER.filter((fn) => fn.identifier !== `computeLauncher.js:${name}`)) },
+      { ...computeRun, functionSpec: specOf(LAUNCHER.filter((fn) => fn.identifier !== `computeLauncher.js:${name}`)) },
       {
-        ...declared,
+        ...computeRun,
         functionSpec: specOf(LAUNCHER.map((fn) => (fn.identifier === `computeLauncher.js:${name}` ? { ...fn, visibility: { kind: "internal" } } : fn))),
       },
     ]),
@@ -849,12 +829,6 @@ test.each([
   expect(failure).not.toContain("synthetic-env");
 });
 
-test("a filesystem is provisioned only for the repository that deploys", async () => {
-  const { calls, exit } = await cliRun({ ...computeRun, setup: { ...computeRun.setup, maybeSource: Option.none(), namedResources: [createdInputs] } });
-  expect(String(Exit.isFailure(exit) ? Cause.squash(exit.cause) : "deployed")).toContain("Provisioning requires the deploy repository.");
-  expect(ranNames(calls)).not.toContain("workflows:provisionResource");
-});
-
 test("the deploy records its own repository, and refuses one that isn't its GitHub owner's before it pushes", async () => {
   const from = (name: string) => cliRun({ ...CLI_RUN, setup: { ...CLI_RUN.setup, maybeSource: Option.some({ name, id: "42" }) } });
   const own = await from("Acme-GH/App");
@@ -879,10 +853,9 @@ test("a failed deploy switches compute starts back on, whichever workflow's bind
   const input = (bindings: DeploySetup["bindings"], fails: CliRun["fails"]): CliRun => ({
     ...computeRun,
     fails,
-    setup: { ...computeRun.setup, bindings, namedResources: [createdInputs] },
+    setup: { ...computeRun.setup, bindings },
   });
   const reopening = [
-    { name: "provisioning fails before any binding", bindings: two, refused: "workflows:provisionResource" },
     { name: "the only binding fails", bindings: one, refused: "workflows:bindResources" },
     { name: "registration fails after every binding returned", bindings: two, refused: "workflows:register" },
   ];
@@ -906,10 +879,7 @@ test("a failed deploy switches compute starts back on, whichever workflow's bind
   const holdFailed = await cliRun(input(one, failing("run computeLauncher:prepare")));
   expect(Exit.isFailure(holdFailed.exit)).toBe(true);
   expect(callsOf(holdFailed.calls, "run").filter((args) => args.slice(0, 1).includes("computeLauncher:prepare"))).toEqual([
-    [
-      "computeLauncher:prepare",
-      JSON.stringify({ organization: "acme", provision: [{ connection: "computeDigitalOcean:owned", instance: "jive-compute-test/inputs" }] }),
-    ],
+    ["computeLauncher:prepare", JSON.stringify({ organization: "acme" })],
   ]);
 });
 

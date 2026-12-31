@@ -1,18 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { BunServices } from "@effect/platform-bun";
-import { Cause, Effect, Exit, Layer, Logger, pipe, Redacted, Schema } from "effect";
+import { Cause, Effect, Exit, Layer, Logger, pipe, Redacted, Result, Schema } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS, type DeploySetup } from "../src/deploy/convex-deployer";
 import { decodeOrganizationManifest, resolveDeploySetupPlan } from "../src/deploy/manifest";
-import {
-  BoundResource,
-  DeploySetupResource,
-  isComputeNamedResource,
-  isOrgNamedResource,
-  type ManifestResources,
-  NamedResource,
-  resolveBindings,
-} from "../src/deploy/named-resources";
+import { BoundResource, DeploySetupResource, type ManifestResources, resolveBindings } from "../src/deploy/named-resources";
 import { SIGNATURE_WARNINGS } from "../src/shared/repository-signatures";
 import { ranNames } from "./cli-calls";
 
@@ -20,7 +12,8 @@ const ORGANIZATION = "jive-sh";
 
 /** The setup plan and the bindings as the deploy sends them. */
 const sentPlan = (resources: ManifestResources) => Schema.encodeSync(Schema.Array(DeploySetupResource))(resolveDeploySetupPlan(resources));
-const sentBindings = (resources: ManifestResources) => Schema.encodeSync(Schema.Array(BoundResource))(resolveBindings(resources));
+const sentBindings = (resources: ManifestResources) =>
+  Result.map(resolveBindings(resources, [{ mount: "computeDigitalOcean", system: "digitalocean" }]), Schema.encodeSync(Schema.Array(BoundResource)));
 
 const decodeManifest = (organization: Record<string, unknown>) =>
   decodeOrganizationManifest(JSON.stringify({ jive: { organization: { name: ORGANIZATION, ...organization } } }));
@@ -76,7 +69,6 @@ describe("generic organization manifest resource wiring and static validation", 
 
     const entries = manifest.jive.organization.namedResources;
     expect(entries).toHaveLength(3);
-    expect(entries.every(isOrgNamedResource)).toBe(true);
 
     const plan = sentPlan(manifest.jive.organization);
     expect(plan).toEqual([
@@ -124,13 +116,13 @@ describe("generic organization manifest resource wiring and static validation", 
     ]);
   });
 
-  test("preserves full backwards compatibility with legacy compute namedResources and workflow bindings alongside generic resources", async () => {
-    const legacyCompute = {
-      provider: "compute",
+  test("binds a workflow's resource by a compute resource's name, as the compute-only form did, alongside generic resources", async () => {
+    const computeWorkers = {
       name: "computeCheckWorkers",
-      type: "worker",
-      connection: "computeDigitalOcean:jd77bzafvry012w90k8majqqed8ke9j3",
-      instance: "jive-compute-test",
+      provider: "compute",
+      resourceType: "worker",
+      id: "jive-compute-test",
+      connector: "digitalocean.jd77bzafvry012w90k8majqqed8ke9j3",
     };
     const genericRepo = {
       name: "docs-repo",
@@ -140,32 +132,24 @@ describe("generic organization manifest resource wiring and static validation", 
     };
     const manifest = await Effect.runPromise(
       decodeManifest({
-        namedResources: [legacyCompute, genericRepo],
-        resources: [
-          {
-            workflow: "computeCheck",
-            resource: "machines",
-            provider: "compute",
-            name: "computeCheckWorkers",
-            type: "worker",
-          },
-        ],
+        namedResources: [computeWorkers, genericRepo],
+        resources: [{ workflow: "computeCheck", resource: "machines", name: "computeCheckWorkers" }],
       }),
     );
 
-    const entries = manifest.jive.organization.namedResources;
-    expect(entries.filter(isComputeNamedResource)).toHaveLength(1);
-    expect(entries.filter(isOrgNamedResource)).toHaveLength(1);
-    expect(sentBindings(manifest.jive.organization)).toEqual([
-      {
-        workflow: "computeCheck",
-        resource: "machines",
-        provider: "compute",
-        type: "worker",
-        connection: legacyCompute.connection,
-        instance: legacyCompute.instance,
-      },
-    ]);
+    // What the compute-only form { provider, name, type, connection, instance } sent before 0.98.0.
+    expect(sentBindings(manifest.jive.organization)).toEqual(
+      Result.succeed([
+        {
+          workflow: "computeCheck",
+          resource: "machines",
+          provider: "compute",
+          type: "worker",
+          connection: "computeDigitalOcean:jd77bzafvry012w90k8majqqed8ke9j3",
+          instance: "jive-compute-test",
+        },
+      ]),
+    );
     expect(resolveDeploySetupPlan(manifest.jive.organization)).toEqual([]);
   });
 
@@ -509,15 +493,8 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
     expect(ranNames(calls)).toEqual(["connectors:serverEnvironment", "workflows:register"]);
   });
 
-  test("no-op when no setupResources are declared, and generic namedResources do not trigger computeLauncher requirements", async () => {
-    const { calls, exit } = await runDeployer({
-      ...DEPLOY,
-      setup: {
-        ...DEPLOY.setup,
-        namedResources: [Schema.decodeSync(NamedResource)({ name: "jive-repo", provider: "git-host", resourceType: "repository", id: "jive-sh/jive" })],
-      },
-      functionSpec: exportsOf("internal"),
-    });
+  test("no-op when no setupResources are declared, and asks for no computeLauncher without a compute binding", async () => {
+    const { calls, exit } = await runDeployer({ ...DEPLOY, functionSpec: exportsOf("internal") });
     expect(Exit.isSuccess(exit)).toBe(true);
     expect(ranNames(calls).includes("connectors:runDeploySetup")).toBe(false);
     expect(ranNames(calls)).toEqual(["connectors:serverEnvironment", "workflows:register"]);

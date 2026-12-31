@@ -200,6 +200,10 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/http.ts")).toContain('import { installExtraHttp } from "./extraHttp";');
     expect(contentOf(files, "convex/http.ts")).toContain("installExtraHttp(http);");
     expect(contentOf(files, "convex/http.ts")).toContain("compute.workerReportPath");
+    // Workers and filesystems run through connectors:on: compute keeps only an owner's allow and the worker report route.
+    expect(contentOf(files, "convex/compute.ts")).toContain("export const { allow } = computeFunctions(");
+    expect(contentOf(files, "convex/http.ts")).toContain("  operations: functions.ci,");
+    expect(contentOf(files, "convex/http.ts")).not.toContain("compute.ci");
   });
 
   test("emits a launcher that also exports renew and waiting, which a warm machine calls with its own session", () => {
@@ -235,7 +239,7 @@ describe("buildOrganization", () => {
         Effect.provide(BunServices.layer),
       ),
     );
-    expect(result).toEqual({ generated: false, outputDirectory: legacy, fileCount: 0 });
+    expect(result).toEqual({ generated: false, outputDirectory: legacy, fileCount: 0, connectors: [] });
   });
 
   test("builds the published template's src/index.ts into dist/convex/", async () => {
@@ -280,5 +284,7 @@ describe("buildOrganization", () => {
     expect(await Bun.file(join(appDir, "dist/package.json")).text()).toContain('"example-jive-organization"');
     expect(await Bun.file(join(appDir, "dist/convex/convex.config.ts")).text()).toContain("backendHostConvex");
     expect(await Bun.file(join(appDir, "dist/convex/convex.config.ts")).text()).toContain("github");
+    // The deploy resolves a named resource's <connector>.<connection id> against these.
+    expect(built.connectors.map(({ system }) => system)).toContain("github");
   });
 });

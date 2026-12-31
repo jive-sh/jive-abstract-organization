@@ -179,9 +179,9 @@ identity or a missing argument cannot authorize a request. Keep GitHub Actions j
   - `connectorFunctions({ ...CONNECTOR_DEFAULTS, organization, installed, components })`, the functions over the connectors (below).
     What an organization says of its own (`ConnectorSettings`, `signInOf` for one) follows the defaults.
   - `computeFunctions({ organization, installed, mount, system, components }, teams?)`: delegates to `@jive-sh/workflow-platform`'s
-    `computeFunctions` with this organization's CI gate and optional team policy, exposing `allow`, `run`, `get`, `remove`,
-    `createFilesystem` and `removeFilesystem` over the organization's compute connector. Existing apps can also export
-    `createVolume` and `removeVolume` as aliases. The HTTP action `workerReport` is routed by `http.ts` at
+    `computeFunctions` with this organization's CI gate and optional team policy, exposing only an owner's `allow` over
+    the organization's compute connector (0.98.0). Workers and filesystems run through the generic `connectors:on`
+    (Compute, below). The HTTP action `workerReport` is routed by `http.ts` at
     `workerReportPath` (`/connectors/compute/digitalocean/worker-report` for DigitalOcean).
   - `workflowFunctions({ workflowNames, workflows, components, connectors, workerModelResources, otherUses }, teams?)`: delegates
     to `@jive-sh/workflow-platform`'s `workflowFunctions` wired with this organization's `ConnectorInventory`,
@@ -415,7 +415,7 @@ Organizations spreading `...connectorCliTables` into `src/convex/schema.ts` and 
   automatically by `installCiHttp`) admit organization owners/members (`account:<account>`), deploy jobs passing
   `pipelineJobOf` (`repository:<repoId>`), and non-deploy shared-pipeline CI jobs (`context`, `build`, same-repo
   `pull_request`) passing `pipelineCiJobOf` under the separate `ci-job:<repoId>` holder. Deploy-only routes
-  (`/ci/connectors/call`, `/ci/connectors/issue`, `/ci/caller`, `/ci/compute/*`) remain
+  (`/ci/connectors/call`, `/ci/connectors/issue`, `/ci/caller`) remain
   gated solely by `pipelineJobOf`, and `pull_request_target`, `schedule`, self-hosted runners,
   other-org repositories, non-shared workflows, and tokens older than one hour are always refused.
 
@@ -524,7 +524,7 @@ other variable in the connector's `jive.connector.environment` (such as `WORKER_
 any custom connector's variables) is declared on the app by `connectorAppEnv(components)` and wired to that connector
 alone by `installConnectors` alongside `CONNECTION_KEY`.
 
-Add connector writes only these lines. A compute connector also needs `computeFunctions` and its worker report route in
+Add connector writes only these lines. A compute connector also needs `computeFunctions` (an owner's `allow`) and its worker report route in
 `http.ts` (Compute, below). The npm connector's sign-in from a pipeline variable also needs `jive.organization.connect`
 (Deploying an organization, below). An organization adds those by hand.
 
@@ -889,13 +889,11 @@ failures return 401, signed jobs that fail the gate return 403, and malformed re
 `{ status: "refused", reason }`.
 
 This applies to `/ci/caller` (`{}` → `{ status: "allowed", kind: "job", holder }`),
-`/ci/connectors/call`, `/ci/connectors/issue`, and `/ci/compute/{run,get,remove,create-filesystem,remove-filesystem}`.
+`/ci/connectors/call`, `/ci/connectors/issue`, and `/ci/connectors/on`.
 Static sites use the generic `/ci/connectors/discover`, `/ci/connectors/issue`, and `/ci/connectors/call` routes
 (with `jive-connector-github >= 0.9.0` and `jive-abstract-app-github-pages >= 0.5.0`) under the caller's normal
 verified grants, with no organization-specific Pages upload or publish routes.
-The earlier `/ci/compute/create-volume` and `/ci/compute/remove-volume` routes call the same handlers as
-`/ci/compute/create-filesystem` and `/ci/compute/remove-filesystem`. Both pairs require the same verified
-pipeline token, repository grant and arguments. Neither route grants access to a workflow.
+The `/ci/compute/*` routes are gone (0.98.0): run workers and filesystems through `/ci/connectors/on` (Compute, below).
 
 ## Compute
 
@@ -927,36 +925,41 @@ organization binds the `build` workflow's `machines` and `data` resources to a p
     "organization": {
       "name": "acme",
       "namedResources": [
-        { "provider": "compute", "name": "builders", "type": "worker", "connection": "computeDigitalOcean:accountId", "instance": "pool" },
-        { "provider": "compute", "name": "inputs", "type": "filesystem", "connection": "computeDigitalOcean:accountId", "instance": "pool/data" }
+        { "name": "builders", "provider": "compute", "resourceType": "worker", "id": "pool", "connector": "digitalocean.connectionId" },
+        { "name": "inputs", "provider": "compute", "resourceType": "filesystem", "id": "pool/data", "connector": "digitalocean.connectionId" }
       ],
       "resources": [
-        { "workflow": "build", "resource": "machines", "provider": "compute", "name": "builders", "type": "worker" },
-        { "workflow": "build", "resource": "data", "provider": "compute", "name": "inputs", "type": "filesystem" }
+        { "workflow": "build", "resource": "machines", "name": "builders" },
+        { "workflow": "build", "resource": "data", "name": "inputs" }
       ]
     }
   }
 }
 ```
 
-Replace `accountId` with the connection ID and `computeDigitalOcean` with the installed compute connector's mount. A worker binding names
-a pool. A filesystem binding names one share as `pool/name`. Both must use the same connection for the step to run.
-Existing bindings that specify `workflow`, `resource`, `connection` and `instance` directly still work.
-Deployment matches the provider, name and type, then writes the resolved connection and instance to the existing
-`resourceBindings` table. Names stay in the manifest. They confer no CLI access or additional grants.
+A named resource is written as every other is (Generic organization resource wiring, below), and a workflow binds one
+by its `name` (0.98.0). Its `connector` is `<system>.<connection id>`: `digitalocean` for jive-connector-digitalocean,
+and the id of the connection in the connector component (what follows the `:` in `computeDigitalOcean:<id>`). The deploy
+binds it on `<mount>:<connection id>` of the one connector `src/index.ts` installs for that system, and refuses a system
+no installed connector connects to, or several do, listing the installed ones. A resource a workflow binds names its
+`connector`. A worker binding names a pool. A filesystem binding names one share as `pool/name`. Both must use the same
+connection for the step to run. Bindings that specify `workflow`, `resource`, `connection` and `instance` directly still
+work. The deploy sends the named resource's provider, type, connection and id to `workflows:bindResources`, which writes
+them to the existing `resourceBindings` table. Names stay in the manifest. They confer no CLI access or additional grants.
+
+0.98.0 removed the compute-only forms, `{ provider, name, type, connection, instance }` in `namedResources` and
+`{ workflow, resource, provider, name, type }` in `resources`. A manifest still using one is refused by `build-plan`,
+`build` and `deploy`, each naming the first such entry written in the form above. For the same entries, the deploy
+sends `workflows:bindResources` exactly what it sent before. With them went `create` (below), which no organization
+used: a resource the deploy creates is the generic `setup`'s to make.
 
 With `jive-connector-digitalocean@0.3.1`, set `immutableId` on the filesystem binding in `jive.organization.resources` to the share's id in its
 system's form (a DigitalOcean share UUID). The manifest checks only that it is plain text; the connector checks the share.
 The workflow must declare `mount` on that filesystem. The connector refuses the mount if the same name resolves to a different share.
 If several declarations of one workflow grant `mount` on the same connection and filesystem, use the same pin on each.
-Omit `create` from a resource declaration when any binding pins its share.
 
-The example binds an existing share and cannot create one. To allow a paid share to be created if missing,
-add `"create": { "sizeGib": 100, "region": "nyc3" }` to its declaration. Deployment then calls the internal `workflows:provisionResource`
-action before binding. Export that action from `workflowFunctions` in `workflows.ts`. The deploy repository needs
-`mount` to look up this exact share and `administer` to create it if missing. Deployment grants neither permission.
-Creating a share incurs provider charges. Deployment stops if the provider refuses the request, reports a different
-size or region, or is still creating the share. Retry once the share is ready. Removing a declaration leaves the share intact.
+The deploy binds existing shares and creates none: 0.98.0 removed the compute-only declaration's `create`, with which a
+deploy called `workflows:provisionResource` to make a missing share.
 
 ### Connect the platform to the app
 
@@ -1017,7 +1020,7 @@ Keep the original mount, table and report route. Complete the connector's metada
 migration and wait for the launch indexes before activation. Leave the old cron disabled. Older launch rows have no step or
 scheduled job. Their original workflow, deadline and terminal state still govern access and their history remains readable.
 
-Deployment calls the internal `computeLauncher:prepare` mutation before provisioning or binding. On
+Deployment calls the internal `computeLauncher:prepare` mutation before binding. On
 `computeDigitalOcean`, it reads connections accessible to the organization and calls
 `connection.migrateFilesystems` with each stored owner, including `account:<owner>` for shared sign-ins.
 The connector converts legacy grants and explicit resource selections in place. The app updates the corresponding
@@ -1047,10 +1050,23 @@ match its ID to the manifest. Workers outside that pool must finish under their 
 Scoped cleanup excludes untagged orphans without a matching worker record.
 
 Use `worker({ worker })` with the original launch receipt
-to read a worker's status. For people and CI jobs, `computeFunctions` exposes `run`, `get`, `remove`, `createFilesystem`
-and `removeFilesystem` under each caller's grants. Member actions `compute:createVolume` and `compute:removeVolume`
-remain aliases for the same filesystem operations. Only an owner can call `allow`. Each worker reports once with its
-own secret through `/connectors/compute/digitalocean/worker-report`.
+to read a worker's status. People and CI jobs run, read and remove workers and filesystems through the generic
+`connectors:on` (`POST /ci/connectors/on` for a job), under each caller's grants, as with every other provider:
+
+| Before 0.98.0 | Since 0.98.0 (`connectors:on`) |
+| --- | --- |
+| `compute:run { spec }`, `POST /ci/compute/run` | `{ provider: "compute", resource: "worker", action: "create", args: { spec } }` |
+| `compute:get { id }`, `POST /ci/compute/get` | `{ provider: "compute", resource: "worker", action: "get", args: { id } }` |
+| `compute:remove { id }`, `POST /ci/compute/remove` | `{ provider: "compute", resource: "worker", action: "remove", args: { id } }` |
+| `compute:createFilesystem` / `createVolume { spec }`, `POST /ci/compute/create-filesystem` / `create-volume` | `{ provider: "compute", resource: "filesystem", action: "create", args: { spec } }` |
+| `compute:removeFilesystem` / `removeVolume { id }`, `POST /ci/compute/remove-filesystem` / `remove-volume` | `{ provider: "compute", resource: "filesystem", action: "remove", args: { id } }` |
+
+Name the connection with `connector` (`<connector>.<id>` or `<mount>:<connection>`). A call that names none runs on the
+connection the caller's repository or workflow is bound to, else on the organization's default for `compute`, else on
+the first connected one, where the old commands refused once the organization had several: callers of the old commands
+should name it. `connectors:on` also asks a person for 2FA where a rule requires it, and admits a non-deploy CI job as
+`ci-job:<repoId>`, which may act only under grants an owner gives that holder. Only an owner can call `compute:allow`.
+Each worker reports once with its own secret through `/connectors/compute/digitalocean/worker-report`.
 
 ## Resource calls (0.14.0)
 
@@ -1309,8 +1325,8 @@ An organization package names its Jive organization in `jive.organization.name`,
      checks the repository again.
   9. it reads, through `workflows:bindingImmutableIds` if exported, the immutable id of each binding whose provider pins a
      permission the workflow declares, and fails naming each binding it can't read
-     ([below](#a-binding-pinned-to-its-resources-immutable-id-0790)); then it prepares compute if installed, provisions
-     only explicit creation requests, binds each workflow's direct and named bindings in one `workflows:bindResources`
+     ([below](#a-binding-pinned-to-its-resources-immutable-id-0790)); then it prepares compute if installed,
+     binds each workflow's direct and named bindings in one `workflows:bindResources`
      call ([below](#binding-a-workflows-resources-together-0960)), moves any replaced connections, registers the
      workflows, activates compute (activating it as well when any of those steps fails), and marks the organization deployed on `@jive-sh/server` (`organizationHandoff:markDeployed`,
      failing soft when unavailable or refused);
@@ -1374,8 +1390,7 @@ organization made earlier needs:
 ### Generic organization resource wiring and deploy-time `setup`
 
 An organization's `package.json` can declare generic named resources across any `<provider>.<resourceType>` under
-`jive.organization.namedResources` (coexisting cleanly with legacy compute `namedResources` and workflow `resources`
-bindings):
+`jive.organization.namedResources`, which a workflow's `resources` binding names (Bind compute resources, above):
 
 ```json
 {

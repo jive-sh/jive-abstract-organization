@@ -1,12 +1,4 @@
-import {
-  bindingsByWorkflow,
-  encodeDeploySetup,
-  encodeWorkflowBindings,
-  isComputeNamedResource,
-  type BoundResource,
-  type DeploySetupResource,
-  type NamedResource,
-} from "./named-resources";
+import { bindingsByWorkflow, encodeDeploySetup, encodeWorkflowBindings, type BoundResource, type DeploySetupResource } from "./named-resources";
 import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE, sourceRepositoryOf } from "../shared/source-repository";
 import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
@@ -46,8 +38,6 @@ export interface DeploySetup {
   readonly githubOwner: { readonly id: string; readonly login: string };
   /** The immutable source repository that Add connector and Add workflow operate on. None leaves what the server recorded. */
   readonly maybeSource: Option.Option<{ readonly name: string; readonly id: string }>;
-  /** The resources the manifest names, of which the compute ones are provisioned after the push. */
-  readonly namedResources: ReadonlyArray<NamedResource>;
   /** Topologically ordered generic named resources declaring deploy-time `setup`, invoked via `connectors:runDeploySetup`. */
   readonly setupResources: ReadonlyArray<DeploySetupResource>;
   /** The workflow resources the manifest binds, applied after the push. */
@@ -59,7 +49,6 @@ export interface DeploySetup {
 /** A deploy that sets up nothing the manifest could ask for. A caller spreads it before what it does set up. */
 export const DEPLOY_SETUP_DEFAULTS: Omit<DeploySetup, "organization" | "githubOwner"> = {
   maybeSource: Option.none(),
-  namedResources: [],
   setupResources: [],
   bindings: [],
   connect: [],
@@ -629,13 +618,12 @@ export class ConvexCliDeployer implements IConvexDeployer {
       })
         ? yield* pinBindings(setup.bindings)
         : setup.bindings.map((binding) => ({ binding, maybeProvider: Option.none() }));
-      const computeNamedResources = setup.namedResources.filter(isComputeNamedResource);
       // An organization that doesn't say which provider a binding is of pins only compute filesystems.
       const isCompute = ({ binding, maybeProvider }: PinnedBinding): boolean =>
         Option.contains(binding.provider, "compute") ||
         Option.contains(maybeProvider, "compute") ||
         (Option.isNone(maybeProvider) && Option.isSome(binding.immutableId));
-      const compute = computeNamedResources.length > 0 || bindings.some(isCompute);
+      const compute = bindings.some(isCompute);
       if (prepares || compute) {
         for (const { name, functionType, visibility } of computeExports) {
           if (!exportsAs({ identifier: `computeLauncher.js:${name}`, functionType, visibility })) {
@@ -645,33 +633,8 @@ export class ConvexCliDeployer implements IConvexDeployer {
           }
         }
       }
-      if (prepares) {
-        const provision = computeNamedResources.filter((entry) => Option.isSome(entry.create)).map(({ connection, instance }) => ({ connection, instance }));
-        yield* convex([
-          "run",
-          "computeLauncher:prepare",
-          JSON.stringify({
-            organization: setup.organization,
-            ...(provision.length > 0 ? { provision } : {}),
-          }),
-        ]);
-      }
+      if (prepares) yield* convex(["run", "computeLauncher:prepare", JSON.stringify({ organization: setup.organization })]);
       const heldSteps = Effect.gen(function* () {
-        for (const entry of computeNamedResources) {
-          if (Option.isNone(entry.create)) continue;
-          if (Option.isNone(setup.maybeSource)) return yield* Effect.fail(new Error("Provisioning requires the deploy repository."));
-          yield* convex([
-            "run",
-            `${WORKFLOW_FUNCTIONS_MODULE}:provisionResource`,
-            JSON.stringify({
-              organization: setup.organization,
-              repository: setup.maybeSource.value.id,
-              connection: entry.connection,
-              instance: entry.instance,
-              ...entry.create.value,
-            }),
-          ]);
-        }
         for (const ofWorkflow of bindingsByWorkflow(bindings.map(({ binding }) => binding))) {
           yield* convex(["run", `${WORKFLOW_FUNCTIONS_MODULE}:bindResources`, yield* encodeWorkflowBindings(ofWorkflow)]);
         }

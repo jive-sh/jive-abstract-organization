@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { Effect, Option, Result, Schema } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import { runCommand } from "../deploy/command";
+import type { InstalledConnectorName } from "../deploy/named-resources";
 import type {
   OrganizationComputeConfig,
   OrganizationDependenciesConfig,
@@ -507,7 +508,12 @@ export interface BuiltOrganization {
   readonly generated: boolean;
   readonly outputDirectory: string;
   readonly fileCount: number;
+  /** The connectors `src/index.ts` installs, by mount and the system each connects to: none for a legacy organization. */
+  readonly connectors: ReadonlyArray<InstalledConnectorName>;
 }
+
+/** The system a connector's identity names, which a named resource's `<connector>.<connection id>` names it by. */
+const ConnectorSystem = Schema.Struct({ system: Schema.String });
 
 /** Whether the organization repository uses the declarative `src/index.ts` entrypoint (generating `dist/convex/`). */
 export const hasDeclarativeEntrypoint = (root: string): boolean => existsSync(resolve(root, ORGANIZATION_ENTRYPOINT_PATH));
@@ -538,7 +544,7 @@ export const buildOrganization = (input: {
     const entrypoint = resolve(input.root, ORGANIZATION_ENTRYPOINT_PATH);
     const distDir = resolve(input.root, GENERATED_DIST_DIRECTORY);
     if (!existsSync(entrypoint)) {
-      return { generated: false, outputDirectory: input.root, fileCount: 0 };
+      return { generated: false, outputDirectory: input.root, fileCount: 0, connectors: [] };
     }
     const url = pathToFileURL(entrypoint).href;
     const result = yield* runCommand({
@@ -742,5 +748,8 @@ export const buildOrganization = (input: {
       catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
     });
 
-    return { generated: true, outputDirectory: distDir, fileCount: writtenPaths.size };
+    const installed = extracted.connectors.flatMap(({ mount, identity }) =>
+      Option.match(Schema.decodeUnknownOption(ConnectorSystem)(identity), { onNone: () => [], onSome: ({ system }) => [{ mount, system }] }),
+    );
+    return { generated: true, outputDirectory: distDir, fileCount: writtenPaths.size, connectors: installed };
   });

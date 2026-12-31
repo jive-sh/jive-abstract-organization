@@ -21,13 +21,13 @@ import { expect, test } from "bun:test";
 import { convexTest } from "convex-test";
 import { actionGeneric, componentsGeneric, createFunctionHandle, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
 import { v, type Infer } from "convex/values";
-import { Array, Effect, Exit, Option, Record, Schema } from "effect";
+import { Array, Cause, Effect, Exit, Option, Record, Result, Schema } from "effect";
 import { computeLauncherFunctions } from "../app/compute/integration";
 import { componentFunction } from "../app/connectors/component-function";
 import { workflowFunctions } from "../app/workflows/functions";
 import { workflowReferences } from "./workflow-references";
 import { decodeOrganizationManifest } from "../src/deploy/manifest";
-import { BoundResource, type ManifestResources, resolveBindings } from "../src/deploy/named-resources";
+import { BoundResource, type InstalledConnectorName, type ManifestResources, resolveBindings } from "../src/deploy/named-resources";
 import { NULL } from "./callers";
 import { PLAIN } from "./github-pipeline";
 import { platformModules, platformSchema } from "./platform-component";
@@ -65,76 +65,145 @@ const decode = (namedResources: unknown[], resources: unknown[]) =>
     }),
   );
 
-/** The bindings as the deploy sends them. */
-const sentBindings = (resources: ManifestResources) => resolveBindings(resources).map((one) => Schema.encodeSync(BoundResource)(one));
+/** The connectors the organization installs, as its build reads them from src/index.ts. */
+const INSTALLED: ReadonlyArray<InstalledConnectorName> = [
+  { mount: "gitHostGithub", system: "github" },
+  { mount, system: "digitalocean" },
+];
+/** The bindings as the deploy sends them, or why it can't bind them. */
+const resolved = (resources: ManifestResources, installed: ReadonlyArray<InstalledConnectorName> = INSTALLED) =>
+  Result.map(resolveBindings(resources, installed), (bindings) => bindings.map((one) => Schema.encodeSync(BoundResource)(one)));
+const sentBindings = (resources: ManifestResources) => {
+  const answer = resolved(resources);
+  if (Result.isFailure(answer)) throw new Error(answer.failure);
+  return answer.success;
+};
+/** The share, as a named resource in the generic form (0.98.0), and a workflow's binding of it by name. */
+const inputs = { name: "inputs", provider: "compute", resourceType: "filesystem", id: share.instance, connector: "digitalocean.owned" };
+const byName = { ...project, name: "inputs" };
+const failureOf = async (exit: Promise<Exit.Exit<unknown, unknown>>) => {
+  const done = await exit;
+  return Exit.isFailure(done) ? String(Cause.squash(done.cause)) : "decoded";
+};
 
-test("deployment resolves exact names and keeps direct bindings", async () => {
-  const manifest = await Effect.runPromise(decode([share], [direct, { ...project, ...target }]));
+test("deployment resolves bindings by name and keeps direct bindings", async () => {
+  const manifest = await Effect.runPromise(decode([inputs], [direct, byName]));
   expect(sentBindings(manifest.jive.organization)).toEqual([
     direct,
-    {
-      ...project,
-      provider: "compute",
-      type: "filesystem",
-      connection,
-      instance: share.instance,
-    },
+    { ...project, provider: "compute", type: "filesystem", connection, instance: share.instance },
   ]);
-  for (const change of [{ provider: "foreign" }, { type: "worker" }, { name: "absent" }, { connection, instance: "*" }, { grants: ["administer"] }]) {
-    expect(Exit.isFailure(await Effect.runPromiseExit(decode([share], [{ ...target, ...project, ...change }])))).toBe(true);
+  for (const change of [{ name: "absent" }, { provider: "compute" }, { connection }, { grants: ["administer"] }]) {
+    expect(Exit.isFailure(await Effect.runPromiseExit(decode([inputs], [{ ...byName, ...change }])))).toBe(true);
   }
-  for (const entries of [
-    [share, share],
-    [{ ...share, instance: "*" }],
-    [{ ...share, create: { ...share.create, path: "/x" } }],
-    [{ ...share, type: "worker", instance: "jive-compute-test" }],
-    [{ ...share, organization: "elsewhere" }],
-  ]) {
-    expect(Exit.isFailure(await Effect.runPromiseExit(decode(entries, [])))).toBe(true);
+  const { connector: _, ...withoutConnector } = inputs;
+  for (const [entries, bindings] of [
+    [[inputs, inputs], []],
+    [[{ ...inputs, id: " jive-compute-test/data" }], []],
+    [[{ ...inputs, organization: "elsewhere" }], []],
+    [[{ ...inputs, connector: "computeDigitalOcean:owned" }], []],
+    // A resource a workflow binds names its connector: the deploy binds on that connection, never on a default.
+    [[withoutConnector], [byName]],
+  ] as const) {
+    expect(Exit.isFailure(await Effect.runPromiseExit(decode([...entries], [...bindings])))).toBe(true);
   }
   // One resource of a workflow is bound once, whichever form each binding has.
-  expect(Exit.isFailure(await Effect.runPromiseExit(decode([share], [direct, direct])))).toBe(true);
-  expect(
-    Exit.isFailure(
-      await Effect.runPromiseExit(
-        decode(
-          [share],
-          [
-            { ...project, ...target },
-            { ...project, connection, instance: share.instance },
-          ],
-        ),
-      ),
+  expect(Exit.isFailure(await Effect.runPromiseExit(decode([inputs], [direct, direct])))).toBe(true);
+  expect(Exit.isFailure(await Effect.runPromiseExit(decode([inputs], [byName, { ...project, connection, instance: share.instance }])))).toBe(true);
+});
+
+test("a named resource's connector is the one installed connector of its system, and anything else names the choices", async () => {
+  const manifest = await Effect.runPromise(
+    decode([inputs, { ...inputs, name: "elsewhere", connector: "other.owned" }], [byName, { ...byName, resource: "more", name: "elsewhere" }]),
+  );
+  expect(resolved(manifest.jive.organization)).toEqual(
+    Result.fail(
+      "Workflow binding build.more: Connector other.owned names other, which no connector this organization installs connects to. Installed: github (mounted as gitHostGithub), digitalocean (mounted as computeDigitalOcean).",
     ),
-  ).toBe(true);
+  );
+  const one = await Effect.runPromise(decode([inputs], [byName]));
+  expect(resolved(one.jive.organization, [...INSTALLED, { mount: "computeOther", system: "digitalocean" }])).toEqual(
+    Result.fail(
+      "Workflow binding build.data: Connector digitalocean.owned names digitalocean, which several installed connectors connect to: digitalocean (mounted as computeDigitalOcean), digitalocean (mounted as computeOther). Install one connector for each system a resource is bound through.",
+    ),
+  );
+  expect(resolved(one.jive.organization, [])).toEqual(
+    Result.fail(
+      "Workflow binding build.data: Connector digitalocean.owned names digitalocean, which no connector this organization installs connects to. Installed: none.",
+    ),
+  );
 });
 
-test("the organization manifest preserves a mount pin on either binding form", async () => {
+test("the organization manifest preserves a mount pin on either binding form, as any plain id the connector then checks", async () => {
   const expected = { ...project, connection, instance: share.instance, immutableId: shareA };
-  const { create: _, ...existing } = share;
-  const named = await Effect.runPromise(decode([existing], [{ ...project, ...target, immutableId: shareA }]));
+  const named = await Effect.runPromise(decode([inputs], [{ ...byName, immutableId: shareA }]));
   expect(sentBindings(named.jive.organization)).toEqual([{ ...expected, provider: "compute", type: "filesystem" }]);
-  const direct = await Effect.runPromise(decode([], [expected]));
-  expect(sentBindings(direct.jive.organization)).toEqual([expected]);
-});
-
-test("pinned manifest bindings identify existing shares", async () => {
-  const pinned = { ...project, immutableId: shareA };
-  await expect(Effect.runPromise(decode([share], [{ ...pinned, ...target }]))).rejects.toThrow();
-  await expect(Effect.runPromise(decode([share], [{ ...pinned, connection, instance: share.instance }]))).rejects.toThrow();
-  await expect(Effect.runPromise(decode([], [{ ...pinned, connection, instance: share.instance, immutableId: shareA + "\n" }]))).rejects.toThrow();
-});
-
-test("a named binding pins its share by any plain id, as a direct binding does, and the connector checks it", async () => {
-  const { create: _, ...existing } = share;
-  const named = { ...project, ...target, immutableId: "share-7" };
-  const manifest = await Effect.runPromise(decode([existing], [named]));
-  expect(sentBindings(manifest.jive.organization)).toEqual([
-    { ...project, provider: "compute", type: "filesystem", connection, instance: share.instance, immutableId: "share-7" },
-  ]);
+  const written = await Effect.runPromise(decode([], [expected]));
+  expect(sentBindings(written.jive.organization)).toEqual([expected]);
+  const plain = await Effect.runPromise(decode([inputs], [{ ...byName, immutableId: "share-7" }]));
+  expect(sentBindings(plain.jive.organization)).toEqual([{ ...expected, immutableId: "share-7", provider: "compute", type: "filesystem" }]);
   for (const immutableId of ["", " share-7", "share-7\n"]) {
-    await expect(Effect.runPromise(decode([existing], [{ ...named, immutableId }]))).rejects.toThrow();
+    expect(Exit.isFailure(await Effect.runPromiseExit(decode([inputs], [{ ...byName, immutableId }])))).toBe(true);
+    expect(Exit.isFailure(await Effect.runPromiseExit(decode([], [{ ...expected, immutableId }])))).toBe(true);
   }
+});
+
+/** jive-sh/organization's manifest entries at ee94bc1, in the compute-only form 0.98.0 removed. */
+const JIVE_SH_CONNECTION = "computeDigitalOcean:jd77bzafvry012w90k8majqqed8ke9j3";
+const JIVE_SH_WORKFLOWS = ["computeCheck", "computeAlwaysCheck", "computeMountCheck", "computeMirrorCheck"];
+const JIVE_SH_OLD = {
+  namedResources: [
+    { provider: "compute", name: "computeCheckWorkers", type: "worker", connection: JIVE_SH_CONNECTION, instance: "jive-compute-test" },
+    { provider: "compute", name: "renovateWorkers", type: "worker", connection: JIVE_SH_CONNECTION, instance: "renovate" },
+  ],
+  resources: JIVE_SH_WORKFLOWS.map((workflow) => ({ workflow, resource: "machines", provider: "compute", name: "computeCheckWorkers", type: "worker" })),
+};
+/** The same entries in the generic form. */
+const JIVE_SH_NEW = {
+  namedResources: [
+    {
+      name: "computeCheckWorkers",
+      provider: "compute",
+      resourceType: "worker",
+      id: "jive-compute-test",
+      connector: "digitalocean.jd77bzafvry012w90k8majqqed8ke9j3",
+    },
+    { name: "renovateWorkers", provider: "compute", resourceType: "worker", id: "renovate", connector: "digitalocean.jd77bzafvry012w90k8majqqed8ke9j3" },
+  ],
+  resources: JIVE_SH_WORKFLOWS.map((workflow) => ({ workflow, resource: "machines", name: "computeCheckWorkers" })),
+};
+/**
+ * What 0.97.0's deploy sent `workflows:bindResources` for JIVE_SH_OLD: each compute binding by name with its provider and
+ * type, on the named resource's connection and instance (its resolveBindings at d509d67, src/deploy/named-resources.ts).
+ * The server writes each workflow's rows and grants from these arguments alone.
+ */
+const JIVE_SH_SENT_BY_0_97 = JIVE_SH_WORKFLOWS.map((workflow) => ({
+  workflow,
+  resource: "machines",
+  provider: "compute",
+  type: "worker",
+  connection: JIVE_SH_CONNECTION,
+  instance: "jive-compute-test",
+}));
+const JIVE_SH_INSTALLED: ReadonlyArray<InstalledConnectorName> = [
+  { mount: "gitHostGithub", system: "github" },
+  { mount: "computeDigitalOcean", system: "digitalocean" },
+  { mount: "packageRegistryNpm", system: "npm" },
+];
+const decodeOrganization = (entries: object) => decodeOrganizationManifest(JSON.stringify({ jive: { organization: { name: "jive-sh", ...entries } } }));
+
+test("jive-sh/organization's entries in the generic form send exactly the bindings the compute-only form sent", async () => {
+  const manifest = await Effect.runPromise(decodeOrganization(JIVE_SH_NEW));
+  expect(resolved(manifest.jive.organization, JIVE_SH_INSTALLED)).toEqual(Result.succeed(JIVE_SH_SENT_BY_0_97));
+});
+
+test("a manifest in the compute-only form is refused, naming each entry in the generic form", async () => {
+  expect(await failureOf(Effect.runPromiseExit(decodeOrganization(JIVE_SH_OLD)))).toContain(
+    `namedResources entry "computeCheckWorkers" uses the compute-only form { name, provider, type, connection, instance }, which jive-abstract-organization 0.98.0 removed. Write it as {"name":"computeCheckWorkers","provider":"compute","resourceType":"worker","id":"jive-compute-test","connector":"<system>.jd77bzafvry012w90k8majqqed8ke9j3"}, where <system> is the system the connector mounted as computeDigitalOcean connects to (digitalocean for jive-connector-digitalocean).`,
+  );
+  expect(await failureOf(Effect.runPromiseExit(decodeOrganization({ ...JIVE_SH_NEW, resources: JIVE_SH_OLD.resources })))).toContain(
+    'resources entry computeCheck.machines uses the compute-only form { workflow, resource, provider, name, type }, which jive-abstract-organization 0.98.0 removed. Write it as {"workflow":"computeCheck","resource":"machines","name":"computeCheckWorkers"}',
+  );
+  expect(await failureOf(Effect.runPromiseExit(decodeOrganization(JIVE_SH_NEW)))).toBe("decoded");
 });
 
 const workflow = Workflow.make({
@@ -982,10 +1051,8 @@ for (const source of ["direct", "named", "unbind"] as const) {
     const authorize = (operation: "getBound" | "removeBound") =>
       app.mutation(makeFunctionReference<"mutation">("computeLauncher:claim"), { workflow: "build", beforeWorkerAction: { launch, operation } });
     const next = mount + ":replacement";
-    const target = { provider: "compute", type: "worker", name: "builders" };
-    const manifest = await Effect.runPromise(
-      decode([{ ...target, connection: next, instance: direct.instance }], [{ ...target, workflow: "build", resource: "machines" }]),
-    );
+    const builders = { name: "builders", provider: "compute", resourceType: "worker", id: direct.instance, connector: "digitalocean.replacement" };
+    const manifest = await Effect.runPromise(decode([builders], [{ workflow: "build", resource: "machines", name: "builders" }]));
     const named = Option.getOrThrow(Array.head(sentBindings(manifest.jive.organization)));
     const move = () =>
       source === "unbind"
