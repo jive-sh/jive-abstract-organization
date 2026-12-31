@@ -945,10 +945,11 @@ Existing bindings that specify `workflow`, `resource`, `connection` and `instanc
 Deployment matches the provider, name and type, then writes the resolved connection and instance to the existing
 `resourceBindings` table. Names stay in the manifest. They confer no CLI access or additional grants.
 
-With `jive-connector-digitalocean@0.3.1`, set `immutableId` on the filesystem binding in `jive.organization.resources` to the provider's share UUID.
+With `jive-connector-digitalocean@0.3.1`, set `immutableId` on the filesystem binding in `jive.organization.resources` to the share's id in its
+system's form (a DigitalOcean share UUID). The manifest checks only that it is plain text; the connector checks the share.
 The workflow must declare `mount` on that filesystem. The connector refuses the mount if the same name resolves to a different share.
 If several declarations of one workflow grant `mount` on the same connection and filesystem, use the same pin on each.
-Omit `create` from a resource declaration when any binding pins its share UUID.
+Omit `create` from a resource declaration when any binding pins its share.
 
 The example binds an existing share and cannot create one. To allow a paid share to be created if missing,
 add `"create": { "sizeGib": 100, "region": "nyc3" }` to its declaration. Deployment then calls the internal `workflows:provisionResource`
@@ -1133,8 +1134,9 @@ For each binding whose provider pins a permission the workflow declares, and who
 (`git-host.repository`), the action reads the id through the connector's `get`. It reads as a holder made for that one call,
 granted only the permission `get` needs, and revoked in `finally`. The deploy then binds with that id.
 
-- An `immutableId` the binding states must be the one the connector answers. On a direct binding it may be any text
-  without spaces at its ends or control characters. A named compute binding still takes only a DigitalOcean share UUID.
+- An `immutableId` the binding states must be the one the connector answers. On a direct or named binding it may be any
+  text without spaces at its ends or control characters (0.97.0; before, a named compute binding took only a DigitalOcean
+  share UUID). Its form is the system's: the connector refuses a resource whose id differs from the pin.
 - Where the connector can't answer, the deploy fails before it binds or registers anything. That covers a connection that
   isn't the organization's or doesn't reach the repository, a repository that is missing, and an answer with no id. The
   error names each binding as `<workflow>.<resource>` with the cause:

@@ -1,5 +1,5 @@
 import { Array, Option, pipe, Predicate, Record, Schema } from "effect";
-import { validComputeInstance, validDigitalOceanShareId } from "../shared/compute-instance";
+import { validComputeInstance } from "../shared/compute-instance";
 
 /** The surrounding package allows unrelated keys. Resource declarations must not discard a misspelled field. */
 function exact<Fields extends Schema.Struct.Fields>(fields: Fields) {
@@ -167,7 +167,11 @@ export const OrgNamedResource = exact({
 export type OrgNamedResource = typeof OrgNamedResource.Type;
 
 // Legacy compute named resources and workflow bindings (preserved for backwards compatibility).
-const local = { workflow: Schema.NonEmptyString, resource: Schema.NonEmptyString };
+/**
+ * A workflow's resource, and the immutable id its binding may pin it to, in its system's own form. The manifest checks only
+ * that the id is plain text: the resource's connector checks it against what its system answers.
+ */
+const local = { workflow: Schema.NonEmptyString, resource: Schema.NonEmptyString, immutableId: Schema.OptionFromOptionalKey(ResourceId) };
 const target = {
   provider: Schema.Literal("compute"),
   name: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9_-]*$/)),
@@ -178,10 +182,9 @@ const address = { connection: Schema.NonEmptyString, instance: Schema.NonEmptySt
  * A binding of a connection and instance written out may state the resource's immutable id in its system's own form; the
  * deploy checks it against what the connector answers, where the resource has one (`workflows:bindingImmutableIds`).
  */
-export const ResourceBinding = exact({ ...local, immutableId: Schema.OptionFromOptionalKey(ResourceId), ...address });
+export const ResourceBinding = exact({ ...local, ...address });
 const isResourceBinding = Schema.is(ResourceBinding);
-const computeBinding = { ...local, immutableId: Schema.OptionFromOptionalKey(Schema.String.check(Schema.makeFilter(validDigitalOceanShareId))) };
-export const ManifestBinding = Schema.Union([ResourceBinding, exact({ ...computeBinding, ...target })]);
+export const ManifestBinding = Schema.Union([ResourceBinding, exact({ ...local, ...target })]);
 export const ComputeNamedResource = exact({
   ...target,
   ...address,

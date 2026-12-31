@@ -125,6 +125,18 @@ test("pinned manifest bindings identify existing shares", async () => {
   await expect(Effect.runPromise(decode([], [{ ...pinned, connection, instance: share.instance, immutableId: shareA + "\n" }]))).rejects.toThrow();
 });
 
+test("a named binding pins its share by any plain id, as a direct binding does, and the connector checks it", async () => {
+  const { create: _, ...existing } = share;
+  const named = { ...project, ...target, immutableId: "share-7" };
+  const manifest = await Effect.runPromise(decode([existing], [named]));
+  expect(sentBindings(manifest.jive.organization)).toEqual([
+    { ...project, provider: "compute", type: "filesystem", connection, instance: share.instance, immutableId: "share-7" },
+  ]);
+  for (const immutableId of ["", " share-7", "share-7\n"]) {
+    await expect(Effect.runPromise(decode([existing], [{ ...named, immutableId }]))).rejects.toThrow();
+  }
+});
+
 const workflow = Workflow.make({
   ...Workflow.WORKFLOW_DEFAULTS,
   name: "build",
