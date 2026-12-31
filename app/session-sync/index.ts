@@ -37,9 +37,11 @@ export {
   SESSION_SYNC_FUNCTIONS_DEFAULTS,
   sessionSyncEventValidator,
   sessionSyncFunctions,
+  syncedPasskeyPayloadValidator,
   syncedSessionPayloadValidator,
   type SessionSyncEvent,
   type SessionSyncFunctionsOptions,
+  type SyncedPasskeyPayload,
   type SyncedSessionPayload,
 } from "./functions";
 export { SESSION_SYNC_HTTP_DEFAULTS, installSessionSyncHttp, sessionSyncHttp, type SessionSyncHttpOptions } from "./http";
