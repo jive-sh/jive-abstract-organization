@@ -331,7 +331,7 @@ export const readCatalog = async (
         enabled,
       };
     });
-    const connectOptions = await readConnectOptions(ctx, input.components, connector);
+    const connectOptions = await readConnectOptions(ctx, input.components, connector, input.organization);
     rawConnectors.push({
       connector,
       connectOptions,

@@ -34,6 +34,7 @@ import {
 } from "./connect-declaration";
 import { ListedConnection, ProvidedTypesWithPermissions, Refused } from "./connection-answers";
 import { DevicePoll, DeviceStart, DeviceStarted, deviceStepOf, deviceStepValidator } from "./device-sign-in";
+import { registerEdgeWebhookRoute } from "./edge-routes";
 import type { InstalledConnector } from "./inventory";
 import { passkeySetupOf, passkeySetupValidator, SetupStep } from "./passkey";
 import { signInReachOf } from "./reach";
@@ -382,7 +383,7 @@ export const signInFunctions = (
               organization,
             }),
           );
-          const connectOptions = await readConnectOptions(ctx, components, connector);
+          const connectOptions = await readConnectOptions(ctx, components, connector, organization);
           const needsSshKey = accounts.some(({ setup }) =>
             Option.exists(setup, (steps) => steps.some((step) => step._tag === "OrganizationSshKey" && Option.isNone(step.sshPublicKey))),
           );
@@ -493,7 +494,7 @@ export const signInFunctions = (
         await refuseAnyoneButMembers(ctx, args.sessionToken);
         const maybeConnector = findInstalled(mount);
         if (Option.isNone(maybeConnector) || !maybeConnector.value.requestedResources) throw new Error("This connector does not support resource selection.");
-        const options = await readConnectOptions(ctx, components, maybeConnector.value);
+        const options = await readConnectOptions(ctx, components, maybeConnector.value, organization);
         const resolved = resolveConnectOption(maybeConnector.value, options, Option.fromUndefinedOr(args.method));
         if (Result.isFailure(resolved)) throw new Error(resolved.failure);
         const answer = Schema.decodeUnknownSync(RequestAnswer)(
@@ -526,7 +527,7 @@ export const signInFunctions = (
         const maybeConnector = findInstalled(mount);
         if (Option.isNone(maybeConnector)) return UNAVAILABLE;
         const connector = maybeConnector.value;
-        const options = await readConnectOptions(ctx, components, connector);
+        const options = await readConnectOptions(ctx, components, connector, organization);
         if (options.length === 0) return UNAVAILABLE;
         const resolved = resolveConnectOption(connector, options, Option.fromUndefinedOr(args.method));
         if (Result.isFailure(resolved)) return refused(resolved.failure);
@@ -599,7 +600,7 @@ export const signInFunctions = (
         });
         if (Option.isNone(maybeConnector) || Option.isNone(maybeDeviceFns)) return UNAVAILABLE;
         const connector = maybeConnector.value;
-        const options = await readConnectOptions(ctx, components, connector);
+        const options = await readConnectOptions(ctx, components, connector, organization);
         if (options.length === 0) return UNAVAILABLE;
         const maybeMethod = Option.fromUndefinedOr(args.method);
         if (Option.isSome(maybeMethod)) {
@@ -637,16 +638,34 @@ export const signInFunctions = (
               }),
             });
           }
-          case "connected":
+          case "connected": {
             if (Option.isNone(result.connectionId)) return UNAVAILABLE;
+            const componentConnection = result.connectionId.value;
+            const connectionId = `${mount}:${componentConnection}`;
             if (Option.isSome(maybeRepositoryAccounts)) await maybeRepositoryAccounts.value.reconcileSignIn(ctx, mount, false);
+            const maybeAccounts = Schema.decodeUnknownOption(
+              Schema.Array(Schema.Struct({ connection: Schema.String, account: Schema.Struct({ id: Schema.String, name: Schema.String }) })),
+            )(await ctx.runQuery(connection(mount, "forOrganization"), { organization }));
+            const maybeAccount = Option.flatMap(maybeAccounts, (accounts) =>
+              Option.map(
+                Array.findFirst(accounts, ({ connection: id }) => id === componentConnection),
+                ({ account }) => account,
+              ),
+            );
+            await registerEdgeWebhookRoute({
+              connector,
+              connectionId,
+              account: Option.getOrElse(maybeAccount, () => ({ id: result.account, name: result.account })),
+              maybeFetch: Option.none(),
+            });
             return {
               status: "completed",
               step: {
                 kind: "done",
-                connectionId: `${mount}:${result.connectionId.value}`,
+                connectionId,
               },
             };
+          }
           case "expired":
             return EXPIRED;
           case "denied":
