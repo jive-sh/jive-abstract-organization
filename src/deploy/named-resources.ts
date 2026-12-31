@@ -1,5 +1,4 @@
-import { Array, Option, pipe, Predicate, Record, Schema } from "effect";
-import { validComputeInstance } from "../shared/compute-instance";
+import { Array, Option, pipe, Predicate, Record, Result, Schema } from "effect";
 
 /** The surrounding package allows unrelated keys. Resource declarations must not discard a misspelled field. */
 function exact<Fields extends Schema.Struct.Fields>(fields: Fields) {
@@ -151,12 +150,13 @@ const ResourceSetupConfig = exact({
 export type ResourceSetupConfig = typeof ResourceSetupConfig.Type;
 
 /**
- * A generic named resource declared in an organization's `package.json` across any `<provider>.<resourceType>`.
- * Optional `connector` binds `<connector>.<connectionId>`; when omitted, deploy/runtime resolves via the organization's
- * default connection for `<provider>`. Optional `setup` wires cross-resource references and extra arguments invoked on
- * deploy via the connector's `setup` operation.
+ * A named resource declared in an organization's `package.json`, of any `<provider>.<resourceType>`. Optional `connector`
+ * binds `<connector>.<connectionId>`; when omitted, deploy setup resolves the organization's default connection for
+ * `<provider>`. Optional `setup` wires cross-resource references and extra arguments invoked on deploy via the
+ * connector's `setup` operation. A workflow binds one by its name (`{ workflow, resource, name }`), which needs its
+ * `connector` (0.98.0).
  */
-export const OrgNamedResource = exact({
+export const NamedResource = exact({
   name: ResourceKey,
   provider: ProviderKind,
   resourceType: ResourceTypeName,
@@ -164,52 +164,76 @@ export const OrgNamedResource = exact({
   connector: Schema.OptionFromOptionalKey(ConnectorRef),
   setup: Schema.OptionFromOptionalKey(ResourceSetupConfig),
 });
-export type OrgNamedResource = typeof OrgNamedResource.Type;
+export type NamedResource = typeof NamedResource.Type;
 
-// Legacy compute named resources and workflow bindings (preserved for backwards compatibility).
 /**
  * A workflow's resource, and the immutable id its binding may pin it to, in its system's own form. The manifest checks only
  * that the id is plain text: the resource's connector checks it against what its system answers.
  */
 const local = { workflow: Schema.NonEmptyString, resource: Schema.NonEmptyString, immutableId: Schema.OptionFromOptionalKey(ResourceId) };
-const target = {
-  provider: Schema.Literal("compute"),
-  name: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9_-]*$/)),
-  type: Schema.Literals(["worker", "filesystem"]),
-};
-const address = { connection: Schema.NonEmptyString, instance: Schema.NonEmptyString };
 /**
  * A binding of a connection and instance written out may state the resource's immutable id in its system's own form; the
  * deploy checks it against what the connector answers, where the resource has one (`workflows:bindingImmutableIds`).
  */
-export const ResourceBinding = exact({ ...local, ...address });
+export const ResourceBinding = exact({ ...local, connection: Schema.NonEmptyString, instance: Schema.NonEmptyString });
 const isResourceBinding = Schema.is(ResourceBinding);
-export const ManifestBinding = Schema.Union([ResourceBinding, exact({ ...local, ...target })]);
-export const ComputeNamedResource = exact({
-  ...target,
-  ...address,
-  create: Schema.OptionFromOptionalKey(
-    exact({
-      sizeGib: Schema.Int.check(Schema.isGreaterThan(0)),
-      region: Schema.NonEmptyString,
+/** A binding of a workflow's resource to a named resource, whose provider, type, connector and id the deploy binds (0.98.0). */
+export const NamedBinding = exact({ ...local, name: ResourceKey });
+export const ManifestBinding = Schema.Union([ResourceBinding, NamedBinding]);
+
+/** The compute-only manifest forms 0.98.0 removed, read only to say how to write each in the generic form. */
+const RemovedComputeNamedResource = Schema.Struct({
+  name: Schema.String,
+  provider: Schema.String,
+  type: Schema.String,
+  connection: Schema.String,
+  instance: Schema.String,
+});
+const RemovedComputeBinding = Schema.Struct({
+  workflow: Schema.String,
+  resource: Schema.String,
+  provider: Schema.String,
+  name: Schema.String,
+  type: Schema.String,
+});
+const ManifestLists = Schema.fromJsonString(
+  Schema.Struct({
+    jive: Schema.Struct({
+      organization: Schema.Struct({
+        namedResources: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+        resources: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+      }),
     }),
-  ),
-}).check(
-  Schema.makeFilter(
-    (entry) =>
-      /^[A-Za-z][A-Za-z0-9_]*:[^:\s\p{Cc}\p{Cf}]+$/u.test(entry.connection) &&
-      (entry.type === "filesystem" || Option.isNone(entry.create)) &&
-      validComputeInstance(entry.type, entry.instance),
-  ),
+  }),
 );
-export type ComputeNamedResource = typeof ComputeNamedResource.Type;
+const isRemovedComputeNamedResource = Schema.is(RemovedComputeNamedResource);
+const isRemovedComputeBinding = Schema.is(RemovedComputeBinding);
 
-export const NamedResource = Schema.Union([ComputeNamedResource, OrgNamedResource]);
-export type NamedResource = typeof NamedResource.Type;
-
-export const isComputeNamedResource = (entry: NamedResource): entry is ComputeNamedResource => "type" in entry && "connection" in entry && "instance" in entry;
-
-export const isOrgNamedResource = (entry: NamedResource): entry is OrgNamedResource => "resourceType" in entry && "id" in entry;
+/**
+ * Why a `package.json`'s `jive.organization` can't be read, where it still uses a compute-only form 0.98.0 removed: the
+ * first such entry, written out in the generic form. None where it uses neither (or isn't one this can read at all).
+ */
+export const findRemovedComputeForm = (text: string): Option.Option<string> => {
+  const maybeOrganization = Option.map(Schema.decodeUnknownOption(ManifestLists)(text), ({ jive }) => jive.organization);
+  const maybeNamed = Option.flatMap(maybeOrganization, ({ namedResources }) =>
+    Array.findFirst(Option.getOrElse(Option.fromUndefinedOr(namedResources), () => []), isRemovedComputeNamedResource),
+  );
+  const maybeBinding = Option.flatMap(maybeOrganization, ({ resources }) =>
+    Array.findFirst(Option.getOrElse(Option.fromUndefinedOr(resources), () => []), isRemovedComputeBinding),
+  );
+  return Option.orElse(
+    Option.map(maybeNamed, ({ name, provider, type, connection, instance }) => {
+      const separator = connection.indexOf(":");
+      const written = JSON.stringify({ name, provider, resourceType: type, id: instance, connector: `<system>.${connection.slice(separator + 1)}` });
+      return `namedResources entry "${name}" uses the compute-only form { name, provider, type, connection, instance }, which jive-abstract-organization 0.98.0 removed. Write it as ${written}, where <system> is the system the connector mounted as ${connection.slice(0, Math.max(separator, 0))} connects to (digitalocean for jive-connector-digitalocean).`;
+    }),
+    () =>
+      Option.map(maybeBinding, ({ workflow, resource, name }) => {
+        const written = JSON.stringify({ workflow, resource, name });
+        return `resources entry ${workflow}.${resource} uses the compute-only form { workflow, resource, provider, name, type }, which jive-abstract-organization 0.98.0 removed. Write it as ${written}: the named resource gives the provider, type, connector and id.`;
+      }),
+  );
+};
 
 /** A resource another one's setup acts on, as `connectors:runDeploySetup` takes it. */
 const DeploySetupLinkedResource = Schema.Struct({
@@ -275,19 +299,13 @@ export interface ManifestResources {
   readonly resources: ReadonlyArray<typeof ManifestBinding.Type>;
 }
 
-/** A legacy compute name resolves to exactly one registration. A workflow's local name never publishes a CLI resource. */
-const findRegistration = (entries: ReadonlyArray<ComputeNamedResource>, wanted: Pick<ComputeNamedResource, "provider" | "type" | "name">) =>
-  Array.findFirst(entries, (entry) => entry.provider === wanted.provider && entry.name === wanted.name && entry.type === wanted.type);
-
-/** The resources an org resource's `setup` names, by argument: none for one that declares no setup, or names none in it. */
+/** The resources a named resource's `setup` names, by argument: none for one that declares no setup, or names none in it. */
 const setupResourcesOf = (entry: NamedResource): Readonly<Record<string, SetupResourceTarget>> =>
-  isOrgNamedResource(entry)
-    ? pipe(
-        entry.setup,
-        Option.flatMap(({ resources }) => resources),
-        Option.getOrElse(() => ({})),
-      )
-    : {};
+  pipe(
+    entry.setup,
+    Option.flatMap(({ resources }) => resources),
+    Option.getOrElse(() => ({})),
+  );
 
 /** Collects named resource references made by an org resource's `setup.resources` in declaration order. */
 const namedDependenciesOf = (entry: NamedResource): ReadonlyArray<string> => [...new Set(Object.values(setupResourcesOf(entry)).filter(Predicate.isString))];
@@ -312,28 +330,17 @@ const findDependencyCycle = (entries: ReadonlyArray<NamedResource>): Option.Opti
 /**
  * Validates manifest resource declarations statically:
  * - No duplicate resource keys across `namedResources`;
- * - Unique legacy compute instances and valid workflow compute bindings;
+ * - Every workflow binding by name names a declared resource that names its connector, and no resource is bound twice;
  * - Every named `setup.resources` reference resolves to a declared resource key;
  * - No dependency cycles across wired resources.
  */
 export function consistentResources({ namedResources, resources }: ManifestResources): true | string {
   const names = new Set<string>();
-  const computeEntries: Array<ComputeNamedResource> = [];
-  const computeInstances = new Set<string>();
-
   for (const entry of namedResources) {
     if (names.has(entry.name)) {
       return `Duplicate named resource key "${entry.name}".`;
     }
     names.add(entry.name);
-    if (isComputeNamedResource(entry)) {
-      const instanceKey = JSON.stringify([entry.connection, entry.type, entry.instance]);
-      if (computeInstances.has(instanceKey)) {
-        return `Duplicate compute resource instance "${entry.connection}" (${entry.type} "${entry.instance}").`;
-      }
-      computeInstances.add(instanceKey);
-      computeEntries.push(entry);
-    }
   }
 
   for (const entry of namedResources) {
@@ -349,23 +356,17 @@ export function consistentResources({ namedResources, resources }: ManifestResou
     return `Resource wiring contains a dependency cycle: ${maybeCycle.value.join(" -> ")}.`;
   }
 
+  const byName = new Map(namedResources.map((entry) => [entry.name, entry]));
   const bound = new Set<string>();
   for (const bindingEntry of resources) {
     const key = JSON.stringify([bindingEntry.workflow, bindingEntry.resource]);
     if (bound.has(key)) return `Duplicate workflow binding for ${bindingEntry.workflow}.${bindingEntry.resource}.`;
-    const pinned = Option.isSome(bindingEntry.immutableId);
-    if (isResourceBinding(bindingEntry)) {
-      if (
-        pinned &&
-        computeEntries.some((entry) => Option.isSome(entry.create) && entry.connection === bindingEntry.connection && entry.instance === bindingEntry.instance)
-      )
-        return `Pinned workflow binding ${bindingEntry.workflow}.${bindingEntry.resource} cannot reference a resource with create.`;
-    } else {
-      const maybeEntry = findRegistration(computeEntries, bindingEntry);
-      if (Option.isNone(maybeEntry))
-        return `Workflow binding ${bindingEntry.workflow}.${bindingEntry.resource} references unknown compute resource "${bindingEntry.name}".`;
-      if (pinned && (maybeEntry.value.type !== "filesystem" || Option.isSome(maybeEntry.value.create))) {
-        return `Pinned workflow binding ${bindingEntry.workflow}.${bindingEntry.resource} must reference an existing filesystem without create.`;
+    if (!isResourceBinding(bindingEntry)) {
+      const what = `Workflow binding ${bindingEntry.workflow}.${bindingEntry.resource}`;
+      const maybeEntry = Option.fromUndefinedOr(byName.get(bindingEntry.name));
+      if (Option.isNone(maybeEntry)) return `${what} references unknown named resource "${bindingEntry.name}".`;
+      if (Option.isNone(maybeEntry.value.connector)) {
+        return `${what} references named resource "${bindingEntry.name}", which names no connector: a resource a workflow binds names "<connector>.<connection id>".`;
       }
     }
     bound.add(key);
@@ -374,12 +375,50 @@ export function consistentResources({ namedResources, resources }: ManifestResou
   return true;
 }
 
-export function resolveBindings({ namedResources, resources }: ManifestResources): ReadonlyArray<BoundResource> {
-  const computeEntries = namedResources.filter(isComputeNamedResource);
-  return resources.map((bindingEntry) => {
+/** A connector the organization installs, as its `src/index.ts` declares it: where it is mounted, and the system it connects to. */
+export interface InstalledConnectorName {
+  readonly mount: string;
+  readonly system: string;
+}
+
+/**
+ * The connection a named resource's `<connector>.<connection id>` is, as `workflows:bindResources` takes it:
+ * `<mount>:<connection id>` of the one installed connector connecting to that system (or mounted under that name), or
+ * why there is none, listing the installed connectors to choose from.
+ */
+export const connectionOfConnector = (connector: string, installed: ReadonlyArray<InstalledConnectorName>): Result.Result<string, string> => {
+  const separator = connector.indexOf(".");
+  const name = connector.slice(0, separator);
+  const id = connector.slice(separator + 1);
+  const matching = installed.filter(({ mount, system }) => system.toLowerCase() === name.toLowerCase() || mount === name);
+  const listed = (connectors: ReadonlyArray<InstalledConnectorName>) =>
+    connectors.length === 0 ? "none" : connectors.map(({ mount, system }) => `${system} (mounted as ${mount})`).join(", ");
+  return Option.match(Option.filter(Array.head(matching), () => matching.length === 1), {
+    onSome: ({ mount }) => Result.succeed(`${mount}:${id}`),
+    onNone: () =>
+      Result.fail(
+        matching.length === 0
+          ? `Connector ${connector} names ${name}, which no connector this organization installs connects to. Installed: ${listed(installed)}.`
+          : `Connector ${connector} names ${name}, which several installed connectors connect to: ${listed(matching)}. Install one connector for each system a resource is bound through.`,
+      ),
+  });
+};
+
+/**
+ * The bindings the deploy sends `workflows:bindResources`: each written-out binding as the manifest gives it, and each
+ * binding by name with its named resource's provider, type and id, on the connection its connector names (0.98.0); or
+ * why one can't be bound.
+ */
+export function resolveBindings(
+  { namedResources, resources }: ManifestResources,
+  installed: ReadonlyArray<InstalledConnectorName>,
+): Result.Result<ReadonlyArray<BoundResource>, string> {
+  const byName = new Map(namedResources.map((entry) => [entry.name, entry]));
+  const bound: Array<BoundResource> = [];
+  for (const bindingEntry of resources) {
     const { workflow, resource, immutableId } = bindingEntry;
     if (isResourceBinding(bindingEntry)) {
-      return {
+      bound.push({
         workflow,
         resource,
         immutableId,
@@ -387,12 +426,27 @@ export function resolveBindings({ namedResources, resources }: ManifestResources
         type: Option.none(),
         connection: bindingEntry.connection,
         instance: bindingEntry.instance,
-      };
+      });
+      continue;
     }
-    const { provider, type } = bindingEntry;
-    const { connection, instance } = Option.getOrThrowWith(findRegistration(computeEntries, bindingEntry), () => new Error("Missing named compute resource"));
-    return { workflow, resource, immutableId, provider: Option.some(provider), type: Option.some(type), connection, instance };
-  });
+    const what = `Workflow binding ${workflow}.${resource}`;
+    const maybeEntry = Option.fromUndefinedOr(byName.get(bindingEntry.name));
+    if (Option.isNone(maybeEntry)) return Result.fail(`${what} references unknown named resource "${bindingEntry.name}".`);
+    const { provider, resourceType, id, connector } = maybeEntry.value;
+    if (Option.isNone(connector)) return Result.fail(`${what} references named resource "${bindingEntry.name}", which names no connector.`);
+    const connection = connectionOfConnector(connector.value, installed);
+    if (Result.isFailure(connection)) return Result.fail(`${what}: ${connection.failure}`);
+    bound.push({
+      workflow,
+      resource,
+      immutableId,
+      provider: Option.some(provider),
+      type: Option.some(resourceType),
+      connection: connection.success,
+      instance: id,
+    });
+  }
+  return Result.succeed(bound);
 }
 
 /**
@@ -406,7 +460,7 @@ export function resolveDeploySetupPlan({ namedResources }: Pick<ManifestResource
 
   const byName = new Map(namedResources.map((entry) => [entry.name, entry]));
   const setups = new Map(
-    namedResources.flatMap((entry) => (isOrgNamedResource(entry) ? Array.fromOption(entry.setup).map((setup) => [entry.name, { entry, setup }] as const) : [])),
+    namedResources.flatMap((entry) => Array.fromOption(entry.setup).map((setup) => [entry.name, { entry, setup }] as const)),
   );
   // A set keeps the order in which each name first joined it.
   const ordered = new Set<string>();
@@ -429,12 +483,8 @@ export function resolveDeploySetupPlan({ namedResources }: Pick<ManifestResource
       return { provider, resourceType, id, connector, parts };
     }
     const referenced = Option.getOrThrowWith(Option.fromUndefinedOr(byName.get(targetRef)), () => new Error(`Unknown referenced resource "${targetRef}"`));
-    if (isOrgNamedResource(referenced)) {
-      const { provider, resourceType, id, connector } = referenced;
-      return { provider, resourceType, id, connector, parts: Option.none() };
-    }
-    const { provider, type, instance, connection } = referenced;
-    return { provider, resourceType: type, id: instance, connector: Option.some(connection), parts: Option.none() };
+    const { provider, resourceType, id, connector } = referenced;
+    return { provider, resourceType, id, connector, parts: Option.none() };
   };
 
   return Array.getSomes([...ordered].map((name) => Option.fromUndefinedOr(setups.get(name)))).map(({ entry, setup }) => ({

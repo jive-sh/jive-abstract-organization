@@ -1,6 +1,6 @@
 import { BunServices } from "@effect/platform-bun";
 import { convexUrl } from "@jive-sh/server-client";
-import { Array as Arr, Effect, FileSystem, Layer, Option, Path, pipe, Record, Redacted, Schema } from "effect";
+import { Array as Arr, Effect, FileSystem, Layer, Option, Path, pipe, Record, Redacted, Result, Schema } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 import {
@@ -22,7 +22,7 @@ import { DeploymentProvisioner, JiveCliDeploymentProvisioner } from "./deploymen
 import { GitHubActionsIdTokenRequester, GitHubActionsIdTokens } from "./github-actions-id-token";
 import { deploy, deployPlan, unifiedDeployPlan } from "./hooks";
 import { decodeOrganizationManifest, PackageJsonSchema } from "./manifest";
-import { resolveBindings, resolveDeploySetupPlan } from "./named-resources";
+import { findRemovedComputeForm, resolveBindings, resolveDeploySetupPlan } from "./named-resources";
 import { JiveServerOrganizationDirectory, OrganizationDirectory } from "./organization-directory";
 import { ConvexOrganizationServer, OrganizationServer } from "./organization-server";
 import { JiveServerPendingConnectorHandoff } from "./pending-handoff";
@@ -122,8 +122,21 @@ function makeDeployServices(input: DeployServicesInput) {
  * - `deploy` builds `dist/` if declarative, provisions/verifies the Convex server, pushes the app, configures
  *   connectors/keys/resources, and verifies the CI gate.
  */
+/** Fails, writing out the generic form, where `package.json` still uses a compute-only form 0.98.0 removed. */
+const refuseRemovedComputeForm = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const text = yield* pipe(
+    fileSystem.readFileString(path.join(process.cwd(), "package.json")),
+    Effect.mapError((error) => error.message),
+  );
+  const maybeReason = findRemovedComputeForm(text);
+  if (Option.isSome(maybeReason)) return yield* Effect.fail(maybeReason.value);
+});
+
 export const cicd = {
   "build-plan": makeCicdCommand("build-plan", "validate package.json and print the CI/CD build plan JSON on stdout", function* () {
+    yield* refuseRemovedComputeForm;
     const packageJson = yield* loadPackageJson(PackageJsonSchema);
     const maybeContext = yield* pipe(
       decodeOptionalPipelineContext(maybeVariable(PIPELINE_CONTEXT_ENV_VAR_NAME), "build-plan"),
@@ -164,6 +177,7 @@ export const cicd = {
       validateBuildTarget(maybeVariable(BUILD_TARGET_ENV_VAR_NAME)),
       Effect.mapError((error) => error.message),
     );
+    yield* refuseRemovedComputeForm;
     const root = process.cwd();
     const manifest = yield* buildPackageManifest({ rootDir: root, schema: PackageJsonSchema, maybeJsonSchema: Option.none() });
     if (!hasDeclarativeEntrypoint(root)) {
@@ -271,16 +285,16 @@ export const cicd = {
         Effect.mapError((error) => String(error)),
       );
       const config = manifest.jive.organization;
-      const { name, namedResources, connect } = config;
-      if (hasDeclarativeEntrypoint(root)) {
-        yield* withCiStepTiming(
-          "build:convex",
-          pipe(
-            buildOrganization({ spawner, root, env: baseCommandEnv(), maybeExpectedName: Option.some(name) }),
-            Effect.mapError((error) => error.message),
-          ),
-        );
-      }
+      const { name, connect } = config;
+      const build = pipe(
+        buildOrganization({ spawner, root, env: baseCommandEnv(), maybeExpectedName: Option.some(name) }),
+        Effect.mapError((error) => error.message),
+      );
+      const timedBuild = hasDeclarativeEntrypoint(root) ? withCiStepTiming("build:convex", build) : build;
+      const built = yield* timedBuild;
+      // A binding by name is bound on the connection its resource's connector names, among the connectors src/index.ts installs.
+      const bindings = resolveBindings(config, built.connectors);
+      if (Result.isFailure(bindings)) return yield* Effect.fail(bindings.failure);
       // GitHub sets it in every job: the owner of the organization's own repository, whose repositories the CI gate lets in.
       const maybeSource = Option.all({ name: maybeVariable("GITHUB_REPOSITORY"), id: maybeVariable("GITHUB_REPOSITORY_ID") });
       if (Option.isNone(maybeSource)) {
@@ -309,8 +323,7 @@ export const cicd = {
             organization: name,
             maybeSource,
             githubOwner: maybeGithubOwner.value,
-            bindings: resolveBindings(config),
-            namedResources,
+            bindings: bindings.success,
             setupResources: resolveDeploySetupPlan(config),
             connect: fromVariables,
           }),

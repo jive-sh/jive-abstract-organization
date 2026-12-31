@@ -256,7 +256,7 @@ const startServer = (input: {
     ...CI_HTTP_DEFAULTS,
     organization: ORGANIZATION,
     installed: WITH_GITHUB,
-    operations: { ...connectors.ci, ...compute.ci },
+    operations: connectors.ci,
     maybePipelineJwks: Option.some(githubJwks),
   });
   const app = convexTest(
@@ -309,7 +309,7 @@ const startServer = (input: {
       action: async (ref: Parameters<typeof app.action>[0], args: Record<string, unknown>) => {
         if (Option.isSome(maybeIdentity) && "repository_id" in maybeIdentity.value && typeof ref !== "function") {
           const name = getFunctionName(ref);
-          if (["connectors:call", "connectors:issue", "compute:run", "compute:get", "compute:remove"].includes(name)) {
+          if (["connectors:call", "connectors:issue"].includes(name)) {
             return (await ciPost("/ci/" + name.replace(":", "/"), args, await signJobToken({ ...maybeIdentity.value }))).body;
           }
         }
@@ -1017,110 +1017,24 @@ describe("a job's credential", () => {
 });
 
 describe("compute", () => {
-  test("runs, reads and removes a worker as the job's repository, through the organization's one compute connection", async () => {
-    const server = startServer({ connectorsList: installed, signInOf: {} });
-    const asJob = server.as(Option.some(job));
-    await asJob.action(actionRef("compute:run"), { spec: { pool: "decomp", image: "x" } });
-    await asJob.action(actionRef("compute:get"), { id: "decomp/build" });
-    await asJob.action(actionRef("compute:remove"), { id: "decomp/build", connection: "computeDigitalOcean:d1" });
-    const caller = { holder: "repository:42", organization: ORGANIZATION };
-    expect(toComponents()).toEqual([
-      { function: "computeDigitalOcean.workers.create", args: { connection: "d1", caller, spec: { pool: "decomp", image: "x" } } },
-      { function: "computeDigitalOcean.workers.get", args: { connection: "d1", caller, id: "decomp/build" } },
-      { function: "computeDigitalOcean.workers.remove", args: { connection: "d1", caller, id: "decomp/build" } },
-    ]);
-  });
-
-  test("runs, reads and removes a worker over the CI routes, on the connection the job names in either form", async () => {
-    const server = startServer({ connectorsList: installed, signInOf: {} });
-    held["computeDigitalOcean"] = { [ORGANIZATION]: ["d1", "d2"] };
-    const bearer = await signJobToken();
-    const caller = { holder: "repository:42", organization: ORGANIZATION };
-    expect((await server.ciPost("/ci/compute/run", { spec: { pool: "decomp" }, connection: "d2" }, bearer)).status).toBe(200);
-    expect((await server.ciPost("/ci/compute/get", { id: "decomp/w", connection: "computeDigitalOcean:d1" }, bearer)).status).toBe(200);
-    expect((await server.ciPost("/ci/compute/remove", { id: "decomp/w", connection: "computeDigitalOcean:d2" }, bearer)).status).toBe(200);
-    const asked = [
-      { function: "computeDigitalOcean.workers.create", args: { connection: "d2", caller, spec: { pool: "decomp" } } },
-      { function: "computeDigitalOcean.workers.get", args: { connection: "d1", caller, id: "decomp/w" } },
-      { function: "computeDigitalOcean.workers.remove", args: { connection: "d2", caller, id: "decomp/w" } },
-    ];
-    expect(toComponents()).toEqual(asked);
-    expect(await server.ciPost("/ci/compute/get", { id: "decomp/w" }, bearer)).toEqual({
-      status: 200,
-      body: { status: "refused", reason: "The organization has several digitalocean connections; name one." },
-    });
-    for (const [path, body] of [
-      ["run", {}],
-      ["run", { spec: {}, connection: "" }],
-      ["get", {}],
-      ["get", { id: "" }],
-      ["remove", { id: 1 }],
-      ["remove", { id: "w", connection: 1 }],
-    ] as const) {
-      expect((await server.ciPost(`/ci/compute/${path}`, body, bearer)).status).toBe(400);
-    }
-    expect(toComponents()).toEqual(asked);
-  });
-
   test("is never over a connector the app doesn't mount", () => {
     expect(() =>
       computeFunctions({ organization: ORGANIZATION, installed: WITH_GITHUB, mount: "computeDigitalOcean", system: "digitalocean", components: {} }),
     ).toThrow("the compute connector computeDigitalOcean has no component");
   });
 
-  const spec = { pool: "jive-compute-test", name: "cache", sizeGib: 100, region: "nyc3" };
-  const id = "jive-compute-test/cache";
-  for (const name of ["Filesystem", "Volume"] as const) {
-    test(`the ${name} member actions use the installed filesystem API as the authenticated caller`, async () => {
-      const server = startServer({ connectorsList: installed, signInOf: {} });
-      await server.as(Option.some(owner)).action(actionRef(`compute:create${name}`), { spec });
-      await server.as(Option.some(owner)).action(actionRef(`compute:remove${name}`), { id });
-      const caller = { holder: "account:account-7", organization: ORGANIZATION };
-      expect(toComponents()).toEqual([
-        { function: "computeDigitalOcean.filesystems.create", args: { connection: "d1", caller, spec } },
-        { function: "computeDigitalOcean.filesystems.remove", args: { connection: "d1", caller, id } },
-      ]);
-      expect(await server.as(Option.none()).action(actionRef(`compute:create${name}`), { spec })).toMatchObject({ status: "refused" });
-      expect(await server.as(Option.some(owner)).action(actionRef(`compute:remove${name}`), { id, connection: "computeDigitalOcean:other" })).toMatchObject({
-        status: "refused",
-      });
-      expect(toComponents()).toHaveLength(2);
-    });
-  }
-
-  for (const name of ["filesystem", "volume"] as const) {
-    test(`the ${name} CI routes preserve the repository holder and reject injected principals`, async () => {
-      const server = startServer({ connectorsList: installed, signInOf: {} });
-      const bearer = await signJobToken();
-      expect((await server.ciPost(`/ci/compute/create-${name}`, { spec }, bearer)).status).toBe(200);
-      expect((await server.ciPost(`/ci/compute/remove-${name}`, { id }, bearer)).status).toBe(200);
-      const caller = { holder: "repository:42", organization: ORGANIZATION };
-      expect(toComponents()).toEqual([
-        { function: "computeDigitalOcean.filesystems.create", args: { connection: "d1", caller, spec } },
-        { function: "computeDigitalOcean.filesystems.remove", args: { connection: "d1", caller, id } },
-      ]);
-      expect((await server.ciPost(`/ci/compute/create-${name}`, { spec, caller }, bearer)).status).toBe(400);
-      expect((await server.ciPost(`/ci/compute/remove-${name}`, { id, organization: "other" }, bearer)).status).toBe(400);
-      expect(toComponents()).toHaveLength(2);
-    });
-  }
-
-  test("refuses a job the gate refuses, and a connection that isn't the organization's, before the connector is asked", async () => {
+  test("keeps only an owner's allow and the worker report: workers and filesystems run through connectors:on", async () => {
     const server = startServer({ connectorsList: installed, signInOf: {} });
-    expect(decodeRefused(await server.as(Option.some({ ...job, ref: "refs/heads/other" })).action(actionRef("compute:run"), { spec: {} })).status).toBe(
-      "refused",
-    );
-    expect(decodeRefused(await server.as(Option.some(job)).action(actionRef("compute:get"), { id: "w", connection: "computeDigitalOcean:other" })).reason).toBe(
-      "That isn't one of the organization's digitalocean connections.",
-    );
-    held["computeDigitalOcean"] = {};
-    expect(decodeRefused(await server.as(Option.some(job)).action(actionRef("compute:get"), { id: "w" })).reason).toBe(
-      "The organization has no digitalocean connection.",
-    );
-    held["computeDigitalOcean"] = { [ORGANIZATION]: ["d1", "d2"] };
-    expect(decodeRefused(await server.as(Option.some(job)).action(actionRef("compute:get"), { id: "w" })).reason).toBe(
-      "The organization has several digitalocean connections; name one.",
-    );
+    expect(Object.keys(server.compute).sort()).toEqual(["allow", "workerReport", "workerReportPath"]);
+    const bearer = await signJobToken();
+    for (const path of ["run", "get", "remove", "create-filesystem", "remove-filesystem", "create-volume", "remove-volume"]) {
+      const response = await server.app.fetch(`/ci/compute/${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
+        body: JSON.stringify({ id: "decomp/w", spec: {} }),
+      });
+      expect(response.status).toBe(404);
+    }
     expect(toComponents()).toEqual([]);
   });
 

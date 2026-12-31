@@ -9,4 +9,4 @@ const compute = computeFunctions({
   system: "digitalocean",
   components: componentsGeneric(),
 });
-export const { allow, run, get, remove, createFilesystem, removeFilesystem, createVolume, removeVolume } = compute;
+export const { allow } = compute;
