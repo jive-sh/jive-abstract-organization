@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { componentsGeneric, defineSchema, makeFunctionReference } from "convex/server";
 import { convexTest } from "convex-test";
-import { Effect, Option, Schema } from "effect";
+import { Effect, Option, Schema, Struct } from "effect";
 import {
   connectionTables,
   defineConnector,
@@ -11,6 +11,7 @@ import {
   segmentedId,
   type ConnectorIdentity,
   type ConnectorSystem,
+  type OrganizationSshKeyAutomation,
 } from "jive-abstract-connector";
 import { v } from "convex/values";
 import { sessionSyncFunctions, createTeamPolicy, teamFunctions } from "../app/index";
@@ -23,14 +24,25 @@ import { PLAIN } from "./github-pipeline";
 import schema from "./keys/convex/schema";
 
 /**
- * Organization SSH key setup steps (`OrganizationSshKey`): `connectors:groups` enriches each step with the
- * organization's initialized SSH public key and `connectors:completeSetupStep` passes it to the connector for proof.
+ * The organization supplies its own SSH public key for both manual verification and automated setup.
  */
 
 const ORGANIZATION = "acme";
 const SSH_STEP = "sshKey";
 const HOST = "github.com";
 const SSH_URL = "https://github.com/settings/ssh/new";
+const WAITING = {
+  status: "waiting",
+  requestId: "setup-request",
+  step: {
+    kind: "device-code",
+    verificationUrl: "https://example.com/device",
+    verificationUrlComplete: "https://example.com/device?code=ABCD",
+    userCode: "ABCD",
+    expiresAt: 2_000_000_000_000,
+    pollAfterMs: 5000,
+  },
+} as const;
 
 const boxId = segmentedId({ parts: [{ name: "name", allowed: /^[a-z0-9-]+$/ }], ignoresCase: true, reach: "name" });
 const boxProvider = defineProvider({
@@ -74,8 +86,26 @@ const Groups = Schema.Struct({
   categories: Schema.Array(Schema.Struct({ connectors: Schema.Array(Schema.Struct({ mount: Schema.String, connections: Schema.Array(Schema.Unknown) })) })),
 });
 
-const start = async (input: { readonly initializeKeys: boolean; readonly proves: (sshPublicKey: string) => boolean }) => {
+const start = async (input: {
+  readonly initializeKeys: boolean;
+  readonly proves: (sshPublicKey: string) => boolean;
+  readonly automation: "none" | "available" | "missing-exports";
+}) => {
   const receivedKeys: Array<string> = [];
+  const receivedRequests: Array<string> = [];
+  const automate: OrganizationSshKeyAutomation<string> = {
+    start: ({ sshPublicKey }) =>
+      Effect.sync(() => {
+        receivedKeys.push(sshPublicKey);
+        return WAITING;
+      }),
+    poll: ({ sshPublicKey, requestId }) =>
+      Effect.sync(() => {
+        receivedKeys.push(sshPublicKey);
+        receivedRequests.push(requestId);
+        return { status: "completed" } as const;
+      }),
+  };
   const system: ConnectorSystem<readonly [typeof boxProvider], string> = {
     system: identity.system,
     refusals: {},
@@ -99,6 +129,7 @@ const start = async (input: { readonly initializeKeys: boolean; readonly proves:
         keyTitle: ({ organization }) => `Jive - ${organization}`,
         instructions: ({ organization }) => `Add ${organization}'s SSH key twice`,
         pagePathSegmentsOf: () => Option.some(["settings", "ssh", "new"]),
+        ...(input.automation === "none" ? {} : { automate }),
         prove: ({ sshPublicKey }) =>
           Effect.suspend(() => {
             receivedKeys.push(sshPublicKey);
@@ -136,7 +167,8 @@ const start = async (input: { readonly initializeKeys: boolean; readonly proves:
   });
   app.registerComponent("github", defineSchema({ ...connectionTables }), {
     "./github/_generated/api.ts": () => Promise.resolve({}),
-    "./github/connection.ts": async () => connector.connection,
+    "./github/connection.ts": async () =>
+      input.automation === "missing-exports" ? Struct.omit(connector.connection, ["startSetupStep", "pollSetupStep"]) : connector.connection,
     "./github/boxes.ts": async () => connector.resourceType("box"),
   });
 
@@ -174,14 +206,13 @@ const start = async (input: { readonly initializeKeys: boolean; readonly proves:
     return categories.flatMap(({ connectors }) => connectors).flatMap(({ connections }) => connections);
   };
 
-  const completeAs = (role: "member" | "owner", connectionId: string) =>
-    app.action(action("connectors:completeSetupStep"), {
-      sessionToken: role === "owner" ? owner : member,
-      connectionId,
-      step: SSH_STEP,
-    });
+  const setupArgs = (role: "member" | "owner", connectionId: string) => ({ sessionToken: role === "owner" ? owner : member, connectionId, step: SSH_STEP });
+  const completeAs = (role: "member" | "owner", connectionId: string) => app.action(action("connectors:completeSetupStep"), setupArgs(role, connectionId));
+  const startAs = (role: "member" | "owner", connectionId: string) => app.action(action("connectors:startSetupStep"), setupArgs(role, connectionId));
+  const pollAs = (role: "member" | "owner", connectionId: string) =>
+    app.action(action("connectors:pollSetupStep"), { ...setupArgs(role, connectionId), requestId: WAITING.requestId });
 
-  return { app, connect, accounts, completeAs, receivedKeys, maybeExpectedSshPublicKey };
+  return { app, connect, accounts, completeAs, startAs, pollAs, receivedKeys, receivedRequests, maybeExpectedSshPublicKey };
 };
 
 beforeEach(() => {
@@ -194,11 +225,63 @@ afterEach(() => {
 });
 
 describe("OrganizationSshKey setup step wiring", () => {
+  test("groups advertises automation and both actions supply the organization's public key", async () => {
+    const { connect, accounts, startAs, pollAs, receivedKeys, receivedRequests, maybeExpectedSshPublicKey } = await start({
+      initializeKeys: true,
+      proves: () => false,
+      automation: "available",
+    });
+    const connectionId = await connect();
+    const sshPublicKey = Option.getOrThrow(maybeExpectedSshPublicKey);
+    const step = { _tag: "OrganizationSshKey", step: SSH_STEP, canAutomate: true, sshPublicKey };
+    expect(await accounts()).toMatchObject([{ connectionId, setup: [step] }]);
+    expect(await startAs("owner", connectionId)).toEqual(WAITING);
+    expect(receivedKeys).toEqual([sshPublicKey]);
+    expect(await accounts()).toMatchObject([{ status: { _tag: "SetupIncomplete", missing: [SSH_STEP] } }]);
+    expect(await pollAs("owner", connectionId)).toEqual({ status: "completed" });
+    expect(receivedKeys).toEqual([sshPublicKey, sshPublicKey]);
+    expect(receivedRequests).toEqual([WAITING.requestId]);
+    expect(await accounts()).toMatchObject([{ connectionId, status: { _tag: "Connected" }, setup: [{ ...step, completedAt: expect.any(Number) }] }]);
+  });
+
+  test("checks management permission and the organization's connection again on poll", async () => {
+    const { connect, startAs, pollAs, receivedKeys, receivedRequests } = await start({
+      initializeKeys: true,
+      proves: () => false,
+      automation: "available",
+    });
+    const connectionId = await connect();
+    const denied = { status: "refused", reason: "Only an owner of this organization may complete an account's setup." };
+    expect(await startAs("member", connectionId)).toEqual(denied);
+    for (const id of ["unknown", "unknown:1", "github:unknown"]) {
+      const missing = { status: "refused", reason: "That account is not connected." };
+      expect(await startAs("owner", id)).toEqual(missing);
+      expect(await pollAs("owner", id)).toEqual(missing);
+    }
+    expect(receivedKeys).toEqual([]);
+    expect(await startAs("owner", connectionId)).toEqual(WAITING);
+    expect(await pollAs("member", connectionId)).toEqual(denied);
+    expect(receivedRequests).toEqual([]);
+  });
+
+  test.each([
+    { name: "a manual step", automation: "none" as const },
+    { name: "a component without automation actions", automation: "missing-exports" as const },
+  ])("refuses start and poll for $name", async ({ automation }) => {
+    const { connect, startAs, pollAs, receivedKeys } = await start({ initializeKeys: true, proves: () => false, automation });
+    const connectionId = await connect();
+    const unsupported = { status: "refused", reason: "This connector doesn't support automated setup for this step." };
+    expect(await startAs("owner", connectionId)).toEqual(unsupported);
+    expect(await pollAs("owner", connectionId)).toEqual(unsupported);
+    expect(receivedKeys).toEqual([]);
+  });
+
   test("groups populates sshPublicKey and omits legacy passkeySetup, and owner completes once connector proves it", async () => {
     let allow = false;
     const { connect, accounts, completeAs, receivedKeys, maybeExpectedSshPublicKey } = await start({
       initializeKeys: true,
       proves: () => allow,
+      automation: "none",
     });
     const sshPublicKey = Option.getOrThrow(maybeExpectedSshPublicKey);
     const connectionId = await connect();
@@ -221,6 +304,7 @@ describe("OrganizationSshKey setup step wiring", () => {
       },
     ]);
     for (const row of before) expect(row).not.toHaveProperty("passkeySetup");
+    expect(JSON.stringify(before)).not.toContain("canAutomate");
 
     // Non-owner is refused before connector runs.
     expect(await completeAs("member", connectionId)).toEqual({
@@ -250,16 +334,20 @@ describe("OrganizationSshKey setup step wiring", () => {
     ]);
   });
 
-  test("refuses completeSetupStep and omits sshPublicKey in groups before organization keys are initialized", async () => {
-    const { connect, accounts, completeAs, receivedKeys } = await start({ initializeKeys: false, proves: () => true });
+  test("refuses setup and omits sshPublicKey in groups before organization keys are initialized", async () => {
+    const { connect, accounts, completeAs, startAs, pollAs, receivedKeys } = await start({
+      initializeKeys: false,
+      proves: () => true,
+      automation: "available",
+    });
     const connectionId = await connect();
     const listed = await accounts();
     expect(listed).toMatchObject([{ status: { _tag: "SetupIncomplete", missing: [SSH_STEP] }, setup: [{ _tag: "OrganizationSshKey", step: SSH_STEP }] }]);
     expect(JSON.stringify(listed)).not.toContain("sshPublicKey");
-    expect(await completeAs("owner", connectionId)).toEqual({
-      status: "refused",
-      reason: "This organization has no SSH key yet.",
-    });
+    const noKey = { status: "refused", reason: "This organization has no SSH key yet." };
+    expect(await completeAs("owner", connectionId)).toEqual(noKey);
+    expect(await startAs("owner", connectionId)).toEqual(noKey);
+    expect(await pollAs("owner", connectionId)).toEqual(noKey);
     expect(receivedKeys).toEqual([]);
   });
 });

@@ -323,6 +323,8 @@ const renderConnectors = (spec: BuildOrganizationSpec): string => {
     "startSignIn",
     "pollSignIn",
     "completeSetupStep",
+    "startSetupStep",
+    "pollSetupStep",
     "markPasskeyVerified",
     "discover",
     "connect",

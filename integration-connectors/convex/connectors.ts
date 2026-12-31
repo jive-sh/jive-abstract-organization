@@ -19,6 +19,8 @@ export const {
   configurePasskeySigners,
   signPasskey,
   completeSetupStep,
+  startSetupStep,
+  pollSetupStep,
   _storePasskeySigners,
   _passkeySignerMount,
 } = connectorFunctions({ ...CONNECTOR_DEFAULTS, organization, installed: connectors, components: componentsGeneric() });

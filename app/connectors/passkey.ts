@@ -9,17 +9,18 @@ import {
   type ActionBuilder,
   type DataModelFromSchemaDefinition,
   type DefaultFunctionArgs,
+  type GenericActionCtx,
   type MutationBuilder,
   type QueryBuilder,
   type SchemaDefinition,
 } from "convex/server";
 import { ConvexError, v, type Infer } from "convex/values";
 import { Array, Option, Schema } from "effect";
-import { pipelineIdentitiesOf } from "../ci-gate/claims";
+import { setupStepFlowAnswer, type SetupStepFlowAnswer } from "jive-abstract-connector";
+import { resolvePersonCaller } from "../callers";
 import { signOrganizationPasskey, type keyTables } from "../keys/index";
 import { authorizePersonCapability, type TeamAuthSettings } from "../teams/index";
-import { callerOfCall } from "./caller";
-import { componentFunction } from "./component-function";
+import { componentFunction, findComponentFunction } from "./component-function";
 import { Refused } from "./connection-answers";
 import { ConnectorInventory, type InstalledConnector } from "./inventory";
 
@@ -61,6 +62,7 @@ export const OrganizationSshKeySetupStep = Schema.Struct({
   instructions: Schema.String,
   url: Schema.OptionFromOptionalKey(Schema.String),
   sshPublicKey: Schema.OptionFromOptionalKey(Schema.String),
+  canAutomate: Schema.OptionFromOptionalKey(Schema.Boolean),
   completedAt: Schema.OptionFromOptionalKey(Schema.Number),
 });
 
@@ -108,6 +110,9 @@ export const configurePasskeySignersResultValidator = v.object({
 });
 export type ConfigurePasskeySignersResult = Infer<typeof configurePasskeySignersResultValidator>;
 
+const setupStepArgs = v.object({ connectionId: v.string(), step: v.string(), sessionToken: v.string() });
+type SetupStepArgs = Infer<typeof setupStepArgs>;
+
 export const completeSetupStepResultValidator = v.union(
   v.object({ status: v.literal("completed") }),
   v.object({ status: v.literal("refused"), reason: v.string() }),
@@ -123,6 +128,24 @@ const AccountsWithSetup = Schema.Array(
 );
 /** What a connector's `connection.completeSetupStep` answers. */
 const SetupStepAnswer = Schema.Union([Schema.Struct({ status: Schema.Literal("completed") }), Schema.Struct({ status: Schema.Literal("missing") }), Refused]);
+const SetupFlowAnswer = Schema.Union([
+  SetupStepAnswer,
+  Schema.Struct({
+    status: Schema.Literal("waiting"),
+    requestId: Schema.String,
+    step: Schema.Union([
+      Schema.Struct({
+        kind: Schema.Literal("device-code"),
+        verificationUrl: Schema.String,
+        verificationUrlComplete: Schema.optionalKey(Schema.String),
+        userCode: Schema.String,
+        expiresAt: Schema.Number,
+        pollAfterMs: Schema.Number,
+      }),
+      Schema.Struct({ kind: Schema.Literal("oauth-pkce"), authorizationUrl: Schema.String, expiresAt: Schema.Number, pollAfterMs: Schema.Number }),
+    ]),
+  }),
+]);
 const MaybeMount = Schema.OptionFromNullOr(Schema.String);
 const MaybePasskey = Schema.OptionFromNullOr(Schema.Struct({ credentialId: Schema.String }));
 const KeyStateSsh = Schema.Struct({ sshKey: Schema.OptionFromNullOr(Schema.Struct({ publicKey: Schema.String })) });
@@ -132,6 +155,7 @@ const answerNull = (): void => {};
 
 const refused = (reason: string): { readonly status: "refused"; readonly reason: string } => ({ status: "refused", reason });
 const NOT_CONNECTED = refused("That account is not connected.");
+const NO_AUTOMATION = refused("This connector doesn't support automated setup for this step.");
 
 /** The sites a connector may ask signatures for: none for one built before identities declared them. */
 const passkeySitesOf = ({ identity }: InstalledConnector): ReadonlyArray<string> => (Array.isArray(identity.passkeySites) ? identity.passkeySites : []);
@@ -162,8 +186,70 @@ export const passkeyConnectorFunctions = (
   const signPasskey = makeFunctionReference<"action">(`${input.module}:signPasskey`);
   const lookupPasskey = makeFunctionReference<"query", { rpId: string }, unknown>(`${keysModule}:lookupPasskeyInternal`);
   const keyState = makeFunctionReference<"query", Record<string, never>, unknown>(`${keysModule}:_keyState`);
-  const pipelineIdentities = pipelineIdentitiesOf(input.installed);
   const inventory = new ConnectorInventory(input);
+  const findConnectionFunction = <Type extends "query" | "action">(mount: string, name: string) =>
+    findComponentFunction<Type>(components, { mount, module: "connection", name });
+
+  const prepareSetupStep = async (ctx: GenericActionCtx<SignerModel>, { connectionId, sessionToken, step }: SetupStepArgs, mode: "manual" | "automated") => {
+    const who = await resolvePersonCaller(ctx, { organization, sessionToken });
+    if (who.status !== "allowed") return who;
+    const canManage = await authorizePersonCapability(ctx, {
+      organization,
+      person: who.caller,
+      teams: input,
+      capability: "connectors:manage",
+      ownerOnlyFallback: true,
+    });
+    if (!canManage) return refused("Only an owner of this organization may complete an account's setup.");
+    const maybeAddress = inventory.findAddress(connectionId);
+    if (Option.isNone(maybeAddress)) return NOT_CONNECTED;
+    const {
+      connector: { mount },
+      componentConnection: connection,
+    } = maybeAddress.value;
+    const maybeList = findConnectionFunction<"query">(mount, "forOrganization");
+    if (Option.isNone(maybeList)) return NOT_CONNECTED;
+    const accounts = Schema.decodeUnknownSync(AccountsWithSetup)(await ctx.runQuery(maybeList.value, { organization }));
+    const maybeAccount = Array.findFirst(accounts, (one) => one.connection === connection);
+    if (Option.isNone(maybeAccount)) return NOT_CONNECTED;
+    const maybeWanted = Option.flatMap(
+      maybeAccount.value.setup,
+      Array.findFirst((one) => one.step === step),
+    );
+    if (Option.isNone(maybeWanted)) return refused("That account has no such setup step.");
+    const wanted = maybeWanted.value;
+    if (mode === "automated" && (wanted._tag !== "OrganizationSshKey" || !Option.contains(wanted.canAutomate, true))) return NO_AUTOMATION;
+    const args = { connection, organization, step };
+    if (wanted._tag === "OrganizationPasskey") {
+      const maybePasskey = Schema.decodeUnknownSync(MaybePasskey)(await ctx.runQuery(lookupPasskey, { rpId: wanted.rpId }));
+      if (Option.isNone(maybePasskey)) return refused(`This organization has no passkey for ${wanted.rpId} yet.`);
+      return { status: "ready", mount, args } as const;
+    }
+    const { sshKey: maybeSshKey } = Schema.decodeUnknownSync(KeyStateSsh)(await ctx.runQuery(keyState, {}));
+    if (Option.isNone(maybeSshKey)) return refused("This organization has no SSH key yet.");
+    return { status: "ready", mount, args: { ...args, sshPublicKey: maybeSshKey.value.publicKey } } as const;
+  };
+
+  const automateSetupStep = async (
+    ctx: GenericActionCtx<SignerModel>,
+    args: SetupStepArgs,
+    request: "start" | { readonly requestId: string },
+  ): Promise<SetupStepFlowAnswer> => {
+    const target = await prepareSetupStep(ctx, args, "automated");
+    if (target.status === "refused") return target;
+    const name = request === "start" ? "startSetupStep" : "pollSetupStep";
+    const maybeAction = findConnectionFunction<"action">(target.mount, name);
+    if (Option.isNone(maybeAction)) return NO_AUTOMATION;
+    const payload = request === "start" ? target.args : { ...target.args, requestId: request.requestId };
+    try {
+      return Schema.decodeUnknownSync(SetupFlowAnswer)(await ctx.runAction(maybeAction.value, payload));
+    } catch (error) {
+      // Convex's components proxy resolves even absent exports until the call runs.
+      const missingExport = /no such export|could not find (?:public |internal )?function|not a function/i;
+      if (error instanceof Error && error.message.includes(name) && missingExport.test(error.message)) return NO_AUTOMATION;
+      throw error;
+    }
+  };
 
   return {
     /**
@@ -268,74 +354,28 @@ export const passkeyConnectorFunctions = (
      * system for proof before it records the step; the owner's word alone completes nothing.
      */
     completeSetupStep: action({
-      args: {
-        connectionId: v.string(),
-        step: v.string(),
-        sessionToken: v.string(),
-      },
+      args: setupStepArgs.fields,
       returns: completeSetupStepResultValidator,
       handler: async (ctx, args): Promise<CompleteSetupStepResult> => {
-        const { connectionId, step } = args;
-        const who = await callerOfCall(ctx, {
-          organization,
-          pipelineIdentities,
-          credential: { sessionToken: args.sessionToken },
-        });
-        if (who.status !== "allowed") return refused(who.reason);
-        if (who.caller.kind !== "person") {
-          return refused("Only an owner of this organization may complete an account's setup.");
-        }
-        const canManage = await authorizePersonCapability(ctx, {
-          organization,
-          person: who.caller,
-          teams: input,
-          capability: "connectors:manage",
-          ownerOnlyFallback: true,
-        });
-        if (!canManage) {
-          return refused("Only an owner of this organization may complete an account's setup.");
-        }
-        const maybeAddress = inventory.findAddress(connectionId);
-        if (Option.isNone(maybeAddress)) return NOT_CONNECTED;
-        const {
-          connector: { mount },
-          componentConnection,
-        } = maybeAddress.value;
-        const accounts = Schema.decodeUnknownSync(AccountsWithSetup)(
-          await ctx.runQuery(componentFunction<"query">(components, { mount, module: "connection", name: "forOrganization" }), { organization }),
-        );
-        const maybeAccount = Array.findFirst(accounts, (one) => one.connection === componentConnection);
-        if (Option.isNone(maybeAccount)) return NOT_CONNECTED;
-        const maybeWanted = Option.flatMap(
-          maybeAccount.value.setup,
-          Array.findFirst((one) => one.step === step),
-        );
-        if (Option.isNone(maybeWanted)) return refused("That account has no such setup step.");
-        const wanted = maybeWanted.value;
-        if (wanted._tag === "OrganizationPasskey") {
-          const maybePasskey = Schema.decodeUnknownSync(MaybePasskey)(await ctx.runQuery(lookupPasskey, { rpId: wanted.rpId }));
-          if (Option.isNone(maybePasskey)) return refused(`This organization has no passkey for ${wanted.rpId} yet.`);
-          const answer = Schema.decodeUnknownSync(SetupStepAnswer)(
-            await ctx.runAction(componentFunction<"action">(components, { mount, module: "connection", name: "completeSetupStep" }), {
-              connection: componentConnection,
-              organization,
-              step,
-            }),
-          );
-          return answer.status === "missing" ? NOT_CONNECTED : answer;
-        }
-        const { sshKey: maybeSshKey } = Schema.decodeUnknownSync(KeyStateSsh)(await ctx.runQuery(keyState, {}));
-        if (Option.isNone(maybeSshKey)) return refused("This organization has no SSH key yet.");
+        const target = await prepareSetupStep(ctx, args, "manual");
+        if (target.status === "refused") return target;
         const answer = Schema.decodeUnknownSync(SetupStepAnswer)(
-          await ctx.runAction(componentFunction<"action">(components, { mount, module: "connection", name: "completeSetupStep" }), {
-            connection: componentConnection,
-            organization,
-            step,
-            sshPublicKey: maybeSshKey.value.publicKey,
-          }),
+          await ctx.runAction(componentFunction<"action">(components, { mount: target.mount, module: "connection", name: "completeSetupStep" }), target.args),
         );
         return answer.status === "missing" ? NOT_CONNECTED : answer;
       },
+    }),
+
+    startSetupStep: action({
+      args: setupStepArgs.fields,
+      returns: setupStepFlowAnswer,
+      handler: (ctx, args) => automateSetupStep(ctx, args, "start"),
+    }),
+
+    pollSetupStep: action({
+      args: { ...setupStepArgs.fields, requestId: v.string() },
+      returns: setupStepFlowAnswer,
+      handler: (ctx, args) => automateSetupStep(ctx, args, { requestId: args.requestId }),
     }),
 
     /**

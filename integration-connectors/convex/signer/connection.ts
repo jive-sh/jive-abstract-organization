@@ -17,6 +17,8 @@ export const {
   configurePasskeySigner,
   passkeySignerOf,
   completeSetupStep,
+  startSetupStep,
+  pollSetupStep,
   recordSetupStep,
   expireSignIn,
 } = connection;
