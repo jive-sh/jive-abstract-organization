@@ -45,7 +45,7 @@ import { resourceFunctionOf } from "./resource-function";
 import { deploySetupFunctions } from "./setup";
 import { signInFunctions } from "./sign-in";
 import { withSingleGrant } from "./single-grant";
-import { createConnectorTelemetryEmitter } from "./telemetry";
+import { NOOP_CONNECTOR_TELEMETRY_EMITTER } from "./telemetry";
 
 type ConnectorQueryModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof sessionSyncTables, true>>;
 
@@ -153,12 +153,8 @@ export const connectorFunctions = (
   const { organization, components, maybeRepositoryAccounts } = input;
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
   const inventory = new ConnectorInventory(input);
-  const emitTelemetry = createConnectorTelemetryEmitter({
-    organization,
-    installed: input.installed,
-    components,
-    connectorsModule: input.module,
-  });
+  // Temporarily paused until #64 removes per-call grant rows (`withScopedGrants` reads ~26 MB/day).
+  const emitTelemetry = NOOP_CONNECTOR_TELEMETRY_EMITTER;
   const cli = cliFunctions(input, emitTelemetry);
   const connectorNamed = (mount: string): InstalledConnector =>
     Option.getOrThrowWith(
