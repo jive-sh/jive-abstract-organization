@@ -46,7 +46,7 @@ const isSet = (value: string) => value !== "";
 const maybeVariable = (name: string): Option.Option<string> => Option.fromUndefinedOr(process.env[name]);
 const formatFailure = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-const baseCommandEnv = (): Readonly<Record<string, string>> => ({
+const baseCommandEnv = (): { readonly PATH: string; readonly HOME: string } => ({
   PATH: Option.getOrElse(maybeVariable("PATH"), () => ""),
   HOME: Option.getOrElse(maybeVariable("HOME"), () => ""),
 });
