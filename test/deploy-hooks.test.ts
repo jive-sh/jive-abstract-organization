@@ -18,6 +18,7 @@ import { decodeOrganizationManifest } from "../src/deploy/manifest";
 import { type IOrganizationDirectory, NoConvexServer, OrganizationDirectory } from "../src/deploy/organization-directory";
 import { GateRefused, type IOrganizationServer, OrganizationServer } from "../src/deploy/organization-server";
 import { callsOf, ranNames } from "./cli-calls";
+import { BOUND, RESOURCES, SERVER as WORKFLOW_SERVER, start as startWorkflowServer, type Server } from "./workflow-server";
 
 // One deploy here starts a process for each call of the Convex CLI, and a busy machine starts them slowly.
 setDefaultTimeout(60_000);
@@ -92,7 +93,7 @@ const bound = (resource: string, instance: string) => ({
   instance,
 });
 const sourceBinding = bound("source", "acme/repo");
-const SOURCE_BINDING_JSON = `{"workflow":"review","resource":"source","connection":"gitHostGithub:second","instance":"acme/repo"}`;
+const SOURCE_BINDING_JSON = `{"workflow":"review","bindings":[{"resource":"source","connection":"gitHostGithub:second","instance":"acme/repo"}]}`;
 const acme: DeploySetup = { ...DEPLOY_SETUP_DEFAULTS, organization: "acme", githubOwner: { id: "1001", login: "acme-gh" } };
 const globex: DeploySetup = { ...DEPLOY_SETUP_DEFAULTS, organization: "globex", githubOwner: { id: "1002", login: "globex-gh" } };
 
@@ -216,6 +217,8 @@ interface CliRun {
   /** Whether a call, the `call`th (from 1) with its first two arguments, exits non-zero, as a refused or failing server function does. */
   readonly fails: (command: { readonly words: string; readonly call: number }) => boolean;
 }
+/** The workflows module's internal `bindResources`, which every deploy with bindings calls, from `@jive-sh/workflow-platform` 6.12.0. */
+const BIND_EXPORT = { identifier: "workflows.js:bindResources", functionType: "Mutation", visibility: { kind: "internal" } };
 const CLI_RUN: CliRun = {
   names: "CONNECTION_KEY",
   serverEnvironment: "[]",
@@ -348,7 +351,7 @@ describe("the Convex CLI deploy", () => {
       ["run", "connectors:serverEnvironment", "{}"],
       ["env", "set", "WORKER_REPORT_URL"],
       ["function-spec"],
-      ["run", "workflows:bindResource", SOURCE_BINDING_JSON],
+      ["run", "workflows:bindResources", SOURCE_BINDING_JSON],
       ["run", "workflows:register", "{}"],
     ]);
     const stdinOf = (variable: string) =>
@@ -430,7 +433,7 @@ describe("the Convex CLI deploy", () => {
         requestPaths.length = 0;
         const functionSpec = JSON.stringify({
           url: "https://configured.convex.cloud",
-          functions: [...deployed, { functionType: "HttpAction", method: "GET", path: "/" }],
+          functions: [...deployed, BIND_EXPORT, { functionType: "HttpAction", method: "GET", path: "/" }],
         });
         const { calls, exit } = await cliRun({ ...CLI_RUN, functionSpec });
         expect(Exit.isSuccess(exit)).toBe(true);
@@ -441,7 +444,7 @@ describe("the Convex CLI deploy", () => {
       requestPaths.length = 0;
       const full = await cliRun({
         ...CLI_RUN,
-        functionSpec: JSON.stringify({ functions }),
+        functionSpec: JSON.stringify({ functions: [...functions, BIND_EXPORT] }),
         componentData: '{"sealed":"fixture-ciphertext"}\n'.repeat(1_000),
       });
       expect(Exit.isFailure(full.exit)).toBe(true);
@@ -512,7 +515,7 @@ describe("the Convex CLI deploy", () => {
       "connectors:serverEnvironment",
       "keys:initialize",
       "connectors:configurePasskeySigners",
-      "workflows:bindResource",
+      "workflows:bindResources",
       "workflows:register",
     ]);
 
@@ -521,7 +524,7 @@ describe("the Convex CLI deploy", () => {
       functionSpec: JSON.stringify({ functions: [internalInit] }),
     });
     expect(Exit.isSuccess(withInitOnly.exit)).toBe(true);
-    expect(ranNames(withInitOnly.calls)).toEqual(["connectors:serverEnvironment", "keys:initialize", "workflows:bindResource", "workflows:register"]);
+    expect(ranNames(withInitOnly.calls)).toEqual(["connectors:serverEnvironment", "keys:initialize", "workflows:bindResources", "workflows:register"]);
 
     const publicExports = await cliRun({
       ...CLI_RUN,
@@ -559,7 +562,7 @@ describe("the Convex CLI deploy", () => {
       "keys:initialize",
       "connectors:configurePasskeySigners",
       "teams:syncResourceGrants",
-      "workflows:bindResource",
+      "workflows:bindResources",
       "workflows:register",
     ]);
 
@@ -649,7 +652,7 @@ test("deploy migrates before grants, binds without creating the proof share and 
   expect(ranNames(result.calls)).toEqual([
     "connectors:serverEnvironment",
     "computeLauncher:prepare",
-    "workflows:bindResource",
+    "workflows:bindResources",
     "workflows:register",
     "computeLauncher:prepare",
   ]);
@@ -661,7 +664,7 @@ test("deploy migrates before grants, binds without creating the proof share and 
     "connectors:serverEnvironment",
     "computeLauncher:prepare",
     "workflows:provisionResource",
-    "workflows:bindResource",
+    "workflows:bindResources",
     "workflows:register",
     "computeLauncher:prepare",
   ]);
@@ -707,10 +710,10 @@ test("a launcher whose renew is internal is refused, naming the public function 
 
 describe("a binding whose provider pins a permission", () => {
   const PIN_EXPORT = { identifier: "workflows.js:bindingImmutableIds", functionType: "Action", visibility: { kind: "internal" } };
-  const pinning: CliRun = { ...CLI_RUN, functionSpec: specOf([PIN_EXPORT]) };
+  const pinning: CliRun = { ...CLI_RUN, functionSpec: specOf([PIN_EXPORT, BIND_EXPORT]) };
   const answer = (more: object) => JSON.stringify([{ workflow: "review", resource: "source", ...more }]);
   const read = answer({ status: "read", provider: "git-host", immutableId: "1515672628" });
-  const PINNED_JSON = `{"workflow":"review","resource":"source","immutableId":"1515672628","connection":"gitHostGithub:second","instance":"acme/repo"}`;
+  const PINNED_JSON = `{"workflow":"review","bindings":[{"resource":"source","immutableId":"1515672628","connection":"gitHostGithub:second","instance":"acme/repo"}]}`;
 
   test("is bound with the immutable id its connector answered, read before anything is bound, without the compute launcher", async () => {
     const asked = `{"workflow":"review","resource":"source","connection":"gitHostGithub:second","instance":"acme/repo"`;
@@ -723,7 +726,7 @@ describe("a binding whose provider pins a permission", () => {
       expect(callsOf(calls, "run")).toEqual([
         ["connectors:serverEnvironment", "{}"],
         ["workflows:bindingImmutableIds", sent],
-        ["workflows:bindResource", PINNED_JSON],
+        ["workflows:bindResources", PINNED_JSON],
         ["workflows:register", "{}"],
       ]);
     }
@@ -733,7 +736,7 @@ describe("a binding whose provider pins a permission", () => {
     for (const status of [{ status: "given", provider: "git-host" }, { status: "undeclared" }]) {
       const { calls, exit } = await cliRun({ ...pinning, bindingImmutableIds: answer(status) });
       expect(Exit.isSuccess(exit)).toBe(true);
-      expect(callsOf(calls, "run")).toContainEqual(["workflows:bindResource", SOURCE_BINDING_JSON]);
+      expect(callsOf(calls, "run")).toContainEqual(["workflows:bindResources", SOURCE_BINDING_JSON]);
     }
   });
 
@@ -811,7 +814,7 @@ const moving = async (failing: { readonly table: string; readonly call: string }
     const componentData = `{"_id":"old","organization":"acme","system":"github","account":{"id":"1","name":"acme"},"reach":["*"],"expiresAt":null,"refreshable":false,"secret":"${secret}"}`;
     const { exit } = await cliRun({
       ...CLI_RUN,
-      functionSpec: specOf(functions),
+      functionSpec: specOf([...functions, BIND_EXPORT]),
       componentData,
       answersOnlyTable: Option.some("connections"),
       fails: ({ words }) => words === `data ${failing.table}`,
@@ -870,9 +873,9 @@ test("the deploy records its own repository, and refuses one that isn't its GitH
   }
 });
 
-test("a failed deploy switches compute starts back on unless it failed while applying two or more bindings, and still fails", async () => {
+test("a failed deploy switches compute starts back on, whichever workflow's bindings it failed on, and still fails", async () => {
   const one = [sourceBinding];
-  const two = [sourceBinding, bound("target", "acme/site")];
+  const two = [sourceBinding, { ...bound("target", "acme/site"), workflow: "tally" }];
   const input = (bindings: DeploySetup["bindings"], fails: CliRun["fails"]): CliRun => ({
     ...computeRun,
     fails,
@@ -880,7 +883,7 @@ test("a failed deploy switches compute starts back on unless it failed while app
   });
   const reopening = [
     { name: "provisioning fails before any binding", bindings: two, refused: "workflows:provisionResource" },
-    { name: "the only binding fails", bindings: one, refused: "workflows:bindResource" },
+    { name: "the only binding fails", bindings: one, refused: "workflows:bindResources" },
     { name: "registration fails after every binding returned", bindings: two, refused: "workflows:register" },
   ];
   for (const { bindings, refused } of reopening) {
@@ -890,14 +893,14 @@ test("a failed deploy switches compute starts back on unless it failed while app
     expect(names.slice(names.indexOf(refused))).toEqual([refused, "computeLauncher:prepare"]);
     expect(callsOf(failed.calls, "run").slice(-1)).toEqual([ACTIVATION]);
   }
-  // A failed bind may still have committed, so with two or more bindings any failure among them may leave a mix.
+  // Each workflow's bindings are one transaction, so after the first workflow's call or a later one fails, committed or
+  // not, every workflow is wholly on its old bindings or wholly on its new ones.
   for (const nth of [1, 2]) {
-    const failed = await cliRun(input(two, ({ words, call }) => words === "run workflows:bindResource" && call === nth));
-    expect(callsOf(failed.calls, "run")).not.toContainEqual(ACTIVATION);
-    expect(ranNames(failed.calls).slice(-1)).toEqual(["workflows:bindResource"]);
-    expect(String(Exit.isFailure(failed.exit) ? Cause.squash(failed.exit.cause) : "deployed")).toContain(
-      "Compute launches stay off because this deploy failed while applying its resource bindings",
-    );
+    const failed = await cliRun(input(two, ({ words, call }) => words === "run workflows:bindResources" && call === nth));
+    expect(Exit.isFailure(failed.exit)).toBe(true);
+    expect(ranNames(failed.calls).filter((name) => name === "workflows:bindResources")).toHaveLength(nth);
+    expect(ranNames(failed.calls).slice(-2)).toEqual(["workflows:bindResources", "computeLauncher:prepare"]);
+    expect(callsOf(failed.calls, "run").slice(-1)).toEqual([ACTIVATION]);
   }
   // A hold that never committed is not lifted: nothing switches starts on after a failed migration.
   const holdFailed = await cliRun(input(one, failing("run computeLauncher:prepare")));
@@ -908,4 +911,120 @@ test("a failed deploy switches compute starts back on unless it failed while app
       JSON.stringify({ organization: "acme", provision: [{ connection: "computeDigitalOcean:owned", instance: "jive-compute-test/inputs" }] }),
     ],
   ]);
+});
+
+test("a deployed workflows module without bindResources is refused before compute is held or anything is bound", async () => {
+  const register = { identifier: "workflows.js:register", functionType: "Action", visibility: { kind: "internal" } };
+  const older = await cliRun({ ...computeRun, functionSpec: specOf([...LAUNCHER, register]) });
+  expect(String(Exit.isFailure(older.exit) ? Cause.squash(older.exit.cause) : "deployed")).toContain(
+    "Export workflows:bindResources as an internal Mutation before binding resources: install @jive-sh/workflow-platform 6.12.0 or later.",
+  );
+  expect(ranNames(older.calls)).toEqual(["connectors:serverEnvironment"]);
+  const current = await cliRun({ ...computeRun, functionSpec: specOf([...LAUNCHER, register, BIND_EXPORT]) });
+  expect(Exit.isSuccess(current.exit)).toBe(true);
+  expect(ranNames(current.calls)).toEqual([
+    "connectors:serverEnvironment",
+    "computeLauncher:prepare",
+    "workflows:bindResources",
+    "workflows:register",
+    "computeLauncher:prepare",
+  ]);
+});
+
+test("binds each workflow's resources in one call, with every binding the manifest makes of it", async () => {
+  const bindings = [sourceBinding, { ...bound("target", "acme/site"), workflow: "tally" }, bound("docs", "acme/docs")];
+  const { calls, exit } = await cliRun({ ...CLI_RUN, setup: { ...CLI_RUN.setup, bindings } });
+  expect(Exit.isSuccess(exit)).toBe(true);
+  const source = `{"resource":"source","connection":"gitHostGithub:second","instance":"acme/repo"}`;
+  const docs = `{"resource":"docs","connection":"gitHostGithub:second","instance":"acme/docs"}`;
+  expect(callsOf(calls, "run").filter((args) => args[0] === "workflows:bindResources")).toEqual([
+    ["workflows:bindResources", `{"workflow":"review","bindings":[${source},${docs}]}`],
+    ["workflows:bindResources", `{"workflow":"tally","bindings":[{"resource":"target","connection":"gitHostGithub:second","instance":"acme/site"}]}`],
+  ]);
+});
+
+/**
+ * The two cases of jive-sh/workflow-platform#50, from the manifest to the organization's own workflow functions: the deploy
+ * reads each repository's id over the fake CLI, and what it sends to `workflows:bindResources` is run on the server.
+ */
+describe("a deploy that binds a workflow's resources together", () => {
+  const READS_PINS = specOf([{ identifier: "workflows.js:bindingImmutableIds", functionType: "Action", visibility: { kind: "internal" } }, BIND_EXPORT]);
+  const decodeArguments = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)));
+  /** Each argument the deploy sent to `workflows:bindResources`, in order. */
+  const sentBy = async (input: CliRun) => {
+    const { calls, exit } = await cliRun(input);
+    expect(Exit.isSuccess(exit)).toBe(true);
+    return callsOf(calls, "run").flatMap((args) => (args[0] === "workflows:bindResources" ? args.slice(1).map((json) => decodeArguments(json)) : []));
+  };
+  const onG1 = (resource: string, instance: string) => ({ ...bound(resource, instance), connection: "github:g1" });
+  const read = (resource: string, immutableId: string) => ({ workflow: "review", resource, status: "read", provider: "git-host", immutableId });
+  const grant = (instance: string, permission: string, more: object = {}) => ({ resourceType: "repository", instance, permission, ...more });
+  const given = (...grants: ReadonlyArray<object>) => Option.some(expect.objectContaining({ holder: "workflow:review", grants }));
+  const refusedAs = (tag: string) => ({ data: expect.objectContaining({ tag }) });
+  const MIRROR = { provider: "git-host", type: "repository", permissions: ["write-source"] };
+
+  test("pins two resources of one repository to the id it read, where both were stored without it", async () => {
+    const server: Server = { ...WORKFLOW_SERVER, resources: { ...RESOURCES, mirror: MIRROR }, bindings: [BOUND.code, { ...BOUND.code, resource: "mirror" }] };
+    const sent = await sentBy({
+      ...CLI_RUN,
+      functionSpec: READS_PINS,
+      bindingImmutableIds: JSON.stringify([read("code", "11"), read("mirror", "11")]),
+      setup: { ...CLI_RUN.setup, bindings: [onG1("code", "acme/app"), onG1("mirror", "acme/app")] },
+    });
+    expect(sent).toHaveLength(1);
+    const { change, rows, grantsOn } = await startWorkflowServer(server);
+    for (const args of sent) await change("bindResources", args);
+    const pinnedWrite = grant("acme/app", "write-source", { immutableId: "11" });
+    expect(grantsOn("g1")).toEqual(given(grant("acme/app", "read"), pinnedWrite, pinnedWrite));
+    expect(await rows()).toEqual([
+      { ...BOUND.code, immutableId: "11" },
+      { ...BOUND.code, resource: "mirror", immutableId: "11" },
+    ]);
+    // Bound one at a time, as jive-abstract-organization 0.95.0 deployed, the first is refused.
+    const oneAtATime = await startWorkflowServer(server);
+    const first = { workflow: "review", resource: "code", connection: "github:g1", instance: "acme/app", immutableId: "11" };
+    await expect(oneAtATime.change("bindResource", first)).rejects.toMatchObject(refusedAs("ResourcePinConflict"));
+  });
+
+  test("unpins a repository a release no longer writes to, whichever the manifest names first", async () => {
+    const reader = { provider: "git-host", type: "repository", permissions: ["read"] };
+    const docs = { provider: "git-host", type: "repository", permissions: ["read", "write-source"] };
+    const server: Server = { ...WORKFLOW_SERVER, resources: { ...RESOURCES, code: reader, docs }, bindings: [{ ...BOUND.code, immutableId: "11" }] };
+    const answers = { docs: read("docs", "12"), code: { workflow: "review", resource: "code", status: "given", provider: "git-host" } };
+    const orders = [
+      ["docs", "code"],
+      ["code", "docs"],
+    ] as const;
+    for (const order of orders) {
+      const sent = await sentBy({
+        ...CLI_RUN,
+        functionSpec: READS_PINS,
+        bindingImmutableIds: JSON.stringify(order.map((resource) => answers[resource])),
+        setup: { ...CLI_RUN.setup, bindings: order.map((resource) => onG1(resource, resource === "docs" ? "acme/docs" : "acme/app")) },
+      });
+      const { change, rows, grantsOn } = await startWorkflowServer(server);
+      for (const args of sent) await change("bindResources", args);
+      const pinnedWrite = grant("acme/docs", "write-source", { immutableId: "12" });
+      expect(grantsOn("g1")).toEqual(given(grant("acme/app", "read"), grant("acme/docs", "read"), pinnedWrite));
+      expect(await rows()).toEqual([BOUND.code, { ...BOUND.code, resource: "docs", instance: "acme/docs", immutableId: "12" }]);
+    }
+    // Bound one at a time, as jive-abstract-organization 0.95.0 deployed, the repository that keeps its pin is refused first.
+    const oneAtATime = await startWorkflowServer(server);
+    const first = { workflow: "review", resource: "docs", connection: "github:g1", instance: "acme/docs", immutableId: "12" };
+    await expect(oneAtATime.change("bindResource", first)).rejects.toMatchObject(refusedAs("ResourcePinInvalid"));
+  });
+
+  test("a workflow whose bindings are refused keeps its rows and its grants", async () => {
+    const stored = [BOUND.code, { ...BOUND.code, resource: "mirror" }];
+    const sent = await sentBy({
+      ...CLI_RUN,
+      functionSpec: READS_PINS,
+      bindingImmutableIds: JSON.stringify([read("code", "11"), read("mirror", "12")]),
+      setup: { ...CLI_RUN.setup, bindings: [onG1("code", "acme/app"), onG1("mirror", "acme/app")] },
+    });
+    const { change, rows, asked } = await startWorkflowServer({ ...WORKFLOW_SERVER, resources: { ...RESOURCES, mirror: MIRROR }, bindings: stored });
+    for (const args of sent) await expect(change("bindResources", args)).rejects.toMatchObject(refusedAs("ResourcePinConflict"));
+    expect(await rows()).toEqual(stored);
+    expect(asked("allow")).toEqual([]);
+  });
 });

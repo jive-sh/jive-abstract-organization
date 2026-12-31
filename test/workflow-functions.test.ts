@@ -62,11 +62,23 @@ describe("the functions people call", () => {
 
   test("bind and unbind a resource for an owner, as the server's own code does", async () => {
     const { owner: asOwner, rows, grantsOn } = await start(UNBOUND);
-    expect(await asOwner.change("bind", { ...CODE, connection: "github:g1", instance: "acme/app" })).toEqual(NULL);
-    expect(await rows()).toEqual([BOUND.code]);
-    expect(await asOwner.change("unbind", CODE)).toEqual(NULL);
+    const model = { workflow: "review", resource: "opus" };
+    expect(await asOwner.change("bind", { ...model, connection: "models:a1", instance: "one" })).toEqual(NULL);
+    expect(await rows()).toEqual([BOUND.opus]);
+    expect(await asOwner.change("unbind", model)).toEqual(NULL);
     expect(await rows()).toEqual([]);
-    expect(grantsOn("g1")).toEqual(Option.some(expect.objectContaining({ grants: [] })));
+    expect(grantsOn("a1")).toEqual(Option.some(expect.objectContaining({ grants: [] })));
+  });
+
+  test("refuse an owner's binding of a repository's source writes it isn't bound to yet, naming the deploy", async () => {
+    const { owner: asOwner, rows } = await start(UNBOUND);
+    await expect(asOwner.change("bind", { ...CODE, connection: "github:g1", instance: "acme/app" })).rejects.toMatchObject(
+      refused(
+        "ResourcePinRequired",
+        "resource code of review grants write-source only pinned to its immutable id, which the deploy reads from its connector: bind it in the organization's manifest and deploy",
+      ),
+    );
+    expect(await rows()).toEqual([]);
   });
 
   test("say of a workflow that isn't installed which of its needs the organization's connectors meet", async () => {
