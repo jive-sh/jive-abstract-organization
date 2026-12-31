@@ -463,13 +463,17 @@ const renderDependencies = (spec: BuildOrganizationSpec): string => {
   const depsConfig = Option.getOrElse(spec.maybeDependencies, () => ({
     checkWriteAccess: false,
     trackedLockAdd: false,
+    verifyPublicSourceHead: false,
     maybeInstallBlocked: Option.none<string>(),
   }));
+  const appImports = depsConfig.verifyPublicSourceHead
+    ? "DEPENDENCY_DEFAULTS, dependencyFunctions, findPublicSourceHead, teamAuth"
+    : "DEPENDENCY_DEFAULTS, dependencyFunctions, teamAuth";
   return [
     HEADER,
     'import { componentsGeneric } from "convex/server";',
     'import { Option } from "effect";',
-    'import { DEPENDENCY_DEFAULTS, dependencyFunctions, teamAuth } from "jive-abstract-organization/app/index.js";',
+    `import { ${appImports} } from "jive-abstract-organization/app/index.js";`,
     'import manifest from "../../package.json";',
     'import { connectors, organization } from "./installed";',
     'import { organizationDefinition } from "./organizationDefinition";',
@@ -487,7 +491,7 @@ const renderDependencies = (spec: BuildOrganizationSpec): string => {
     `    maybeRepositoryAccounts: ${hasRepoAccounts ? "Option.some(repositoryAccounts)" : "Option.none()"},`,
     `    checkWriteAccess: ${depsConfig.checkWriteAccess},`,
     `    trackedLockAdd: ${depsConfig.trackedLockAdd},`,
-    "    maybeSourceHead: Option.none(),",
+    `    maybeSourceHead: ${depsConfig.verifyPublicSourceHead ? "Option.some(findPublicSourceHead)" : "Option.none()"},`,
     `    maybeInstallBlocked: ${renderOptionString(depsConfig.maybeInstallBlocked)},`,
     "  });",
     "",

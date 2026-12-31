@@ -227,6 +227,7 @@ const serializeDependencies = (opt) => {
     present: true,
     checkWriteAccess: Boolean(d.checkWriteAccess),
     trackedLockAdd: Boolean(d.trackedLockAdd),
+    verifyPublicSourceHead: Boolean(d.verifyPublicSourceHead),
     installBlocked: optStr(d.maybeInstallBlocked),
   };
 };
@@ -331,6 +332,7 @@ const DependenciesOptSchema = Schema.Union([
     present: Schema.Literal(true),
     checkWriteAccess: Schema.Boolean,
     trackedLockAdd: Schema.Boolean,
+    verifyPublicSourceHead: Schema.Boolean,
     installBlocked: OptStrSchema,
   }),
 ]);
@@ -702,6 +704,7 @@ export const buildOrganization = (input: {
       ? Option.some({
           checkWriteAccess: extracted.dependencies.checkWriteAccess,
           trackedLockAdd: extracted.dependencies.trackedLockAdd,
+          verifyPublicSourceHead: extracted.dependencies.verifyPublicSourceHead,
           maybeInstallBlocked: toOptStr(extracted.dependencies.installBlocked),
         })
       : Option.none();

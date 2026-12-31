@@ -9,6 +9,7 @@ import { buildOrganization } from "../src/build/build-organization";
 import { generateConvexApp, type BuildOrganizationSpec } from "../src/build/generate-convex";
 import {
   ORGANIZATION_COMPUTE_DEFAULTS,
+  ORGANIZATION_DEPENDENCIES_DEFAULTS,
   ORGANIZATION_EXTENSIONS_DEFAULTS,
   ORGANIZATION_FEEDBACK_DEFAULTS,
   ORGANIZATION_WORKERS_DEFAULTS,
@@ -219,6 +220,47 @@ describe("generateConvexApp", () => {
       "export const { prepare, wake, launch, worker, claim, settle, launched, renew, waiting } = computeLauncherFunctions({",
     );
   });
+
+  test("wires findPublicSourceHead into convex/dependencies.ts only when verifyPublicSourceHead is enabled", () => {
+    const defaultFiles = fileMap(baseSpec());
+    expect(contentOf(defaultFiles, "convex/dependencies.ts")).toContain(
+      'import { DEPENDENCY_DEFAULTS, dependencyFunctions, teamAuth } from "jive-abstract-organization/app/index.js";',
+    );
+    expect(contentOf(defaultFiles, "convex/dependencies.ts")).not.toContain("findPublicSourceHead");
+    expect(contentOf(defaultFiles, "convex/dependencies.ts")).toContain("maybeSourceHead: Option.none(),");
+
+    const disabledFiles = fileMap({
+      ...baseSpec(),
+      maybeDependencies: Option.some({
+        ...ORGANIZATION_DEPENDENCIES_DEFAULTS,
+        checkWriteAccess: true,
+        trackedLockAdd: true,
+      }),
+    });
+    expect(contentOf(disabledFiles, "convex/dependencies.ts")).toContain(
+      'import { DEPENDENCY_DEFAULTS, dependencyFunctions, teamAuth } from "jive-abstract-organization/app/index.js";',
+    );
+    expect(contentOf(disabledFiles, "convex/dependencies.ts")).not.toContain("findPublicSourceHead");
+    expect(contentOf(disabledFiles, "convex/dependencies.ts")).toContain("maybeSourceHead: Option.none(),");
+
+    const enabledFiles = fileMap({
+      ...baseSpec(),
+      maybeDependencies: Option.some({
+        ...ORGANIZATION_DEPENDENCIES_DEFAULTS,
+        checkWriteAccess: true,
+        trackedLockAdd: true,
+        verifyPublicSourceHead: true,
+        maybeInstallBlocked: Option.some("Lockfile preparation is disabled."),
+      }),
+    });
+    expect(contentOf(enabledFiles, "convex/dependencies.ts")).toContain(
+      'import { DEPENDENCY_DEFAULTS, dependencyFunctions, findPublicSourceHead, teamAuth } from "jive-abstract-organization/app/index.js";',
+    );
+    expect(contentOf(enabledFiles, "convex/dependencies.ts")).toContain("maybeSourceHead: Option.some(findPublicSourceHead),");
+    expect(contentOf(enabledFiles, "convex/dependencies.ts")).toContain("checkWriteAccess: true,");
+    expect(contentOf(enabledFiles, "convex/dependencies.ts")).toContain("trackedLockAdd: true,");
+    expect(contentOf(enabledFiles, "convex/dependencies.ts")).toContain('maybeInstallBlocked: Option.some("Lockfile preparation is disabled."),');
+  });
 });
 
 describe("buildOrganization", () => {
@@ -291,5 +333,74 @@ describe("buildOrganization", () => {
     // The deploy resolves a named resource's <connector>.<connection id> against these.
     expect(built.connectors.map(({ system }) => system)).toContain("github");
     expect(built.workflows).toEqual([]);
+  });
+
+  test("threads verifyPublicSourceHead from src/index.ts into dist/convex/dependencies.ts", async () => {
+    const checkout = resolve(import.meta.dir, "..");
+    const appDir = mkdtempSync(join(scratch, "public-source-head-"));
+    await Bun.write(join(appDir, "package.json"), await Bun.file(join(checkout, "src/template/package.json")).text());
+    await Bun.write(
+      join(appDir, "src/index.ts"),
+      [
+        'import { Option } from "effect";',
+        "import {",
+        "  CONNECTOR_SPEC_DEFAULTS,",
+        "  ORGANIZATION_DEFAULTS,",
+        "  ORGANIZATION_DEPENDENCIES_DEFAULTS,",
+        "  connector,",
+        "  createOrganization,",
+        '} from "jive-abstract-organization";',
+        'import { convexIdentity } from "jive-connector-convex";',
+        'import { githubIdentity } from "jive-connector-github";',
+        "",
+        'const backendHostConvex = connector({ ...CONNECTOR_SPEC_DEFAULTS, mount: "backendHostConvex", identity: convexIdentity });',
+        'const github = connector({ ...CONNECTOR_SPEC_DEFAULTS, mount: "github", identity: githubIdentity });',
+        "",
+        "export default createOrganization({",
+        "  ...ORGANIZATION_DEFAULTS,",
+        '  name: "example-jive-organization",',
+        "  connectors: [backendHostConvex, github],",
+        "  maybeDependencies: Option.some({ ...ORGANIZATION_DEPENDENCIES_DEFAULTS, verifyPublicSourceHead: true }),",
+        "});",
+        "",
+      ].join("\n"),
+    );
+    mkdirSync(join(appDir, "node_modules"));
+    for (const name of readdirSync(join(checkout, "node_modules")).filter((each) => each !== "jive-abstract-organization")) {
+      symlinkSync(join(checkout, "node_modules", name), join(appDir, "node_modules", name));
+    }
+    const abstract = join(appDir, "node_modules", "jive-abstract-organization");
+    mkdirSync(abstract, { recursive: true });
+    for (const entry of ["app", "src", "tsconfig.package.json"]) symlinkSync(join(checkout, entry), join(abstract, entry));
+    await Bun.write(
+      join(abstract, "package.json"),
+      JSON.stringify({
+        name: "jive-abstract-organization",
+        version: "0.88.0",
+        type: "module",
+        exports: { ".": "./src/index.ts", "./app/*": "./app/*", "./tsconfig.package.json": "./tsconfig.package.json" },
+      }),
+    );
+
+    const built = await Effect.runPromise(
+      pipe(
+        Effect.gen(function* () {
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          return yield* buildOrganization({
+            spawner,
+            root: appDir,
+            env: baseEnv(),
+            maybeExpectedName: Option.some("example-jive-organization"),
+          });
+        }),
+        Effect.provide(BunServices.layer),
+      ),
+    );
+    expect(built.generated).toBe(true);
+    const dependenciesFile = await Bun.file(join(appDir, "dist/convex/dependencies.ts")).text();
+    expect(dependenciesFile).toContain(
+      'import { DEPENDENCY_DEFAULTS, dependencyFunctions, findPublicSourceHead, teamAuth } from "jive-abstract-organization/app/index.js";',
+    );
+    expect(dependenciesFile).toContain("maybeSourceHead: Option.some(findPublicSourceHead),");
   });
 });
