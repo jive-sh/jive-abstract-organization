@@ -772,9 +772,9 @@ describe("Phase 1 dual-accept push-synced sessions and local authorization", () 
         expiresAt,
       },
     });
-    const maybeClearedRow = await t.run(async (ctx) =>
-      Option.fromNullOr(
-        await ctx.db
+    const maybeClearedRow = Option.fromNullOr(
+      await t.run((ctx) =>
+        ctx.db
           .query("syncedSessions")
           .withIndex("by_session_id", (q) => q.eq("sessionId", "sess_alpha"))
           .unique(),
