@@ -13,6 +13,7 @@ import { readConnectOptions, resolveConnectOption, validInputs, type ConnectDecl
 import type { ConnectRecords } from "./connect-records";
 import { ProvidedTypes, ResourceType } from "./connection-answers";
 import { DevicePoll, DeviceStart, DeviceStarted, deviceStepOf, deviceStepValidator } from "./device-sign-in";
+import { registerEdgeWebhookRoute } from "./edge-routes";
 import type { InstalledConnector } from "./inventory";
 import { installMissing, type InstallConnector } from "./missing-connector";
 import { signInReachOf } from "./reach";
@@ -181,7 +182,7 @@ export const connectFunctions = (
     { requested, reach }: Asked,
   ): Promise<ConnectResult> => {
     const { mount } = named.connector;
-    const options = await readConnectOptions(ctx, components, named.connector);
+    const options = await readConnectOptions(ctx, components, named.connector, organization);
     let maybeForwardMethod = Option.none<string>();
     if (options.length === 0) {
       if (Option.isSome(maybeMethod) && maybeMethod.value !== DEFAULT_CONNECTION_OPTION_ID) {
@@ -213,6 +214,7 @@ export const connectFunctions = (
     const { connection, account } = maybeConnected.value;
     const connectionId = await recordConnection(ctx, named, connection);
     await reconcile(ctx, mount, false);
+    await registerEdgeWebhookRoute({ connector: named.connector, connectionId, account, maybeFetch: Option.none() });
     return { status: "connected", ...describe(named), connectionId, account };
   };
 
@@ -233,7 +235,7 @@ export const connectFunctions = (
       present: findComponentFunction<"query">(components, { mount, module: "deviceSignIn", name: "present" }),
     });
     if (Option.isNone(maybeDeviceFns)) return UNAVAILABLE;
-    const options = await readConnectOptions(ctx, components, connector);
+    const options = await readConnectOptions(ctx, components, connector, organization);
     if (options.length === 0) return UNAVAILABLE;
     const resolved = resolveConnectOption(connector, options, maybeMethod);
     if (Result.isFailure(resolved)) return refused(resolved.failure);
@@ -324,20 +326,30 @@ export const connectFunctions = (
         const named = { connector, alias };
         const maybeMethod = Option.fromUndefinedOr(args.method);
         const requested = Option.getOrElse(Option.fromUndefinedOr(args.requested), () => []);
-        const maybeBlob = Option.fromUndefinedOr(args.blob);
-        if (Option.isNone(maybeBlob))
-          return await startDevice(
-            ctx,
-            named,
-            owner.success,
-            maybeMethod,
-            Option.getOrElse(Option.fromUndefinedOr(args.inputs), () => ({})),
-            requested,
-          );
         const maybeReach = Option.filter(Option.fromUndefinedOr(args.reach), Array.isReadonlyArrayNonEmpty);
+        const effectiveReach = Option.getOrElse(maybeReach, () => signInReach.reach);
+        const maybeBlob = Option.fromUndefinedOr(args.blob);
+        if (Option.isNone(maybeBlob)) {
+          const inputs = Option.getOrElse(Option.fromUndefinedOr(args.inputs), () => ({}));
+          const options = await readConnectOptions(ctx, components, connector, organization);
+          if (options.length > 0) {
+            const resolved = resolveConnectOption(connector, options, maybeMethod);
+            if (Result.isFailure(resolved)) return refused(resolved.failure);
+            if (Option.contains(firstStep(resolved.success.option), "done") && resolved.success.option.inputs.length > 0) {
+              if (!validInputs(resolved.success.option, inputs)) {
+                return refused("Enter the requested connector inputs.");
+              }
+              return await connectWithCredential(ctx, named, JSON.stringify(inputs), maybeMethod, {
+                requested,
+                reach: effectiveReach,
+              });
+            }
+          }
+          return await startDevice(ctx, named, owner.success, maybeMethod, inputs, requested);
+        }
         return await connectWithCredential(ctx, named, maybeBlob.value, maybeMethod, {
           requested,
-          reach: Option.getOrElse(maybeReach, () => signInReach.reach),
+          reach: effectiveReach,
         });
       },
     }),
@@ -370,7 +382,7 @@ export const connectFunctions = (
           present: findComponentFunction<"query">(components, { mount, module: "deviceSignIn", name: "present" }),
         });
         if (Option.isNone(maybeDeviceFns)) return UNAVAILABLE;
-        const options = await readConnectOptions(ctx, components, connector);
+        const options = await readConnectOptions(ctx, components, connector, organization);
         if (options.length === 0) return UNAVAILABLE;
         if (!options.some((option) => Option.contains(firstStep(option), "device-code"))) {
           return options.some((option) => Option.contains(firstStep(option), "oauth-pkce")) ? AWAITS_REDIRECT : UNAVAILABLE;
@@ -415,11 +427,13 @@ export const connectFunctions = (
               Array.findFirst(accounts, ({ connection }) => connection === componentConnection),
               ({ account }) => account,
             );
+            const account = Option.getOrElse(maybeAccount, () => ({ id: result.account, name: result.account }));
+            await registerEdgeWebhookRoute({ connector, connectionId, account, maybeFetch: Option.none() });
             return {
               status: "connected",
               ...describe(named),
               connectionId,
-              account: Option.getOrElse(maybeAccount, () => ({ id: result.account, name: result.account })),
+              account,
             };
           }
           case "expired":

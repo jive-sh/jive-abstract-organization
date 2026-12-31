@@ -117,6 +117,56 @@ describe("connecting with a credential", () => {
     expect(await rowsOf("connectorConnectionAliases")).toEqual([stored(DATADOG, "default", "new")]);
   });
 
+  test("connects directly from inputs for done-only options without requiring --blob, supporting optional inputs and 16 KiB values", async () => {
+    const pemValue = `-----BEGIN PRIVATE KEY-----\n${"A".repeat(3200)}\n-----END PRIVATE KEY-----`;
+    const guidedServer = withDatadog({
+      ...datadog,
+      accounts: [],
+      maybeOptions: Option.some(() => [
+        {
+          id: "custom-app",
+          label: "Custom App",
+          description: "Connect your own app.",
+          instructions: "Webhook URL: {{webhookUrl}}",
+          inputs: [
+            { name: "appId", input: { _tag: "FreeText" }, label: "App ID" },
+            { name: "privateKey", input: { _tag: "FreeText" }, secret: true, file: true, multiline: true },
+            { name: "webhookSecret", input: { _tag: "FreeText" }, optional: true, secret: true },
+          ],
+          steps: [{ kind: "done" }],
+        },
+      ]),
+    });
+    const running = await start(guidedServer);
+    const answer = await running.owner.act("connect", {
+      connector: "datadog",
+      method: "custom-app",
+      inputs: { appId: "12345", privateKey: pemValue },
+    });
+    expect(answer).toEqual(connected("default"));
+    expect(running.calls).toEqual([
+      {
+        mount: "observabilityDatadog",
+        name: "connect",
+        args: {
+          organization: ORGANIZATION,
+          reach: ["*"],
+          method: "custom-app",
+          blob: JSON.stringify({ appId: "12345", privateKey: pemValue }),
+          requested: [MONITOR, METRIC],
+        },
+      },
+    ]);
+
+    const missing = await running.owner.act("connect", {
+      connector: "datadog",
+      id: "second",
+      method: "custom-app",
+      inputs: { appId: "12345" },
+    });
+    expect(missing).toEqual(refusal("Enter the requested connector inputs."));
+  });
+
   test.each([
     { name: "no method for a legacy default", args: { method: "default" }, server: EMPTY, passed: given, as: "default" },
     {
