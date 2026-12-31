@@ -99,12 +99,24 @@ Multiple `require2FA(...)` calls can also be composed as an array (`twoFactor: [
 when different rules need distinct `maybeFunctions` filters or `maybeDescription` messages.
 
 - **Human actions** (`connectors:on`, `connectors:call`): when a matching rule has `human: true`, calls without a
-  fresh approved challenge fail closed with `{ status: "two_factor_required", challengeId, ... }` and record a pending
-  challenge in `twoFactorChallenges`. Once approved via `twoFactor:approve` with a verified 2FA proof (`passkey`,
-  `webauthn`, or `totp`), retrying the action consumes the single-use approval and executes.
+  fresh approved challenge fail closed with `{ status: "two_factor_required", challengeId, challengeNonce, ... }` and
+  record a pending challenge in `twoFactorChallenges`. Once approved via `twoFactor:approve` with a cryptographically
+  verified passkey/WebAuthn assertion, retrying the action consumes the single-use approval and executes.
 - **Agent actions** (`workflows:callResource`, `workers:resourceCall`): when a matching rule has `agent: true`, calls
-  fail closed with `{ status: "two_factor_required", challengeId, ... }` until an authorized human approves the pending
-  challenge via `twoFactor:approve`; retrying the same call then consumes the approval and proceeds.
+  fail closed with `{ status: "two_factor_required", challengeId, challengeNonce, ... }` until an authorized human
+  approves the pending challenge via `twoFactor:approve`; retrying the same call then consumes the approval and
+  proceeds.
+- **Cryptographic WebAuthn / passkey verification (`0.97.0+`)**: every pending challenge stores a 32-byte
+  cryptographically random base64url `challengeNonce` (returned by `two_factor_required`, `twoFactor:getChallenge`,
+  and `twoFactor:listPending`). By default, `twoFactor:approve` verifies WebAuthn `AuthenticationResponseJSON`
+  assertions (`verification.assertion` or JSON-encoded `verification.proof`) for `method: "passkey" | "webauthn"` via
+  Web Crypto (ES256, RS256, and Ed25519 in COSE_Key or SPKI format) against the approving account's synced passkeys
+  (`syncedPasskeys`, populated via `sessionSync` `syncPasskeys` or optional `passkeys` on session upserts/snapshots),
+  enforcing exact `challengeNonce`, `rpId` hash, allowed `origin`, `type === "webauthn.get"`, `crossOrigin !== true`,
+  `UP` (`0x01`), and `UV` (`0x04`) flags. Unverified proof strings and unconfigured `totp` proofs fail closed unless a
+  custom `maybeVerifyProof` hook is injected; relying-party defaults resolve from `TWO_FACTOR_WEBAUTHN_RP_ID`,
+  `TWO_FACTOR_WEBAUTHN_ORIGINS`, or `WEBSITE_DOMAIN` (defaulting to `jive.sh` / `https://jive.sh`) or explicit
+  `maybeWebAuthn` / `maybeLookupPasskeys` configuration.
 - **CI actions**: left as a `TODO(ci-2fa)` (expected to integrate with GitHub Actions human approvals / environments).
 - Organizations with the default `twoFactor: require2FA(REQUIRE_2FA_DEFAULTS)` (`[]`) experience no behavioral change.
   `jive-organization cicd build` automatically emits `convex/twoFactor.ts`, includes `twoFactorTables` in

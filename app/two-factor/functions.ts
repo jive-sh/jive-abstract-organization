@@ -1,4 +1,4 @@
-import { internalMutationGeneric, mutationGeneric, queryGeneric, type MutationBuilder, type QueryBuilder } from "convex/server";
+import { internalMutationGeneric, mutationGeneric, queryGeneric, type GenericDatabaseReader, type MutationBuilder, type QueryBuilder } from "convex/server";
 import { ConvexError, v } from "convex/values";
 import { Array, Option, Record } from "effect";
 import type { ResourceTwoFactorRule, TwoFactorPolicy } from "../../src/shared/organization-declaration";
@@ -24,6 +24,14 @@ import {
   type TwoFactorRuleSummary,
   type TwoFactorVerification,
 } from "./tables";
+import {
+  decodeWebAuthnAssertion,
+  generateWebAuthnChallengeNonce,
+  resolveDefaultWebAuthnConfig,
+  verifyWebAuthnAssertion,
+  type RegisteredPasskey,
+  type TwoFactorWebAuthnConfig,
+} from "./webauthn";
 
 type TwoFactorAppModel = TwoFactorModel & TeamModel & SessionSyncModel;
 
@@ -34,23 +42,46 @@ const internalMutation: MutationBuilder<TwoFactorAppModel, "internal"> = interna
 const MAX_PENDING_CHALLENGES = 200;
 const MAX_FINGERPRINT_MATCHES = 16;
 
-export type VerifyTwoFactorProof = (input: {
+export interface VerifyTwoFactorProofInput {
   readonly organization: string;
   readonly account: string;
   readonly challengeId: string;
+  readonly challengeNonce: string;
   readonly verification: TwoFactorVerification;
-}) => boolean;
+}
+
+export type VerifyTwoFactorProof = (input: VerifyTwoFactorProofInput) => boolean | Promise<boolean>;
+
+export type LookupAccountPasskeys = (input: {
+  readonly organization: string;
+  readonly account: string;
+  readonly credentialId: string;
+}) => Option.Option<RegisteredPasskey> | Promise<Option.Option<RegisteredPasskey>>;
 
 export interface TwoFactorFunctionsInput {
   readonly organization: string;
   readonly policy: TwoFactorPolicy;
   readonly teams: TeamAuthSettings;
-  /** Optional custom proof verifier (e.g. WebAuthn/TOTP assertion verification); defaults to requiring non-empty proof. */
+  /**
+   * Optional WebAuthn relying-party configuration (`rpId`, `expectedOrigins`, `requireUserVerification`).
+   * Defaults to resolving `TWO_FACTOR_WEBAUTHN_RP_ID`, `TWO_FACTOR_WEBAUTHN_ORIGINS`, or `WEBSITE_DOMAIN`, falling
+   * back to `jive.sh` / `https://jive.sh` with `requireUserVerification: true`.
+   */
+  readonly maybeWebAuthn: Option.Option<TwoFactorWebAuthnConfig>;
+  /** Optional passkey lookup overriding the default `syncedPasskeys` table lookup for the approving account. */
+  readonly maybeLookupPasskeys: Option.Option<LookupAccountPasskeys>;
+  /**
+   * Optional custom proof verifier overriding the default cryptographic WebAuthn assertion verifier (e.g. for custom
+   * TOTP verifiers or tests). When `Option.none()`, `"passkey"` and `"webauthn"` assertions are cryptographically
+   * verified via Web Crypto and `"totp"` fails closed.
+   */
   readonly maybeVerifyProof: Option.Option<VerifyTwoFactorProof>;
 }
 
-export const TWO_FACTOR_FUNCTIONS_DEFAULTS: Pick<TwoFactorFunctionsInput, "teams" | "maybeVerifyProof"> = {
+export const TWO_FACTOR_FUNCTIONS_DEFAULTS: Pick<TwoFactorFunctionsInput, "teams" | "maybeWebAuthn" | "maybeLookupPasskeys" | "maybeVerifyProof"> = {
   teams: TEAM_AUTH_DEFAULTS,
+  maybeWebAuthn: Option.none(),
+  maybeLookupPasskeys: Option.none(),
   maybeVerifyProof: Option.none(),
 };
 
@@ -74,6 +105,7 @@ const summarizeRule = (rule: ResourceTwoFactorRule): TwoFactorRuleSummary => ({
 
 const summarizeChallenge = (row: TwoFactorModel["twoFactorChallenges"]["document"]): TwoFactorChallengeSummary => ({
   challengeId: row.challengeId,
+  challengeNonce: Option.getOrElse(Option.fromUndefinedOr(row.challengeNonce), () => ""),
   actor: row.actor,
   requestedBy: row.requestedBy,
   provider: row.provider,
@@ -94,6 +126,9 @@ const summarizeChallenge = (row: TwoFactorModel["twoFactorChallenges"]["document
   expiresAt: row.expiresAt,
   ...Record.getSomes({
     decidedBy: Option.fromUndefinedOr(row.decidedBy),
+    verificationCredentialId: Option.fromUndefinedOr(row.verificationCredentialId),
+  }),
+  ...Record.getSomes({
     verificationMethod: Option.fromUndefinedOr(row.verificationMethod),
   }),
   ...Record.getSomes({
@@ -101,6 +136,21 @@ const summarizeChallenge = (row: TwoFactorModel["twoFactorChallenges"]["document
     consumedAt: Option.fromUndefinedOr(row.consumedAt),
   }),
 });
+
+const lookupSyncedPasskeyInDb = async (
+  db: GenericDatabaseReader<TwoFactorAppModel>,
+  input: { readonly organization: string; readonly accountId: string; readonly credentialId: string },
+): Promise<Option.Option<RegisteredPasskey>> => {
+  const maybeRow = Option.fromNullOr(
+    await db
+      .query("syncedPasskeys")
+      .withIndex("by_organization_credential", (q) => q.eq("organization", input.organization).eq("credentialId", input.credentialId))
+      .first(),
+  );
+  return Option.flatMap(maybeRow, (row) =>
+    row.accountId === input.accountId ? Option.some({ credentialId: row.credentialId, publicKey: row.publicKey }) : Option.none(),
+  );
+};
 
 /**
  * Organization 2FA functions exported from `convex/twoFactor.ts`:
@@ -111,7 +161,7 @@ const summarizeChallenge = (row: TwoFactorModel["twoFactorChallenges"]["document
  *   consume a fresh approval or open a pending challenge (fail-closed).
  */
 export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
-  const { organization, policy, teams, maybeVerifyProof } = input;
+  const { organization, policy, teams, maybeWebAuthn, maybeLookupPasskeys, maybeVerifyProof } = input;
   const rulesSummary = policy.rules.map(summarizeRule);
 
   const requirePerson = async (ctx: SessionSyncAuthCtx, sessionToken: string) => {
@@ -246,26 +296,93 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
         if (row.expiresAt <= now) {
           return refuse("TwoFactorChallengeExpired", `2FA challenge ${JSON.stringify(row.challengeId)} has expired.`);
         }
-        if (args.verification.proof.trim().length === 0) {
-          return refuse("TwoFactorVerificationRequired", "A non-empty 2FA verification proof is required to approve a challenge.");
+        const maybeProof = Option.filter(Option.fromUndefinedOr(args.verification.proof), (value) => value.trim().length > 0);
+        const maybeRawAssertion = Option.fromUndefinedOr(args.verification.assertion);
+        if (Option.isNone(maybeProof) && Option.isNone(maybeRawAssertion)) {
+          return refuse("TwoFactorVerificationRequired", "A 2FA verification assertion or non-empty proof is required to approve a challenge.");
         }
-        if (
-          Option.isSome(maybeVerifyProof) &&
-          !maybeVerifyProof.value({
+        const maybeChallengeNonce = Option.filter(Option.fromUndefinedOr(row.challengeNonce), (value) => value.trim().length > 0);
+        let maybeVerifiedCredentialId: Option.Option<string> = Option.map(maybeRawAssertion, (assertion) => assertion.id);
+
+        if (Option.isSome(maybeVerifyProof)) {
+          const verified = await maybeVerifyProof.value({
             organization,
             account: caller.account,
             challengeId: row.challengeId,
+            challengeNonce: Option.getOrElse(maybeChallengeNonce, () => ""),
             verification: args.verification,
-          })
-        ) {
-          return refuse("TwoFactorVerificationFailed", "The supplied 2FA verification proof did not verify.");
+          });
+          if (!verified) {
+            return refuse("TwoFactorVerificationFailed", "The supplied 2FA verification proof did not verify.");
+          }
+        } else {
+          if (args.verification.method !== "passkey" && args.verification.method !== "webauthn") {
+            return refuse(
+              "TwoFactorVerificationFailed",
+              "Only cryptographic passkey/WebAuthn assertions are supported by default; configure maybeVerifyProof for TOTP.",
+            );
+          }
+          if (Option.isNone(maybeChallengeNonce)) {
+            return refuse("TwoFactorVerificationFailed", "This 2FA challenge has no cryptographic challenge nonce and cannot be approved.");
+          }
+          const maybeAssertionInput = Option.map(maybeRawAssertion, (raw) => ({
+            id: raw.id,
+            maybeRawId: Option.fromUndefinedOr(raw.rawId),
+            type: raw.type,
+            response: {
+              clientDataJSON: raw.response.clientDataJSON,
+              authenticatorData: raw.response.authenticatorData,
+              signature: raw.response.signature,
+              maybeUserHandle: Option.fromUndefinedOr(raw.response.userHandle),
+            },
+          }));
+          const maybeAssertion = decodeWebAuthnAssertion({ maybeProof, maybeAssertion: maybeAssertionInput });
+          if (Option.isNone(maybeAssertion)) {
+            return refuse("TwoFactorVerificationFailed", "A valid WebAuthn assertion payload is required for passkey/WebAuthn 2FA approval.");
+          }
+          const assertion = maybeAssertion.value;
+          const maybePasskey = Option.isSome(maybeLookupPasskeys)
+            ? await maybeLookupPasskeys.value({
+                organization,
+                account: caller.account,
+                credentialId: assertion.id,
+              })
+            : await lookupSyncedPasskeyInDb(ctx.db, {
+                organization,
+                accountId: caller.account,
+                credentialId: assertion.id,
+              });
+          if (Option.isNone(maybePasskey)) {
+            return refuse("TwoFactorVerificationFailed", "The supplied passkey credential is not registered to the approving account.");
+          }
+          const webAuthnConfig = Option.getOrElse(maybeWebAuthn, resolveDefaultWebAuthnConfig);
+          const outcome = await verifyWebAuthnAssertion({
+            assertion,
+            credential: maybePasskey.value,
+            expectedChallenge: maybeChallengeNonce.value,
+            expectedRpId: webAuthnConfig.rpId,
+            expectedOrigins: webAuthnConfig.expectedOrigins,
+            requireUserVerification: webAuthnConfig.requireUserVerification,
+          });
+          if (!outcome.verified) {
+            return refuse("TwoFactorVerificationFailed", outcome.reason);
+          }
+          maybeVerifiedCredentialId = Option.some(outcome.credentialId);
         }
+
+        const storedProof = Option.getOrElse(maybeProof, () =>
+          Option.match(maybeRawAssertion, {
+            onNone: () => "",
+            onSome: (assertion) => JSON.stringify(assertion),
+          }),
+        );
         await ctx.db.patch(row._id, {
           status: "approved",
           decidedBy: caller.account,
           decidedAt: now,
           verificationMethod: args.verification.method,
-          verificationProof: args.verification.proof,
+          ...Record.getSomes({ verificationCredentialId: maybeVerifiedCredentialId }),
+          verificationProof: storedProof,
         });
         return summarizeChallenge({
           ...row,
@@ -273,6 +390,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
           decidedBy: caller.account,
           decidedAt: now,
           verificationMethod: args.verification.method,
+          ...Record.getSomes({ verificationCredentialId: maybeVerifiedCredentialId }),
         });
       },
     }),
@@ -339,11 +457,12 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
         run: v.optional(v.string()),
         description: v.optional(v.string()),
         approvalId: v.optional(v.string()),
+        challengeNonce: v.optional(v.string()),
         ttlMs: v.number(),
       },
       returns: v.union(
         v.object({ status: v.literal("approved"), challengeId: v.string() }),
-        v.object({ status: v.literal("pending"), challengeId: v.string(), expiresAt: v.number() }),
+        v.object({ status: v.literal("pending"), challengeId: v.string(), challengeNonce: v.string(), expiresAt: v.number() }),
         v.object({ status: v.literal("denied"), challengeId: v.string() }),
         v.object({ status: v.literal("invalid_approval"), reason: v.string() }),
       ),
@@ -354,6 +473,16 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
         const maybeRun = Option.fromUndefinedOr(args.run);
         const maybeDescription = Option.fromUndefinedOr(args.description);
         const maybeApprovalId = Option.fromUndefinedOr(args.approvalId);
+        const freshNonce = Option.getOrElse(
+          Option.filter(Option.fromUndefinedOr(args.challengeNonce), (value) => value.trim().length > 0),
+          generateWebAuthnChallengeNonce,
+        );
+        const ensurePendingNonce = async (row: TwoFactorModel["twoFactorChallenges"]["document"]): Promise<string> => {
+          const maybeExisting = Option.filter(Option.fromUndefinedOr(row.challengeNonce), (value) => value.trim().length > 0);
+          if (Option.isSome(maybeExisting)) return maybeExisting.value;
+          await ctx.db.patch(row._id, { challengeNonce: freshNonce });
+          return freshNonce;
+        };
         const fingerprint = twoFactorFingerprint({
           actor: args.actor,
           requestedBy: args.requestedBy,
@@ -392,7 +521,8 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
             return { status: "invalid_approval" as const, reason: `2FA approval ${explicit.challengeId} has expired.` };
           }
           if (explicit.status === "pending") {
-            return { status: "pending" as const, challengeId: explicit.challengeId, expiresAt: explicit.expiresAt };
+            const challengeNonce = await ensurePendingNonce(explicit);
+            return { status: "pending" as const, challengeId: explicit.challengeId, challengeNonce, expiresAt: explicit.expiresAt };
           }
           await ctx.db.patch(explicit._id, { status: "consumed", consumedAt: now });
           return { status: "approved" as const, challengeId: explicit.challengeId };
@@ -414,7 +544,8 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
           .take(MAX_FINGERPRINT_MATCHES);
         const maybePending = Array.findFirst(pendingRows, (row) => row.expiresAt > now);
         if (Option.isSome(maybePending)) {
-          return { status: "pending" as const, challengeId: maybePending.value.challengeId, expiresAt: maybePending.value.expiresAt };
+          const challengeNonce = await ensurePendingNonce(maybePending.value);
+          return { status: "pending" as const, challengeId: maybePending.value.challengeId, challengeNonce, expiresAt: maybePending.value.expiresAt };
         }
 
         const challengeId = `tfa_${crypto.randomUUID()}`;
@@ -422,6 +553,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
         await ctx.db.insert("twoFactorChallenges", {
           organization,
           challengeId,
+          challengeNonce: freshNonce,
           fingerprint,
           actor: args.actor,
           requestedBy: args.requestedBy,
@@ -442,7 +574,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
           createdAt: now,
           expiresAt,
         });
-        return { status: "pending" as const, challengeId, expiresAt };
+        return { status: "pending" as const, challengeId, challengeNonce: freshNonce, expiresAt };
       },
     }),
   };

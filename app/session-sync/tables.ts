@@ -47,6 +47,19 @@ export const sessionSyncTables = {
     lastSnapshotAt: v.optional(v.number()),
     lastAppliedSeq: v.optional(v.number()),
   }).index("by_organization", ["organization"]),
+  /**
+   * Public passkey credentials synced from `@jive-sh/server` per account (`credentialId` + COSE/SPKI `publicKey`).
+   * Used locally by `twoFactor:approve` to cryptographically verify WebAuthn assertions with zero network round-trip.
+   */
+  syncedPasskeys: defineTable({
+    organization: v.string(),
+    accountId: v.string(),
+    credentialId: v.string(),
+    publicKey: v.string(),
+    syncedAt: v.number(),
+  })
+    .index("by_organization_account", ["organization", "accountId"])
+    .index("by_organization_credential", ["organization", "credentialId"]),
 };
 
 export type SessionSyncModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof sessionSyncTables, true>>;

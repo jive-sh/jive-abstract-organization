@@ -5,6 +5,7 @@ import { findComponentFunction } from "../connectors/component-function";
 import { ORGANIZATION_PROVIDERS } from "../workflows/resource-call";
 import { matchingTwoFactorRules, matchingTwoFactorRulesByModule, type TwoFactorSettings } from "./policy";
 import type { TwoFactorRequiredResponse } from "./tables";
+import { generateWebAuthnChallengeNonce } from "./webauthn";
 
 const SchemaOperations = Schema.Array(
   Schema.Struct({
@@ -55,6 +56,7 @@ const RecordOrConsumeAnswer = Schema.Union([
   Schema.Struct({
     status: Schema.Literal("pending"),
     challengeId: Schema.String,
+    challengeNonce: Schema.String,
     expiresAt: Schema.Number,
   }),
   Schema.Struct({
@@ -246,6 +248,7 @@ const checkAndRecordChallenge = async (
       description: input.maybeDescription,
       approvalId: input.maybeApprovalId,
     }),
+    challengeNonce: generateWebAuthnChallengeNonce(),
     ttlMs: input.settings.twoFactorChallengeTtlMs,
   });
   if (Option.isNone(maybeRaw)) {
@@ -281,6 +284,7 @@ const checkAndRecordChallenge = async (
     response: {
       status: "two_factor_required",
       challengeId: answer.challengeId,
+      challengeNonce: answer.challengeNonce,
       reason: `${actorLabel} action ${input.provider}.${input.resourceType} ${input.functionName} on ${input.instance} requires 2FA approval (${answer.challengeId}).`,
       actor: input.actor,
       provider: input.provider,

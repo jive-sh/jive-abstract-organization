@@ -7,9 +7,26 @@ export const twoFactorStatusValidator = v.union(v.literal("pending"), v.literal(
 
 export const twoFactorVerificationMethodValidator = v.union(v.literal("passkey"), v.literal("totp"), v.literal("webauthn"));
 
+export const webAuthnAssertionResponseValidator = v.object({
+  clientDataJSON: v.string(),
+  authenticatorData: v.string(),
+  signature: v.string(),
+  userHandle: v.optional(v.string()),
+});
+export type WebAuthnAssertionResponsePayload = Infer<typeof webAuthnAssertionResponseValidator>;
+
+export const webAuthnAssertionValidator = v.object({
+  id: v.string(),
+  rawId: v.optional(v.string()),
+  type: v.literal("public-key"),
+  response: webAuthnAssertionResponseValidator,
+});
+export type WebAuthnAssertionPayload = Infer<typeof webAuthnAssertionValidator>;
+
 export const twoFactorVerificationValidator = v.object({
   method: twoFactorVerificationMethodValidator,
-  proof: v.string(),
+  proof: v.optional(v.string()),
+  assertion: v.optional(webAuthnAssertionValidator),
 });
 export type TwoFactorVerification = Infer<typeof twoFactorVerificationValidator>;
 
@@ -22,6 +39,8 @@ export const twoFactorTables = {
     organization: v.string(),
     /** Stable identifier returned to callers (`tfa_<uuid>`). */
     challengeId: v.string(),
+    /** Cryptographically random 32-byte base64url WebAuthn challenge nonce bound to this challenge. */
+    challengeNonce: v.optional(v.string()),
     /** Deterministic action fingerprint preventing replay across actors, runs, targets, or functions. */
     fingerprint: v.string(),
     actor: twoFactorActorValidator,
@@ -44,6 +63,7 @@ export const twoFactorTables = {
     decidedBy: v.optional(v.string()),
     decidedAt: v.optional(v.number()),
     verificationMethod: v.optional(twoFactorVerificationMethodValidator),
+    verificationCredentialId: v.optional(v.string()),
     verificationProof: v.optional(v.string()),
     consumedAt: v.optional(v.number()),
   })
@@ -72,6 +92,7 @@ export type TwoFactorRuleSummary = Infer<typeof twoFactorRuleSummaryValidator>;
 
 export const twoFactorChallengeSummaryValidator = v.object({
   challengeId: v.string(),
+  challengeNonce: v.string(),
   actor: twoFactorActorValidator,
   requestedBy: v.string(),
   provider: v.string(),
@@ -91,6 +112,7 @@ export const twoFactorChallengeSummaryValidator = v.object({
   decidedBy: v.optional(v.string()),
   decidedAt: v.optional(v.number()),
   verificationMethod: v.optional(twoFactorVerificationMethodValidator),
+  verificationCredentialId: v.optional(v.string()),
   consumedAt: v.optional(v.number()),
 });
 export type TwoFactorChallengeSummary = Infer<typeof twoFactorChallengeSummaryValidator>;
@@ -98,6 +120,7 @@ export type TwoFactorChallengeSummary = Infer<typeof twoFactorChallengeSummaryVa
 export const twoFactorRequiredFields = {
   status: v.literal("two_factor_required"),
   challengeId: v.string(),
+  challengeNonce: v.string(),
   reason: v.string(),
   actor: twoFactorActorValidator,
   provider: v.string(),

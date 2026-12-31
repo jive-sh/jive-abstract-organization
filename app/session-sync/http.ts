@@ -1,7 +1,7 @@
 import { httpActionGeneric, makeFunctionReference, type HttpRouter } from "convex/server";
 import { Option, Predicate, Record, Schema } from "effect";
 import { SESSION_SYNC_PATH, SESSION_SYNC_SECRET_VARIABLE, SESSION_SYNC_SIGNATURE_HEADER, SESSION_SYNC_TIMESTAMP_HEADER, verifySessionSyncPush } from "./crypto";
-import type { SessionSyncEvent } from "./functions";
+import type { SessionSyncEvent, SyncedSessionPayload } from "./functions";
 import { DEFAULT_SESSION_SYNC_MODULE } from "./tables";
 
 const MAX_SYNC_BODY_BYTES = 2 * 1024 * 1024;
@@ -18,12 +18,18 @@ export const SESSION_SYNC_HTTP_DEFAULTS: SessionSyncHttpOptions = {
   now: Date.now,
 };
 
+const SyncedPasskeySchema = Schema.Struct({
+  credentialId: Schema.String.check(Schema.isMinLength(1)),
+  publicKey: Schema.String.check(Schema.isMinLength(1)),
+});
+
 const SyncedSessionSchema = Schema.Struct({
   sessionId: Schema.String.check(Schema.isMinLength(1)),
   accountId: Schema.String.check(Schema.isMinLength(1)),
   orgTokenHash: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
   deviceId: Schema.OptionFromOptionalKey(Schema.String.check(Schema.isMinLength(1))),
   expiresAt: Schema.Number,
+  passkeys: Schema.OptionFromOptionalKey(Schema.Array(SyncedPasskeySchema)),
 });
 
 const PushEnvelopeSchema = Schema.Struct({
@@ -36,6 +42,7 @@ const PushEnvelopeSchema = Schema.Struct({
     Schema.Struct({ kind: Schema.Literal("revokeAccount"), accountId: Schema.String.check(Schema.isMinLength(1)), revokedAt: Schema.Number }),
     Schema.Struct({ kind: Schema.Literal("heartbeat") }),
     Schema.Struct({ kind: Schema.Literal("snapshot"), sessions: Schema.Array(SyncedSessionSchema) }),
+    Schema.Struct({ kind: Schema.Literal("syncPasskeys"), accountId: Schema.String.check(Schema.isMinLength(1)), passkeys: Schema.Array(SyncedPasskeySchema) }),
   ]),
 });
 
@@ -56,12 +63,13 @@ const containsForbiddenAuthClaim = (value: unknown): boolean => {
   return false;
 };
 
-const toWireSession = (session: typeof SyncedSessionSchema.Type) => ({
+const toWireSession = (session: typeof SyncedSessionSchema.Type): SyncedSessionPayload => ({
   sessionId: session.sessionId,
   accountId: session.accountId,
   orgTokenHash: session.orgTokenHash,
   ...Record.getSomes({ deviceId: session.deviceId }),
   expiresAt: session.expiresAt,
+  ...Record.getSomes({ passkeys: Option.map(session.passkeys, (list) => [...list]) }),
 });
 
 const toWireEvent = (event: (typeof PushEnvelopeSchema.Type)["event"]): SessionSyncEvent => {
@@ -76,6 +84,8 @@ const toWireEvent = (event: (typeof PushEnvelopeSchema.Type)["event"]): SessionS
       return { kind: "heartbeat" };
     case "snapshot":
       return { kind: "snapshot", sessions: event.sessions.map(toWireSession) };
+    case "syncPasskeys":
+      return { kind: "syncPasskeys", accountId: event.accountId, passkeys: [...event.passkeys] };
   }
 };
 
