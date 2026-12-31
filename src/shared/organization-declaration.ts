@@ -659,10 +659,10 @@ export interface ResourceTwoFactorRule {
 export type TwoFactorRuleEntry = ResourceTwoFactorRule | ReadonlyArray<ResourceTwoFactorRule>;
 
 const flattenTwoFactorTarget = (target: TwoFactorTarget): ReadonlyArray<ResourceGrantPermission> => {
-  if (!Array.isArray(target)) return [target];
+  if (!isReadonlyArray(target)) return [target];
   const flat: Array<ResourceGrantPermission> = [];
   for (const item of target) {
-    if (Array.isArray(item)) flat.push(...item);
+    if (isReadonlyArray(item)) flat.push(...item);
     else flat.push(item);
   }
   return flat;
@@ -671,7 +671,7 @@ const flattenTwoFactorTarget = (target: TwoFactorTarget): ReadonlyArray<Resource
 const flattenTwoFactorRuleEntries = (entries: ReadonlyArray<TwoFactorRuleEntry>): ReadonlyArray<ResourceTwoFactorRule> => {
   const flat: Array<ResourceTwoFactorRule> = [];
   for (const entry of entries) {
-    if (Array.isArray(entry)) flat.push(...entry);
+    if (isReadonlyArray(entry)) flat.push(...entry);
     else flat.push(entry);
   }
   return flat;
