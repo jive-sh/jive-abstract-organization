@@ -598,6 +598,12 @@ const LAUNCHER = [
     settle: "Mutation",
     launched: "Query",
   }).map(([name, functionType]) => ({ ...prepareExport, identifier: `computeLauncher.js:${name}`, functionType })),
+  // A warm machine calls these two with its own session.
+  ...Object.entries({ renew: "Mutation", waiting: "Query" }).map(([name, functionType]) => ({
+    identifier: `computeLauncher.js:${name}`,
+    functionType,
+    visibility: { kind: "public" },
+  })),
 ];
 const specOf = (functions: ReadonlyArray<object>) => JSON.stringify({ functions });
 const inputs = {
@@ -676,11 +682,27 @@ test("deploy migrates before grants, binds without creating the proof share and 
     { ...declared, functionSpec: specOf(LAUNCHER.filter((fn) => fn.identifier !== "computeLauncher.js:wake")) },
     { ...declared, functionSpec: specOf(LAUNCHER.map((fn) => (fn.identifier === "computeLauncher.js:wake" ? { ...fn, visibility: { kind: "public" } } : fn))) },
     { ...declared, functionSpec: specOf([{ ...prepareExport, visibility: { kind: "public" } }]) },
+    // A launcher without a warm machine's two public functions, or with either one internal.
+    ...["renew", "waiting"].flatMap((name) => [
+      { ...declared, functionSpec: specOf(LAUNCHER.filter((fn) => fn.identifier !== `computeLauncher.js:${name}`)) },
+      {
+        ...declared,
+        functionSpec: specOf(LAUNCHER.map((fn) => (fn.identifier === `computeLauncher.js:${name}` ? { ...fn, visibility: { kind: "internal" } } : fn))),
+      },
+    ]),
   ]) {
     const { calls, exit } = await cliRun(failed);
     expect(Exit.isFailure(exit)).toBe(true);
     expect(ranNames(calls).some((name) => name.startsWith("workflows:"))).toBe(false);
   }
+});
+
+test("a launcher whose renew is internal is refused, naming the public function a warm machine calls", async () => {
+  const internalRenew = LAUNCHER.map((fn) => (fn.identifier === "computeLauncher.js:renew" ? { ...fn, visibility: { kind: "internal" } } : fn));
+  const { exit } = await cliRun({ ...computeRun, functionSpec: specOf(internalRenew) });
+  expect(String(Exit.isFailure(exit) ? Cause.squash(exit.cause) : "deployed")).toContain(
+    "Export computeLauncher:renew as a public Mutation before binding compute.",
+  );
 });
 
 describe("a binding whose provider pins a permission", () => {

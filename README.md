@@ -856,9 +856,13 @@ size or region, or is still creating the share. Retry once the share is ready. R
 
 ### Connect the platform to the app
 
-Keep the module path `computeLauncher.ts` and export the platform's internal functions. Remove the old
-`computeLauncher:launch` entry from the app's cron file. Keep unrelated timers. The platform owns the
-recurring wake and its interval. The app supplies no schedule.
+Keep the module path `computeLauncher.ts` and export the platform's internal functions, and `renew` and
+`waiting` beside them. Those two are public: a machine of a workflow that keeps its machines warm (`keepWarm`,
+`@jive-sh/workflow-platform` 6.2.0) calls them with its own session to renew that session and to watch for
+its next task, and they answer only about that machine's launch. Deployment refuses to bind compute until the
+module exports all nine. An organization without its own `computeLauncher.ts` gets one generated with all of
+them. Remove the old `computeLauncher:launch` entry from the app's cron file. Keep unrelated timers. The
+platform owns the recurring wake and its interval. The app supplies no schedule.
 
 ```ts
 import { componentsGeneric } from "convex/server"
@@ -866,7 +870,7 @@ import { computeLauncherFunctions } from "jive-abstract-organization/app/index.j
 import { connectors, organization } from "./installed"
 import { workflows } from "./installedWorkflows"
 
-export const { prepare, wake, launch, worker, claim, settle, launched } = computeLauncherFunctions({
+export const { prepare, wake, launch, worker, claim, settle, launched, renew, waiting } = computeLauncherFunctions({
   organization, module: "computeLauncher", mount: "computeDigitalOcean", workerModule: "workers",
   maybeWorkerScopedPool: Option.none(), workflows, components: componentsGeneric(), connectors: { organization, installed: connectors },
 })

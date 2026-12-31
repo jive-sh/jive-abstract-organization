@@ -20,7 +20,7 @@
         "nanotar": "0.3.0",
       },
       "devDependencies": {
-        "@jive-sh/workflow-platform": "6.1.0",
+        "@jive-sh/workflow-platform": "6.2.0",
         "@types/bun": "1.4.4",
         "convex": "1.51.0",
         "convex-test": "0.0.76",
@@ -31,7 +31,7 @@
         "typescript": "5.9.3",
       },
       "peerDependencies": {
-        "@jive-sh/workflow-platform": "^6.1.0",
+        "@jive-sh/workflow-platform": "^6.2.0",
         "convex": "^1.51.0",
         "effect": "^4.1.7",
         "typescript": "^5.9.3",
@@ -101,7 +101,7 @@
 
     "@jive-sh/server-client": ["@jive-sh/server-client@0.19.0", "", { "peerDependencies": { "convex": "^1.48.0" } }, "sha512-+PDUseEZV9WGqJVf9jQq+zWPzd3xkHH8+dXsAtx7g0RQoRrkwR8UacSqXm531CtaRpeJWiIYuxC8ua9eCpudvg=="],
 
-    "@jive-sh/workflow-platform": ["@jive-sh/workflow-platform@6.1.0", "", { "dependencies": { "@convex-dev/state-machines": "0.2.1" }, "peerDependencies": { "convex": "^1.51.0", "effect": "^4.1.7", "elkjs": "^0.12.2" }, "optionalPeers": ["elkjs"] }, "sha512-D0ndqd4I7lvew657ld3j0v/jLbkGm8IbdCxF6wLLWE7tgQpTrj1GsigPWOTodndjPM/DsaB2viw812hgeky65w=="],
+    "@jive-sh/workflow-platform": ["@jive-sh/workflow-platform@6.2.0", "", { "dependencies": { "@convex-dev/state-machines": "0.2.1" }, "peerDependencies": { "convex": "^1.51.0", "effect": "^4.1.7", "elkjs": "^0.12.2" }, "optionalPeers": ["elkjs"] }, "sha512-yR2oWQht6GFbe/FFNEsGo6iI1NNJz3Ik8skycsol9pjXofF9kP8t7sZaO5Cr4YbPnfacLcxLzxjsp2XbJLTRng=="],
 
     "@types/bun": ["@types/bun@1.4.4", "", { "dependencies": { "bun-types": "1.4.4" } }, "sha512-9wkRDXUXK124pEnAutE6n/l18j+i9GC5IAHK8TmX/2nlySETmky0OU6yL5U8pW1AoKh++AN9auDCr647BfurjQ=="],
 

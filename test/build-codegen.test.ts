@@ -186,6 +186,16 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/http.ts")).toContain("installExtraHttp(http);");
     expect(contentOf(files, "convex/http.ts")).toContain("compute.workerReportPath");
   });
+
+  test("emits a launcher that also exports renew and waiting, which a warm machine calls with its own session", () => {
+    const files = fileMap({
+      ...baseSpec(),
+      maybeCompute: Option.some({ ...ORGANIZATION_COMPUTE_DEFAULTS, mount: "computeDigitalOcean", system: "digitalocean", launcher: true }),
+    });
+    expect(contentOf(files, "convex/computeLauncher.ts")).toContain(
+      "export const { prepare, wake, launch, worker, claim, settle, launched, renew, waiting } = computeLauncherFunctions({",
+    );
+  });
 });
 
 describe("buildOrganization", () => {

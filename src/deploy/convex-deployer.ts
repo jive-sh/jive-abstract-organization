@@ -256,14 +256,20 @@ const FunctionSpec = Schema.fromJsonString(
   }),
 );
 
+/**
+ * What the launcher module exports before a deploy binds compute: the platform's internal functions, and the two a warm
+ * machine calls with its own session, which are public.
+ */
 const computeExports = [
-  ["prepare", "Mutation"],
-  ["wake", "Mutation"],
-  ["launch", "Action"],
-  ["worker", "Action"],
-  ["claim", "Mutation"],
-  ["settle", "Mutation"],
-  ["launched", "Query"],
+  { name: "prepare", functionType: "Mutation", visibility: "internal" },
+  { name: "wake", functionType: "Mutation", visibility: "internal" },
+  { name: "launch", functionType: "Action", visibility: "internal" },
+  { name: "worker", functionType: "Action", visibility: "internal" },
+  { name: "claim", functionType: "Mutation", visibility: "internal" },
+  { name: "settle", functionType: "Mutation", visibility: "internal" },
+  { name: "launched", functionType: "Query", visibility: "internal" },
+  { name: "renew", functionType: "Mutation", visibility: "public" },
+  { name: "waiting", functionType: "Query", visibility: "public" },
 ] as const;
 
 const requiredMoveExports = [
@@ -514,8 +520,13 @@ export class ConvexCliDeployer implements IConvexDeployer {
         Effect.map((spec) => spec.functions.flatMap((fn) => (fn.functionType === "HttpAction" ? [] : [fn]))),
         Effect.catch(() => pipe(confirmMigrationPlanAbsent({ url: target.url, key }), Effect.as([]))),
       );
+      const exportsAs = (wanted: {
+        readonly identifier: string;
+        readonly functionType: "Query" | "Mutation" | "Action";
+        readonly visibility: "public" | "internal";
+      }) => functions.some((fn) => fn.identifier === wanted.identifier && fn.functionType === wanted.functionType && fn.visibility.kind === wanted.visibility);
       const exportsInternal = (wanted: { readonly identifier: string; readonly functionType: "Query" | "Mutation" | "Action" }) =>
-        functions.some((fn) => fn.identifier === wanted.identifier && fn.functionType === wanted.functionType && fn.visibility.kind === "internal");
+        exportsAs({ ...wanted, visibility: "internal" });
       const prepares = functions.some((fn) => fn.identifier === "computeLauncher.js:prepare");
       if (exportsInternal({ identifier: "keys.js:initialize", functionType: "Action" })) yield* convex(["run", "keys:initialize", "{}"]);
       if (exportsInternal({ identifier: "connectors.js:configurePasskeySigners", functionType: "Action" }))
@@ -589,9 +600,11 @@ export class ConvexCliDeployer implements IConvexDeployer {
         (Option.isNone(maybeProvider) && Option.isSome(binding.immutableId));
       const compute = computeNamedResources.length > 0 || bindings.some(isCompute);
       if (prepares || compute) {
-        for (const [name, functionType] of computeExports) {
-          if (!exportsInternal({ identifier: `computeLauncher.js:${name}`, functionType })) {
-            return yield* Effect.fail(new Error(`Export computeLauncher:${name} as an internal ${functionType} before binding compute.`));
+        for (const { name, functionType, visibility } of computeExports) {
+          if (!exportsAs({ identifier: `computeLauncher.js:${name}`, functionType, visibility })) {
+            return yield* Effect.fail(
+              new Error(`Export computeLauncher:${name} as ${visibility === "public" ? "a public" : "an internal"} ${functionType} before binding compute.`),
+            );
           }
         }
       }
