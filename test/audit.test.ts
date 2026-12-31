@@ -265,6 +265,15 @@ test("audit skips organization domain phases on README-only edits against origin
   expect(forced.output).toContain("Running Convex query scan rules");
 });
 
+const isReachable = async (targetUrl: string): Promise<boolean> => {
+  try {
+    await fetch(targetUrl, { signal: AbortSignal.timeout(1_000) });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 test("audit stops the local Convex backend and cleans up state when test/deploy.local.ts fails", async () => {
   const failingDeploy = mkdtempSync(join(scratch, "failing-deploy-"));
   cpSync(created, failingDeploy, { recursive: true, verbatimSymlinks: true });
@@ -278,7 +287,7 @@ test("audit stops the local Convex backend and cleans up state when test/deploy.
       "",
       'test("records backend url and fails", async () => {',
       `  writeFileSync(${JSON.stringify(recordedUrlFile)}, url);`,
-      '  const response = await fetch(`${url}/instance_name`);',
+      "  const response = await fetch(`${url}/instance_name`);",
       "  expect(response.ok).toBe(true);",
       '  expect("deploy-failed").toBe("ok");',
       "});",
@@ -291,14 +300,7 @@ test("audit stops the local Convex backend and cleans up state when test/deploy.
   expect(result.output).toContain("Local deploy test (test/deploy.local.ts) failed");
   const recordedUrl = readFileSync(recordedUrlFile, "utf8").trim();
   expect(recordedUrl.startsWith("http://127.0.0.1:")).toBe(true);
-  let stillReachable = false;
-  try {
-    await fetch(`${recordedUrl}/instance_name`, { signal: AbortSignal.timeout(1_000) });
-    stillReachable = true;
-  } catch {
-    stillReachable = false;
-  }
-  expect(stillReachable).toBe(false);
+  expect(await isReachable(`${recordedUrl}/instance_name`)).toBe(false);
   expect(existsSync(join(failingDeploy, "dist/.convex"))).toBe(false);
   expect(existsSync(join(failingDeploy, "dist/.env.local"))).toBe(false);
 });

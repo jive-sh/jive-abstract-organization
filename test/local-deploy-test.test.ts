@@ -44,8 +44,9 @@ const makeFakeBackend = (input: { readonly respondToSigterm: boolean; readonly m
       signals.push(signal);
       if (Option.isSome(maybeExitCode)) return;
       if (signal === "SIGTERM" && !input.respondToSigterm) return;
-      maybeExitCode = Option.some(signal === "SIGTERM" ? 0 : 137);
-      resolveExited(maybeExitCode.value);
+      const exitCode = signal === "SIGTERM" ? 0 : 137;
+      maybeExitCode = Option.some(exitCode);
+      resolveExited(exitCode);
     },
   };
   return { processHandle, signals };
@@ -87,7 +88,7 @@ const writeFakeConvexCli = (root: string, options: { readonly failSetup: boolean
         ");",
         "writeFileSync(",
         '  join(process.cwd(), ".env.local"),',
-        '  `CONVEX_DEPLOYMENT=anonymous:anonymous-test\\nCONVEX_URL=http://127.0.0.1:${cloudPort}\\nCONVEX_SITE_URL=http://127.0.0.1:${sitePort}\\n`,',
+        "  `CONVEX_DEPLOYMENT=anonymous:anonymous-test\\nCONVEX_URL=http://127.0.0.1:${cloudPort}\\nCONVEX_SITE_URL=http://127.0.0.1:${sitePort}\\n`,",
         ");",
         'const home = process.env["HOME"] ?? "";',
         'const cacheDir = join(home, ".cache", "convex", "binaries", "0.0.1-test");',
