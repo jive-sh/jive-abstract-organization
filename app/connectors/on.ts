@@ -19,7 +19,7 @@ import { findNamed, readCliState, type CliState } from "./cli-state";
 import { isValidActionName, isValidProviderName, isValidResourceName } from "./cli-tables";
 import { Refused } from "./connection-answers";
 import type { InstalledConnector } from "./inventory";
-import type { RepositoryAccounts } from "./repository-accounts";
+import { findSoleAccount, type RepositoryAccounts } from "./repository-accounts";
 import { resourceFunctionOf } from "./resource-function";
 import { withSingleGrant } from "./single-grant";
 
@@ -150,10 +150,17 @@ export const onFunction = (
     const name = `${repository.owner}/${repository.name}`;
     const maybeBound = findBound(request, state, catalog, { kind: "repository", id, name });
     if (Option.isSome(maybeBound) || Option.isNone(input.maybeRepositoryAccounts)) return maybeBound;
+    const accounts = input.maybeRepositoryAccounts.value;
     const providing = catalog.active.filter((one) => provides(one, request));
+    const mounts = Array.dedupe(providing.map(({ connector }) => connector.mount));
+    // A connector whose repositories can't keep different accounts uses its sole one, which the catalog already lists:
+    // the repository is only remembered, and its accounts aren't read again.
+    if (mounts.some((mount) => !accounts.supportsMultipleAccounts(mount))) await accounts.observeJob(ctx, { repository });
     const pinned: Array<ActiveConnection> = [];
-    for (const mount of Array.dedupe(providing.map(({ connector }) => connector.mount))) {
-      const maybePin = await input.maybeRepositoryAccounts.value.findAccount(ctx, mount, { id, name });
+    for (const mount of mounts) {
+      const maybePin = accounts.supportsMultipleAccounts(mount)
+        ? await accounts.findAccount(ctx, mount, { id, name })
+        : findSoleAccount(catalog.active.filter((one) => one.connector.mount === mount).map(({ componentConnection }) => componentConnection));
       pinned.push(
         ...Array.fromOption(Array.findFirst(providing, (one) => one.connector.mount === mount && Option.contains(maybePin, one.componentConnection))),
       );

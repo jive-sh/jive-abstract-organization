@@ -81,6 +81,9 @@ const repositories = async (ctx: Reader): Promise<ReadonlyArray<Repository>> => 
   return Option.match(findSource(), { onNone: () => known, onSome: (own) => [own, ...known.filter(({ id }) => id !== own.id)] });
 };
 
+/** The account a repository with no saved choice uses: the organization's sole account of a connector, or none while it has several. */
+export const findSoleAccount = (accounts: ReadonlyArray<string>): Option.Option<string> => (accounts.length === 1 ? Array.head(accounts) : Option.none());
+
 /**
  * A saved account stays assigned until an owner changes it, even if it disconnects.
  * An unassigned repository can use a connector's sole account without saving a choice.
@@ -112,16 +115,15 @@ export const repositoryAccountFunctions = (
       onNone: () => Promise.resolve([]),
       onSome: async (query) => Schema.decodeUnknownSync(AttachedConnections)(await ctx.runQuery(query, { organization })).map(({ connection }) => connection),
     });
-  const findOnly = (connections: ReadonlyArray<string>): Option.Option<string> => (connections.length === 1 ? Array.head(connections) : Option.none());
 
   /** A disconnected pin must never fall through to another account on a multi-account connector. */
   const findAccountInUse = async (ctx: Writer, mount: string, repo: Repository): Promise<Option.Option<string>> => {
     if (Option.isNone(findAttachedQuery(mount))) return Option.none();
     await remember(ctx, repo);
     const connections = await attached(ctx, mount);
-    if (!isManagedMount(mount)) return findOnly(connections);
+    if (!isManagedMount(mount)) return findSoleAccount(connections);
     const maybePin = Option.map(await findPin(ctx, mount, repo.id), ({ connection }) => connection);
-    if (Option.isNone(maybePin)) return findOnly(connections);
+    if (Option.isNone(maybePin)) return findSoleAccount(connections);
     return Option.filter(maybePin, (connection) => connections.includes(connection));
   };
 
@@ -170,7 +172,7 @@ export const repositoryAccountFunctions = (
       returns: v.null(),
       handler: async (ctx, { mount, activate }) => {
         if (!isManagedMount(mount)) return answerNull();
-        const maybeOnly = findOnly(await attached(ctx, mount));
+        const maybeOnly = findSoleAccount(await attached(ctx, mount));
         if (Option.isNone(maybeOnly)) return answerNull();
         const maybeSource = findSource();
         if (Option.isSome(maybeSource)) await pinFirst(ctx, { mount, repositoryId: maybeSource.value.id, connection: maybeOnly.value });
@@ -231,7 +233,8 @@ export const repositoryAccountFunctions = (
     /** The component's id of the account a repository uses, for a server action. */
     findAccount: async (ctx: Action, mount: string, repo: Repository): Promise<Option.Option<string>> =>
       Option.fromNullOr(await ctx.runMutation(ensureRef, { mount, ...repo })),
-    observeJob: (ctx: Action, { repository: { id, owner, name } }: PipelineJob) => ctx.runMutation(observeRef, { id, name: `${owner}/${name}` }),
+    observeJob: (ctx: Action, { repository: { id, owner, name } }: Pick<PipelineJob, "repository">) =>
+      ctx.runMutation(observeRef, { id, name: `${owner}/${name}` }),
     reconcileSignIn: (ctx: Action, mount: string, activate: boolean) => ctx.runMutation(reconcileRef, { mount, activate }),
   };
 };

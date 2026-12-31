@@ -408,8 +408,9 @@ Organizations spreading `...connectorCliTables` into `src/convex/schema.ts` and 
 - **Precedence on `on`:**
   1. Explicit `connector` override (`<connector>.<id>` or `<mount>:<id>`),
   2. Organization's declared binding for the calling repository (`connectorRepositoryBindings`, then `repositoryAccounts`
-     pin) or workflow (`connectorRepositoryBindings`, then `resourceBindings`) — failing closed if the bound connection
-     was disconnected,
+     pin; a connector outside `additionalAccountMounts` uses its sole connection as the catalog lists it, and the call
+     only records the repository, so it reads that connector's accounts once) or workflow (`connectorRepositoryBindings`,
+     then `resourceBindings`) — failing closed if the bound connection was disconnected,
   3. Organization's default connector for `<resource-provider>` (`connectorProviderDefaults`, defaulting to the first
      connected connector implementing `<resource-provider>`).
 - **Auth & CI gate invariants:** `connect`, `pollConnect`, `disconnect`, `setProviderDefault`, `clearProviderDefault`,

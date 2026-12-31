@@ -17,6 +17,7 @@ import { CI_HTTP_DEFAULTS, installCiHttp } from "../app/ci-gate/http";
 import { CI_DISCOVER_PATH, CI_ON_PATH, connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import type { InstalledConnector } from "../app/connectors/inventory";
+import { repositoryAccountFunctions, repositoryAccountTables } from "../app/connectors/repository-accounts";
 import { resourceTables } from "@jive-sh/workflow-platform";
 import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
 import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
@@ -139,6 +140,11 @@ export interface Server {
   readonly connectors: Readonly<Record<"github" | "observabilityMaple" | "observabilityDatadog" | "taskBoardJira", Connector>>;
   /** The organization's `dependencies` functions, which add a package: none for an organization without them. */
   readonly maybeDependencies: Option.Option<{ readonly additions: unknown; readonly add: unknown }>;
+  /**
+   * The connectors whose repositories can keep different accounts, for an organization that runs its own
+   * `repositoryAccounts` over its own tables: none for one whose settings answer for them, or that keeps none.
+   */
+  readonly maybeAdditionalAccountMounts: Option.Option<ReadonlyArray<string>>;
   /** The rows the organization's tables hold to begin with, or none for a schema without those tables. */
   readonly maybeRows: Option.Option<Rows>;
 }
@@ -168,6 +174,7 @@ export const SERVER: Server = {
     taskBoardJira: provided("task-board", [resourceType("board", "boards")]),
   },
   maybeDependencies: Option.none(),
+  maybeAdditionalAccountMounts: Option.none(),
   maybeRows: Option.some(NO_ROWS),
 };
 /** The name the organization gave a connection when it was connected. */
@@ -191,7 +198,24 @@ const isTable = (name: string): name is keyof Rows => Predicate.hasProperty(NO_R
 
 export const start = async (server: Server) => {
   const calls: Array<Call> = [];
-  const functions = connectorFunctions({ ...server.settings, organization: ORGANIZATION, installed: server.installed, components: componentsGeneric() });
+  /** Each time a connector's component listed the organization's accounts. */
+  const reads: Array<Call> = [];
+  const maybeAccounts = Option.map(server.maybeAdditionalAccountMounts, (additionalAccountMounts) =>
+    repositoryAccountFunctions({
+      organization: ORGANIZATION,
+      installed: server.installed,
+      components: componentsGeneric(),
+      module: "repositoryAccounts",
+      additionalAccountMounts,
+    }),
+  );
+  const functions = connectorFunctions({
+    ...server.settings,
+    ...Option.match(maybeAccounts, { onNone: () => ({}), onSome: (accounts) => ({ maybeRepositoryAccounts: Option.some(accounts) }) }),
+    organization: ORGANIZATION,
+    installed: server.installed,
+    components: componentsGeneric(),
+  });
   const routes = httpRouter();
   installCiHttp(routes, {
     ...CI_HTTP_DEFAULTS,
@@ -204,6 +228,7 @@ export const start = async (server: Server) => {
     ...sessionSyncTables,
     ...teamTables,
     ...(Option.isSome(server.maybeRows) ? { ...connectorCliTables, ...resourceTables } : {}),
+    ...(Option.isSome(maybeAccounts) ? repositoryAccountTables : {}),
   };
   const app = convexTest(defineSchema(tables), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
@@ -219,6 +244,10 @@ export const start = async (server: Server) => {
         }),
       ),
     "./convex/http.ts": () => Promise.resolve({ default: routes }),
+    ...Option.match(maybeAccounts, {
+      onNone: () => ({}),
+      onSome: (accounts) => ({ "./convex/repositoryAccounts.ts": () => Promise.resolve(accounts) }),
+    }),
     ...Record.getSomes({
       "./convex/dependencies.ts": Option.map(
         server.maybeDependencies,
@@ -260,11 +289,12 @@ export const start = async (server: Server) => {
           types: queryGeneric({ args: {}, handler: () => [...connector.types] }),
           ...answering("schema", connector.maybeSchema),
           ...answering("options", connector.maybeOptions),
-          forOrganization: queryGeneric((_ctx, { organization }: { readonly organization: string }) =>
-            organization === ORGANIZATION
+          forOrganization: queryGeneric((_ctx, { organization }: { readonly organization: string }) => {
+            reads.push({ mount, name: "connection.forOrganization", args: { organization } });
+            return organization === ORGANIZATION
               ? [...connector.accounts, ...added].filter((one) => Predicate.hasProperty(one, "connection") && !ended.has(one.connection))
-              : [],
-          ),
+              : [];
+          }),
           allow: mutationGeneric(recording("allow", () => NULL)),
           ...Object.fromEntries(
             Array.fromOption(signIn.maybeActivate).map((activate) => [
@@ -374,6 +404,6 @@ export const start = async (server: Server) => {
     (await app.run(({ db }) => db.query(table).withIndex("by_creation_time").take(256))).map((row: Readonly<Record<string, unknown>>) =>
       Object.fromEntries(Object.entries(row).filter(([name]) => !["_id", "_creationTime", "createdAt", "updatedAt"].includes(name))),
     );
-  return { functions, app, calls, rowsOf, as, owner: as(Option.some(owner)), member: as(Option.some(member)) };
+  return { functions, app, calls, reads, rowsOf, as, owner: as(Option.some(owner)), member: as(Option.some(member)) };
 };
 export const refusal = (reason: string) => ({ status: "refused", reason });
