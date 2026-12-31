@@ -245,11 +245,212 @@ const formatFieldEntries = (record: Readonly<Record<string, unknown>>): string =
   return `${shown.join(", ")}${suffix}`;
 };
 
+/** Contextual metadata enabling natural human-sentence approval summaries for common resource actions. */
+export interface ActionSummaryContext {
+  readonly functionName: string;
+  readonly actionLabel: string;
+  readonly resourceType: string;
+  readonly resourceTypeLabel: string;
+  readonly targetLabel: string;
+}
+
+/** Input to `summarizeResourceAction`. */
+export interface SummarizeResourceActionInput extends ActionSummaryContext {
+  readonly args: unknown;
+}
+
+const nonEmptyStringField = (record: Readonly<Record<string, unknown>>, keys: ReadonlyArray<string>): Option.Option<string> => {
+  for (const key of keys) {
+    const raw = record[key];
+    if (Predicate.isString(raw)) {
+      const normalized = collapseWhitespace(raw);
+      if (normalized.length > 0) return Option.some(normalized);
+    }
+  }
+  return Option.none();
+};
+
+const numberOrStringField = (record: Readonly<Record<string, unknown>>, keys: ReadonlyArray<string>): Option.Option<string> => {
+  for (const key of keys) {
+    const raw = record[key];
+    if (Predicate.isNumber(raw) && Number.isFinite(raw)) return Option.some(String(raw));
+    if (Predicate.isString(raw)) {
+      const normalized = collapseWhitespace(raw);
+      if (normalized.length > 0) return Option.some(normalized);
+    }
+  }
+  return Option.none();
+};
+
+const omitKeys = (record: Readonly<Record<string, unknown>>, excluded: ReadonlySet<string>): Readonly<Record<string, unknown>> => {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (excluded.has(key)) continue;
+    out[key] = value;
+  }
+  return out;
+};
+
+const humanizeIdentifierLower = (raw: string): string =>
+  raw
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/[-_./]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+
+const stripBranchRefPrefix = (branch: string): string => (branch.startsWith("refs/heads/") ? branch.slice("refs/heads/".length) : branch);
+
+const resourceNoun = (context: ActionSummaryContext): string => {
+  const fromType = humanizeIdentifierLower(context.resourceType);
+  if (fromType.length > 0) return fromType;
+  const fromLabel = collapseWhitespace(context.resourceTypeLabel).toLowerCase();
+  return fromLabel.length > 0 ? fromLabel : "resource";
+};
+
+const maybeSummarizeWithContext = (record: Readonly<Record<string, unknown>>, redactedCount: number, context: ActionSummaryContext): Option.Option<string> => {
+  const fnLower = context.functionName.trim().toLowerCase();
+  const rtLower = context.resourceType.trim().toLowerCase();
+  const redactedSuffix = redactedCount > 0 ? ` (${redactedCount} redacted)` : "";
+  const noun = resourceNoun(context);
+
+  const isPullContext = fnLower.includes("pull") || fnLower.includes("pr") || rtLower.includes("pull");
+  const maybePrNum = numberOrStringField(record, ["pullNumber", "prNumber", "pullRequestNumber", "number"]);
+  if (fnLower.includes("merge") && (isPullContext || Option.isSome(maybePrNum))) {
+    const maybeBase = nonEmptyStringField(record, ["base", "baseBranch", "into", "targetBranch", "branch"]);
+    const maybeTitle = nonEmptyStringField(record, ["commitTitle", "title"]);
+    const maybeMethod = nonEmptyStringField(record, ["mergeMethod", "method"]);
+    const subject = Option.match(maybePrNum, {
+      onNone: () => "Merge pull request",
+      onSome: (num) => `Merge pull request ${truncateText(num, 20)}`,
+    });
+    const intoPart = Option.match(maybeBase, {
+      onNone: () => "",
+      onSome: (base) => ` into ${truncateText(stripBranchRefPrefix(base), 40)}`,
+    });
+    let detailPart = "";
+    if (Option.isSome(maybeMethod) && Option.isSome(maybeTitle)) {
+      detailPart = ` (${truncateText(maybeMethod.value, 16)}: "${truncateText(maybeTitle.value, 50)}")`;
+    } else if (Option.isSome(maybeTitle)) {
+      detailPart = `: "${truncateText(maybeTitle.value, 60)}"`;
+    } else if (Option.isSome(maybeMethod)) {
+      detailPart = ` (${truncateText(maybeMethod.value, 16)})`;
+    }
+    return Option.some(truncateText(`${subject}${intoPart}${detailPart}${redactedSuffix}`, MAX_CHANGE_SUMMARY_LENGTH));
+  }
+
+  const isDeleteVerb = fnLower === "delete" || fnLower === "remove" || fnLower.startsWith("delete") || fnLower.startsWith("remove");
+  const isBranchContext = fnLower.includes("branch") || rtLower.includes("branch");
+  if (isDeleteVerb && isBranchContext) {
+    const maybeBranch = nonEmptyStringField(record, ["branch", "branchName", "ref", "name"]);
+    if (Option.isSome(maybeBranch)) {
+      const branch = truncateText(stripBranchRefPrefix(maybeBranch.value), 60);
+      return Option.some(truncateText(`Delete branch ${branch}${redactedSuffix}`, MAX_CHANGE_SUMMARY_LENGTH));
+    }
+  }
+
+  if (fnLower.includes("create") && isBranchContext) {
+    const maybeBranch = nonEmptyStringField(record, ["branch", "branchName", "ref", "name"]);
+    if (Option.isSome(maybeBranch)) {
+      const branch = truncateText(stripBranchRefPrefix(maybeBranch.value), 60);
+      const maybeFrom = nonEmptyStringField(record, ["from", "base", "baseBranch", "fromBranch", "sha"]);
+      const fromPart = Option.match(maybeFrom, {
+        onNone: () => "",
+        onSome: (from) => ` from ${truncateText(stripBranchRefPrefix(from), 40)}`,
+      });
+      return Option.some(truncateText(`Create branch ${branch}${fromPart}${redactedSuffix}`, MAX_CHANGE_SUMMARY_LENGTH));
+    }
+  }
+
+  if ((fnLower.includes("create") || fnLower.includes("open")) && isPullContext) {
+    const maybeTitle = nonEmptyStringField(record, ["title"]);
+    const maybeHead = nonEmptyStringField(record, ["head", "headBranch", "branch"]);
+    const maybeBase = nonEmptyStringField(record, ["base", "baseBranch"]);
+    const titlePart = Option.match(maybeTitle, {
+      onNone: () => "",
+      onSome: (title) => `: "${truncateText(title, 60)}"`,
+    });
+    const branchPart =
+      Option.isSome(maybeHead) && Option.isSome(maybeBase)
+        ? ` (${truncateText(stripBranchRefPrefix(maybeHead.value), 30)} -> ${truncateText(stripBranchRefPrefix(maybeBase.value), 30)})`
+        : "";
+    if (titlePart.length > 0 || branchPart.length > 0) {
+      return Option.some(truncateText(`Create pull request${titlePart}${branchPart}${redactedSuffix}`, MAX_CHANGE_SUMMARY_LENGTH));
+    }
+  }
+
+  if ((fnLower.includes("create") || fnLower.includes("publish")) && (fnLower.includes("release") || rtLower.includes("release"))) {
+    const maybeTag = nonEmptyStringField(record, ["tagName", "tag", "version", "name"]);
+    const maybeTitle = nonEmptyStringField(record, ["title", "releaseName"]);
+    const verb = fnLower.includes("publish") ? "Publish" : "Create";
+    if (Option.isSome(maybeTag)) {
+      const titlePart = Option.match(maybeTitle, {
+        onNone: () => "",
+        onSome: (title) => (title === maybeTag.value ? "" : `: "${truncateText(title, 60)}"`),
+      });
+      return Option.some(truncateText(`${verb} release ${truncateText(maybeTag.value, 40)}${titlePart}${redactedSuffix}`, MAX_CHANGE_SUMMARY_LENGTH));
+    }
+  }
+
+  const rawChanges = record["changes"];
+  const hasChangesObject = Predicate.isObject(rawChanges) && !Array.isArray(rawChanges);
+  const isUpdateVerb = fnLower === "update" || fnLower.startsWith("update") || fnLower.startsWith("set");
+  if (hasChangesObject || (isUpdateVerb && fnLower.includes("setting"))) {
+    const fields = hasChangesObject ? rawChanges : omitKeys(record, new Set(["id"]));
+    if (Object.keys(fields).length > 0) {
+      return Option.some(truncateText(`Update ${noun} settings: ${formatFieldEntries(fields)}${redactedSuffix}`, MAX_CHANGE_SUMMARY_LENGTH));
+    }
+    if (redactedCount > 0) {
+      return Option.some(truncateText(`Update ${noun} settings${redactedSuffix}`, MAX_CHANGE_SUMMARY_LENGTH));
+    }
+  }
+
+  if (isUpdateVerb) {
+    const fields = omitKeys(record, new Set(["id"]));
+    if (Object.keys(fields).length > 0) {
+      return Option.some(truncateText(`Update ${noun} settings: ${formatFieldEntries(fields)}${redactedSuffix}`, MAX_CHANGE_SUMMARY_LENGTH));
+    }
+    if (redactedCount > 0) {
+      return Option.some(truncateText(`Update ${noun} settings${redactedSuffix}`, MAX_CHANGE_SUMMARY_LENGTH));
+    }
+  }
+
+  if (isDeleteVerb) {
+    const subject = Option.getOrElse(nonEmptyStringField(record, ["name", "id", "path"]), () => context.targetLabel);
+    if (subject.trim().length > 0) {
+      return Option.some(truncateText(`Delete ${noun} ${truncateText(subject, 60)}${redactedSuffix}`, MAX_CHANGE_SUMMARY_LENGTH));
+    }
+  }
+
+  if (fnLower === "create") {
+    const maybeSubject = nonEmptyStringField(record, ["name", "title", "id"]);
+    const rest = omitKeys(record, new Set(["id", "name", "title"]));
+    const prefix = Option.match(maybeSubject, {
+      onNone: () => `Create ${noun}`,
+      onSome: (subject) => `Create ${noun} ${truncateText(subject, 50)}`,
+    });
+    const detail = Object.keys(rest).length > 0 ? `: ${formatFieldEntries(rest)}` : "";
+    return Option.some(truncateText(`${prefix}${detail}${redactedSuffix}`, MAX_CHANGE_SUMMARY_LENGTH));
+  }
+
+  if (fnLower === "run" || fnLower === "deploy" || fnLower === "launch" || fnLower === "trigger") {
+    const verb = fnLower.charAt(0).toUpperCase() + fnLower.slice(1);
+    const rest = omitKeys(record, new Set(["id"]));
+    const detail = Object.keys(rest).length > 0 ? `: ${formatFieldEntries(rest)}` : "";
+    const target = context.targetLabel.trim().length > 0 ? ` ${truncateText(context.targetLabel, 50)}` : "";
+    return Option.some(truncateText(`${verb} ${noun}${target}${detail}${redactedSuffix}`, MAX_CHANGE_SUMMARY_LENGTH));
+  }
+
+  return Option.none();
+};
+
 /**
  * Produces a server-generated, plain-English summary of an action's arguments strictly free of secrets (bounded to
- * <= 200 characters).
+ * <= 200 characters). When `maybeContext` is supplied, common resource actions render natural human sentences while
+ * falling back cleanly to the sanitized argument summary.
  */
-export const summarizeActionArgs = (args: unknown): string => {
+export const summarizeActionArgs = (args: unknown, maybeContext: Option.Option<ActionSummaryContext> = Option.none()): string => {
   const maybeArgs = Option.fromNullishOr(args);
   if (Option.isNone(maybeArgs)) return "No arguments";
   const sanitized = sanitizeValue(maybeArgs.value, 0);
@@ -259,6 +460,11 @@ export const summarizeActionArgs = (args: unknown): string => {
   const record = sanitized.value;
   const maybeCommit = maybeSummarizeCommitShape(record);
   if (Option.isSome(maybeCommit)) return maybeCommit.value;
+
+  if (Option.isSome(maybeContext)) {
+    const maybeContextual = maybeSummarizeWithContext(record, sanitized.redactedCount, maybeContext.value);
+    if (Option.isSome(maybeContextual)) return maybeContextual.value;
+  }
 
   const rawChanges = record["changes"];
   if (Predicate.isObject(rawChanges) && !Array.isArray(rawChanges) && Object.keys(rawChanges).length > 0) {
@@ -281,6 +487,9 @@ export const summarizeActionArgs = (args: unknown): string => {
   const redactedSuffix = sanitized.redactedCount > 0 ? ` (${sanitized.redactedCount} redacted)` : "";
   return truncateText(`${formatFieldEntries(record)}${redactedSuffix}`, MAX_CHANGE_SUMMARY_LENGTH);
 };
+
+/** Produces a contextual, secret-free human sentence summarizing a resource action for 2FA approval screens. */
+export const summarizeResourceAction = (input: SummarizeResourceActionInput): string => summarizeActionArgs(input.args, Option.some(input));
 
 const humanizeIdentifier = (raw: string): string => {
   const spaced = raw

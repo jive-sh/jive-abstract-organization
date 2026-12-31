@@ -135,6 +135,7 @@ export const twoFactorChallengeSummaryValidator = v.object({
   status: twoFactorStatusValidator,
   createdAt: v.number(),
   expiresAt: v.number(),
+  serverNow: v.number(),
   decidedBy: v.optional(v.string()),
   decidedAt: v.optional(v.number()),
   verificationMethod: v.optional(twoFactorVerificationMethodValidator),
