@@ -711,7 +711,7 @@ describe("typed connectors:on client against a convex-test organization", () => 
     });
     expect(calls).toEqual([]);
 
-    await app.mutation(makeFunctionReference<"mutation">("twoFactor:approve"), {
+    await app.action(makeFunctionReference<"action">("twoFactor:approve"), {
       challengeId: gated.challengeId,
       verification: { method: "passkey", proof: "verified-test-proof" },
       sessionToken: ownerToken,
