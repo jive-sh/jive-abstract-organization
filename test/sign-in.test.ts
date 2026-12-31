@@ -568,7 +568,7 @@ describe("an owner's sign-in", () => {
 
   test("passes the connector's inputs, only once they are all there and valid", async () => {
     const server = start(SERVER);
-    for (const inputs of [{}, { account: "a", extra: "b" }, { zone: "acme" }, { account: "a".repeat(2049) }]) {
+    for (const inputs of [{}, { account: "a", extra: "b" }, { zone: "acme" }, { account: "a".repeat(16_385) }]) {
       expect(await server.owner.startSignIn("domainHostCloudflare", { inputs })).toEqual(INVALID_INPUTS);
     }
     expect(server.signsIn()).toEqual([]);
