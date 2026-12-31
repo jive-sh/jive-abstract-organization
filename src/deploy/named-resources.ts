@@ -448,9 +448,7 @@ export function resolveDeploySetupPlan({ namedResources }: Pick<ManifestResource
   if (check !== true) throw new Error(check);
 
   const byName = new Map(namedResources.map((entry) => [entry.name, entry]));
-  const setups = new Map(
-    namedResources.flatMap((entry) => Array.fromOption(entry.setup).map((setup) => [entry.name, { entry, setup }] as const)),
-  );
+  const setups = new Map(namedResources.flatMap((entry) => Array.fromOption(entry.setup).map((setup) => [entry.name, { entry, setup }] as const)));
   // A set keeps the order in which each name first joined it.
   const ordered = new Set<string>();
   const visiting = new Set<string>();
