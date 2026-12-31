@@ -602,38 +602,38 @@ export const ORGANIZATION_EXTENSIONS_DEFAULTS: Omit<OrganizationExtensionsConfig
  */
 export type TwoFactorActor = "human" | "agent";
 
+/** Resource action entry accepted by `require2FA(...)` (from `provider.permissions.<type>.<perm>(target)` or `provider.grant(target, [...])`). */
+export type TwoFactorActionEntry = ResourceGrantPermission | ReadonlyArray<ResourceGrantPermission>;
+
 /**
- * Caller-scope configuration for `require2FA(...)`.
+ * Actor-grouped input for `require2FA(...)`.
  *
  * TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
  */
-export interface TwoFactorRequirementConfig {
-  /** Whether human-initiated resource actions (`connectors:on`, `connectors:call`) require 2FA approval. */
-  readonly human: boolean;
-  /** Whether agent/workflow-initiated resource actions (`workflows:callResource`, `workers:resourceCall`) require 2FA approval. */
-  readonly agent: boolean;
-  // TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
-  /** Optional restriction to specific connector function/operation names (e.g. `["commitSource", "remove"]`); none guards all actions for the permissions. */
+export interface RequireTwoFactorInput {
+  /** Resource provider actions requiring 2FA approval when triggered by a human (`connectors:on`, `connectors:call`). */
+  readonly human: ReadonlyArray<TwoFactorActionEntry>;
+  /** Resource provider actions requiring 2FA approval when triggered by an agent/workflow (`workflows:callResource`, `workers:resourceCall`). */
+  readonly agent: ReadonlyArray<TwoFactorActionEntry>;
+  // TODO(ci-2fa): ci: ReadonlyArray<TwoFactorActionEntry>; (GitHub Actions human approvals / environments)
+  /** Optional restriction to specific connector function/operation names; none guards all actions for the listed permissions. */
   readonly maybeFunctions: Option.Option<ReadonlyArray<string>>;
   /** Optional human-readable description shown on 2FA approval prompts. */
   readonly maybeDescription: Option.Option<string>;
 }
 
 /**
- * Standard defaults for `require2FA(target, { ...REQUIRE_2FA_DEFAULTS, human: true, agent: false })`.
+ * Standard defaults for `require2FA({ ...REQUIRE_2FA_DEFAULTS, human: [...], agent: [...] })`.
  *
  * TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
  */
-export const REQUIRE_2FA_DEFAULTS: TwoFactorRequirementConfig = {
-  human: true,
-  agent: true,
-  // TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
+export const REQUIRE_2FA_DEFAULTS: RequireTwoFactorInput = {
+  human: [],
+  agent: [],
+  // TODO(ci-2fa): ci: [],
   maybeFunctions: Option.none(),
   maybeDescription: Option.none(),
 };
-
-/** Resource action target accepted by `require2FA(...)` (from `provider.permissions.<type>.<perm>(target)` or `provider.grant(target, [...])`). */
-export type TwoFactorTarget = ResourceGrantPermission | ReadonlyArray<ResourceGrantPermission | ReadonlyArray<ResourceGrantPermission>>;
 
 /** A declarative rule requiring 2FA approval before a resource provider action executes. */
 export interface ResourceTwoFactorRule {
@@ -658,12 +658,11 @@ export interface ResourceTwoFactorRule {
 
 export type TwoFactorRuleEntry = ResourceTwoFactorRule | ReadonlyArray<ResourceTwoFactorRule>;
 
-const flattenTwoFactorTarget = (target: TwoFactorTarget): ReadonlyArray<ResourceGrantPermission> => {
-  if (!isReadonlyArray(target)) return [target];
+const flattenTwoFactorActionEntries = (entries: ReadonlyArray<TwoFactorActionEntry>): ReadonlyArray<ResourceGrantPermission> => {
   const flat: Array<ResourceGrantPermission> = [];
-  for (const item of target) {
-    if (isReadonlyArray(item)) flat.push(...item);
-    else flat.push(item);
+  for (const entry of entries) {
+    if (isReadonlyArray(entry)) flat.push(...entry);
+    else flat.push(entry);
   }
   return flat;
 };
@@ -677,16 +676,24 @@ const flattenTwoFactorRuleEntries = (entries: ReadonlyArray<TwoFactorRuleEntry>)
   return flat;
 };
 
+interface TargetPermissionActors {
+  readonly provider: string;
+  readonly resourceType: string;
+  readonly module: string;
+  readonly connectorMount: string;
+  readonly instance: string;
+  readonly maybeImmutableId: Option.Option<string>;
+  maybeResourceName: Option.Option<string>;
+  readonly permissions: Map<string, { human: boolean; agent: boolean }>;
+}
+
 /**
- * Declares that resource provider actions require 2FA approval before executing, configurable per actor (`human` vs
- * `agent`). Pass resource permission grants produced by `provider.permissions.<type>.<perm>(target)` or
+ * Declares resource provider actions that require 2FA approval before executing, grouped by caller category (`human`
+ * vs `agent`). Pass resource permission grants produced by `provider.permissions.<type>.<perm>(target)` or
  * `provider.grant(target, [...])`.
  */
-export const require2FA = (target: TwoFactorTarget, config: TwoFactorRequirementConfig = REQUIRE_2FA_DEFAULTS): ReadonlyArray<ResourceTwoFactorRule> => {
-  if (!config.human && !config.agent) {
-    throw new Error("A 2FA rule must enable at least one of `human` or `agent`.");
-  }
-  const maybeFunctions = Option.map(config.maybeFunctions, (fns): ReadonlyArray<string> => {
+export const require2FA = (input: RequireTwoFactorInput = REQUIRE_2FA_DEFAULTS): ReadonlyArray<ResourceTwoFactorRule> => {
+  const maybeFunctions = Option.map(input.maybeFunctions, (fns): ReadonlyArray<string> => {
     const unique = [...new Set(fns)];
     if (unique.length === 0) {
       throw new Error("`maybeFunctions` in `require2FA(...)` must name at least one function.");
@@ -698,29 +705,91 @@ export const require2FA = (target: TwoFactorTarget, config: TwoFactorRequirement
     }
     return Object.freeze(unique.sort());
   });
-  const grants = mergeResourceGrants(flattenTwoFactorTarget(target));
-  if (grants.length === 0) {
-    throw new Error("`require2FA(...)` requires at least one resource action target.");
+
+  const humanGrants = flattenTwoFactorActionEntries(input.human);
+  const agentGrants = flattenTwoFactorActionEntries(input.agent);
+  if (humanGrants.length === 0 && agentGrants.length === 0) {
+    return Object.freeze([]);
   }
-  return Object.freeze(
-    grants.map((grant) =>
-      Object.freeze({
-        _tag: "ResourceTwoFactorRule" as const,
-        provider: grant.provider,
-        resourceType: grant.resourceType,
-        module: grant.module,
-        connectorMount: grant.connectorMount,
-        instance: grant.instance,
-        maybeImmutableId: grant.maybeImmutableId,
-        maybeResourceName: grant.maybeResourceName,
-        permissions: grant.permissions,
-        maybeFunctions,
-        human: config.human,
-        agent: config.agent,
-        maybeDescription: config.maybeDescription,
-      }),
-    ),
-  );
+
+  const byTarget = new Map<string, TargetPermissionActors>();
+  const recordGrants = (grants: ReadonlyArray<ResourceGrantPermission>, actor: TwoFactorActor): void => {
+    for (const grant of grants) {
+      const immutableId = Option.getOrElse(grant.maybeImmutableId, () => "");
+      const key = JSON.stringify([grant.provider, grant.resourceType, grant.connectorMount, grant.instance, immutableId]);
+      const maybeTarget = Option.fromUndefinedOr(byTarget.get(key));
+      const target: TargetPermissionActors = Option.match(maybeTarget, {
+        onNone: () => {
+          const created: TargetPermissionActors = {
+            provider: grant.provider,
+            resourceType: grant.resourceType,
+            module: grant.module,
+            connectorMount: grant.connectorMount,
+            instance: grant.instance,
+            maybeImmutableId: grant.maybeImmutableId,
+            maybeResourceName: grant.maybeResourceName,
+            permissions: new Map(),
+          };
+          byTarget.set(key, created);
+          return created;
+        },
+        onSome: (existing) => {
+          existing.maybeResourceName = Option.orElse(existing.maybeResourceName, () => grant.maybeResourceName);
+          return existing;
+        },
+      });
+      for (const perm of grant.permissions) {
+        const maybeFlags = Option.fromUndefinedOr(target.permissions.get(perm));
+        if (Option.isNone(maybeFlags)) {
+          target.permissions.set(perm, { human: actor === "human", agent: actor === "agent" });
+        } else {
+          if (actor === "human") maybeFlags.value.human = true;
+          if (actor === "agent") maybeFlags.value.agent = true;
+        }
+      }
+    }
+  };
+
+  recordGrants(humanGrants, "human");
+  recordGrants(agentGrants, "agent");
+
+  const rules: Array<ResourceTwoFactorRule> = [];
+  for (const target of byTarget.values()) {
+    const bothPerms: Array<string> = [];
+    const humanOnlyPerms: Array<string> = [];
+    const agentOnlyPerms: Array<string> = [];
+    for (const [perm, flags] of target.permissions.entries()) {
+      if (flags.human && flags.agent) bothPerms.push(perm);
+      else if (flags.human) humanOnlyPerms.push(perm);
+      else if (flags.agent) agentOnlyPerms.push(perm);
+    }
+    const grouped: ReadonlyArray<{ readonly human: boolean; readonly agent: boolean; readonly perms: ReadonlyArray<string> }> = [
+      { human: true, agent: true, perms: bothPerms },
+      { human: true, agent: false, perms: humanOnlyPerms },
+      { human: false, agent: true, perms: agentOnlyPerms },
+    ];
+    for (const group of grouped) {
+      if (group.perms.length === 0) continue;
+      rules.push(
+        Object.freeze({
+          _tag: "ResourceTwoFactorRule" as const,
+          provider: target.provider,
+          resourceType: target.resourceType,
+          module: target.module,
+          connectorMount: target.connectorMount,
+          instance: target.instance,
+          maybeImmutableId: target.maybeImmutableId,
+          maybeResourceName: target.maybeResourceName,
+          permissions: Object.freeze([...group.perms].sort()),
+          maybeFunctions,
+          human: group.human,
+          agent: group.agent,
+          maybeDescription: input.maybeDescription,
+        }),
+      );
+    }
+  }
+  return Object.freeze(rules);
 };
 
 /** Serializable 2FA policy passed into organization Convex function modules (`connectors`, `workflows`, `twoFactor`). */
@@ -759,7 +828,7 @@ export interface CreateOrganizationInput<
   readonly workflows: Workflows;
   readonly resources: ReadonlyArray<OrganizationResource | OrganizationResourceGroup>;
   readonly teams: ReadonlyArray<TeamDefinition>;
-  readonly twoFactorRules: ReadonlyArray<TwoFactorRuleEntry>;
+  readonly twoFactor: ReadonlyArray<TwoFactorRuleEntry>;
   readonly maybeWorkers: Option.Option<OrganizationWorkersConfig>;
   readonly maybeCompute: Option.Option<OrganizationComputeConfig>;
   readonly maybeRepositoryAccounts: Option.Option<OrganizationRepositoryAccountsConfig>;
@@ -776,7 +845,7 @@ export const ORGANIZATION_DEFAULTS: Omit<CreateOrganizationInput, "name"> = {
   workflows: [],
   resources: [],
   teams: [],
-  twoFactorRules: [],
+  twoFactor: require2FA(REQUIRE_2FA_DEFAULTS),
   maybeWorkers: Option.none(),
   maybeCompute: Option.none(),
   maybeRepositoryAccounts: Option.none(),
@@ -879,7 +948,7 @@ export const createOrganization = <
     }
   }
 
-  const twoFactorPolicy = createTwoFactorPolicy(input.name, input.twoFactorRules);
+  const twoFactorPolicy = createTwoFactorPolicy(input.name, input.twoFactor);
   for (const rule of twoFactorPolicy.rules) {
     if (input.connectors.length > 0 && !connectorMounts.has(rule.connectorMount)) {
       throw new Error(
@@ -1053,7 +1122,7 @@ export const hydrateOrganizationDefinition = (input: {
     workflows: input.workflows,
     resources,
     teams,
-    twoFactorRules,
+    twoFactor: twoFactorRules,
   });
 };
 

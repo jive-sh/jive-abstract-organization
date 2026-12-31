@@ -57,6 +57,7 @@ export {
   type PermissionOf,
   type ProviderLike,
   type ProviderPermissions,
+  type RequireTwoFactorInput,
   type ResourceMetadata,
   type ResourceTarget,
   type ResourceTwoFactorRule,
@@ -64,9 +65,8 @@ export {
   type SerializedTwoFactorRule,
   type TeamDefinition,
   type TeamPolicy,
+  type TwoFactorActionEntry,
   type TwoFactorActor,
   type TwoFactorPolicy,
-  type TwoFactorRequirementConfig,
   type TwoFactorRuleEntry,
-  type TwoFactorTarget,
 } from "./shared/organization-declaration";

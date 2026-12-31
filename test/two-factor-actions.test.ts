@@ -210,7 +210,7 @@ interface RecordedConnectorCall {
   readonly args: Readonly<Record<string, unknown>>;
 }
 
-const makeRuntimeServer = async (twoFactorRules: ReadonlyArray<TwoFactorRuleEntry>) => {
+const makeRuntimeServer = async (twoFactor: ReadonlyArray<TwoFactorRuleEntry>) => {
   const executedCalls: Array<RecordedConnectorCall> = [];
   const orgDef = createOrganization({
     ...ORGANIZATION_DEFAULTS,
@@ -219,7 +219,7 @@ const makeRuntimeServer = async (twoFactorRules: ReadonlyArray<TwoFactorRuleEntr
     workflows: [reviewWorkflow],
     resources: [coreRepos],
     teams: [engineering],
-    twoFactorRules,
+    twoFactor,
   });
 
   const teamsApi = teamFunctions({
@@ -475,23 +475,40 @@ const makeRuntimeServer = async (twoFactorRules: ReadonlyArray<TwoFactorRuleEntr
 };
 
 describe("declarative require2FA IaC, validation, policy evaluation, and serialization", () => {
-  test("declares 2FA rules on resource provider targets, flattens groups, merges grants, and supports human vs agent config", () => {
+  test("declares actor-grouped 2FA rules, merges shared permissions cleanly, and returns [] for empty defaults", () => {
     expect(REQUIRE_2FA_DEFAULTS).toEqual({
-      human: true,
-      agent: true,
+      human: [],
+      agent: [],
       maybeFunctions: Option.none(),
       maybeDescription: Option.none(),
     });
+    expect(require2FA(REQUIRE_2FA_DEFAULTS)).toEqual([]);
+    expect(require2FA()).toEqual([]);
 
-    const rules = require2FA([git.permissions.repository["write-source"](coreRepos), computeProvider.permissions.worker.run(workerPool)], {
+    const critical = [git.permissions.repository.administer(coreRepos), computeProvider.permissions.worker.run(workerPool)];
+    const merged = require2FA({
       ...REQUIRE_2FA_DEFAULTS,
-      human: true,
-      agent: false,
-      maybeDescription: Option.some("Confirm source writes and compute runs"),
+      human: [...critical],
+      agent: [...critical, git.permissions.repository["write-source"](apiRepo)],
+      maybeDescription: Option.some("Confirm critical actions"),
     });
-    expect(rules).toHaveLength(3);
-    expect(Array.head(rules)).toEqual(
-      Option.some({
+    expect(merged).toEqual([
+      {
+        _tag: "ResourceTwoFactorRule",
+        provider: "git-host",
+        resourceType: "repository",
+        module: "repositories",
+        connectorMount: "github",
+        instance: "acme/api",
+        maybeImmutableId: Option.none(),
+        maybeResourceName: Option.some("apiRepo"),
+        permissions: ["administer"],
+        maybeFunctions: Option.none(),
+        human: true,
+        agent: true,
+        maybeDescription: Option.some("Confirm critical actions"),
+      },
+      {
         _tag: "ResourceTwoFactorRule",
         provider: "git-host",
         resourceType: "repository",
@@ -502,48 +519,156 @@ describe("declarative require2FA IaC, validation, policy evaluation, and seriali
         maybeResourceName: Option.some("apiRepo"),
         permissions: ["write-source"],
         maybeFunctions: Option.none(),
+        human: false,
+        agent: true,
+        maybeDescription: Option.some("Confirm critical actions"),
+      },
+      {
+        _tag: "ResourceTwoFactorRule",
+        provider: "git-host",
+        resourceType: "repository",
+        module: "repositories",
+        connectorMount: "github",
+        instance: "acme/web",
+        maybeImmutableId: Option.none(),
+        maybeResourceName: Option.some("webRepo"),
+        permissions: ["administer"],
+        maybeFunctions: Option.none(),
         human: true,
-        agent: false,
-        maybeDescription: Option.some("Confirm source writes and compute runs"),
-      }),
-    );
+        agent: true,
+        maybeDescription: Option.some("Confirm critical actions"),
+      },
+      {
+        _tag: "ResourceTwoFactorRule",
+        provider: "compute",
+        resourceType: "worker",
+        module: "workers",
+        connectorMount: "computeDigitalOcean",
+        instance: "default-pool",
+        maybeImmutableId: Option.none(),
+        maybeResourceName: Option.some("defaultPool"),
+        permissions: ["run"],
+        maybeFunctions: Option.none(),
+        human: true,
+        agent: true,
+        maybeDescription: Option.some("Confirm critical actions"),
+      },
+    ]);
 
-    const fnRestricted = require2FA(git.grant(apiRepo, ["write-source", "administer"]), {
+    const mergedPolicy = createTwoFactorPolicy(ORGANIZATION, merged);
+    expect(
+      requiresTwoFactor(mergedPolicy, {
+        actor: "human",
+        provider: "git-host",
+        resourceType: "repository",
+        connectorMount: "github",
+        instance: "acme/api",
+        permission: "administer",
+        maybeFunction: Option.some("update"),
+      }),
+    ).toBe(true);
+    expect(
+      requiresTwoFactor(mergedPolicy, {
+        actor: "human",
+        provider: "git-host",
+        resourceType: "repository",
+        connectorMount: "github",
+        instance: "acme/api",
+        permission: "write-source",
+        maybeFunction: Option.some("commitSource"),
+      }),
+    ).toBe(false);
+    expect(
+      requiresTwoFactor(mergedPolicy, {
+        actor: "agent",
+        provider: "git-host",
+        resourceType: "repository",
+        connectorMount: "github",
+        instance: "acme/api",
+        permission: "write-source",
+        maybeFunction: Option.some("commitSource"),
+      }),
+    ).toBe(true);
+
+    const fnRestricted = require2FA({
       ...REQUIRE_2FA_DEFAULTS,
-      human: false,
-      agent: true,
+      agent: [git.grant(apiRepo, ["write-source", "administer"])],
       maybeFunctions: Option.some(["remove", "commitSource", "commitSource"]),
     });
     expect(fnRestricted).toHaveLength(1);
     const maybeFirstRestricted = Array.head(fnRestricted);
     expect(Option.map(maybeFirstRestricted, (rule) => rule.permissions)).toEqual(Option.some(["administer", "write-source"]));
     expect(Option.flatMap(maybeFirstRestricted, (rule) => rule.maybeFunctions)).toEqual(Option.some(["commitSource", "remove"]));
+    expect(Option.map(maybeFirstRestricted, (rule) => ({ human: rule.human, agent: rule.agent }))).toEqual(Option.some({ human: false, agent: true }));
+
+    const composedOrg = createOrganization({
+      ...ORGANIZATION_DEFAULTS,
+      name: ORGANIZATION,
+      connectors: [github],
+      resources: [coreRepos],
+      twoFactor: [
+        require2FA({
+          ...REQUIRE_2FA_DEFAULTS,
+          human: [git.permissions.repository["write-source"](apiRepo)],
+          maybeDescription: Option.some("Human push approval"),
+        }),
+        require2FA({
+          ...REQUIRE_2FA_DEFAULTS,
+          agent: [git.permissions.repository.administer(coreRepos)],
+          maybeFunctions: Option.some(["remove"]),
+          maybeDescription: Option.some("Agent repo deletion approval"),
+        }),
+      ],
+    });
+    expect(composedOrg.twoFactorRules).toHaveLength(3);
   });
 
-  test("validates require2FA inputs, uninstalled connector mounts, and validateOrganizationDefinition", () => {
+  test("validates require2FA inputs, uninstalled connector mounts, createTwoFactorPolicy, and validateOrganizationDefinition", () => {
     expect(() =>
-      require2FA(git.permissions.repository["write-source"](apiRepo), {
+      require2FA({
         ...REQUIRE_2FA_DEFAULTS,
-        human: false,
-        agent: false,
-      }),
-    ).toThrow(/at least one of `human` or `agent`/);
-
-    expect(() => require2FA([])).toThrow(/at least one resource action target/);
-
-    expect(() =>
-      require2FA(git.permissions.repository["write-source"](apiRepo), {
-        ...REQUIRE_2FA_DEFAULTS,
+        agent: [git.permissions.repository["write-source"](apiRepo)],
         maybeFunctions: Option.some([]),
       }),
     ).toThrow(/must name at least one function/);
+
+    expect(() =>
+      require2FA({
+        ...REQUIRE_2FA_DEFAULTS,
+        human: [git.permissions.repository["write-source"](apiRepo)],
+        maybeFunctions: Option.some([" commitSource "]),
+      }),
+    ).toThrow(/Invalid function name/);
+
+    expect(() =>
+      createTwoFactorPolicy(ORGANIZATION, [
+        {
+          _tag: "ResourceTwoFactorRule",
+          provider: "git-host",
+          resourceType: "repository",
+          module: "repositories",
+          connectorMount: "github",
+          instance: "acme/api",
+          maybeImmutableId: Option.none(),
+          maybeResourceName: Option.none(),
+          permissions: ["write-source"],
+          maybeFunctions: Option.none(),
+          human: false,
+          agent: false,
+          maybeDescription: Option.none(),
+        },
+      ]),
+    ).toThrow(/at least one of `human` or `agent`/);
 
     expect(() =>
       createOrganization({
         ...ORGANIZATION_DEFAULTS,
         name: ORGANIZATION,
         connectors: [doCompute],
-        twoFactorRules: [require2FA(git.permissions.repository["write-source"](apiRepo))],
+        twoFactor: require2FA({
+          ...REQUIRE_2FA_DEFAULTS,
+          human: [git.permissions.repository["write-source"](apiRepo)],
+        }),
       }),
     ).toThrow(/not installed/);
 
@@ -565,15 +690,13 @@ describe("declarative require2FA IaC, validation, policy evaluation, and seriali
   test("evaluates requiresTwoFactor purely across actors, permissions, instances, wildcards, and function filters", () => {
     const allRepos = git.resource("repository", { connector: github, id: "*" });
     const policy = createTwoFactorPolicy(ORGANIZATION, [
-      require2FA(git.permissions.repository["write-source"](apiRepo), {
+      require2FA({
         ...REQUIRE_2FA_DEFAULTS,
-        human: true,
-        agent: false,
+        human: [git.permissions.repository["write-source"](apiRepo)],
       }),
-      require2FA(git.permissions.repository.administer(allRepos), {
+      require2FA({
         ...REQUIRE_2FA_DEFAULTS,
-        human: false,
-        agent: true,
+        agent: [git.permissions.repository.administer(allRepos)],
         maybeFunctions: Option.some(["remove"]),
       }),
     ]);
@@ -744,15 +867,14 @@ describe("declarative require2FA IaC, validation, policy evaluation, and seriali
 });
 
 describe("runtime 2FA enforcement across human (connectors:on / connectors:call) and agent (workflows:callResource)", () => {
-  test("human: true, agent: false blocks human actions until 2FA approved while allowing agent actions", async () => {
-    const { t, fns, executedCalls, connectionId, aliceToken, bobToken } = await makeRuntimeServer([
-      require2FA(git.permissions.repository["write-source"](apiRepo), {
+  test("human-only require2FA blocks human actions until 2FA approved while allowing agent actions", async () => {
+    const { t, fns, executedCalls, connectionId, aliceToken, bobToken } = await makeRuntimeServer(
+      require2FA({
         ...REQUIRE_2FA_DEFAULTS,
-        human: true,
-        agent: false,
+        human: [git.permissions.repository["write-source"](apiRepo)],
         maybeDescription: Option.some("Human source push requires 2FA"),
       }),
-    ]);
+    );
 
     // Unrelated read action succeeds immediately for human.
     const readRes = await t.action(fns.connectors.on, {
@@ -896,14 +1018,13 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
     expect(executedCalls).toHaveLength(5);
   });
 
-  test("human: false, agent: true blocks agent actions until a human with authority approves while allowing human actions", async () => {
-    const { t, fns, executedCalls, ownerToken, aliceToken } = await makeRuntimeServer([
-      require2FA(git.permissions.repository["write-source"](apiRepo), {
+  test("agent-only require2FA blocks agent actions until a human with authority approves while allowing human actions", async () => {
+    const { t, fns, executedCalls, ownerToken, aliceToken } = await makeRuntimeServer(
+      require2FA({
         ...REQUIRE_2FA_DEFAULTS,
-        human: false,
-        agent: true,
+        agent: [git.permissions.repository["write-source"](apiRepo)],
       }),
-    ]);
+    );
 
     // Human action succeeds immediately because human: false.
     const humanRes = await t.action(fns.connectors.on, {
@@ -1004,8 +1125,15 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
     expect(nextBlocked.challengeId).not.toBe(challenge.challengeId);
   });
 
-  test("human: true, agent: true blocks both actors and honors denial", async () => {
-    const { t, fns, executedCalls, ownerToken, aliceToken } = await makeRuntimeServer([require2FA(git.permissions.repository["write-source"](apiRepo))]);
+  test("shared human and agent require2FA blocks both actors and honors denial", async () => {
+    const critical = [git.permissions.repository["write-source"](apiRepo)];
+    const { t, fns, executedCalls, ownerToken, aliceToken } = await makeRuntimeServer(
+      require2FA({
+        ...REQUIRE_2FA_DEFAULTS,
+        human: [...critical],
+        agent: [...critical],
+      }),
+    );
 
     const humanChallenge = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
       await t.action(fns.connectors.on, {
@@ -1065,8 +1193,8 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
     expect(executedCalls).toHaveLength(1);
   });
 
-  test("twoFactorRules: [] leaves both human and agent resource actions unchanged", async () => {
-    const { t, fns, executedCalls, connectionId, aliceToken } = await makeRuntimeServer([]);
+  test("empty require2FA(REQUIRE_2FA_DEFAULTS) leaves both human and agent resource actions unchanged", async () => {
+    const { t, fns, executedCalls, connectionId, aliceToken } = await makeRuntimeServer(require2FA(REQUIRE_2FA_DEFAULTS));
 
     const onRes = await t.action(fns.connectors.on, {
       provider: "git-host",

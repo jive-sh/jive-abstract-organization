@@ -49,8 +49,8 @@ export default organizationDefinition;
 ### Declarative 2FA on resource provider actions (`require2FA`, 0.90.0+)
 
 Organizations can guard sensitive resource provider actions with 2FA approval directly in `src/index.ts` using
-`require2FA(...)` and `twoFactorRules` on `createOrganization(...)`, configuring `human` and `agent` enforcement
-independently:
+`require2FA(...)` and `twoFactor` on `createOrganization(...)`, grouping protected actions by caller (`human` and
+`agent`):
 
 ```ts
 import { Option } from "effect";
@@ -72,29 +72,24 @@ const git = resourceProvider(gitHost);
 const apiRepo = git.resource("repository", { connector: github, id: "acme/api" });
 const coreRepos = resourceGroup("core-repos", [apiRepo]);
 
+const critical = [git.permissions.repository.administer(coreRepos)];
+
 export const organizationDefinition = createOrganization({
   ...ORGANIZATION_DEFAULTS,
   name: "my-org",
   connectors: [github],
   resources: [coreRepos],
-  twoFactorRules: [
-    // Require 2FA for both humans and agents on source writes to core repositories:
-    require2FA(git.permissions.repository["write-source"](coreRepos), {
-      ...REQUIRE_2FA_DEFAULTS,
-      human: true,
-      agent: true,
-      maybeDescription: Option.some("Confirm source writes to core repositories"),
-    }),
-    // Or restrict to specific operations / one actor category:
-    require2FA(git.permissions.repository.administer(coreRepos), {
-      ...REQUIRE_2FA_DEFAULTS,
-      human: false,
-      agent: true,
-      maybeFunctions: Option.some(["remove"]),
-    }),
-  ],
+  twoFactor: require2FA({
+    ...REQUIRE_2FA_DEFAULTS,
+    human: [...critical],
+    agent: [...critical, git.permissions.repository["write-source"](coreRepos)],
+    maybeDescription: Option.some("Confirm protected operations on core repositories"),
+  }),
 });
 ```
+
+Multiple `require2FA(...)` calls can also be composed as an array (`twoFactor: [require2FA(...), require2FA(...)]`)
+when different rules need distinct `maybeFunctions` filters or `maybeDescription` messages.
 
 - **Human actions** (`connectors:on`, `connectors:call`): when a matching rule has `human: true`, calls without a
   fresh approved challenge fail closed with `{ status: "two_factor_required", challengeId, ... }` and record a pending
@@ -104,9 +99,10 @@ export const organizationDefinition = createOrganization({
   fail closed with `{ status: "two_factor_required", challengeId, ... }` until an authorized human approves the pending
   challenge via `twoFactor:approve`; retrying the same call then consumes the approval and proceeds.
 - **CI actions**: left as a `TODO(ci-2fa)` (expected to integrate with GitHub Actions human approvals / environments).
-- Organizations with `twoFactorRules: []` (the default) experience no behavioral change. `jive-organization cicd build`
-  automatically emits `convex/twoFactor.ts`, includes `twoFactorTables` in `convex/schema.ts`, and wires
-  `twoFactorAuth(organizationDefinition.twoFactorPolicy)` into `connectors` and `workflows`.
+- Organizations with the default `twoFactor: require2FA(REQUIRE_2FA_DEFAULTS)` (`[]`) experience no behavioral change.
+  `jive-organization cicd build` automatically emits `convex/twoFactor.ts`, includes `twoFactorTables` in
+  `convex/schema.ts`, and wires `twoFactorAuth(organizationDefinition.twoFactorPolicy)` into `connectors` and
+  `workflows`.
 
 ## Upgrading to 0.83.0
 

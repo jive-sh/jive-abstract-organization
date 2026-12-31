@@ -2,13 +2,13 @@ export {
   REQUIRE_2FA_DEFAULTS,
   createTwoFactorPolicy,
   require2FA,
+  type RequireTwoFactorInput,
   type ResourceTwoFactorRule,
   type SerializedTwoFactorRule,
+  type TwoFactorActionEntry,
   type TwoFactorActor,
   type TwoFactorPolicy,
-  type TwoFactorRequirementConfig,
   type TwoFactorRuleEntry,
-  type TwoFactorTarget,
 } from "../../src/shared/organization-declaration";
 export {
   DEFAULT_TWO_FACTOR_CHALLENGE_TTL_MS,
