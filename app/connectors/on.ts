@@ -29,6 +29,7 @@ const STANDARD_CRUD_ACTIONS: ReadonlySet<string> = new Set(["create", "get", "li
 const CICD_TELEMETRY_NAMESPACE = "cicd";
 const CICD_TELEMETRY_PERMISSION = "ingest";
 const CI_TELEMETRY_HOLDER_PREFIX = "ci-telemetry";
+const CicdNamespaceArgs = Schema.Struct({ id: Schema.Literal(CICD_TELEMETRY_NAMESPACE) });
 
 /**
  * Whether a `connectors:on` call is a verified CI job of this organization emitting low-cardinality CI/CD metrics
@@ -229,6 +230,18 @@ export const onFunction = (
       return refused("Expected valid provider, resource, and action names.");
     if (Option.isSome(maybeWorkflow) && who.caller.kind !== "person") return refused("CI jobs may not specify a workflow scope.");
     if (Option.exists(maybeWorkflow, ({ length }) => length === 0 || length > 200)) return refused("Expected a valid workflow name.");
+
+    // Temporarily pause CI metric ingestion until connectors stop managing authorization in Convex (Refs #59).
+    if (
+      (who.caller.kind === "job" || who.caller.kind === "ci-job") &&
+      Option.isNone(request.maybeConnector) &&
+      provider === OBSERVABILITY_PROVIDER &&
+      resource === OBSERVABILITY_METRIC_RESOURCE &&
+      request.action === OBSERVABILITY_INGEST_BATCH_ACTION &&
+      Option.isSome(Schema.decodeUnknownOption(CicdNamespaceArgs)(request.args))
+    ) {
+      return refused("CI metric telemetry is temporarily paused.");
+    }
 
     const chosen = await choose(ctx, request, who.caller);
     if (Result.isFailure(chosen)) return refused(chosen.failure);
