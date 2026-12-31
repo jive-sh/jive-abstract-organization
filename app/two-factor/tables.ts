@@ -1,7 +1,13 @@
 import { defineTable, type DataModelFromSchemaDefinition, type SchemaDefinition } from "convex/server";
 import { v, type Infer } from "convex/values";
+import {
+  twoFactorActorValidator,
+  twoFactorRequiredFields,
+  twoFactorRequiredValidator,
+  type TwoFactorRequiredResponse,
+} from "../../src/shared/two-factor-required";
 
-export const twoFactorActorValidator = v.union(v.literal("human"), v.literal("agent"));
+export { twoFactorActorValidator, twoFactorRequiredFields, twoFactorRequiredValidator, type TwoFactorRequiredResponse };
 
 export const twoFactorStatusValidator = v.union(v.literal("pending"), v.literal("approved"), v.literal("denied"), v.literal("consumed"), v.literal("expired"));
 
@@ -137,29 +143,3 @@ export const twoFactorChallengeSummaryValidator = v.object({
   consumedAt: v.optional(v.number()),
 });
 export type TwoFactorChallengeSummary = Infer<typeof twoFactorChallengeSummaryValidator>;
-
-export const twoFactorRequiredFields = {
-  status: v.literal("two_factor_required"),
-  challengeId: v.string(),
-  challengeNonce: v.string(),
-  webAuthnChallenge: v.optional(v.string()),
-  argsHash: v.string(),
-  reason: v.string(),
-  actor: twoFactorActorValidator,
-  provider: v.string(),
-  resourceType: v.string(),
-  connectorMount: v.string(),
-  instance: v.string(),
-  permission: v.string(),
-  functionName: v.string(),
-  changeSummary: v.string(),
-  actionLabel: v.string(),
-  resourceTypeLabel: v.string(),
-  targetLabel: v.string(),
-  deviceId: v.optional(v.string()),
-  expiresAt: v.number(),
-  description: v.optional(v.string()),
-};
-
-export const twoFactorRequiredValidator = v.object(twoFactorRequiredFields);
-export type TwoFactorRequiredResponse = Infer<typeof twoFactorRequiredValidator>;

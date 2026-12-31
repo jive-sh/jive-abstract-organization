@@ -1,17 +1,18 @@
 import type { CallerCredential } from "../callers";
 import { OBSERVABILITY_INGEST_BATCH_ACTION, OBSERVABILITY_METRIC_RESOURCE, OBSERVABILITY_PROVIDER } from "@jive-sh/workflow-platform";
 import { actionGeneric, type ActionBuilder, type GenericActionCtx, type GenericDataModel } from "convex/server";
-import { v, type Infer } from "convex/values";
 import { Array, Option, Order, pipe, Record, Result, Schema } from "effect";
+import {
+  onActionArgsValidator,
+  onResultValidator,
+  resolvedConnectionValidator,
+  type OnActionArgs,
+  type OnResult,
+  type ResolvedConnection,
+} from "../../src/shared/connectors-on";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { isMissingGrantRefusal, teamHoldersForConnector, type TeamAuthSettings } from "../teams/index";
-import {
-  enforceKnownActionTwoFactor,
-  extractInstanceFromArgs,
-  permissionForSchemaAction,
-  twoFactorRequiredFields,
-  type TwoFactorSettings,
-} from "../two-factor/index";
+import { enforceKnownActionTwoFactor, extractInstanceFromArgs, permissionForSchemaAction, type TwoFactorSettings } from "../two-factor/index";
 import { readCatalog, type ActiveConnection, type Catalog } from "./catalog";
 import { cliCallerOf, type CliCaller } from "./cli-caller";
 import { findNamed, readCliState, type CliState } from "./cli-state";
@@ -50,33 +51,7 @@ const isCiTelemetryIngest = (input: {
   input.action === OBSERVABILITY_INGEST_BATCH_ACTION &&
   Option.contains(Record.get(input.args, "id"), CICD_TELEMETRY_NAMESPACE);
 
-export const resolvedConnectionValidator = v.object({
-  ref: v.string(),
-  connector: v.string(),
-  id: v.string(),
-  mount: v.string(),
-  connectionId: v.string(),
-  source: v.union(v.literal("explicit"), v.literal("binding"), v.literal("default")),
-});
-export type ResolvedConnection = Infer<typeof resolvedConnectionValidator>;
-
-export const onResultValidator = v.union(
-  v.object({
-    status: v.literal("answered"),
-    connection: resolvedConnectionValidator,
-    result: v.any(),
-  }),
-  v.object({
-    status: v.literal("refused"),
-    reason: v.string(),
-    connection: v.optional(resolvedConnectionValidator),
-  }),
-  v.object({
-    ...twoFactorRequiredFields,
-    connection: resolvedConnectionValidator,
-  }),
-);
-export type OnResult = Infer<typeof onResultValidator>;
+export { onActionArgsValidator, onResultValidator, resolvedConnectionValidator, type OnActionArgs, type OnResult, type ResolvedConnection };
 
 /** One action asked for on a provider's resource type, whichever connection it runs on. */
 export interface OnRequest {
@@ -363,16 +338,7 @@ export const onFunction = (
   return {
     dispatchOn,
     on: action({
-      args: {
-        provider: v.string(),
-        resource: v.string(),
-        action: v.string(),
-        connector: v.optional(v.string()),
-        workflow: v.optional(v.string()),
-        args: v.optional(v.any()),
-        twoFactorApprovalId: v.optional(v.string()),
-        sessionToken: v.string(),
-      },
+      args: onActionArgsValidator.fields,
       returns: onResultValidator,
       handler: async (ctx, asked): Promise<OnResult> =>
         await dispatchOn(ctx, {
