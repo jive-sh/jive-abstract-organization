@@ -248,14 +248,57 @@ test("audit skips organization domain phases on README-only edits against origin
   const skipped = await audit(scoped);
   expect({ exitCode: skipped.exitCode, output: skipped.exitCode === 0 ? "" : skipped.output }).toEqual({ exitCode: 0, output: "" });
   expect(skipped.output).toContain('Skipping lint extension "convex-scans": no matching affected files');
+  expect(skipped.output).toContain('Skipping audit phase "duplicate-abstracts": no matching changed files');
   expect(skipped.output).toContain('Skipping audit phase "generated-convex-typecheck": no matching affected files');
   expect(skipped.output).toContain('Skipping audit phase "organization-definition": no matching affected files');
 
   const forced = await audit(scoped, {}, ["--all"]);
   expect({ exitCode: forced.exitCode, output: forced.exitCode === 0 ? "" : forced.output }).toEqual({ exitCode: 0, output: "" });
+  expect(forced.output).not.toContain('Skipping audit phase "duplicate-abstracts"');
   expect(forced.output).not.toContain('Skipping audit phase "organization-definition"');
   expect(forced.output).not.toContain('Skipping audit phase "generated-convex-typecheck"');
   expect(forced.output).toContain("Running Convex query scan rules");
+});
+
+test("audit passes with a single copy of each Jive abstract in bun.lock and fails when a nested duplicate abstract is present", async () => {
+  const org = mkdtempSync(join(scratch, "dup-abstracts-"));
+  cpSync(created, org, { recursive: true, verbatimSymlinks: true });
+  const git = (args: ReadonlyArray<string>) =>
+    run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args], org);
+
+  const singleLock = `{
+    "lockfileVersion": 2,
+    "packages": {
+      "jive-abstract-organization": ["jive-abstract-organization@0.98.0", "", {}, "sha512-org"],
+      "jive-abstract-connector": ["jive-abstract-connector@0.32.0", "", {}, "sha512-conn"],
+      "jive-abstract-connector-linux-x64": ["jive-abstract-connector@0.32.0-latest-linux-x64", "", { "os": "linux", "cpu": "x64" }, "sha512-bin"],
+      "ws": ["ws@8.21.0", "", {}, "sha512-ws1"],
+      "@effect/platform-node-shared/ws": ["ws@8.23.1", "", {}, "sha512-ws2"],
+    },
+  }\n`;
+  writeFileSync(join(org, "bun.lock"), singleLock);
+  expect((await git(["add", "--all"])).exitCode).toBe(0);
+  expect((await git(["commit", "--quiet", "-m", "initial"])).exitCode).toBe(0);
+  expect((await git(["update-ref", "refs/remotes/origin/main", "HEAD"])).exitCode).toBe(0);
+
+  const passing = await audit(org, {}, ["--all"]);
+  expect({ exitCode: passing.exitCode, output: passing.exitCode === 0 ? "" : passing.output }).toEqual({ exitCode: 0, output: "" });
+
+  const duplicateLock = `{
+    "lockfileVersion": 2,
+    "packages": {
+      "jive-abstract-organization": ["jive-abstract-organization@0.98.0", "", {}, "sha512-org"],
+      "jive-abstract-connector": ["jive-abstract-connector@0.32.0", "", {}, "sha512-conn"],
+      "jive-connector-convex/jive-abstract-connector": ["jive-abstract-connector@0.28.0", "", {}, "sha512-nested"],
+    },
+  }\n`;
+  writeFileSync(join(org, "bun.lock"), duplicateLock);
+
+  const failing = await audit(org);
+  expect(failing.exitCode).toBe(1);
+  expect(failing.output).toContain("jive-abstract-connector");
+  expect(failing.output).toContain("0.32.0 (top-level in bun.lock)");
+  expect(failing.output).toContain("0.28.0 (nested under jive-connector-convex in bun.lock)");
 });
 
 test("dev writes package.schema.json matching cicd build byte-for-byte", async () => {
