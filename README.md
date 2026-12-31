@@ -419,6 +419,53 @@ Organizations spreading `...connectorCliTables` into `src/convex/schema.ts` and 
   gated solely by `pipelineJobOf`, and `pull_request_target`, `schedule`, self-hosted runners,
   other-org repositories, non-shared workflows, and tokens older than one hour are always refused.
 
+### Typed client for `connectors:on` (0.100.0+)
+
+Daemons, CLIs (such as `@jive-sh/jive` and `jive-daemon` consumers), and apps can invoke an organization's
+`connectors:on` action without hand-writing `makeFunctionReference("connectors:on")`, argument shapes, or response
+codecs by importing the shared client contract from `jive-abstract-organization/app/connectors/on-client.js` (zero
+server-runtime or Node/Bun imports — also re-exported from the package root `jive-abstract-organization` and
+`jive-abstract-organization/app/index.js`):
+
+```ts
+import { Option } from "effect";
+import { CONNECTOR_ACTION_CALL_DEFAULTS, createConnectorsOnClient } from "jive-abstract-organization/app/connectors/on-client.js";
+
+// Works with ConvexHttpClient, convex-test, or any proxy implementing { action(ref, args) }
+const connectors = createConnectorsOnClient(convexClient);
+
+const outcome = await connectors.on({
+  ...CONNECTOR_ACTION_CALL_DEFAULTS,
+  provider: "classifier",
+  resource: "classifier",
+  action: "classify",
+  maybeArgs: Option.some({ id: "skill-routing", text }),
+  sessionToken,
+});
+
+if (outcome.status === "answered") {
+  // outcome.connection, outcome.result
+} else if (outcome.status === "two_factor_required") {
+  // outcome.challengeId, outcome.challengeNonce, outcome.webAuthnChallenge, outcome.connection
+} else {
+  // outcome.reason, outcome.connection (Option<ResolvedConnection>)
+}
+```
+
+Exported symbols (sharing the exact `onActionArgsValidator` and `onResultValidator` used by `app/connectors/on.ts` so
+server and client stay in lockstep):
+
+- `DEFAULT_CONNECTORS_MODULE` (`"connectors"`), `CONNECTORS_ON_ACTION` (`"connectors:on"`), `connectorsOn`, and
+  `connectorsOnReference(module?)` returning a typed `FunctionReference<"action", "public", OnActionArgs, OnResult>`.
+- Convex validators and types: `onActionArgsFields`, `onActionArgsValidator` (`OnActionArgs`),
+  `resolvedConnectionValidator` (`ResolvedConnection`), `onResultValidator` (`OnResult`), and
+  `twoFactorRequiredValidator` (`TwoFactorRequiredResponse`).
+- Effect `Schema` codecs: `OnActionArgsSchema`, `OnResultSchema` (`OnAnsweredResultSchema`, `OnRefusedResultSchema`,
+  `OnTwoFactorRequiredResultSchema`), `ResolvedConnectionSchema`, `TwoFactorRequiredSchema`, and `encodeOnActionArgs`.
+- Runner helpers: `invokeConnectorAction(runner, call, options?)` and `createConnectorsOnClient(runner, options?)`
+  accepting any `ConnectorsOnRunner` (`{ action(reference, args): Promise<unknown> }`) alongside
+  `CONNECTOR_ACTION_CALL_DEFAULTS` and `CONNECTORS_ON_CLIENT_DEFAULTS`.
+
 An owner connects a connector from the Jive app's Connectors page through `startSignIn` and `pollSignIn`, which run the
 connector's own device sign-in inside its component. The sign-in serves this organization, with a reach in the
 connector's own names: a connection's reach names parts of its connector's resource ids (`jive-abstract-connector`).

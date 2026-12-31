@@ -223,7 +223,43 @@ export {
 } from "./connectors/cli";
 export { connectResultValidator, type ConnectResult } from "./connectors/connect";
 export { type InstallConnectorOutcome } from "./connectors/missing-connector";
-export { onResultValidator, resolvedConnectionValidator, type OnResult, type ResolvedConnection } from "./connectors/on";
+export {
+  CONNECTORS_ON_ACTION,
+  CONNECTORS_ON_CLIENT_DEFAULTS,
+  CONNECTOR_ACTION_CALL_DEFAULTS,
+  OnActionArgsSchema,
+  OnAnsweredResultSchema,
+  OnRefusedResultSchema,
+  OnResultSchema,
+  OnTwoFactorRequiredResultSchema,
+  ResolvedConnectionSchema,
+  ResolvedConnectionSourceSchema,
+  TwoFactorActorSchema,
+  TwoFactorRequiredSchema,
+  connectorsOn,
+  connectorsOnReference,
+  createConnectorsOnClient,
+  encodeOnActionArgs,
+  invokeConnectorAction,
+  onActionArgsFields,
+  onActionArgsValidator,
+  onResultValidator,
+  resolvedConnectionValidator,
+  type ConnectorActionCall,
+  type ConnectorsOnClient,
+  type ConnectorsOnClientOptions,
+  type ConnectorsOnReference,
+  type ConnectorsOnRunner,
+  type DecodedOnActionArgs,
+  type DecodedOnAnsweredResult,
+  type DecodedOnRefusedResult,
+  type DecodedOnResult,
+  type DecodedOnTwoFactorRequiredResult,
+  type DecodedTwoFactorRequired,
+  type OnActionArgs,
+  type OnResult,
+  type ResolvedConnection,
+} from "./connectors/on-client";
 export { connectionMoveTables } from "./connectors/connection-moves";
 export {
   importPendingHandoffResultValidator,
