@@ -125,6 +125,10 @@ interface Server {
   readonly present: object;
   /** Optional live `connection.options` handlers keyed by mount. */
   readonly optionsByMount: Readonly<Record<string, () => unknown>>;
+  /** Optional live `connection.setupSteps` handlers keyed by mount. */
+  readonly setupStepsByMount: Readonly<Record<string, () => unknown>>;
+  /** Optional live `connection.schema` handlers keyed by mount. */
+  readonly schemaByMount: Readonly<Record<string, () => unknown>>;
 }
 const SERVER: Server = {
   installed: [GITHUB, DIGITALOCEAN, CLOUDFLARE, JIRA],
@@ -135,6 +139,8 @@ const SERVER: Server = {
   poll: { status: "pending", pollAfterMs: 7000 },
   present: started,
   optionsByMount: {},
+  setupStepsByMount: {},
+  schemaByMount: {},
 };
 
 const start = (server: Server) => {
@@ -181,8 +187,14 @@ const start = (server: Server) => {
           forOrganization: queryGeneric((_ctx, { organization }: { readonly organization: string }) =>
             mount === "gitHostGithub" && organization === ORGANIZATION ? server.githubAccounts : [],
           ),
-          schema: queryGeneric({ args: {}, handler: () => [repositorySchema] }),
+          schema: queryGeneric({
+            args: {},
+            handler: () => Option.match(Record.get(server.schemaByMount, mount), { onNone: () => [repositorySchema], onSome: (handler) => handler() }),
+          }),
           ...Object.fromEntries(Array.fromOption(Record.get(server.optionsByMount, mount)).map((handler) => ["options", queryGeneric({ args: {}, handler })])),
+          ...Object.fromEntries(
+            Array.fromOption(Record.get(server.setupStepsByMount, mount)).map((handler) => ["setupSteps", queryGeneric({ args: {}, handler })]),
+          ),
           request: queryGeneric(answering("request", server.request)),
           connect: actionGeneric(answering("connect", server.connect)),
         }),
@@ -289,11 +301,31 @@ describe("the organization's connectors, grouped", () => {
                 description: "Connect with the default sign-in method.",
                 inputs: [],
                 steps: [{ kind: "device-code" }, { kind: "done" }],
+                flatSteps: [
+                  { id: "connection-type", kind: "connection-type", title: "Choose connection type", doneTitle: "Connection type" },
+                  { id: "sign-in-code", kind: "sign-in-code", title: "Copy sign-in code", doneTitle: "Copied sign-in code" },
+                  { id: "sign-in-approve", kind: "sign-in-approve", title: "Approve in GitHub", doneTitle: "Signed in to GitHub" },
+                ],
               },
             ],
             resourceTypes: ["organization", "repository"],
             resourcePermissions: [],
-            connections: [{ connectionId: "gitHostGithub:g1", accountName: "alex-gh", resources: NULL, enabled: [repository], usedBy: [], usedByItems: [] }],
+            connections: [
+              {
+                connectionId: "gitHostGithub:g1",
+                canonicalId: "account.1",
+                accountName: "alex-gh",
+                resources: NULL,
+                enabled: [repository],
+                usedBy: [],
+                usedByItems: [],
+                flatSteps: [
+                  { id: "connection-type", kind: "connection-type", title: "Choose connection type", doneTitle: "Connection type" },
+                  { id: "sign-in-code", kind: "sign-in-code", title: "Copy sign-in code", doneTitle: "Copied sign-in code" },
+                  { id: "sign-in-approve", kind: "sign-in-approve", title: "Approve in GitHub", doneTitle: "Signed in to GitHub" },
+                ],
+              },
+            ],
           },
         ],
       },
@@ -412,6 +444,262 @@ describe("the organization's connectors, grouped", () => {
               connectHosts: ["app"],
               connect: NULL,
               connectOptions: [{ id: "live-app", label: "Live App", description: "From connection.options", ...zone }],
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  test("attaches flatSteps, canonicalId, permissionCapabilities, and neededBy for 0.34 connectors", async () => {
+    const liveOptions = [
+      {
+        id: "personal-account",
+        label: "Personal account",
+        description: "Personal OAuth",
+        canonicalType: "personal-account",
+        signInHost: "github.com",
+        inputs: [],
+        steps: [{ kind: "device-code" }, { kind: "done" }],
+        setupSteps: [{ _tag: "OrganizationSshKey", step: "ssh-key", host: "github.com", canAutomate: true, methods: ["personal-account"] }],
+      },
+      {
+        id: "jive-app",
+        label: "Jive GitHub App",
+        description: "GitHub App install",
+        canonicalType: "github-app",
+        signInHost: "github.com",
+        deviceCodeHasUserCode: false,
+        inputs: [],
+        steps: [{ kind: "device-code" }, { kind: "done" }],
+      },
+    ];
+    const capabilities = { read: ["Read repository contents"] };
+    const groups = await start({
+      ...SERVER,
+      installed: [{ ...GITHUB, requestedResources: true }],
+      optionsByMount: { gitHostGithub: () => liveOptions },
+      schemaByMount: {
+        gitHostGithub: () => [
+          {
+            provider: "git-host",
+            resourceTypes: [
+              {
+                name: "repository",
+                label: "Repositories",
+                description: "Git repositories",
+                permissions: ["read"],
+                permissionCapabilities: capabilities,
+              },
+            ],
+          },
+        ],
+      },
+      githubAccounts: [
+        {
+          connection: "g1",
+          account: { id: "42", name: "alex-gh" },
+          method: "personal-account",
+          resources: [repository],
+          setup: [
+            {
+              _tag: "OrganizationSshKey",
+              step: "ssh-key",
+              keyTitle: "Jive",
+              instructions: "Add key",
+              sshPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest",
+              canAutomate: true,
+            },
+          ],
+        },
+        {
+          connection: "g2",
+          account: { id: "9900", name: "jive-sh" },
+          method: "jive-app",
+          resources: [repository],
+        },
+      ],
+    }).owner.groups();
+
+    expect(groups).toMatchObject({
+      categories: [
+        {
+          kind: "git-host",
+          connectors: [
+            {
+              mount: "gitHostGithub",
+              resourcePermissions: [
+                {
+                  ...repositoryPermission,
+                  permissionCapabilities: capabilities,
+                  neededBy: { workflows: [], repositories: ["Organization repository"] },
+                },
+              ],
+              connectOptions: [
+                {
+                  id: "personal-account",
+                  canonicalType: "personal-account",
+                  signInHost: "github.com",
+                  flatSteps: [
+                    { id: "connection-type", kind: "connection-type", title: "Choose connection type", doneTitle: "Connection type" },
+                    { id: "permissions", kind: "permissions", title: "Choose permissions", doneTitle: "Permissions" },
+                    { id: "sign-in-code", kind: "sign-in-code", title: "Copy sign-in code", doneTitle: "Copied sign-in code" },
+                    { id: "sign-in-approve", kind: "sign-in-approve", title: "Approve at github.com", doneTitle: "Signed in at github.com" },
+                    {
+                      id: "ssh-key",
+                      kind: "ssh-key",
+                      title: "Set up SSH keys (1-click)",
+                      doneTitle: "SSH keys configured",
+                      setupStep: "ssh-key",
+                      canAutomate: true,
+                    },
+                  ],
+                },
+                {
+                  id: "jive-app",
+                  canonicalType: "github-app",
+                  signInHost: "github.com",
+                  deviceCodeHasUserCode: false,
+                  flatSteps: [
+                    { id: "connection-type", kind: "connection-type", title: "Choose connection type", doneTitle: "Connection type" },
+                    { id: "permissions", kind: "permissions", title: "Choose permissions", doneTitle: "Permissions" },
+                    { id: "sign-in-approve", kind: "sign-in-approve", title: "Sign in at github.com", doneTitle: "Signed in at github.com" },
+                  ],
+                },
+              ],
+              connections: [
+                {
+                  connectionId: "gitHostGithub:g1",
+                  canonicalId: "personal-account.42",
+                  flatSteps: [
+                    { id: "connection-type", kind: "connection-type", title: "Choose connection type", doneTitle: "Connection type" },
+                    { id: "permissions", kind: "permissions", title: "Choose permissions", doneTitle: "Permissions" },
+                    { id: "sign-in-code", kind: "sign-in-code", title: "Copy sign-in code", doneTitle: "Copied sign-in code" },
+                    { id: "sign-in-approve", kind: "sign-in-approve", title: "Approve at github.com", doneTitle: "Signed in at github.com" },
+                    {
+                      id: "ssh-key",
+                      kind: "ssh-key",
+                      title: "Set up SSH keys (1-click)",
+                      doneTitle: "SSH keys configured",
+                      setupStep: "ssh-key",
+                      canAutomate: true,
+                    },
+                  ],
+                },
+                {
+                  connectionId: "gitHostGithub:g2",
+                  canonicalId: "github-app.9900",
+                  flatSteps: [
+                    { id: "connection-type", kind: "connection-type", title: "Choose connection type", doneTitle: "Connection type" },
+                    { id: "permissions", kind: "permissions", title: "Choose permissions", doneTitle: "Permissions" },
+                    { id: "sign-in-approve", kind: "sign-in-approve", title: "Sign in at github.com", doneTitle: "Signed in at github.com" },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  test("synthesizes passkey flatSteps from identity.passkeySites and omits permissionCapabilities for pre-0.34 connectors", async () => {
+    const legacyPasskey: InstalledConnector = {
+      ...GITHUB,
+      requestedResources: true,
+      identity: { ...GITHUB.identity, passkeySites: ["github.com"] },
+    };
+    const groups = await start({
+      ...SERVER,
+      installed: [legacyPasskey],
+      githubAccounts: [{ connection: "g1", account: { name: "alex-gh" }, resources: [repository] }],
+    }).owner.groups();
+
+    expect(groups).toMatchObject({
+      categories: [
+        {
+          connectors: [
+            {
+              resourcePermissions: [
+                {
+                  ...repositoryPermission,
+                  neededBy: { workflows: [], repositories: ["Organization repository"] },
+                },
+              ],
+              connectOptions: [
+                {
+                  id: "default",
+                  flatSteps: [
+                    { id: "connection-type", kind: "connection-type" },
+                    { id: "permissions", kind: "permissions" },
+                    { id: "sign-in-code", kind: "sign-in-code" },
+                    { id: "sign-in-approve", kind: "sign-in-approve" },
+                    { id: "passkey:provider", kind: "passkey-provider", setupStep: "passkey", rpId: "github.com" },
+                    { id: "passkey:register", kind: "passkey-register", setupStep: "passkey", rpId: "github.com" },
+                    { id: "passkey:verify", kind: "passkey-verify", setupStep: "passkey", rpId: "github.com" },
+                  ],
+                },
+              ],
+              connections: [
+                {
+                  connectionId: "gitHostGithub:g1",
+                  canonicalId: "account.alex-gh",
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(groups).not.toHaveProperty("categories.0.connectors.0.resourcePermissions.0.permissionCapabilities");
+  });
+
+  test("filters connection.setupSteps by option method when options do not inline setupSteps", async () => {
+    const multiGithub: InstalledConnector = {
+      ...GITHUB,
+      identity: {
+        ...GITHUB.identity,
+        signIn: {
+          _tag: "Options",
+          options: [
+            { id: "personal-account", label: "Personal account", description: "Personal OAuth", declaration: device },
+            { id: "jive-app", label: "Jive GitHub App", description: "GitHub App install", declaration: device },
+          ],
+        },
+      },
+    };
+    const groups = await start({
+      ...SERVER,
+      installed: [multiGithub],
+      setupStepsByMount: {
+        gitHostGithub: () => [{ _tag: "OrganizationSshKey", step: "ssh-key", methods: ["personal-account"] }],
+      },
+    }).owner.groups();
+
+    expect(groups).toMatchObject({
+      categories: [
+        {
+          connectors: [
+            {
+              connectOptions: [
+                {
+                  id: "personal-account",
+                  flatSteps: [
+                    { id: "connection-type", kind: "connection-type" },
+                    { id: "sign-in-code", kind: "sign-in-code" },
+                    { id: "sign-in-approve", kind: "sign-in-approve" },
+                    { id: "ssh-key", kind: "ssh-key", title: "Add SSH keys", setupStep: "ssh-key" },
+                  ],
+                },
+                {
+                  id: "jive-app",
+                  flatSteps: [
+                    { id: "connection-type", kind: "connection-type" },
+                    { id: "sign-in-code", kind: "sign-in-code" },
+                    { id: "sign-in-approve", kind: "sign-in-approve" },
+                  ],
+                },
+              ],
             },
           ],
         },

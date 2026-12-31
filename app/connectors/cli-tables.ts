@@ -1,6 +1,7 @@
 import { defineTable, type DataModelFromSchemaDefinition, type SchemaDefinition } from "convex/server";
 import { v, type Infer } from "convex/values";
 import { Option } from "effect";
+import { neededByValidator } from "./usage";
 
 /** Default Convex module name exporting `connectorFunctions` (matches `src/template/src/convex/connectors.ts`). */
 export { DEFAULT_CONNECTORS_MODULE } from "../../src/shared/connectors-on";
@@ -60,6 +61,7 @@ export const serializedResourceTypeValidator = v.object({
   label: v.string(),
   description: v.string(),
   permissions: v.array(v.string()),
+  permissionCapabilities: v.optional(v.record(v.string(), v.array(v.string()))),
   requires: v.object({
     create: v.string(),
     get: v.string(),
@@ -75,6 +77,7 @@ export const serializedResourceTypeValidator = v.object({
   setup: v.optional(serializedSetupValidator),
   operations: v.array(serializedOperationValidator),
   neededFor: v.optional(v.array(v.string())),
+  neededBy: v.optional(neededByValidator),
 });
 export type SerializedResourceType = Infer<typeof serializedResourceTypeValidator>;
 

@@ -3,6 +3,7 @@ import { v, type Infer } from "convex/values";
 import { Array, Option } from "effect";
 import { ORGANIZATION_REQUIRED_RESOURCES } from "../required-resources";
 import type { SourceRepository } from "../dependencies/source-repository";
+import type { OrganizationResource } from "../teams/index";
 import type { InstalledConnector } from "./inventory";
 import type { Repository } from "./repository-accounts";
 
@@ -65,6 +66,110 @@ export const neededForByResource = (input: {
     });
 };
 
+export const neededByValidator = v.object({
+  workflows: v.array(v.string()),
+  repositories: v.array(v.string()),
+});
+export type NeededBy = Infer<typeof neededByValidator>;
+
+const repositorySlug = /^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/;
+
+/**
+ * Derives structured consumer lists (`workflows` and `repositories`) needing each `{ provider, resourceType }` pair
+ * across the organization, optionally scoped to a specific connector `mount` for IaC-declared repositories.
+ */
+export const neededByResource = (input: {
+  readonly workflows: ReadonlyArray<OrganizationWorkflow>;
+  readonly workflowResourceBindings: ReadonlyArray<{
+    readonly workflow: string;
+    readonly provider: string;
+    readonly type: string;
+  }>;
+  readonly cliBindings: ReadonlyArray<{
+    readonly scopeKind: "repository" | "workflow";
+    readonly scopeId: string;
+    readonly provider: string;
+    readonly maybeResource: Option.Option<string>;
+  }>;
+  readonly declaredResources: ReadonlyArray<OrganizationResource>;
+  readonly knownRepositories: ReadonlyArray<Repository>;
+  readonly repositoryAccounts: ReadonlyArray<{
+    readonly id: string;
+    readonly name: string;
+  }>;
+  readonly maybeSourceRepository: Option.Option<SourceRepository>;
+}) => {
+  const workflowsByKey = new Map<string, Set<string>>();
+  const recordWorkflow = (provider: string, resourceType: string, workflow: string) => {
+    const key = resourceKey(provider, resourceType);
+    const bucket = Option.getOrElse(Option.fromUndefinedOr(workflowsByKey.get(key)), () => new Set<string>());
+    bucket.add(workflow);
+    workflowsByKey.set(key, bucket);
+  };
+
+  for (const workflow of input.workflows) {
+    for (const declared of Object.values(Option.getOrElse(Option.fromUndefinedOr(workflow.graph.resources), () => ({})))) {
+      recordWorkflow(declared.provider, declared.type, workflow.name);
+    }
+  }
+  for (const binding of input.workflowResourceBindings) {
+    recordWorkflow(binding.provider, binding.type, binding.workflow);
+  }
+
+  const { maybeSourceRepository } = input;
+  const isSourceRepoScope = (scopeId: string): boolean =>
+    Option.exists(maybeSourceRepository, (source) => scopeId === source.immutableId || scopeId.toLowerCase() === source.id.toLowerCase());
+  const repositories = [...input.repositoryAccounts, ...input.knownRepositories];
+  const byId = new Map(repositories.map(({ id, name }) => [id, name]));
+  const byName = new Map(repositories.map(({ name }) => [name.toLowerCase(), name]));
+  const resolveRepositoryScope = (scopeId: string): Option.Option<string> => {
+    if (Option.isSome(maybeSourceRepository) && isSourceRepoScope(scopeId)) {
+      return Option.some(maybeSourceRepository.value.id);
+    }
+    const maybeName = Option.orElse(Option.fromUndefinedOr(byId.get(scopeId)), () => Option.fromUndefinedOr(byName.get(scopeId.toLowerCase())));
+    if (Option.isSome(maybeName)) return maybeName;
+    return repositorySlug.test(scopeId) ? Option.some(scopeId) : Option.none();
+  };
+
+  return (provider: string, resourceType: string, maybeMount: Option.Option<string> = Option.none()): NeededBy => {
+    const workflowNames = new Set(Option.getOrElse(Option.fromUndefinedOr(workflowsByKey.get(resourceKey(provider, resourceType))), () => new Set<string>()));
+    const repositoryNames = new Map<string, string>();
+    const recordRepository = (name: string) => {
+      const key = name.toLowerCase();
+      if (!repositoryNames.has(key)) repositoryNames.set(key, name);
+    };
+
+    for (const required of ORGANIZATION_REQUIRED_RESOURCES) {
+      if (required.provider !== provider || required.type !== resourceType) continue;
+      recordRepository(required.deploysServer && Option.isSome(maybeSourceRepository) ? maybeSourceRepository.value.id : requiredResourceLabel(required));
+    }
+
+    if (provider === "git-host" && resourceType === "repository") {
+      for (const resource of input.declaredResources) {
+        if (resource.provider !== "git-host" || resource.resourceType !== "repository" || resource.id === "*") continue;
+        if (Option.isSome(maybeMount) && resource.connector.mount !== maybeMount.value) continue;
+        recordRepository(resource.id);
+      }
+    }
+
+    for (const binding of input.cliBindings) {
+      if (binding.provider !== provider) continue;
+      if (Option.isSome(binding.maybeResource) && binding.maybeResource.value !== resourceType) continue;
+      if (binding.scopeKind === "workflow") {
+        workflowNames.add(binding.scopeId);
+      } else {
+        const maybeResolved = resolveRepositoryScope(binding.scopeId);
+        if (Option.isSome(maybeResolved)) recordRepository(maybeResolved.value);
+      }
+    }
+
+    return {
+      workflows: [...workflowNames].sort((a, b) => a.localeCompare(b)),
+      repositories: [...repositoryNames.values()].sort((a, b) => a.localeCompare(b)),
+    };
+  };
+};
+
 export interface ConnectionUsageTarget {
   readonly mount: string;
   readonly connectionId: string;
@@ -92,8 +197,6 @@ export const usedByItem = v.union(
   }),
 );
 export type UsedByItem = Readonly<Infer<typeof usedByItem>>;
-
-const repositorySlug = /^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/;
 
 interface ConnectionBindings {
   readonly installed: ReadonlyArray<InstalledConnector>;

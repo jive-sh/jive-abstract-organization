@@ -3,8 +3,10 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { TaskSchema, Workflow, type OrganizationWorkflow } from "@jive-sh/workflow-platform";
 import { makeFunctionReference } from "convex/server";
 import { Option, Schema } from "effect";
+import { gitHost } from "jive-resource-provider-git-host";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims";
 import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE } from "../app/dependencies/source-repository";
+import { connector, RESOURCE_METADATA_DEFAULTS, resourceProvider } from "../app/teams/index";
 import { GITHUB_OWNER_ID, NULL, ORGANIZATION, owner } from "./callers";
 import { account, GITHUB, MAPLE, NO_ROWS, resourceType, SERVER, start, type Server } from "./connector-server";
 
@@ -200,11 +202,13 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
                   provider: "git-host",
                   resourceType: "repository",
                   neededFor: ["Organization repository", "codeReview", "skillRefinement"],
+                  neededBy: { workflows: ["codeReview", "skillRefinement"], repositories: ["jive-sh/organization"] },
                 },
                 {
                   provider: "static-site-host",
                   resourceType: "site",
                   neededFor: [],
+                  neededBy: { workflows: [], repositories: [] },
                 },
               ],
               connections: [
@@ -244,11 +248,13 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
                   provider: "observability",
                   resourceType: "monitor",
                   neededFor: [],
+                  neededBy: { workflows: [], repositories: [] },
                 },
                 {
                   provider: "observability",
                   resourceType: "metric",
                   neededFor: ["skillRefinement"],
+                  neededBy: { workflows: ["skillRefinement"], repositories: [] },
                 },
               ],
               connections: [
@@ -277,12 +283,13 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
                 {
                   name: "repository",
                   neededFor: ["Organization repository", "codeReview", "skillRefinement"],
+                  neededBy: { workflows: ["codeReview", "skillRefinement"], repositories: ["jive-sh/organization"] },
                 },
               ],
             },
             {
               provider: "static-site-host",
-              resourceTypes: [{ name: "site", neededFor: [] }],
+              resourceTypes: [{ name: "site", neededFor: [], neededBy: { workflows: [], repositories: [] } }],
             },
           ],
           connections: [
@@ -299,8 +306,8 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
             {
               provider: "observability",
               resourceTypes: [
-                { name: "monitor", neededFor: [] },
-                { name: "metric", neededFor: ["skillRefinement"] },
+                { name: "monitor", neededFor: [], neededBy: { workflows: [], repositories: [] } },
+                { name: "metric", neededFor: ["skillRefinement"], neededBy: { workflows: ["skillRefinement"], repositories: [] } },
               ],
             },
           ],
@@ -498,11 +505,10 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
       },
     };
     const running = await start(server);
-    expect(
-      await running.app.query(makeFunctionReference<"query">("connectors:groups"), {
-        sessionToken: await seedSyncedCallerToken(running.app.run, owner, owner.organization),
-      }),
-    ).toMatchObject({
+    const groups = await running.app.query(makeFunctionReference<"query">("connectors:groups"), {
+      sessionToken: await seedSyncedCallerToken(running.app.run, owner, owner.organization),
+    });
+    expect(groups).toMatchObject({
       categories: [
         {
           kind: "git-host",
@@ -516,6 +522,7 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
                   description: "",
                   permissions: ["read", "write"],
                   neededFor: ["Organization repository"],
+                  neededBy: { workflows: [], repositories: ["Organization repository"] },
                 },
               ],
             },
@@ -523,5 +530,146 @@ describe("neededFor and usedBy on connectors:groups and connectors:discover", ()
         },
       ],
     });
+    expect(groups).not.toHaveProperty("categories.0.connectors.0.resourcePermissions.0.permissionCapabilities");
+  });
+
+  test("populates neededBy from declaredResources and CLI bindings, and forwards permissionCapabilities on groups and discover", async () => {
+    process.env[SOURCE_REPOSITORY_VARIABLE] = "jive-sh/organization";
+    process.env[SOURCE_REPOSITORY_ID_VARIABLE] = "9901";
+
+    const githubConnector = connector(GITHUB);
+    const git = resourceProvider(gitHost);
+    const docsRepo = git.resource("repository", { connector: githubConnector, id: "jive-sh/docs" }, RESOURCE_METADATA_DEFAULTS);
+    const wildcardRepo = git.resource("repository", { connector: githubConnector, id: "*" }, RESOURCE_METADATA_DEFAULTS);
+    const orgResource = git.resource("organization", { connector: githubConnector, id: "jive-sh" }, RESOURCE_METADATA_DEFAULTS);
+    const capabilities = { read: ["Read repository contents"], write: ["Push commits and open pull requests"] };
+
+    const running = await start({
+      ...SERVER,
+      installed: [GITHUB, MAPLE],
+      settings: {
+        ...SERVER.settings,
+        declaredResources: [orgResource, wildcardRepo, docsRepo],
+      },
+      connectors: {
+        ...SERVER.connectors,
+        github: {
+          ...SERVER.connectors.github,
+          maybeSchema: Option.some(() => [
+            {
+              provider: "git-host",
+              resourceTypes: [{ ...resourceType("repository", "repositories"), permissionCapabilities: capabilities }],
+            },
+          ]),
+        },
+      },
+      maybeRows: Option.some({
+        ...NO_ROWS,
+        connectorRepositoryBindings: [
+          {
+            organization: ORGANIZATION,
+            scopeKind: "workflow",
+            scopeId: "cliAudit",
+            provider: "observability",
+            resource: "metric",
+            connectionId: "observabilityMaple:m-1",
+            updatedAt: 0,
+          },
+          {
+            organization: ORGANIZATION,
+            scopeKind: "repository",
+            scopeId: "jive-sh/docs",
+            provider: "observability",
+            connectionId: "observabilityMaple:m-1",
+            updatedAt: 0,
+          },
+        ],
+      }),
+    });
+
+    const groups = await running.app.query(makeFunctionReference<"query">("connectors:groups"), {
+      sessionToken: await seedSyncedCallerToken(running.app.run, owner, owner.organization),
+    });
+    const discovered = await running.owner.discover();
+
+    expect(groups).toMatchObject({
+      categories: [
+        {
+          kind: "git-host",
+          connectors: [
+            {
+              mount: "github",
+              resourcePermissions: [
+                {
+                  provider: "git-host",
+                  resourceType: "repository",
+                  permissionCapabilities: capabilities,
+                  neededFor: ["Organization repository"],
+                  neededBy: { workflows: [], repositories: ["jive-sh/docs", "jive-sh/organization"] },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          kind: "observability",
+          connectors: [
+            {
+              mount: "observabilityMaple",
+              resourcePermissions: [
+                {
+                  provider: "observability",
+                  resourceType: "monitor",
+                  neededFor: [],
+                  neededBy: { workflows: [], repositories: ["jive-sh/docs"] },
+                },
+                {
+                  provider: "observability",
+                  resourceType: "metric",
+                  neededFor: [],
+                  neededBy: { workflows: ["cliAudit"], repositories: ["jive-sh/docs"] },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(groups).not.toHaveProperty("categories.1.connectors.0.resourcePermissions.0.permissionCapabilities");
+
+    expect(discovered).toMatchObject({
+      status: "discovered",
+      connectors: [
+        {
+          mount: "github",
+          providers: [
+            {
+              provider: "git-host",
+              resourceTypes: [
+                {
+                  name: "repository",
+                  permissionCapabilities: capabilities,
+                  neededFor: ["Organization repository"],
+                  neededBy: { workflows: [], repositories: ["jive-sh/docs", "jive-sh/organization"] },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          mount: "observabilityMaple",
+          providers: [
+            {
+              provider: "observability",
+              resourceTypes: [
+                { name: "monitor", neededFor: [], neededBy: { workflows: [], repositories: ["jive-sh/docs"] } },
+                { name: "metric", neededFor: [], neededBy: { workflows: ["cliAudit"], repositories: ["jive-sh/docs"] } },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(discovered).not.toHaveProperty("connectors.1.providers.0.resourceTypes.0.permissionCapabilities");
   });
 });

@@ -2,10 +2,12 @@ import type { OrganizationWorkflow } from "@jive-sh/workflow-platform";
 import { v, type Infer } from "convex/values";
 import { Array, Option, Record, Result, Schema } from "effect";
 import { sourceRepositoryOf } from "../dependencies/source-repository";
+import type { OrganizationResource } from "../teams/index";
 import { nameConnections, type CliState, type NamedConnection } from "./cli-state";
 import { providerSchemaValidator, type ConnectorProviderSchema } from "./cli-tables";
 import { findComponentFunction } from "./component-function";
 import {
+  canonicalConnectionIdOf,
   connectDeclarationValidator,
   connectOptionValidator,
   NO_SIGN_IN,
@@ -16,7 +18,7 @@ import {
 import { ListedConnection, ProvidedTypesWithPermissions, type ProvidedTypes } from "./connection-answers";
 import type { InstalledConnector, InventoryReader } from "./inventory";
 import type { Repository } from "./repository-accounts";
-import { neededForByResource, usedByConnection, type ConnectionUsageTarget } from "./usage";
+import { neededByResource, neededForByResource, usedByConnection, type ConnectionUsageTarget, type NeededBy } from "./usage";
 
 export const requestedResourceValidator = v.object({
   provider: v.string(),
@@ -27,6 +29,7 @@ export const discoveredConnectionValidator = v.object({
   ref: v.string(),
   connector: v.string(),
   id: v.string(),
+  canonicalId: v.optional(v.string()),
   mount: v.string(),
   connectionId: v.string(),
   method: v.optional(v.string()),
@@ -83,6 +86,7 @@ const ProviderSchemas = Schema.mutable(
             label: Schema.String,
             description: Schema.String,
             permissions: Strings,
+            permissionCapabilities: Schema.optionalKey(Schema.Record(Schema.String, Strings)),
             requires: Schema.Struct({
               create: Schema.String,
               get: Schema.String,
@@ -155,7 +159,12 @@ const UNDESCRIBED = Schema.encodeSync(
   changes: Option.none(),
   parent: Option.none(),
 });
-const undescribed = (name: string, permissions: ReadonlyArray<string>, neededFor: Array<string>): ConnectorProviderSchema["resourceTypes"][number] => ({
+const undescribed = (
+  name: string,
+  permissions: ReadonlyArray<string>,
+  neededFor: Array<string>,
+  neededBy: NeededBy,
+): ConnectorProviderSchema["resourceTypes"][number] => ({
   name,
   module: "",
   label: name,
@@ -165,11 +174,14 @@ const undescribed = (name: string, permissions: ReadonlyArray<string>, neededFor
   ...UNDESCRIBED,
   operations: [],
   neededFor,
+  neededBy,
 });
 /** The providers of a connector that doesn't say its schema: only which types it has. */
 const namesOnly = (
+  mount: string,
   types: typeof ProvidedTypesWithPermissions.Type,
   neededForOf: (provider: string, resourceType: string) => Array<string>,
+  neededByOf: (provider: string, resourceType: string, maybeMount: Option.Option<string>) => NeededBy,
 ): Array<ConnectorProviderSchema> =>
   Array.dedupe(types.map(({ provider }) => provider)).map((provider) => ({
     provider,
@@ -182,6 +194,7 @@ const namesOnly = (
         name,
         Option.getOrElse(maybePermissions, () => []),
         neededForOf(provider, name),
+        neededByOf(provider, name, Option.some(mount)),
       );
     }),
   }));
@@ -223,6 +236,7 @@ const findDefault = (active: ReadonlyArray<ActiveConnection>, chosen: CliState["
 
 export interface CatalogUsageContext {
   readonly workflows: ReadonlyArray<OrganizationWorkflow>;
+  readonly declaredResources: ReadonlyArray<OrganizationResource>;
   readonly knownRepositories: ReadonlyArray<Repository>;
   readonly repositoryAccounts: ReadonlyArray<{
     readonly id: string;
@@ -234,6 +248,7 @@ export interface CatalogUsageContext {
 
 export const CATALOG_USAGE_DEFAULTS: CatalogUsageContext = {
   workflows: [],
+  declaredResources: [],
   knownRepositories: [],
   repositoryAccounts: [],
   hasRepositoryAccounts: false,
@@ -264,9 +279,19 @@ export const readCatalog = async (
       return Option.none();
     }
   };
+  const maybeSourceRepository = Result.getSuccess(sourceRepositoryOf(process.env));
   const neededForOf = neededForByResource({
     workflows: usage.workflows,
     workflowResourceBindings: state.workflowResourceBindings,
+  });
+  const neededByOf = neededByResource({
+    workflows: usage.workflows,
+    workflowResourceBindings: state.workflowResourceBindings,
+    cliBindings: state.bindings,
+    declaredResources: usage.declaredResources,
+    knownRepositories: usage.knownRepositories,
+    repositoryAccounts: usage.repositoryAccounts,
+    maybeSourceRepository,
   });
   const nameConnection = nameConnections(state);
   const rawConnectors: Array<{
@@ -303,18 +328,26 @@ export const readCatalog = async (
         organization: input.organization,
       }),
     );
+    const connectOptions = await readConnectOptions(ctx, input.components, connector, input.organization);
     const maybeProviders = Option.map(await readSchema(mount), (providers) =>
       providers.map((providerSchema) => ({
         ...providerSchema,
         resourceTypes: providerSchema.resourceTypes.map((rt) => ({
           ...rt,
           neededFor: neededForOf(providerSchema.provider, rt.name),
+          neededBy: neededByOf(providerSchema.provider, rt.name, Option.some(mount)),
         })),
       })),
     );
     const connections = attached.map(({ connection, account, method, expiresAt, resources }) => {
       const named = nameConnection(connector, connection);
       const enabled = [...Option.getOrElse(resources, () => [])];
+      const maybeCanonicalId = canonicalConnectionIdOf({
+        options: connectOptions,
+        maybeMethod: method,
+        maybeVendorId: Option.some(account.id),
+        fallbackVendorId: account.name,
+      });
       active.push({ ...named, types, maybeProviders });
       usageTargets.push({
         mount,
@@ -326,6 +359,7 @@ export const readCatalog = async (
         ref: named.ref,
         connector: system,
         id: named.id,
+        ...Record.getSomes({ canonicalId: maybeCanonicalId }),
         mount,
         connectionId: named.connectionId,
         account,
@@ -334,12 +368,11 @@ export const readCatalog = async (
         enabled,
       };
     });
-    const connectOptions = await readConnectOptions(ctx, input.components, connector, input.organization);
     rawConnectors.push({
       connector,
       connectOptions,
       maybeProviders,
-      providers: Option.getOrElse(maybeProviders, () => namesOnly(rawTypes, neededForOf)),
+      providers: Option.getOrElse(maybeProviders, () => namesOnly(mount, rawTypes, neededForOf, neededByOf)),
       connections,
     });
   }
@@ -352,7 +385,7 @@ export const readCatalog = async (
     knownRepositories: usage.knownRepositories,
     repositoryAccounts: usage.repositoryAccounts,
     hasRepositoryAccounts: usage.hasRepositoryAccounts,
-    maybeSourceRepository: Result.getSuccess(sourceRepositoryOf(process.env)),
+    maybeSourceRepository,
   });
   const connectors: Array<DiscoveredConnector> = rawConnectors.map(({ connector, connectOptions, maybeProviders, providers, connections }) => ({
     connector: connector.identity.system,

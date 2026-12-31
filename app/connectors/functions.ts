@@ -45,6 +45,7 @@ import { resourceFunctionOf } from "./resource-function";
 import { deploySetupFunctions } from "./setup";
 import { signInFunctions } from "./sign-in";
 import { withSingleGrant } from "./single-grant";
+import { createConnectorTelemetryEmitter } from "./telemetry";
 
 type ConnectorQueryModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof sessionSyncTables, true>>;
 
@@ -152,7 +153,13 @@ export const connectorFunctions = (
   const { organization, components, maybeRepositoryAccounts } = input;
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
   const inventory = new ConnectorInventory(input);
-  const cli = cliFunctions(input);
+  const emitTelemetry = createConnectorTelemetryEmitter({
+    organization,
+    installed: input.installed,
+    components,
+    connectorsModule: input.module,
+  });
+  const cli = cliFunctions(input, emitTelemetry);
   const connectorNamed = (mount: string): InstalledConnector =>
     Option.getOrThrowWith(
       Array.findFirst(input.installed, (one) => one.mount === mount),
@@ -266,12 +273,12 @@ export const connectorFunctions = (
   };
 
   const functions = {
-    ...signInFunctions(input),
+    ...signInFunctions(input, emitTelemetry),
     ...connectionMoveFunctions(input),
     ...handoffFunctions({ ...input, records: cli.records }),
-    ...passkeyConnectorFunctions(input),
+    ...passkeyConnectorFunctions(input, emitTelemetry),
     ...deploySetupFunctions(input),
-    reconcileDeclaredResources: reconcileDeclaredResources(input),
+    reconcileDeclaredResources: reconcileDeclaredResources(input, emitTelemetry),
     ...cli.functions,
     /**
      * Every connection of the organization's installed connectors, with the provider and type pairs its connector

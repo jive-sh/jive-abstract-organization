@@ -23,6 +23,7 @@ import { authorizePersonCapability, type TeamAuthSettings } from "../teams/index
 import { componentFunction, findComponentFunction } from "./component-function";
 import { Refused } from "./connection-answers";
 import { ConnectorInventory, type InstalledConnector } from "./inventory";
+import { NOOP_CONNECTOR_TELEMETRY_EMITTER, type ConnectorSetupStepOutcome, type ConnectorTelemetryEmitter } from "./telemetry";
 
 /**
  * How the organization's connectors use its passkey, for any connector and any site. A connector's identity declares the
@@ -169,6 +170,17 @@ const hashOf = async (key: string): Promise<string> => base64Url(new Uint8Array(
 
 const passkeySiteRefused = (message: string) => new ConvexError({ tag: "PasskeySiteRefused", message });
 
+type RefusedReply = { readonly status: "refused"; readonly reason: string };
+
+type SetupStepOutcomeInput = { readonly status: "completed" } | { readonly status: "waiting" } | { readonly status: "missing" } | RefusedReply;
+
+const setupFlowOutcomeOf = (answer: SetupStepOutcomeInput): { readonly outcome: ConnectorSetupStepOutcome; readonly maybeReason: Option.Option<string> } => {
+  if (answer.status === "completed") return { outcome: "completed", maybeReason: Option.none() };
+  if (answer.status === "waiting") return { outcome: "waiting", maybeReason: Option.none() };
+  if (answer.status === "missing") return { outcome: "missing", maybeReason: Option.some(NOT_CONNECTED.reason) };
+  return { outcome: "refused", maybeReason: Option.some(answer.reason) };
+};
+
 export const passkeyConnectorFunctions = (
   input: TeamAuthSettings & {
     readonly organization: string;
@@ -179,6 +191,7 @@ export const passkeyConnectorFunctions = (
     /** The Convex module exporting these functions. */
     readonly module: string;
   },
+  emitTelemetry: ConnectorTelemetryEmitter = NOOP_CONNECTOR_TELEMETRY_EMITTER,
 ) => {
   const { organization, components, keysModule } = input;
   const storeSigners = makeFunctionReference<"mutation", DefaultFunctionArgs, ConfigurePasskeySignersResult>(`${input.module}:_storePasskeySigners`);
@@ -189,10 +202,18 @@ export const passkeyConnectorFunctions = (
   const inventory = new ConnectorInventory(input);
   const findConnectionFunction = <Type extends "query" | "action">(mount: string, name: string) =>
     findComponentFunction<Type>(components, { mount, module: "connection", name });
+  const systemOfMount = (mount: string): string =>
+    Option.match(
+      Array.findFirst(input.installed, (one) => one.mount === mount),
+      { onNone: () => "", onSome: ({ identity }) => identity.system },
+    );
 
   const prepareSetupStep = async (ctx: GenericActionCtx<SignerModel>, { connectionId, sessionToken, step }: SetupStepArgs, mode: "manual" | "automated") => {
     const who = await resolvePersonCaller(ctx, { organization, sessionToken });
-    if (who.status !== "allowed") return who;
+    if (who.status !== "allowed") return { status: "unauthenticated", response: who } as const;
+    const callerHolder = who.caller.holder;
+    const refuseStep = (response: RefusedReply, connectorSystem: string, connectorMount: string, stepKind: string) =>
+      ({ status: "refused", response, callerHolder, connectorSystem, connectorMount, stepKind }) as const;
     const canManage = await authorizePersonCapability(ctx, {
       organization,
       person: who.caller,
@@ -200,34 +221,40 @@ export const passkeyConnectorFunctions = (
       capability: "connectors:manage",
       ownerOnlyFallback: true,
     });
-    if (!canManage) return refused("Only an owner of this organization may complete an account's setup.");
+    if (!canManage) return refuseStep(refused("Only an owner of this organization may complete an account's setup."), "", "", "unknown");
     const maybeAddress = inventory.findAddress(connectionId);
-    if (Option.isNone(maybeAddress)) return NOT_CONNECTED;
+    if (Option.isNone(maybeAddress)) return refuseStep(NOT_CONNECTED, "", "", "unknown");
     const {
-      connector: { mount },
+      connector: { mount, identity },
       componentConnection: connection,
     } = maybeAddress.value;
+    const connectorSystem = identity.system;
     const maybeList = findConnectionFunction<"query">(mount, "forOrganization");
-    if (Option.isNone(maybeList)) return NOT_CONNECTED;
+    if (Option.isNone(maybeList)) return refuseStep(NOT_CONNECTED, connectorSystem, mount, "unknown");
     const accounts = Schema.decodeUnknownSync(AccountsWithSetup)(await ctx.runQuery(maybeList.value, { organization }));
     const maybeAccount = Array.findFirst(accounts, (one) => one.connection === connection);
-    if (Option.isNone(maybeAccount)) return NOT_CONNECTED;
+    if (Option.isNone(maybeAccount)) return refuseStep(NOT_CONNECTED, connectorSystem, mount, "unknown");
     const maybeWanted = Option.flatMap(
       maybeAccount.value.setup,
       Array.findFirst((one) => one.step === step),
     );
-    if (Option.isNone(maybeWanted)) return refused("That account has no such setup step.");
+    if (Option.isNone(maybeWanted)) return refuseStep(refused("That account has no such setup step."), connectorSystem, mount, "unknown");
     const wanted = maybeWanted.value;
-    if (mode === "automated" && (wanted._tag !== "OrganizationSshKey" || !Option.contains(wanted.canAutomate, true))) return NO_AUTOMATION;
+    const stepKind = wanted._tag;
+    if (mode === "automated" && (wanted._tag !== "OrganizationSshKey" || !Option.contains(wanted.canAutomate, true))) {
+      return refuseStep(NO_AUTOMATION, connectorSystem, mount, stepKind);
+    }
     const args = { connection, organization, step };
     if (wanted._tag === "OrganizationPasskey") {
       const maybePasskey = Schema.decodeUnknownSync(MaybePasskey)(await ctx.runQuery(lookupPasskey, { rpId: wanted.rpId }));
-      if (Option.isNone(maybePasskey)) return refused(`This organization has no passkey for ${wanted.rpId} yet.`);
-      return { status: "ready", mount, args } as const;
+      if (Option.isNone(maybePasskey)) {
+        return refuseStep(refused(`This organization has no passkey for ${wanted.rpId} yet.`), connectorSystem, mount, stepKind);
+      }
+      return { status: "ready", mount, connectorSystem, stepKind, callerHolder, args } as const;
     }
     const { sshKey: maybeSshKey } = Schema.decodeUnknownSync(KeyStateSsh)(await ctx.runQuery(keyState, {}));
-    if (Option.isNone(maybeSshKey)) return refused("This organization has no SSH key yet.");
-    return { status: "ready", mount, args: { ...args, sshPublicKey: maybeSshKey.value.publicKey } } as const;
+    if (Option.isNone(maybeSshKey)) return refuseStep(refused("This organization has no SSH key yet."), connectorSystem, mount, stepKind);
+    return { status: "ready", mount, connectorSystem, stepKind, callerHolder, args: { ...args, sshPublicKey: maybeSshKey.value.publicKey } } as const;
   };
 
   const automateSetupStep = async (
@@ -235,18 +262,57 @@ export const passkeyConnectorFunctions = (
     args: SetupStepArgs,
     request: "start" | { readonly requestId: string },
   ): Promise<SetupStepFlowAnswer> => {
+    const startedAt = Date.now();
+    const operation = request === "start" ? "startSetupStep" : "pollSetupStep";
     const target = await prepareSetupStep(ctx, args, "automated");
-    if (target.status === "refused") return target;
+    if (target.status === "unauthenticated") return target.response;
+    if (target.status === "refused") {
+      await emitTelemetry(ctx, {
+        kind: "setup_step",
+        operation,
+        connectorSystem: target.connectorSystem,
+        connectorMount: target.connectorMount,
+        stepKind: target.stepKind,
+        outcome: "refused",
+        durationMs: Math.max(0, Date.now() - startedAt),
+        maybeCallerHolder: Option.some(target.callerHolder),
+        maybeReason: Option.some(target.response.reason),
+      });
+      return target.response;
+    }
+    const emitReady = async (outcome: ConnectorSetupStepOutcome, maybeReason: Option.Option<string>): Promise<void> => {
+      await emitTelemetry(ctx, {
+        kind: "setup_step",
+        operation,
+        connectorSystem: target.connectorSystem,
+        connectorMount: target.mount,
+        stepKind: target.stepKind,
+        outcome,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        maybeCallerHolder: Option.some(target.callerHolder),
+        maybeReason,
+      });
+    };
     const name = request === "start" ? "startSetupStep" : "pollSetupStep";
     const maybeAction = findConnectionFunction<"action">(target.mount, name);
-    if (Option.isNone(maybeAction)) return NO_AUTOMATION;
+    if (Option.isNone(maybeAction)) {
+      await emitReady("refused", Option.some(NO_AUTOMATION.reason));
+      return NO_AUTOMATION;
+    }
     const payload = request === "start" ? target.args : { ...target.args, requestId: request.requestId };
     try {
-      return Schema.decodeUnknownSync(SetupFlowAnswer)(await ctx.runAction(maybeAction.value, payload));
+      const answer = Schema.decodeUnknownSync(SetupFlowAnswer)(await ctx.runAction(maybeAction.value, payload));
+      const { outcome, maybeReason } = setupFlowOutcomeOf(answer);
+      await emitReady(outcome, maybeReason);
+      return answer;
     } catch (error) {
       // Convex's components proxy resolves even absent exports until the call runs.
       const missingExport = /no such export|could not find (?:public |internal )?function|not a function/i;
-      if (error instanceof Error && error.message.includes(name) && missingExport.test(error.message)) return NO_AUTOMATION;
+      if (error instanceof Error && error.message.includes(name) && missingExport.test(error.message)) {
+        await emitReady("refused", Option.some(NO_AUTOMATION.reason));
+        return NO_AUTOMATION;
+      }
+      await emitReady("error", Option.none());
       throw error;
     }
   };
@@ -260,15 +326,72 @@ export const passkeyConnectorFunctions = (
       args: {},
       returns: configurePasskeySignersResultValidator,
       handler: async (ctx): Promise<ConfigurePasskeySignersResult> => {
-        const signing = input.installed.filter((connector) => passkeySitesOf(connector).length > 0);
-        // Made in an action, since a mutation's random values are seeded.
-        const signers = await Promise.all(
-          signing.map(async ({ mount }) => {
-            const key = base64Url(crypto.getRandomValues(new Uint8Array(32)));
-            return { mount, key, keyHash: await hashOf(key) };
-          }),
-        );
-        return await ctx.runMutation(storeSigners, { signers });
+        const startedAt = Date.now();
+        try {
+          const signing = input.installed.filter((connector) => passkeySitesOf(connector).length > 0);
+          // Made in an action, since a mutation's random values are seeded.
+          const signers = await Promise.all(
+            signing.map(async ({ mount }) => {
+              const key = base64Url(crypto.getRandomValues(new Uint8Array(32)));
+              return { mount, key, keyHash: await hashOf(key) };
+            }),
+          );
+          const result = await ctx.runMutation(storeSigners, { signers });
+          const durationMs = Math.max(0, Date.now() - startedAt);
+          for (const mount of result.configured) {
+            await emitTelemetry(ctx, {
+              kind: "setup_step",
+              operation: "configurePasskeySigners",
+              connectorSystem: systemOfMount(mount),
+              connectorMount: mount,
+              stepKind: "passkey_signer_config",
+              outcome: "completed",
+              durationMs,
+              maybeCallerHolder: Option.none(),
+              maybeReason: Option.none(),
+            });
+          }
+          for (const mount of result.skipped) {
+            await emitTelemetry(ctx, {
+              kind: "setup_step",
+              operation: "configurePasskeySigners",
+              connectorSystem: systemOfMount(mount),
+              connectorMount: mount,
+              stepKind: "passkey_signer_config",
+              outcome: "skipped",
+              durationMs,
+              maybeCallerHolder: Option.none(),
+              maybeReason: Option.some("connector does not accept passkey signer"),
+            });
+          }
+          if (result.configured.length === 0 && result.skipped.length === 0) {
+            await emitTelemetry(ctx, {
+              kind: "setup_step",
+              operation: "configurePasskeySigners",
+              connectorSystem: "",
+              connectorMount: "",
+              stepKind: "passkey_signer_config",
+              outcome: "completed",
+              durationMs,
+              maybeCallerHolder: Option.none(),
+              maybeReason: Option.none(),
+            });
+          }
+          return result;
+        } catch (error) {
+          await emitTelemetry(ctx, {
+            kind: "setup_step",
+            operation: "configurePasskeySigners",
+            connectorSystem: "",
+            connectorMount: "",
+            stepKind: "passkey_signer_config",
+            outcome: "error",
+            durationMs: Math.max(0, Date.now() - startedAt),
+            maybeCallerHolder: Option.none(),
+            maybeReason: Option.none(),
+          });
+          throw error;
+        }
       },
     }),
 
@@ -330,22 +453,50 @@ export const passkeyConnectorFunctions = (
       args: { key: v.string(), rpId: v.string(), credentialId: v.optional(v.string()), signedBytes: v.bytes() },
       returns: v.object({ credentialId: v.string(), signature: v.bytes() }),
       handler: async (ctx, args): Promise<{ credentialId: string; signature: ArrayBuffer }> => {
+        const startedAt = Date.now();
         const { key, rpId, signedBytes } = args;
+        let connectorSystem = "";
+        let connectorMount = "";
+        const emitSign = async (outcome: ConnectorSetupStepOutcome, maybeReason: Option.Option<string>): Promise<void> => {
+          await emitTelemetry(ctx, {
+            kind: "setup_step",
+            operation: "signPasskey",
+            connectorSystem,
+            connectorMount,
+            stepKind: "passkey_sign",
+            outcome,
+            durationMs: Math.max(0, Date.now() - startedAt),
+            maybeCallerHolder: Option.none(),
+            maybeReason,
+          });
+        };
         const maybeMount = Schema.decodeUnknownSync(MaybeMount)(await ctx.runQuery(signerMount, { keyHash: await hashOf(key) }));
         const maybeConnector = Option.flatMap(maybeMount, (mount) => Array.findFirst(input.installed, (one) => one.mount === mount));
-        if (Option.isNone(maybeConnector)) throw passkeySiteRefused("No installed connector has that passkey signer.");
+        if (Option.isNone(maybeConnector)) {
+          await emitSign("refused", Option.some("No installed connector has that passkey signer."));
+          throw passkeySiteRefused("No installed connector has that passkey signer.");
+        }
         const connector = maybeConnector.value;
+        connectorSystem = connector.identity.system;
+        connectorMount = connector.mount;
         if (!passkeySitesOf(connector).includes(rpId)) {
+          await emitSign("refused", Option.some("Connector does not declare requested passkey site."));
           throw passkeySiteRefused(`${connector.identity.name} doesn't declare ${rpId} as a site it uses the organization's passkey on.`);
         }
-        const signed = await signOrganizationPasskey(ctx, {
-          organization,
-          module: keysModule,
-          rpId,
-          signedBytes,
-          maybeCredentialId: Option.fromUndefinedOr(args.credentialId),
-        });
-        return { credentialId: signed.credentialId, signature: signed.signature };
+        try {
+          const signed = await signOrganizationPasskey(ctx, {
+            organization,
+            module: keysModule,
+            rpId,
+            signedBytes,
+            maybeCredentialId: Option.fromUndefinedOr(args.credentialId),
+          });
+          await emitSign("completed", Option.none());
+          return { credentialId: signed.credentialId, signature: signed.signature };
+        } catch (error) {
+          await emitSign("error", Option.none());
+          throw error;
+        }
       },
     }),
 
@@ -357,12 +508,46 @@ export const passkeyConnectorFunctions = (
       args: setupStepArgs.fields,
       returns: completeSetupStepResultValidator,
       handler: async (ctx, args): Promise<CompleteSetupStepResult> => {
+        const startedAt = Date.now();
         const target = await prepareSetupStep(ctx, args, "manual");
-        if (target.status === "refused") return target;
-        const answer = Schema.decodeUnknownSync(SetupStepAnswer)(
-          await ctx.runAction(componentFunction<"action">(components, { mount: target.mount, module: "connection", name: "completeSetupStep" }), target.args),
-        );
-        return answer.status === "missing" ? NOT_CONNECTED : answer;
+        if (target.status === "unauthenticated") return target.response;
+        if (target.status === "refused") {
+          await emitTelemetry(ctx, {
+            kind: "setup_step",
+            operation: "completeSetupStep",
+            connectorSystem: target.connectorSystem,
+            connectorMount: target.connectorMount,
+            stepKind: target.stepKind,
+            outcome: "refused",
+            durationMs: Math.max(0, Date.now() - startedAt),
+            maybeCallerHolder: Option.some(target.callerHolder),
+            maybeReason: Option.some(target.response.reason),
+          });
+          return target.response;
+        }
+        const emitComplete = async (outcome: ConnectorSetupStepOutcome, maybeReason: Option.Option<string>): Promise<void> => {
+          await emitTelemetry(ctx, {
+            kind: "setup_step",
+            operation: "completeSetupStep",
+            connectorSystem: target.connectorSystem,
+            connectorMount: target.mount,
+            stepKind: target.stepKind,
+            outcome,
+            durationMs: Math.max(0, Date.now() - startedAt),
+            maybeCallerHolder: Option.some(target.callerHolder),
+            maybeReason,
+          });
+        };
+        try {
+          const completeStep = componentFunction<"action">(components, { mount: target.mount, module: "connection", name: "completeSetupStep" });
+          const answer = Schema.decodeUnknownSync(SetupStepAnswer)(await ctx.runAction(completeStep, target.args));
+          const { outcome, maybeReason } = setupFlowOutcomeOf(answer);
+          await emitComplete(outcome, maybeReason);
+          return answer.status === "missing" ? NOT_CONNECTED : answer;
+        } catch (error) {
+          await emitComplete("error", Option.none());
+          throw error;
+        }
       },
     }),
 
