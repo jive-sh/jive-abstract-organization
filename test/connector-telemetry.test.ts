@@ -13,11 +13,6 @@ import type { InstalledConnector } from "../app/connectors/inventory";
 import {
   CONNECTOR_INVOCATION_COUNT_METRIC,
   CONNECTOR_INVOCATION_DURATION_METRIC,
-  CONNECTOR_RECONCILE_COUNT_METRIC,
-  CONNECTOR_SETUP_STEP_COUNT_METRIC,
-  CONNECTOR_SETUP_STEP_DURATION_METRIC,
-  CONNECTOR_SIGNIN_COUNT_METRIC,
-  CONNECTOR_SIGNIN_DURATION_METRIC,
   connectorLogStream,
   createConnectorTelemetryEmitter,
   sanitizeReason,
@@ -475,7 +470,7 @@ describe("end-to-end connector instrumentation via connectorFunctions", () => {
     delete process.env[GITHUB_OWNER_LOGIN_VARIABLE];
   });
 
-  test("emits metrics and logs for on, sign-in, passkey/setup steps, and reconcileDeclaredResources", async () => {
+  test("keeps live connector telemetry paused until #64 removes per-call grant rows", async () => {
     const metricCalls: Array<typeof MetricCallSchema.Type> = [];
     const logCalls: Array<typeof LogCallSchema.Type> = [];
     let configuredPasskeyKey = "";
@@ -745,25 +740,8 @@ describe("end-to-end connector instrumentation via connectorFunctions", () => {
     const reconciled = await app.action(makeFunctionReference<"action">("connectors:reconcileDeclaredResources"), {});
     expect(reconciled).toEqual({ applied: 1, alreadyEnabled: 0, skipped: 0, warnings: [] });
 
-    // Verify all 4 metric families and log stream emissions occurred with zero secret leakage.
-    const metricNames = metricCalls.flatMap((call) => call.metrics.map(({ name }) => name));
-    expect(metricNames).toContain(CONNECTOR_INVOCATION_COUNT_METRIC);
-    expect(metricNames).toContain(CONNECTOR_INVOCATION_DURATION_METRIC);
-    expect(metricNames).toContain(CONNECTOR_SIGNIN_COUNT_METRIC);
-    expect(metricNames).toContain(CONNECTOR_SIGNIN_DURATION_METRIC);
-    expect(metricNames).toContain(CONNECTOR_SETUP_STEP_COUNT_METRIC);
-    expect(metricNames).toContain(CONNECTOR_SETUP_STEP_DURATION_METRIC);
-    expect(metricNames).toContain(CONNECTOR_RECONCILE_COUNT_METRIC);
-
-    expect(logCalls.length).toBeGreaterThanOrEqual(9);
-    for (const logCall of logCalls) {
-      expect(logCall.id).toBe("connectors/github");
-    }
-
-    const serializedTelemetry = JSON.stringify({ metricCalls, logCalls });
-    expect(serializedTelemetry).not.toContain(ownerToken);
-    expect(serializedTelemetry).not.toContain(configuredPasskeyKey);
-    expect(serializedTelemetry).not.toContain("SECRET-CODE-9999");
-    expect(serializedTelemetry).not.toContain("SETUP-SECRET-1234");
+    // Live connector telemetry is temporarily paused until #64 removes per-call grant rows.
+    expect(metricCalls).toEqual([]);
+    expect(logCalls).toEqual([]);
   });
 });
