@@ -115,6 +115,7 @@ const idOf = ({ args }: Call): unknown => args["id"];
 const COMPONENTS: Readonly<Record<string, object>> = componentsGeneric();
 const SERVER = {
   connectors: [GITHUB, NPM, VENDOR],
+  setupByConnection: new Map<string, ReadonlyArray<object>>(),
   declaredResources: Array.empty<OrganizationResource>(),
   maybePin: Option.none<{ mount: string; repositoryId: string; connection: string }>(),
   components: COMPONENTS,
@@ -212,8 +213,14 @@ const start = async (server: typeof SERVER) => {
       types: queryGeneric({ args: {}, handler: () => [{ provider, type: resourceType }] }),
       forOrganization: queryGeneric({
         args: { organization: v.string() },
-        handler: (_ctx, { organization }) =>
-          organization === ORGANIZATION ? connector.connections.map((id) => ({ connection: id, account: { id, name: id } })) : [],
+        handler: (_ctx, { organization }) => {
+          if (organization !== ORGANIZATION) return [];
+          return connector.connections.map((id) => ({
+            connection: id,
+            account: { id, name: id },
+            ...Record.getSomes({ setup: Option.fromUndefinedOr(server.setupByConnection.get(id)) }),
+          }));
+        },
       }),
       allow: mutationGeneric((_ctx, args: Readonly<Record<string, unknown>>) => {
         answer({ mount, name: "allow", args });
@@ -307,6 +314,60 @@ describe("connectors:reconcileDeclaredResources", () => {
     expect(activeGrants.size).toBe(0);
   });
 
+  const sshKey = { _tag: "OrganizationSshKey", step: "Add the SSH key" };
+  const assigned = { mount: GITHUB.mount, repositoryId: "987654321", connection: "gh-2" };
+
+  test.each([
+    { writer: "gh-1", maybePin: Option.none<typeof assigned>() },
+    { writer: "gh-2", maybePin: Option.some(assigned) },
+  ])("skips signed commits when writer $writer has incomplete SSH key setup", async ({ writer, maybePin }) => {
+    const { app, calls, activeGrants } = await start({
+      ...SERVER,
+      connectors: [{ ...GITHUB, connections: ["gh-1", "gh-2"] }],
+      declaredResources: [declared],
+      maybePin,
+      setupByConnection: new Map([[writer, [{ _tag: "FutureStep" }, sshKey]]]),
+    });
+    expect(await app.action(action, {})).toEqual({ ...counts, skipped: 1, warnings: [{ repository: declared.id, reason: SIGNATURE_WARNINGS.sshKey }] });
+    expect(named(calls, "get").map(({ args }) => args["connection"])).toEqual(["gh-1"]);
+    expect(named(calls, "update")).toEqual([]);
+    expect(named(calls, "allow").map(({ args }) => args["grants"])).toEqual([[{ resourceType: "repository", instance: declared.id, permission: "read" }], []]);
+    expect(activeGrants.size).toBe(0);
+  });
+
+  test.each([
+    { state: "completed SSH key setup", steps: [{ ...sshKey, completedAt: 1234 }] },
+    { state: "no setup field", steps: [] },
+    { state: "an incomplete passkey step", steps: [{ _tag: "OrganizationPasskey" }] },
+    { state: "an unknown step", steps: [{ _tag: "FutureStep" }] },
+  ])("enables signed commits for the assigned writer with $state even when the reader lacks an SSH key", async ({ steps }) => {
+    const setupByConnection = new Map<string, ReadonlyArray<object>>([["gh-1", [sshKey]]]);
+    if (steps.length > 0) setupByConnection.set(assigned.connection, steps);
+    const { app, calls, activeGrants } = await start({
+      ...SERVER,
+      connectors: [{ ...GITHUB, connections: ["gh-1", "gh-2"] }],
+      declaredResources: [declared],
+      maybePin: Option.some(assigned),
+      setupByConnection,
+      answer: (call) => (call.name === "update" ? ready : SERVER.answer(call)),
+    });
+    expect(await app.action(action, {})).toEqual({ ...counts, applied: 1 });
+    expect(named(calls, "update").map(({ args }) => args["connection"])).toEqual([assigned.connection]);
+    expect(activeGrants.size).toBe(0);
+  });
+
+  test("reports already enabled without warning even when SSH key setup is incomplete", async () => {
+    const { app, calls, activeGrants } = await start({
+      ...SERVER,
+      declaredResources: [declared],
+      setupByConnection: new Map([["gh-1", [sshKey]]]),
+      answer: (call) => (call.name === "get" ? { status: "found", resource: { id: declared.id, immutableId: "42", ...ready.resource } } : SERVER.answer(call)),
+    });
+    expect(await app.action(action, {})).toEqual({ ...counts, alreadyEnabled: 1 });
+    expect(named(calls, "update")).toEqual([]);
+    expect(activeGrants.size).toBe(0);
+  });
+
   test("skips a disconnected mount even when another connector has an account", async () => {
     const { app, calls } = await start({ ...SERVER, connectors: [{ ...GITHUB, connections: [] }, NPM], declaredResources: [declared] });
     expect(await app.action(action, {})).toEqual({ ...counts, skipped: 1 });
@@ -327,7 +388,7 @@ describe("connectors:reconcileDeclaredResources", () => {
       ...SERVER,
       connectors: [{ ...GITHUB, connections }],
       declaredResources: [declared],
-      maybePin: Option.some({ mount: GITHUB.mount, repositoryId: "987654321", connection: "gh-2" }),
+      maybePin: Option.some(assigned),
       answer: (call) => (call.name === "update" ? ready : SERVER.answer(call)),
     });
     const result = await app.action(action, {});

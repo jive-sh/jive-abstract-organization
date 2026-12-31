@@ -1262,7 +1262,9 @@ An organization package names its Jive organization in `jive.organization.name`,
      export) fails the deploy closed with per-resource diagnostics;
   8. if the app exports the internal action `connectors:reconcileDeclaredResources`, the deploy runs it for the
      repositories declared in `src/index.ts`. It ignores wildcards and skips mounts without a connected account.
-     When a repository's `requireSignedCommits` is false or absent, the action asks its connector to set it to true.
+     When a repository's `requireSignedCommits` is false or absent, the action checks the account used for updates.
+     If the connector reports an incomplete `OrganizationSshKey` step for that account, the deploy logs a warning
+     and skips the update. Finish SSH key setup and redeploy. Otherwise, the action requests `requireSignedCommits: true`.
      If the host refuses or the connector lacks support, the deploy logs a warning and continues. The next deploy
      checks the repository again.
   9. it reads, through `workflows:bindingImmutableIds` if exported, the immutable id of each binding whose provider pins a

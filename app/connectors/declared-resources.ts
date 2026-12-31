@@ -1,6 +1,6 @@
 import { internalActionGeneric, type ActionBuilder, type GenericActionCtx, type GenericDataModel } from "convex/server";
 import { v, type Infer } from "convex/values";
-import { Option, Schema } from "effect";
+import { Array, Option, Schema } from "effect";
 import { gitHost } from "jive-resource-provider-git-host";
 import { SIGNATURE_WARNINGS } from "../../src/shared/repository-signatures";
 import type { OrganizationResource } from "../teams/index";
@@ -14,7 +14,13 @@ const internalAction: ActionBuilder<GenericDataModel, "internal"> = internalActi
 const repository = gitHost.resourceTypes.repository;
 const isRepository = ({ provider, resourceType }: { readonly provider: string; readonly resourceType: string }) =>
   provider === gitHost.kind && resourceType === "repository";
-const readAccounts = Schema.decodeUnknownSync(Schema.Array(ListedConnection));
+const SetupStep = Schema.Struct({ _tag: Schema.String, completedAt: Schema.OptionFromOptionalKey(Schema.Number) });
+const RepositoryAccount = Schema.Struct({
+  ...ListedConnection.fields,
+  setup: Schema.OptionFromOptionalKey(Schema.Array(SetupStep)),
+});
+const readAccounts = Schema.decodeUnknownSync(Schema.Array(RepositoryAccount));
+type Connections = ReturnType<typeof readAccounts>;
 const readRepository = Schema.decodeUnknownOption(
   Schema.Struct({
     status: Schema.Literal("found"),
@@ -42,7 +48,7 @@ export const reconcileDeclaredResources = (input: {
   const { organization, components, maybeRepositoryAccounts } = input;
   const repositories = input.declaredResources.filter((resource) => isRepository(resource) && resource.id !== "*");
 
-  const reconcile = async (ctx: GenericActionCtx<GenericDataModel>, resource: OrganizationResource, connections: ReadonlyArray<string>): Promise<Outcome> => {
+  const reconcile = async (ctx: GenericActionCtx<GenericDataModel>, resource: OrganizationResource, connections: Connections): Promise<Outcome> => {
     const { connector, id, resourceType, maybeImmutableId } = resource;
     const { mount } = connector;
     const call = (connection: string, name: "get" | "update") =>
@@ -64,10 +70,10 @@ export const reconcileDeclaredResources = (input: {
           }),
       );
 
-    for (const connection of connections) {
+    for (const reader of connections) {
       let maybeFound: ReturnType<typeof readRepository>;
       try {
-        maybeFound = readRepository(await call(connection, "get"));
+        maybeFound = readRepository(await call(reader.connection, "get"));
       } catch {
         continue;
       }
@@ -76,15 +82,17 @@ export const reconcileDeclaredResources = (input: {
       if (current.id !== id || Option.exists(maybeImmutableId, (pin) => pin !== current.immutableId)) return "identity";
       if (Option.contains(current.requireSignedCommits, true)) return "alreadyEnabled";
 
-      let writer = connection;
+      let writer = reader;
       if (Option.isSome(maybeRepositoryAccounts)) {
         const account = maybeRepositoryAccounts.value;
-        const maybeWriter = await account.findAccount(ctx, mount, { id: current.immutableId, name: id }).catch(() => Option.none<string>());
-        if (Option.isNone(maybeWriter) || !connections.includes(maybeWriter.value)) return "account";
+        const maybeWriterId = await account.findAccount(ctx, mount, { id: current.immutableId, name: id }).catch(() => Option.none<string>());
+        const maybeWriter = Option.flatMap(maybeWriterId, (writerId) => Array.findFirst(connections, ({ connection }) => connection === writerId));
+        if (Option.isNone(maybeWriter)) return "account";
         writer = maybeWriter.value;
       }
+      if (Option.exists(writer.setup, (steps) => steps.some((step) => step._tag === "OrganizationSshKey" && Option.isNone(step.completedAt)))) return "sshKey";
       try {
-        const answer = await call(writer, "update");
+        const answer = await call(writer.connection, "update");
         if (refused(answer)) return "refused";
         return enabled(answer) ? "applied" : "update";
       } catch {
@@ -103,12 +111,12 @@ export const reconcileDeclaredResources = (input: {
         const { mount } = connector;
         const declared = repositories.filter((resource) => resource.connector.mount === mount);
         if (declared.length === 0) continue;
-        let connections: ReadonlyArray<string>;
+        let connections: Connections;
         try {
           const query = componentFunction<"query">(components, { mount, module: "connection", name: "forOrganization" });
-          connections = readAccounts(await ctx.runQuery(query, { organization }))
-            .filter(({ resources: maybeResources }) => Option.isNone(maybeResources) || maybeResources.value.some(isRepository))
-            .map(({ connection }) => connection);
+          connections = readAccounts(await ctx.runQuery(query, { organization })).filter(
+            ({ resources: maybeResources }) => Option.isNone(maybeResources) || maybeResources.value.some(isRepository),
+          );
         } catch {
           for (const { id } of declared) summary.warnings.push({ repository: id, reason: SIGNATURE_WARNINGS.accounts });
           summary.skipped += declared.length;

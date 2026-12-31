@@ -4,6 +4,7 @@ export const SIGNATURE_WARNINGS = {
   read: "Could not read the repository. Check the name and the connected account’s access.",
   identity: "The repository identity changed. Check the declared name and immutable ID.",
   account: "No assigned account can update this repository. Check the repository’s connector account.",
+  sshKey: "Signed commits were not enabled because the connected account’s SSH key setup is incomplete. Finish SSH key setup and redeploy.",
   refused: "The host refused signed commits. Check the repository plan and the account’s administration permissions.",
   update: "Could not enable signed commits. Check that the connector supports this setting and redeploy.",
 } as const;
