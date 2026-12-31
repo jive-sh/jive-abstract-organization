@@ -931,13 +931,16 @@ test("a deployed workflows module without bindResources is refused before comput
   ]);
 });
 
+/** Whether a call of the CLI's `run` is of `workflows:bindResources`. */
+const isBindResources = (args: ReadonlyArray<string>): boolean => Option.contains(Option.fromUndefinedOr(args[0]), "workflows:bindResources");
+
 test("binds each workflow's resources in one call, with every binding the manifest makes of it", async () => {
   const bindings = [sourceBinding, { ...bound("target", "acme/site"), workflow: "tally" }, bound("docs", "acme/docs")];
   const { calls, exit } = await cliRun({ ...CLI_RUN, setup: { ...CLI_RUN.setup, bindings } });
   expect(Exit.isSuccess(exit)).toBe(true);
   const source = `{"resource":"source","connection":"gitHostGithub:second","instance":"acme/repo"}`;
   const docs = `{"resource":"docs","connection":"gitHostGithub:second","instance":"acme/docs"}`;
-  expect(callsOf(calls, "run").filter((args) => args[0] === "workflows:bindResources")).toEqual([
+  expect(callsOf(calls, "run").filter(isBindResources)).toEqual([
     ["workflows:bindResources", `{"workflow":"review","bindings":[${source},${docs}]}`],
     ["workflows:bindResources", `{"workflow":"tally","bindings":[{"resource":"target","connection":"gitHostGithub:second","instance":"acme/site"}]}`],
   ]);
@@ -954,7 +957,7 @@ describe("a deploy that binds a workflow's resources together", () => {
   const sentBy = async (input: CliRun) => {
     const { calls, exit } = await cliRun(input);
     expect(Exit.isSuccess(exit)).toBe(true);
-    return callsOf(calls, "run").flatMap((args) => (args[0] === "workflows:bindResources" ? args.slice(1).map((json) => decodeArguments(json)) : []));
+    return callsOf(calls, "run").filter(isBindResources).flatMap((args) => args.slice(1).map((json) => decodeArguments(json)));
   };
   const onG1 = (resource: string, instance: string) => ({ ...bound(resource, instance), connection: "github:g1" });
   const read = (resource: string, immutableId: string) => ({ workflow: "review", resource, status: "read", provider: "git-host", immutableId });
