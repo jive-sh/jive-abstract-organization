@@ -386,3 +386,39 @@ describe("retracting feedback (#22)", () => {
     expect(restricted.calls).toEqual([]);
   });
 });
+
+describe("feedback status (#92)", () => {
+  const statusOf = (item: string): [string, RequestInit] => [`/worker/feedback?item=${item}`, {}];
+  const withStatus: Server = {
+    ...SERVER,
+    tellsFeedbackStatus: true,
+    feedbackItems: [{ device: "d1", item: "2026-12-26-oops", task: "t0" }],
+  };
+
+  test("answers 404 when taskStatus is not wired (Option.none())", async () => {
+    const { as, calls } = await start(SERVER);
+    const notOffered = refused(404, "this organization doesn't tell what became of feedback");
+    expect(await read(await as(Option.some(intake)).fetch(...statusOf("2026-12-26-oops")))).toEqual(notOffered);
+    expect(calls).toEqual([]);
+  });
+
+  test("answers only the delivering device's item under an intake token for the feedback workflow", async () => {
+    const { as, findAsked } = await start(withStatus);
+    expect(await read(await as(Option.some(intake)).fetch(...statusOf("2026-12-26-oops")))).toEqual({
+      status: 200,
+      body: { outcome: "queued", task: "t0", step: "draft" },
+    });
+    expect(findAsked("taskStatus")).toEqual(Option.some({ workflow: "review", task: "t0" }));
+    expect(await read(await as(Option.some({ ...intake, maybeDeviceId: Option.some("d2") })).fetch(...statusOf("2026-12-26-oops")))).toEqual({
+      status: 404,
+      body: { outcome: "notFound" },
+    });
+    expect(await read(await as(Option.some(machine)).fetch(...statusOf("2026-12-26-oops")))).toEqual(REFUSED);
+    const restricted = await start({
+      ...withStatus,
+      settings: { ...withStatus.settings, maybeWorkerWorkflows: Option.some({ work: ["review"], intake: ["tally"] }) },
+    });
+    expect(await read(await restricted.as(Option.some(intake)).fetch(...statusOf("2026-12-26-oops")))).toEqual(REFUSED);
+    expect(restricted.calls).toEqual([]);
+  });
+});

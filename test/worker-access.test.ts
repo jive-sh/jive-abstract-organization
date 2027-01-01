@@ -465,7 +465,7 @@ test("a worker reaches the functions made for it, and the routes' own functions 
       )
       .map(([name]) => name);
   expect(namesOf("isPublic")).toEqual(["take", "complete", "fail", "heartbeat", "findTasks", "waiting", "reportModels", "budgets", "resourceCall"]);
-  expect(namesOf("isInternal")).toEqual(["runAllowed", "fileAllowed", "recordFile", "recordFeedback", "retractFeedback", "forgetFile"]);
+  expect(namesOf("isInternal")).toEqual(["runAllowed", "fileAllowed", "recordFile", "recordFeedback", "retractFeedback", "feedbackStatus", "forgetFile"]);
   // The routes find them in the module that exports them, so no client can point a route elsewhere.
   expect(Object.values(functions.references).map((reference) => getFunctionName(reference))).toEqual(namesOf("isInternal").map((name) => `workers:${name}`));
 });

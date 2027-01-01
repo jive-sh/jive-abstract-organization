@@ -132,6 +132,7 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/ciDeploy.ts")).toContain("export const { finalize } = ciDeployFunctions({");
     expect(contentOf(files, "convex/ciDeploy.ts")).toContain("maybeComputeLauncher: Option.none(),");
     expect(contentOf(files, "convex/workflows.ts")).toContain("deliverResourceEvent,");
+    expect(contentOf(files, "convex/workflows.ts")).toContain("  taskStatus,\n");
     expect(contentOf(files, "convex/workflows.ts")).not.toContain("_platformCallResource");
     expect(contentOf(files, "convex/workflows.ts")).not.toContain("provisionResource");
     expect(contentOf(files, "convex/workflows.ts")).toContain("organizationAuthz(organizationDefinition.authzPolicy)");
@@ -179,11 +180,15 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/workers.ts")).toContain("export const withdrawTask = internalMutation(");
     expect(contentOf(files, "convex/workers.ts")).toContain('endState: v.literal("retracted")');
     // A waiting machine watches its steps live and keeps its model report, through the workflow functions of the same names.
+    expect(contentOf(files, "convex/workers.ts")).toContain('maybeTaskStatus: Option.some(makeFunctionReference<"query">("workflows:taskStatus")),');
     expect(contentOf(files, "convex/workers.ts")).toContain('maybeWaiting: Option.some(makeFunctionReference<"query">("workflows:waiting")),');
     expect(contentOf(files, "convex/workers.ts")).toContain('maybeReportModels: Option.some(makeFunctionReference<"mutation">("workflows:reportModels")),');
     expect(contentOf(files, "convex/workers.ts")).toContain("  waiting,\n  reportModels,\n");
+    expect(contentOf(files, "convex/workers.ts")).toContain("  feedbackStatus,\n");
+    expect(contentOf(files, "convex/workflows.ts")).toContain("  taskStatus,\n");
     expect(contentOf(files, "convex/workflows.ts")).toContain("  waiting,\n  reportModels,\n");
     expect(contentOf(files, "convex/http.ts")).toContain('path: "/worker/feedback/retract"');
+    expect(contentOf(files, "convex/http.ts")).toContain('http.route({ path: "/worker/feedback", method: "GET", handler: workerRoutes.feedbackStatus });');
     expect(contentOf(files, "convex/schema.ts")).toContain("...workerTables,");
     expect(contentOf(files, "convex/schema.ts")).toContain("...computeLauncherTables,");
   });
@@ -345,6 +350,10 @@ describe("generateConvexApp", () => {
     expect(files.has("convex/workflowComments.ts")).toBe(false);
     expect(contentOf(files, "convex/workers.ts")).not.toContain("import { comments }");
     expect(contentOf(files, "convex/workers.ts")).not.toContain("commentGet");
+    expect(contentOf(files, "convex/workers.ts")).toContain('maybeTaskStatus: Option.some(makeFunctionReference<"query">("workflows:taskStatus")),');
+    expect(contentOf(files, "convex/workers.ts")).toContain("  feedbackStatus,\n");
+    expect(contentOf(files, "convex/workflows.ts")).toContain("  taskStatus,\n");
+    expect(contentOf(files, "convex/http.ts")).toContain('http.route({ path: "/worker/feedback", method: "GET", handler: workerRoutes.feedbackStatus });');
     expect(contentOf(files, "convex/schema.ts")).not.toContain("commentTables");
   });
 

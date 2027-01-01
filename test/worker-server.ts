@@ -90,8 +90,12 @@ export interface Server {
   readonly callsResources: boolean;
   /** Whether the organization wires `maybeWithdrawTask` for feedback retraction. */
   readonly withdrawsFeedback: boolean;
+  /** Whether the organization wires `maybeTaskStatus` for feedback status. */
+  readonly tellsFeedbackStatus: boolean;
   /** What `workflows:task` answers for feedback retraction. */
   readonly taskRead: unknown;
+  /** What `workflows:taskStatus` answers for feedback status. */
+  readonly taskStatusRead: unknown;
   /** What `workflows:withdrawTask` answers. */
   readonly withdrawAnswer: unknown;
   /** What the workflows' `callResource` answers. */
@@ -131,7 +135,9 @@ export const SERVER: Server = {
   },
   callsResources: true,
   withdrawsFeedback: false,
+  tellsFeedbackStatus: false,
   taskRead: { fields: {}, places: [], stepRuns: [] },
+  taskStatusRead: { state: "queued", step: "draft" },
   withdrawAnswer: { outcome: "withdrawn" },
   resourceAnswer: { status: "found" },
   taken: TAKEN,
@@ -163,6 +169,7 @@ export const start = async (server: Server) => {
       ...workflowReferences,
       maybeCallResource: Option.filter(workflowReferences.maybeCallResource, () => server.callsResources),
       maybeWithdrawTask: Option.filter(Option.some(makeFunctionReference<"mutation">("workflows:withdrawTask")), () => server.withdrawsFeedback),
+      maybeTaskStatus: Option.filter(Option.some(makeFunctionReference<"query">("workflows:taskStatus")), () => server.tellsFeedbackStatus),
     },
   };
   const functions = workerFunctions(access);
@@ -187,6 +194,11 @@ export const start = async (server: Server) => {
     path: "/worker/feedback/retract",
     method: "POST",
     handler: routes.retractFeedback,
+  });
+  router.route({
+    path: "/worker/feedback",
+    method: "GET",
+    handler: routes.feedbackStatus,
   });
   const app = convexTest(
     defineSchema({
@@ -226,6 +238,7 @@ export const start = async (server: Server) => {
           ),
           workflow: internalQueryGeneric(answering("workflow", server.registered)),
           task: internalQueryGeneric(answering("task", server.taskRead)),
+          taskStatus: internalQueryGeneric(answering("taskStatus", server.taskStatusRead)),
           withdrawTask: internalMutationGeneric(answering("withdrawTask", server.withdrawAnswer)),
           callResource: internalActionGeneric(answering("callResource", server.resourceAnswer)),
         }),
