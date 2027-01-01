@@ -13,8 +13,16 @@ import {
 } from "../src/deploy/convex-deployer";
 import { DeploymentProvisioner, type IDeploymentProvisioner, ProvisionFailed } from "../src/deploy/deployment-provisioner";
 import { GitHubActionsIdTokens, type IGitHubActionsIdTokens } from "../src/deploy/github-actions-id-token";
-import { deploy, deployPlan } from "../src/deploy/hooks";
+import { deploy, deployPlan, DEPLOY_OPTIONS_DEFAULTS, resolveExplicitDeployCredentials } from "../src/deploy/hooks";
 import { decodeOrganizationManifest } from "../src/deploy/manifest";
+import {
+  type IOrgServerDeployer,
+  OrgServerDeployerService,
+  OrgServerDeployFailed,
+  type OrgServerDeployRequest,
+  type OrgServerDeployResult,
+  OrgServerDeployUnavailable,
+} from "../src/deploy/org-server-deployer";
 import { type IOrganizationDirectory, NoConvexServer, OrganizationDirectory } from "../src/deploy/organization-directory";
 import { GateRefused, type IOrganizationServer, OrganizationServer } from "../src/deploy/organization-server";
 import { callsOf, ranNames } from "./cli-calls";
@@ -200,6 +208,168 @@ describe("organization deploy (against a fake Jive server)", () => {
       ),
     ).toBe(true);
     expect(jive.deployed).toEqual([]);
+  });
+});
+
+describe("keyless org-server deploy cutover (Phase 3)", () => {
+  const sampleOrgResult = (url: string): OrgServerDeployResult => ({
+    url,
+    httpOrigin: url.replace(/\.convex\.cloud$/, ".convex.site"),
+    push: { status: "pushed", dryRun: false, changedComponents: 1, addedModules: 2, removedModules: 0 },
+    maybeFinalize: Option.some({
+      status: "finalized",
+      warnings: [],
+      readback: { connectors: 1, workflows: 1, computeLauncher: false },
+    }),
+  });
+
+  test("deploys keylessly via OrgServerDeployerService without ever calling DeploymentProvisioner or ConvexDeployer", async () => {
+    const jive = fakeJive(ANSWERING);
+    const keylessRequests: Array<OrgServerDeployRequest> = [];
+    const orgDeployer: IOrgServerDeployer = {
+      *deploy(request) {
+        keylessRequests.push(request);
+        return sampleOrgResult(request.url);
+      },
+    };
+    const layer = Layer.merge(jive.layer, Layer.succeed(OrgServerDeployerService, orgDeployer));
+    const deployed = await Effect.runPromise(
+      pipe(
+        Effect.gen(() => deploy({ ...acme, bindings: [sourceBinding] })),
+        Effect.provide(layer),
+      ),
+    );
+    expect(deployed.target.mode).toBe("keyless");
+    expect(deployed.target.url).toBe("https://happy-otter-123.convex.cloud");
+    expect(deployed.jobHolder).toBe("repository:42");
+    expect(keylessRequests).toHaveLength(1);
+    expect(jive.provisioned).toEqual([]);
+    expect(jive.deployed).toEqual([]);
+    expect(jive.gateCalls).toEqual(["https://happy-otter-123.convex.cloud token-for-jive-organization:acme"]);
+  });
+
+  test("never falls back to DeploymentProvisioner on OIDC refusal or OrgServerDeployFailed", async () => {
+    const jive = fakeJive(ANSWERING);
+    const orgDeployer: IOrgServerDeployer = {
+      *deploy(request) {
+        return yield* Effect.fail(new OrgServerDeployFailed({ url: request.url, cause: "POST /ci/deploy/upload-url refused (HTTP 403): wrong repository" }));
+      },
+    };
+    const layer = Layer.merge(jive.layer, Layer.succeed(OrgServerDeployerService, orgDeployer));
+    const exit = await Effect.runPromiseExit(
+      pipe(
+        Effect.gen(() => deploy(acme)),
+        Effect.provide(layer),
+      ),
+    );
+    expect(Exit.isFailure(exit)).toBe(true);
+    expect(String(Exit.isFailure(exit) ? Cause.squash(exit.cause) : "")).toContain("HTTP 403");
+    expect(jive.provisioned).toEqual([]);
+    expect(jive.deployed).toEqual([]);
+  });
+
+  test("falls back to deprecated legacy provisioner only on OrgServerDeployUnavailable when fallback is allowed", async () => {
+    for (const reason of ["endpoint-not-found", "deploy-key-not-configured"] as const) {
+      const jive = fakeJive(ANSWERING);
+      const orgDeployer: IOrgServerDeployer = {
+        *deploy(request) {
+          return yield* Effect.fail(new OrgServerDeployUnavailable({ url: request.url, reason, detail: `unavailable: ${reason}` }));
+        },
+      };
+      const layer = Layer.merge(jive.layer, Layer.succeed(OrgServerDeployerService, orgDeployer));
+      const deployed = await Effect.runPromise(
+        pipe(
+          Effect.gen(() => deploy(acme, DEPLOY_OPTIONS_DEFAULTS)),
+          Effect.provide(layer),
+        ),
+      );
+      expect(deployed.target).toEqual({ mode: "legacy", url: "https://happy-otter-123.convex.cloud", hosting: "managed" });
+      expect(deployed.jobHolder).toBe("repository:42");
+      expect(jive.provisioned).toEqual(["acme"]);
+      expect(jive.deployed).toHaveLength(1);
+    }
+  });
+
+  test("refuses legacy fallback on OrgServerDeployUnavailable when allowLegacyFallback is false", async () => {
+    const jive = fakeJive(ANSWERING);
+    const orgDeployer: IOrgServerDeployer = {
+      *deploy(request) {
+        return yield* Effect.fail(new OrgServerDeployUnavailable({ url: request.url, reason: "endpoint-not-found", detail: "HTTP 404" }));
+      },
+    };
+    const layer = Layer.merge(jive.layer, Layer.succeed(OrgServerDeployerService, orgDeployer));
+    const exit = await Effect.runPromiseExit(
+      pipe(
+        Effect.gen(() => deploy(acme, { allowLegacyFallback: false, maybeExplicitCredentials: Option.none() })),
+        Effect.provide(layer),
+      ),
+    );
+    expect(Exit.isFailure(exit)).toBe(true);
+    expect(String(Exit.isFailure(exit) ? Cause.squash(exit.cause) : "")).toContain("endpoint-not-found");
+    expect(jive.provisioned).toEqual([]);
+    expect(jive.deployed).toEqual([]);
+  });
+
+  test("explicit break-glass credentials deploy via ConvexDeployer directly without calling DeploymentProvisioner or OrgServerDeployer", async () => {
+    const jive = fakeJive(ANSWERING);
+    let orgServerCalls = 0;
+    const orgDeployer: IOrgServerDeployer = {
+      *deploy(request) {
+        orgServerCalls += 1;
+        return sampleOrgResult(request.url);
+      },
+    };
+    const layer = Layer.merge(jive.layer, Layer.succeed(OrgServerDeployerService, orgDeployer));
+    const deployed = await Effect.runPromise(
+      pipe(
+        Effect.gen(() =>
+          deploy(acme, {
+            allowLegacyFallback: true,
+            maybeExplicitCredentials: Option.some({ hosting: "managed", deployKey: Redacted.make("prod:happy-otter-123|explicit-key") }),
+          }),
+        ),
+        Effect.provide(layer),
+      ),
+    );
+    expect(deployed.target).toEqual({ mode: "legacy", url: "https://happy-otter-123.convex.cloud", hosting: "managed" });
+    expect(orgServerCalls).toBe(0);
+    expect(jive.provisioned).toEqual([]);
+    expect(jive.deployed.map(({ target }) => ({ hosting: target.hosting, url: target.url, key: keyOf(target) }))).toEqual([
+      { hosting: "managed", url: "https://happy-otter-123.convex.cloud", key: "prod:happy-otter-123|explicit-key" },
+    ]);
+  });
+
+  test("resolveExplicitDeployCredentials accepts keyless default, single break-glass key, and fails closed on conflict or keylessOnly", () => {
+    const empty = resolveExplicitDeployCredentials({ maybeDeployKey: Option.none(), maybeAdminKey: Option.none(), keylessOnly: false });
+    expect(empty._tag === "Success" && Option.isNone(empty.success)).toBe(true);
+
+    const managed = resolveExplicitDeployCredentials({
+      maybeDeployKey: Option.some("  prod:acme|key  "),
+      maybeAdminKey: Option.none(),
+      keylessOnly: false,
+    });
+    expect(managed._tag === "Success" && Option.isSome(managed.success) && managed.success.value.hosting === "managed").toBe(true);
+
+    const selfHosted = resolveExplicitDeployCredentials({
+      maybeDeployKey: Option.none(),
+      maybeAdminKey: Option.some("admin-key"),
+      keylessOnly: false,
+    });
+    expect(selfHosted._tag === "Success" && Option.isSome(selfHosted.success) && selfHosted.success.value.hosting === "selfHosted").toBe(true);
+
+    const both = resolveExplicitDeployCredentials({
+      maybeDeployKey: Option.some("prod:acme|key"),
+      maybeAdminKey: Option.some("admin-key"),
+      keylessOnly: false,
+    });
+    expect(both._tag).toBe("Failure");
+
+    const forbidden = resolveExplicitDeployCredentials({
+      maybeDeployKey: Option.some("prod:acme|key"),
+      maybeAdminKey: Option.none(),
+      keylessOnly: true,
+    });
+    expect(forbidden._tag).toBe("Failure");
   });
 });
 
@@ -573,7 +743,7 @@ describe("the Convex CLI deploy", () => {
 describe("organization manifest", () => {
   test("the template's manifest names its Jive organization", async () => {
     const manifest = await Effect.runPromise(decodeOrganizationManifest(await Bun.file(new URL("../src/template/package.json", import.meta.url)).text()));
-    expect(manifest.jive.organization).toEqual({ name: "example-jive-organization", namedResources: [], resources: [], connect: [] });
+    expect(manifest.jive.organization).toEqual({ name: "example-jive-organization", url: Option.none(), namedResources: [], resources: [], connect: [] });
   });
 
   test("a manifest with no organization name is refused", async () => {

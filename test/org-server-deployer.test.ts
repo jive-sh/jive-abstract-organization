@@ -12,6 +12,8 @@ import {
   OFFLINE_PUSH_PLACEHOLDER_URL,
   ORG_SERVER_DEPLOYER_DEFAULTS,
   ORG_SERVER_DEPLOY_REQUEST_DEFAULTS,
+  OrgServerDeployFailed,
+  OrgServerDeployUnavailable,
   OrgServerDeployer,
   bundleOfflinePushRequest,
   sanitizeOrgDeployError,
@@ -743,5 +745,71 @@ describe("OrgServerDeployer", () => {
     });
     expect(Exit.isFailure(exit)).toBe(true);
     expect(recorded).toHaveLength(0);
+  });
+
+  test("distinguishes OrgServerDeployUnavailable (404 upload-url or unset ORGANIZATION_DEPLOY_KEY) from OrgServerDeployFailed (401/403/500)", async () => {
+    const root = makeOrgRoot("unavailable-checks-");
+    const idTokens: IGitHubActionsIdTokens = {
+      *idToken() {
+        return Redacted.make(TEST_OIDC_TOKEN);
+      },
+    };
+    const recorded: Array<RecordedSpawn> = [];
+    const runWithFetch = (fetchFn: typeof fetch) =>
+      runWithRealSpawner((realSpawner) => {
+        const deployer = new OrgServerDeployer({
+          ...ORG_SERVER_DEPLOYER_DEFAULTS,
+          spawner: makeFakeConvexSpawner({
+            realSpawner,
+            bundleText: "{}",
+            writeMode: "dotJson",
+            exitCode: 0,
+            stderr: "",
+            recorded,
+          }),
+          convex: "/fake/convex",
+          cwd: root,
+          base: { PATH: "/usr/bin", HOME: "/tmp/home" },
+          idTokens,
+          fetchFn,
+        });
+        return Effect.result(Effect.gen(() => deployer.deploy({ ...ORG_SERVER_DEPLOY_REQUEST_DEFAULTS, url: TEST_CLOUD_URL, setup: TEST_DEPLOY_SETUP })));
+      });
+
+    const notFound = await runWithFetch(mockFetchOf(async () => new Response("Not Found", { status: 404 })));
+    expect(Result.isFailure(notFound)).toBe(true);
+    expect(Result.isFailure(notFound) && notFound.failure instanceof OrgServerDeployUnavailable && notFound.failure.reason === "endpoint-not-found").toBe(true);
+
+    const missingDeployKey = await runWithFetch(
+      mockFetchOf(async (url) => {
+        if (url.endsWith(CI_DEPLOY_UPLOAD_URL_PATH)) {
+          return Response.json({ status: "ready", uploadUrl: "https://happy-otter-123.convex.cloud/api/storage/upload?token=t" });
+        }
+        if (url.includes("/api/storage/upload")) return Response.json({ storageId: "kg2missingkey" });
+        return new Response("ORGANIZATION_DEPLOY_KEY is not configured on this server.", { status: 500 });
+      }),
+    );
+    expect(Result.isFailure(missingDeployKey)).toBe(true);
+    expect(
+      Result.isFailure(missingDeployKey) &&
+        missingDeployKey.failure instanceof OrgServerDeployUnavailable &&
+        missingDeployKey.failure.reason === "deploy-key-not-configured",
+    ).toBe(true);
+
+    const forbidden = await runWithFetch(mockFetchOf(async () => Response.json({ status: "refused", reason: "wrong repo" }, { status: 403 })));
+    expect(Result.isFailure(forbidden)).toBe(true);
+    expect(Result.isFailure(forbidden) && forbidden.failure instanceof OrgServerDeployFailed).toBe(true);
+
+    const genericPushError = await runWithFetch(
+      mockFetchOf(async (url) => {
+        if (url.endsWith(CI_DEPLOY_UPLOAD_URL_PATH)) {
+          return Response.json({ status: "ready", uploadUrl: "https://happy-otter-123.convex.cloud/api/storage/upload?token=t" });
+        }
+        if (url.includes("/api/storage/upload")) return Response.json({ storageId: "kg2generic" });
+        return new Response("schema validation failed", { status: 500 });
+      }),
+    );
+    expect(Result.isFailure(genericPushError)).toBe(true);
+    expect(Result.isFailure(genericPushError) && genericPushError.failure instanceof OrgServerDeployFailed).toBe(true);
   });
 });

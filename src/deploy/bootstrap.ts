@@ -2,7 +2,7 @@ import { makeFunctionReference } from "convex/server";
 import { Effect, FileSystem, Option, Path, Redacted, Schema } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 import { buildOrganization, hasDeclarativeEntrypoint } from "../build/build-organization";
-import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../shared/organization-ci";
+import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE, ORGANIZATION_DEPLOY_KEY_VARIABLE } from "../shared/organization-ci";
 import { SESSION_SYNC_SECRET_VARIABLE } from "../shared/session-sync";
 import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE } from "../shared/source-repository";
 import { writeBootstrapTemplate } from "./bootstrap-template";
@@ -72,9 +72,34 @@ interface BootstrapOrganizationSessionSyncInput {
   readonly maybeCreatorAccountId: Option.Option<string>;
 }
 
-export type BootstrapOrganizationInput = BootstrapOrganizationBaseInput | (BootstrapOrganizationBaseInput & BootstrapOrganizationSessionSyncInput);
+interface BootstrapOrganizationKeylessInput {
+  readonly maybeOrganizationDeployKey: Option.Option<Redacted.Redacted<string>>;
+  readonly maybeSourceRepositoryId: Option.Option<string>;
+  readonly maybeGithubOwnerId: Option.Option<string>;
+}
+
+export type BootstrapOrganizationInput =
+  | BootstrapOrganizationBaseInput
+  | (BootstrapOrganizationBaseInput & BootstrapOrganizationSessionSyncInput)
+  | (BootstrapOrganizationBaseInput & BootstrapOrganizationKeylessInput)
+  | (BootstrapOrganizationBaseInput & BootstrapOrganizationSessionSyncInput & BootstrapOrganizationKeylessInput);
+
+const nonEmptyTrimmed = (maybeValue: Option.Option<string>): Option.Option<string> =>
+  Option.filter(
+    Option.map(maybeValue, (value) => value.trim()),
+    (value) => value !== "",
+  );
 
 export const bootstrapOrganization = Effect.fn(function* (input: BootstrapOrganizationInput) {
+  const maybeOrgDeployKey = "maybeOrganizationDeployKey" in input ? input.maybeOrganizationDeployKey : Option.none<Redacted.Redacted<string>>();
+  const maybeSourceRepositoryId = nonEmptyTrimmed("maybeSourceRepositoryId" in input ? input.maybeSourceRepositoryId : Option.none<string>());
+  const maybeGithubOwnerId = nonEmptyTrimmed("maybeGithubOwnerId" in input ? input.maybeGithubOwnerId : Option.none<string>());
+  if (Option.isSome(maybeSourceRepositoryId) && !/^[0-9]+$/.test(maybeSourceRepositoryId.value)) {
+    return yield* Effect.fail(new Error(`Expected a numeric GitHub repository ID for ${SOURCE_REPOSITORY_ID_VARIABLE}.`));
+  }
+  if (Option.isSome(maybeGithubOwnerId) && !/^[0-9]+$/.test(maybeGithubOwnerId.value)) {
+    return yield* Effect.fail(new Error(`Expected a numeric GitHub owner ID for ${GITHUB_OWNER_ID_VARIABLE}.`));
+  }
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -145,7 +170,11 @@ export const bootstrapOrganization = Effect.fn(function* (input: BootstrapOrgani
   if (tables.trim() !== "" || components.some(({ path }) => path !== "")) return yield* Effect.fail(occupied);
   const { stdout: names } = yield* command(["env", "list", "--names-only"], "Could not list Convex environment variable names.");
   const variables = new Set(names.split(/\s+/));
-  if ([GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE, SOURCE_REPOSITORY_VARIABLE, SOURCE_REPOSITORY_ID_VARIABLE].some((name) => variables.has(name))) {
+  if (
+    [GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE, SOURCE_REPOSITORY_VARIABLE, SOURCE_REPOSITORY_ID_VARIABLE, ORGANIZATION_DEPLOY_KEY_VARIABLE].some(
+      (name) => variables.has(name),
+    )
+  ) {
     return yield* Effect.fail(occupied);
   }
 
@@ -155,6 +184,27 @@ export const bootstrapOrganization = Effect.fn(function* (input: BootstrapOrgani
   const maybeSyncSecret = "maybeSessionSyncSecret" in input ? input.maybeSessionSyncSecret : Option.none<Redacted.Redacted<string>>();
   if (Option.isSome(maybeSyncSecret)) {
     yield* command(["env", "set", SESSION_SYNC_SECRET_VARIABLE], "Could not configure the Convex session sync secret.", Option.some(maybeSyncSecret.value));
+  }
+  if (Option.isSome(maybeOrgDeployKey)) {
+    yield* command(
+      ["env", "set", ORGANIZATION_DEPLOY_KEY_VARIABLE],
+      "Could not configure the Convex organization deploy key.",
+      Option.some(maybeOrgDeployKey.value),
+    );
+  }
+  if (Option.isSome(maybeGithubOwnerId)) {
+    yield* command(
+      ["env", "set", GITHUB_OWNER_ID_VARIABLE],
+      "Could not configure the Convex GitHub owner ID.",
+      Option.some(Redacted.make(maybeGithubOwnerId.value)),
+    );
+  }
+  if (Option.isSome(maybeSourceRepositoryId)) {
+    yield* command(
+      ["env", "set", SOURCE_REPOSITORY_ID_VARIABLE],
+      "Could not configure the Convex source repository ID.",
+      Option.some(Redacted.make(maybeSourceRepositoryId.value)),
+    );
   }
   yield* pushConvex(convex).pipe(Effect.mapError(() => new Error("Could not push the default organization template to Convex.")));
   const maybeCreator = Option.filter("maybeCreatorAccountId" in input ? input.maybeCreatorAccountId : Option.none<string>(), (id) => id.trim() !== "");

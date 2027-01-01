@@ -43,6 +43,10 @@ export const maskCommands = (input: { readonly secret: string; readonly inGitHub
 export const JIVE_CLI_PACKAGE = "@jive-sh/jive@0.15.1";
 
 /**
+ * @deprecated Transitional fallback provisioner for pre-cutover organizations whose server does not yet expose
+ * OIDC-gated `/ci/deploy/*` endpoints or `ORGANIZATION_DEPLOY_KEY`. Scheduled for removal once `jive-sh/server#13`
+ * rolls out one-time bootstrap pushes and every organization deploys keylessly via `OrgServerDeployer`.
+ *
  * Signs the deploy job in with its GitHub Actions ID token (`jive login --cicd`), then asks for the organization's
  * server (`jive provision convex-deployment <organization>`), through the jive CLI run by `bun x`.
  */

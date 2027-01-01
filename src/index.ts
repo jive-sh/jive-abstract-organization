@@ -31,6 +31,7 @@ export {
   ORG_SERVER_DEPLOYER_DEFAULTS,
   ORG_SERVER_DEPLOY_REQUEST_DEFAULTS,
   OrgServerDeployFailed,
+  OrgServerDeployUnavailable,
   OrgServerDeployer,
   OrgServerDeployerService,
   bundleOfflinePushRequest,
@@ -38,10 +39,26 @@ export {
   type IOrgServerDeployer,
   type OrgServerDeployRequest,
   type OrgServerDeployResult,
+  type OrgServerDeployUnavailableReason,
   type OrgServerDeployerOptions,
   type OrgServerFinalizeSummary,
   type OrgServerPushSummary,
 } from "./deploy/org-server-deployer";
+export {
+  DEPLOY_OPTIONS_DEFAULTS,
+  resolveExplicitDeployCredentials,
+  type DeployOptions,
+  type Deployed,
+  type DeployedTarget,
+  type ExplicitDeployCredentials,
+  type ResolveExplicitDeployCredentialsInput,
+} from "./deploy/hooks";
+export {
+  DirectOrganizationDirectory,
+  resolveDirectOrganizationUrl,
+  type DirectOrganizationDirectoryInput,
+  type DirectOrganizationUrlInput,
+} from "./deploy/organization-directory";
 export { OrganizationSchema, PackageJsonSchema, type OrganizationConfig, type PackageJson } from "./deploy/manifest";
 export {
   CONNECTORS_ON_ACTION,

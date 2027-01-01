@@ -24,12 +24,13 @@ import {
   organizationDefinitionAuditPhase,
 } from "./audit-organization";
 import { ConvexCliDeployer, ConvexDeployer } from "./convex-deployer";
-import { DeploymentProvisioner, JiveCliDeploymentProvisioner } from "./deployment-provisioner";
+import { DeploymentProvisioner, JiveCliDeploymentProvisioner, maskCommands } from "./deployment-provisioner";
 import { GitHubActionsIdTokenRequester, GitHubActionsIdTokens } from "./github-actions-id-token";
-import { deploy, deployPlan, unifiedDeployPlan } from "./hooks";
+import { deploy, deployPlan, resolveExplicitDeployCredentials, unifiedDeployPlan } from "./hooks";
 import { decodeOrganizationManifest, PackageJsonSchema } from "./manifest";
 import { findRemovedComputeForm, resolveBindings, resolveDeploySetupPlan, setupBindingsOf } from "./named-resources";
-import { JiveServerOrganizationDirectory, OrganizationDirectory } from "./organization-directory";
+import { ORG_SERVER_DEPLOYER_DEFAULTS, OrgServerDeployer, OrgServerDeployerService } from "./org-server-deployer";
+import { DirectOrganizationDirectory, JiveServerOrganizationDirectory, OrganizationDirectory } from "./organization-directory";
 import { ConvexOrganizationServer, OrganizationServer } from "./organization-server";
 import { JiveServerPendingConnectorHandoff } from "./pending-handoff";
 import {
@@ -63,18 +64,35 @@ interface DeployServicesInput {
   readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
   readonly path: Path.Path;
   readonly root: string;
+  readonly maybeManifestUrl: Option.Option<string>;
 }
 
 function makeDeployServices(input: DeployServicesInput) {
-  const { spawner, path, root } = input;
+  const { spawner, path, root, maybeManifestUrl } = input;
   const base = baseCommandEnv();
   // The jive CLI also gets the variables GitHub Actions sets for requesting the job's ID token, which `jive login --cicd` exchanges.
   const maybeRequestUrl = maybeVariable("ACTIONS_ID_TOKEN_REQUEST_URL");
   const maybeRequestToken = maybeVariable("ACTIONS_ID_TOKEN_REQUEST_TOKEN");
   const idTokenRequest = Record.getSomes({ ACTIONS_ID_TOKEN_REQUEST_URL: maybeRequestUrl, ACTIONS_ID_TOKEN_REQUEST_TOKEN: maybeRequestToken });
+  const convexBin = path.join(root, "node_modules", ".bin", "convex");
 
   return pipe(
     Layer.mergeAll(
+      Layer.effect(
+        OrgServerDeployerService,
+        Effect.gen(function* () {
+          const idTokens = yield* GitHubActionsIdTokens;
+          return new OrgServerDeployer({
+            ...ORG_SERVER_DEPLOYER_DEFAULTS,
+            spawner,
+            convex: convexBin,
+            cwd: root,
+            base,
+            idTokens,
+            pendingHandoff: new JiveServerPendingConnectorHandoff({ serverUrl: convexUrl, idTokens }),
+          });
+        }),
+      ),
       Layer.succeed(
         DeploymentProvisioner,
         new JiveCliDeploymentProvisioner({
@@ -88,7 +106,7 @@ function makeDeployServices(input: DeployServicesInput) {
         ConvexDeployer,
         Effect.gen(function* () {
           return new ConvexCliDeployer(
-            { spawner, convex: path.join(root, "node_modules", ".bin", "convex"), cwd: root, base },
+            { spawner, convex: convexBin, cwd: root, base },
             new JiveServerPendingConnectorHandoff({ serverUrl: convexUrl, idTokens: yield* GitHubActionsIdTokens }),
           );
         }),
@@ -97,7 +115,13 @@ function makeDeployServices(input: DeployServicesInput) {
       Layer.effect(
         OrganizationDirectory,
         Effect.gen(function* () {
-          return new JiveServerOrganizationDirectory({ serverUrl: convexUrl, idTokens: yield* GitHubActionsIdTokens });
+          const fallback = new JiveServerOrganizationDirectory({ serverUrl: convexUrl, idTokens: yield* GitHubActionsIdTokens });
+          return new DirectOrganizationDirectory({
+            maybeEnvUrl: Option.filter(maybeVariable("JIVE_ORGANIZATION_URL"), isSet),
+            maybeManifestUrl,
+            maybeSelfHostedUrl: Option.filter(maybeVariable("CONVEX_SELF_HOSTED_URL"), isSet),
+            maybeFallback: Option.some(fallback),
+          });
         }),
       ),
     ),
@@ -236,13 +260,13 @@ export const cicd = {
         fileSystem.readFileString(path.join(root, "package.json")),
         Effect.mapError((error) => error.message),
       );
-      const services = makeDeployServices({ spawner, path, root });
       const maybeEnvironment = Option.filter(maybeVariable(DEPLOY_ENVIRONMENT_ENV_VAR_NAME), isSet);
       if (Option.isSome(maybeEnvironment)) {
         const manifest = yield* pipe(
           decodeOrganizationManifest(manifestText),
           Effect.mapError((error) => String(error)),
         );
+        const services = makeDeployServices({ spawner, path, root, maybeManifestUrl: manifest.jive.organization.url });
         const plan = yield* pipe(
           Effect.gen(() => deployPlan(manifest.jive.organization.name)),
           Effect.provide(services),
@@ -263,6 +287,7 @@ export const cicd = {
         decodeOrganizationManifest(manifestText),
         Effect.mapError((error) => String(error)),
       );
+      const services = makeDeployServices({ spawner, path, root, maybeManifestUrl: manifest.jive.organization.url });
       const plan = yield* pipe(
         Effect.gen(() => unifiedDeployPlan({ manifest, context })),
         Effect.provide(services),
@@ -292,7 +317,27 @@ export const cicd = {
         Effect.mapError((error) => String(error)),
       );
       const config = manifest.jive.organization;
-      const { name, connect } = config;
+      const { name, url: maybeManifestUrl, connect } = config;
+      const maybeKeylessOnlyVar = Option.map(maybeVariable("JIVE_KEYLESS_DEPLOY_ONLY"), (value) => value.trim().toLowerCase());
+      const keylessOnly = Option.contains(maybeKeylessOnlyVar, "true") || Option.contains(maybeKeylessOnlyVar, "1");
+      const explicitCredentialsResult = resolveExplicitDeployCredentials({
+        maybeDeployKey: maybeVariable("CONVEX_DEPLOY_KEY"),
+        maybeAdminKey: maybeVariable("CONVEX_SELF_HOSTED_ADMIN_KEY"),
+        keylessOnly,
+      });
+      if (Result.isFailure(explicitCredentialsResult)) {
+        return yield* Effect.fail(explicitCredentialsResult.failure);
+      }
+      const maybeExplicitCredentials = explicitCredentialsResult.success;
+      if (Option.isSome(maybeExplicitCredentials)) {
+        const secret =
+          maybeExplicitCredentials.value.hosting === "managed"
+            ? Redacted.value(maybeExplicitCredentials.value.deployKey)
+            : Redacted.value(maybeExplicitCredentials.value.adminKey);
+        for (const line of maskCommands({ secret, inGitHubActions: Option.contains(maybeVariable("GITHUB_ACTIONS"), "true") })) {
+          process.stdout.write(`${line}\n`);
+        }
+      }
       const build = pipe(
         buildOrganization({ spawner, root, env: baseCommandEnv(), maybeExpectedName: Option.some(name) }),
         Effect.mapError((error) => error.message),
@@ -323,27 +368,34 @@ export const cicd = {
           onSome: (value) => Effect.succeed({ mount, reach, value: Redacted.make(value) }),
         }),
       );
-      const services = makeDeployServices({ spawner, path, root });
+      const services = makeDeployServices({ spawner, path, root, maybeManifestUrl });
       const deployed = yield* pipe(
         Effect.gen(() =>
-          deploy({
-            organization: name,
-            maybeSource,
-            githubOwner: maybeGithubOwner.value,
-            bindings: bindings.success,
-            setupResources: resolveDeploySetupPlan(config),
-            setupBindings: setupBindingsOf(config),
-            connect: fromVariables,
-            connectors: built.connectors,
-            workflows: built.workflows,
-            maybeComputeLauncher: built.maybeComputeLauncher,
-          }),
+          deploy(
+            {
+              organization: name,
+              maybeSource,
+              githubOwner: maybeGithubOwner.value,
+              bindings: bindings.success,
+              setupResources: resolveDeploySetupPlan(config),
+              setupBindings: setupBindingsOf(config),
+              connect: fromVariables,
+              connectors: built.connectors,
+              workflows: built.workflows,
+              maybeComputeLauncher: built.maybeComputeLauncher,
+            },
+            { allowLegacyFallback: !keylessOnly, maybeExplicitCredentials },
+          ),
         ),
         Effect.provide(services),
         Effect.mapError(formatFailure),
       );
+      const summaryTarget =
+        deployed.target.mode === "keyless"
+          ? `keylessly to its Convex server at ${deployed.target.url}`
+          : `to its ${deployed.target.hosting} Convex server at ${deployed.target.url}`;
       process.stderr.write(
-        `deployed the organization ${name} to its ${deployed.target.hosting} Convex server at ${deployed.target.url}, registered its workflows, and its CI gate let this job in as ${deployed.jobHolder}\n`,
+        `deployed the organization ${name} ${summaryTarget}, registered its workflows, and its CI gate let this job in as ${deployed.jobHolder}\n`,
       );
     },
   ),
@@ -386,6 +438,12 @@ export const bootstrapCommand = Cli.command({
         Redacted.make,
       );
       const maybeCreatorAccountId = Option.filter(maybeVariable("JIVE_BOOTSTRAP_CREATOR_ACCOUNT_ID"), (value) => value.trim() !== "");
+      const maybeOrganizationDeployKey = Option.map(
+        Option.filter(maybeVariable("JIVE_BOOTSTRAP_ORGANIZATION_DEPLOY_KEY"), (value) => value.trim() !== ""),
+        Redacted.make,
+      );
+      const maybeSourceRepositoryId = Option.filter(maybeVariable("JIVE_BOOTSTRAP_SOURCE_REPOSITORY_ID"), (value) => value.trim() !== "");
+      const maybeGithubOwnerId = Option.filter(maybeVariable("JIVE_BOOTSTRAP_GITHUB_OWNER_ID"), (value) => value.trim() !== "");
       const status = yield* pipe(
         bootstrapOrganization({
           ...request,
@@ -393,6 +451,9 @@ export const bootstrapCommand = Cli.command({
           base: baseCommandEnv(),
           maybeSessionSyncSecret,
           maybeCreatorAccountId,
+          maybeOrganizationDeployKey,
+          maybeSourceRepositoryId,
+          maybeGithubOwnerId,
         }),
         Effect.mapError(formatFailure),
       );
