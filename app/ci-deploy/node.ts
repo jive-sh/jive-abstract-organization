@@ -106,8 +106,9 @@ const summarizeFinishDiff = (diff: FinishPushDiff): { readonly changedComponents
     onSome: (record) => Object.values(record),
   });
   for (const entry of componentEntries) {
-    addedModules += Option.match(entry.added, { onNone: () => 0, onSome: (items) => items.length });
-    removedModules += Option.match(entry.removed, { onNone: () => 0, onSome: (items) => items.length });
+    const modules = Option.getOrElse(entry.moduleDiff, () => ({ added: entry.added, removed: entry.removed }));
+    addedModules += Option.match(modules.added, { onNone: () => 0, onSome: (items) => items.length });
+    removedModules += Option.match(modules.removed, { onNone: () => 0, onSome: (items) => items.length });
   }
   const changedComponents = componentEntries.length > 0 ? componentEntries.length : addedModules + removedModules > 0 ? 1 : 0;
   return { changedComponents, addedModules, removedModules };
