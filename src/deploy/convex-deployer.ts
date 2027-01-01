@@ -217,6 +217,10 @@ const computeExports = [
   { name: "launched", functionType: "Query", visibility: "internal" },
   { name: "renew", functionType: "Mutation", visibility: "public" },
   { name: "waiting", functionType: "Query", visibility: "public" },
+  { name: "reportTaken", functionType: "Query", visibility: "internal" },
+  { name: "report", functionType: "Mutation", visibility: "internal" },
+  { name: "removed", functionType: "Mutation", visibility: "internal" },
+  { name: "sweep", functionType: "Action", visibility: "internal" },
 ] as const;
 
 const requiredMoveExports = [

@@ -915,7 +915,7 @@ describe("compute", () => {
   test("the worker report route answers only whether the connector took the report", async () => {
     const post = (body: string) => fetch(`${site}/connectors/compute/digitalocean/worker-report`, { method: "POST", body });
     expect((await post("not json")).status).toBe(400);
-    expect((await post(JSON.stringify({ worker: "jive-compute-test/w1", secret: "nope", exitCode: 0, timedOut: false, outputBase64: "" }))).status).toBe(403);
+    expect((await post(JSON.stringify({ worker: "jive-compute-test-w1", secret: "nope", exitCode: 0, timedOut: false, outputBase64: "" }))).status).toBe(403);
   });
 });
 

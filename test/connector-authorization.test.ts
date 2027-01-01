@@ -800,7 +800,7 @@ describe("authorizeConnectorAction, authorizeConnectorIssue, and evaluateWorkflo
     expect(deniedIssue.status).toBe("refused");
   });
 
-  test("refuses launcher-only actions (createBound, getBound, removeBound) even with wildcard grants", async () => {
+  test("refuses launcher-only actions (bound and machine contracts) even with wildcard grants", async () => {
     const computeSchema: ConnectorActionSchema = {
       provider: "compute",
       name: "worker",
@@ -812,6 +812,10 @@ describe("authorizeConnectorAction, authorizeConnectorIssue, and evaluateWorkflo
         { name: "createBound", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), ownerTarget: "arg", idArguments: [] },
         { name: "getBound", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), ownerTarget: "arg", idArguments: [] },
         { name: "removeBound", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), ownerTarget: "arg", idArguments: [] },
+        { name: "createMachine", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), ownerTarget: "none", idArguments: [] },
+        { name: "getMachine", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), ownerTarget: "none", idArguments: [] },
+        { name: "destroyMachine", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), ownerTarget: "none", idArguments: [] },
+        { name: "listMachines", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), ownerTarget: "none", idArguments: [] },
       ],
     };
     const wildcardPolicy = createOrganizationAuthzPolicy({
@@ -839,7 +843,7 @@ describe("authorizeConnectorAction, authorizeConnectorIssue, and evaluateWorkflo
       workflowGrants: [],
     });
     const app = makeCtxApp();
-    for (const action of ["createBound", "getBound", "removeBound"]) {
+    for (const action of ["createBound", "getBound", "removeBound", "createMachine", "getMachine", "destroyMachine", "listMachines"]) {
       const checks = extractPermissionChecks(computeSchema, action, { id: "pool/w1" });
       expect(Result.isFailure(checks)).toBe(true);
       const decision = await app.run((ctx) =>

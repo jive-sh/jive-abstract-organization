@@ -58,6 +58,7 @@ const start = async (compute: Compute) => {
     module: "computeLauncher",
     workerModule: "workers",
     maybeWorkerScopedPool: compute.maybePool,
+    connector: { contract: "bound" },
   });
   const workflows = workflowFunctions({ ...input, workflowNames: [], workerModelResources: {}, otherUses: [] });
   const app = convexTest(defineSchema({ ...computeLauncherTables, ...resourceTables }), {
@@ -290,9 +291,13 @@ describe("compute launcher readback", () => {
   });
 });
 
-test("prepare and readback are internal and workflows:provisionResource is removed in 7.0.0", async () => {
+test("prepare, readback, and 8.0.0 machine-lifecycle functions are internal and workflows:provisionResource is removed", async () => {
   const { launcher, workflows } = await start(COMPUTE);
   expect(isInternal(launcher.prepare)).toBe(true);
   expect(isInternal(launcher.readback)).toBe(true);
+  expect(isInternal(launcher.reportTaken)).toBe(true);
+  expect(isInternal(launcher.report)).toBe(true);
+  expect(isInternal(launcher.removed)).toBe(true);
+  expect(isInternal(launcher.sweep)).toBe(true);
   expect("provisionResource" in workflows).toBe(false);
 });

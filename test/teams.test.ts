@@ -210,6 +210,7 @@ const computeApi = computeFunctions({
   mount: "computeDigitalOcean",
   system: "digitalocean",
   components: componentsGeneric(),
+  launcherModule: "computeLauncher",
 });
 
 const fns = {

@@ -8,6 +8,7 @@ const compute = computeFunctions({
   mount: "computeDigitalOcean",
   system: "digitalocean",
   components: componentsGeneric(),
+  launcherModule: "computeLauncher",
 });
 const http = httpRouter();
 http.route({ path: compute.workerReportPath, method: "POST", handler: compute.workerReport });
