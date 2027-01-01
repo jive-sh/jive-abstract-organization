@@ -1028,6 +1028,106 @@ describe("a deploy that binds a workflow's resources together", () => {
   });
 });
 
+describe("a shared volume the manifest declares with setup", () => {
+  const SETUP_EXPORT = { identifier: "connectors.js:runDeploySetup", functionType: "Action", visibility: { kind: "internal" } };
+  const PIN_EXPORT = { identifier: "workflows.js:bindingImmutableIds", functionType: "Action", visibility: { kind: "internal" } };
+  const SHARE_ID = "40000000-0000-4000-8000-000000001000";
+  const identity = { name: "mirrors", provider: "compute", resourceType: "filesystem", id: "pool/data" };
+  /** The volume's setup, as the deploy plans it from `{ ..., "setup": { "args": { "sizeGib": 100, "region": "nyc3" } } }`. */
+  const mirrors = { ...identity, connector: Option.some("digitalocean.c1"), dependsOn: [], setup: { resources: {}, args: { sizeGib: 100, region: "nyc3" } } };
+  /** The `review` workflow's `data`, bound by the volume's name. */
+  const data = {
+    ...bound("data", "pool/data"),
+    provider: Option.some("compute"),
+    type: Option.some("filesystem"),
+    connection: "compute:c1",
+  };
+  const decodeArguments = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)));
+  const reporting =
+    (report: object): CliRun["runAnswer"] =>
+    (args) =>
+      Option.contains(Option.fromUndefinedOr(args[1]), "connectors:runDeploySetup") ? Option.some(JSON.stringify(report)) : Option.none();
+  const made = { status: "ready", results: [{ ...identity, status: "ready", immutableId: SHARE_ID }] };
+  const declared: CliRun = {
+    ...CLI_RUN,
+    functionSpec: specOf([...LAUNCHER, BIND_EXPORT, SETUP_EXPORT, PIN_EXPORT]),
+    bindingImmutableIds: JSON.stringify([{ workflow: "review", resource: "data", status: "given", provider: "compute" }]),
+    runAnswer: reporting(made),
+    setup: { ...CLI_RUN.setup, setupResources: [mirrors], bindings: [data], setupBindings: [{ workflow: "review", resource: "data", name: "mirrors" }] },
+  };
+  /** What the deploy's `workflows:bindResources` calls leave in the workflow platform's bindings, from none. */
+  const storedBy = async (calls: ReadonlyArray<{ readonly args: ReadonlyArray<string> }>) => {
+    const sent = callsOf(calls, "run").flatMap((args) => (isBindResources(args) ? args.slice(1).map((json) => decodeArguments(json)) : []));
+    const { change, rows } = await startWorkflowServer({ ...WORKFLOW_SERVER, bindings: [] });
+    for (const args of sent) await change("bindResources", args);
+    return await rows();
+  };
+
+  test("is set up before anything is bound, and the workflow's binding stores the immutable id of the volume its setup made", async () => {
+    const { calls, exit } = await cliRun(declared);
+    expect(Exit.isSuccess(exit)).toBe(true);
+    expect(ranNames(calls)).toEqual([
+      "connectors:serverEnvironment",
+      "connectors:runDeploySetup",
+      "workflows:bindingImmutableIds",
+      "computeLauncher:prepare",
+      "workflows:bindResources",
+      "workflows:register",
+      "computeLauncher:prepare",
+    ]);
+    expect(callsOf(calls, "run")).toContainEqual([
+      "workflows:bindingImmutableIds",
+      `{"bindings":[{"workflow":"review","resource":"data","connection":"compute:c1","instance":"pool/data","immutableId":"${SHARE_ID}"}]}`,
+    ]);
+    expect(await storedBy(calls)).toEqual([{ ...BOUND.data, immutableId: SHARE_ID }]);
+  });
+
+  test.each([
+    {
+      what: "is still being made",
+      report: { status: "attention", results: [{ ...identity, status: "inProgress", retryAfterSeconds: 30 }] },
+      cause: "review.data: mirrors is still being set up; deploy again after 30s",
+    },
+    {
+      what: "waits for a person",
+      report: { status: "attention", results: [{ ...identity, status: "personNeeded", reason: "Approve the share", url: "https://cloud.digitalocean.com" }] },
+      cause: "review.data: mirrors waits for a person: Approve the share (https://cloud.digitalocean.com)",
+    },
+    {
+      what: "can't be told apart, as its connector says",
+      report: { status: "refused", results: [{ ...identity, status: "refused", reason: "DigitalOcean has 2 shares named jive-pool-data" }] },
+      cause: 'Deploy resource setup refused: mirrors (compute.filesystem "pool/data"): DigitalOcean has 2 shares named jive-pool-data',
+    },
+  ])("binds and registers nothing where the volume $what, and says why", async ({ report, cause }) => {
+    const { calls, exit } = await cliRun({ ...declared, runAnswer: reporting(report) });
+    expect(String(Exit.isFailure(exit) ? Cause.squash(exit.cause) : "deployed")).toContain(cause);
+    expect(ranNames(calls)).toEqual(["connectors:serverEnvironment", "connectors:runDeploySetup"]);
+  });
+
+  test("declared without setup, or no longer declared with it, is bound as the manifest gives it, and nothing is set up or removed", async () => {
+    const withoutSetup: CliRun = { ...declared, runAnswer: () => Option.none(), setup: { ...declared.setup, setupResources: [], setupBindings: [] } };
+    const before = await cliRun(declared);
+    const after = await cliRun(withoutSetup);
+    expect(Exit.isSuccess(after.exit)).toBe(true);
+    expect(ranNames(after.calls)).toEqual([
+      "connectors:serverEnvironment",
+      "workflows:bindingImmutableIds",
+      "computeLauncher:prepare",
+      "workflows:bindResources",
+      "workflows:register",
+      "computeLauncher:prepare",
+    ]);
+    expect(callsOf(after.calls, "run").filter(isBindResources)).toEqual([
+      [
+        "workflows:bindResources",
+        '{"workflow":"review","bindings":[{"resource":"data","provider":"compute","type":"filesystem","connection":"compute:c1","instance":"pool/data"}]}',
+      ],
+    ]);
+    // No deploy asks a connector to remove anything: the volume and its data stay where the setup made them.
+    expect([...ranNames(before.calls), ...ranNames(after.calls)].filter((name) => /remove/i.test(name))).toEqual([]);
+  });
+});
+
 describe("post-deploy readback", () => {
   const CONNECTOR_READBACK_EXPORT = { identifier: "connectors.js:readback", functionType: "Action", visibility: { kind: "internal" } };
   const WORKFLOW_QUERY_EXPORT = { identifier: "workflows.js:workflow", functionType: "Query", visibility: { kind: "internal" } };

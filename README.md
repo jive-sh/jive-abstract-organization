@@ -1049,8 +1049,9 @@ system's form (a DigitalOcean share UUID). The manifest checks only that it is p
 The workflow must declare `mount` on that filesystem. The connector refuses the mount if the same name resolves to a different share.
 If several declarations of one workflow grant `mount` on the same connection and filesystem, use the same pin on each.
 
-The deploy binds existing shares and creates none: 0.98.0 removed the compute-only declaration's `create`, with which a
-deploy called `workflows:provisionResource` to make a missing share.
+0.98.0 removed the compute-only declaration's `create`, with which a deploy called `workflows:provisionResource` to make
+a missing share. A deploy makes a share a named resource declares with `setup`, through its connector's generic `setup`,
+and pins the bindings of it to the share it made ([A shared volume made on deploy](#a-shared-volume-made-on-deploy)).
 
 ### Connect the platform to the app
 
@@ -1406,7 +1407,9 @@ An organization package names its Jive organization in `jive.organization.name`,
      zero extra Convex calls when none are declared). Each resource's `setup` is dispatched generically from the bound
      connector's live `connection.schema`: `ready` proceeds, `inProgress` / `personNeeded` / `passkeyApproval` logs a
      warning on stderr with its reason/URL and proceeds, and `refused` (or a missing internal `connectors:runDeploySetup`
-     export) fails the deploy closed with per-resource diagnostics;
+     export) fails the deploy closed with per-resource diagnostics. A workflow's binding of such a resource by name is
+     bound with the immutable id its `ready` answer names, and the deploy binds and registers nothing while that resource's
+     setup hasn't answered `ready` ([A shared volume made on deploy](#a-shared-volume-made-on-deploy));
   8. if the app exports the internal action `connectors:reconcileDeclaredResources`, the deploy runs it for the
      repositories declared in `src/index.ts`. It ignores wildcards and skips mounts without a connected account.
      When a repository's `requireSignedCommits` is false or absent, the action checks the account used for updates.
@@ -1541,6 +1544,58 @@ An organization's `package.json` can declare generic named resources across any 
   `immutableId` only when the found resource has no `immutableId` field, and never trusting a caller-supplied
   `immutableId`), grants a single-resource ephemeral permission (`organization:deploy-setup:<uuid>`) for
   `setup.requires`, invokes `<mount>:<module>:setup`, and always revokes the ephemeral grant in `finally`.
+
+#### A shared volume made on deploy
+
+A named resource with `setup` is made by the deploy where its connector's `setup` can make one, a shared volume
+included. This organization has its deploy make a 100 GiB volume in `nyc3` and bind the `build` workflow's `data` to it:
+
+```json
+{
+  "jive": {
+    "organization": {
+      "name": "acme",
+      "namedResources": [
+        {
+          "name": "mirrors",
+          "provider": "compute",
+          "resourceType": "filesystem",
+          "id": "builders/mirrors",
+          "connector": "digitalocean.<connection id>",
+          "setup": { "args": { "sizeGib": 100, "region": "nyc3" } }
+        }
+      ],
+      "resources": [{ "workflow": "build", "resource": "data", "name": "mirrors" }]
+    }
+  }
+}
+```
+
+- **What is asked.** The deploy calls the connector's `filesystems:setup` with the id, `sizeGib` and `region` the
+  manifest declares, checked against what the connector's `connection.schema` says `setup` takes. This package names no
+  provider, size, region or price. A `setup` whose contract says its `id` names where its resource is made
+  (`authorizeAt: "createdIn"`) gets the id as declared: nothing is looked up by name first, since the resource may not
+  exist yet.
+- **Only what is declared.** A resource without `setup` is never made, and a declaration without a value the contract
+  requires (a volume's size or region) is refused before the connector is asked anything.
+- **Made once.** The connector finds the volume the id names before making one, so a deploy repeated, retried or run after
+  a lost answer gets the same volume. Where the connector can't tell which volume the id is, it refuses, and the deploy
+  fails naming the resource and why, before it binds anything.
+- **Bound to the volume it made.** `ready` names the volume's immutable id (`resource.immutableId`, reported as
+  `immutableId`); a `createdIn` setup that names none, or one that isn't plain text, fails the deploy. The deploy binds
+  each binding by the resource's name with that id, so the workflow's binding stores the volume the deploy made, never
+  one that later takes its name. While the setup is still making it or waits for a person, the deploy binds and registers
+  nothing and says to deploy again.
+- **An existing volume is pinned, not made.** A binding that states an `immutableId` can't name a resource with `setup`:
+  `build-plan`, `deploy-plan` and `deploy` refuse it.
+- **Never removed.** No deploy removes a volume or its data. Dropping `setup` (or the entry) makes the next deploy ask the
+  connector nothing for it and bind it as the manifest gives it: state its `immutableId` on the binding to keep it pinned.
+- **Only the deploy.** `setup` runs only in the internal `connectors:runDeploySetup`, which the deployment's key alone can
+  call. `connectors:call`, `connectors:on` and a workflow's resource call refuse it.
+
+A connector without a filesystem `setup` is refused with `compute.filesystem does not declare a setup operation on
+digitalocean.`, before anything is bound. It needs `jive-resource-provider-compute` 0.7.0 and a
+`jive-connector-digitalocean` built on it.
 
 Every hook prints its logs and, when it fails, its error and that error's cause on stderr, which the job log shows. Stdout
 holds only `build-plan`'s, legacy `get-config`'s, and `deploy-plan`'s answers, the only output the pipeline reads, and the pipeline drops stdout

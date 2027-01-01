@@ -34,6 +34,16 @@ const components = {
       setup: actionOf("github:sites.setup"),
     },
   },
+  computeDigitalOcean: {
+    filesystems: {
+      get: actionOf("digitalocean:filesystems.get"),
+      list: actionOf("digitalocean:filesystems.list"),
+      create: actionOf("digitalocean:filesystems.create"),
+      update: actionOf("digitalocean:filesystems.update"),
+      remove: actionOf("digitalocean:filesystems.remove"),
+      setup: actionOf("digitalocean:filesystems.setup"),
+    },
+  },
   customWidgets: {
     widgets: {
       get: actionOf("custom:widgets.get"),
@@ -51,6 +61,8 @@ describe("resourceFunctionOf", () => {
     { label: "npm packages.setup", mount: "packageRegistryNpm", system: "npm", module: "packages" },
     { label: "github sites.setup", mount: "gitHostGithub", system: "github", module: "sites" },
     { label: "custom widgets.setup", mount: "customWidgets", system: "custom", module: "widgets" },
+    // What makes a shared volume, which only the deploy may run (connectors:runDeploySetup).
+    { label: "digitalocean filesystems.setup", mount: "computeDigitalOcean", system: "digitalocean", module: "filesystems" },
   ])("refuses $label generically before reading the connection", async ({ mount, system, module }) => {
     let lookedUp = false;
     const result = await resourceFunctionOf({

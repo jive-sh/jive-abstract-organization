@@ -1226,3 +1226,116 @@ describe("connector resolve({ connection, organization, name }) in deploy setup"
     }
   });
 });
+
+describe("a setup that makes its resource where its id says (authorizeAt createdIn)", () => {
+  /** What a compute connector says a filesystem's `setup` takes: the place it is made in, with a size and a region. */
+  const FILESYSTEM_SETUP = {
+    requires: "administer",
+    authorizeAt: "createdIn",
+    resourceArguments: [],
+    args: { sizeGib: { fieldType: { type: "number" }, optional: false }, region: { fieldType: { type: "string" }, optional: false } },
+    returns: { type: "any" },
+  };
+  const COMPUTE: FakeConnector = {
+    mount: "computeDigitalOcean",
+    system: "digitalocean",
+    provider: "compute",
+    resourceType: "filesystem",
+    module: "filesystems",
+    maybeSetup: Option.some(FILESYSTEM_SETUP),
+    maybeGetPermission: Option.some("read"),
+    omitsRequires: false,
+    exportsGet: true,
+    exportsResolve: true,
+    saysItsSchema: true,
+    connections: ["do-1"],
+  };
+  const SHARE_ID = "40000000-0000-4000-8000-000000001000";
+  const made = { id: "builders/mirrors", pool: "builders", name: "mirrors", sizeGib: 100, region: "nyc3", state: "creating" };
+  /** A server whose compute connector answers `setup` with this, and resolves any name to another share, were it asked. */
+  const answering = (setupAnswer: unknown) => ({
+    ...SERVER,
+    connectors: [COMPUTE],
+    answer: (call: Call): unknown => (call.name === "resolve" ? { status: "resolved", immutableId: "another-share" } : setupAnswer),
+  });
+  const DECLARED = { name: "mirrors", provider: "compute", resourceType: "filesystem", id: "builders/mirrors" };
+  const MIRRORS = { ...DECLARED, setup: { args: { sizeGib: 100, region: "nyc3" } } };
+  const connection = {
+    ref: "digitalocean.do-1",
+    connector: "digitalocean",
+    id: "do-1",
+    mount: "computeDigitalOcean",
+    connectionId: "computeDigitalOcean:do-1",
+  };
+  const INVALID_ID = 'Connector digitalocean returned an invalid immutableId for compute.filesystem "builders/mirrors".';
+
+  test("is asked by the declared identity alone each deploy, looks nothing up by name first, and answers the immutable id it made", async () => {
+    const { setUp, calls, activeGrants } = await start(answering({ status: "ready", resource: { ...made, immutableId: SHARE_ID } }));
+    const first = await setUp(MIRRORS);
+    expect(first).toEqual({
+      status: "ready",
+      results: [
+        {
+          ...DECLARED,
+          status: "ready",
+          connection: { ...connection, source: "default" },
+          resource: { ...made, immutableId: SHARE_ID },
+          immutableId: SHARE_ID,
+        },
+      ],
+    });
+    // A repeated or retried deploy asks with the same identity, which the connector finds its filesystem by.
+    expect(await setUp(MIRRORS)).toEqual(first);
+    const asked = { connection: "do-1", organization: ORGANIZATION, id: "builders/mirrors", sizeGib: 100, region: "nyc3" };
+    expect(calls).toEqual([
+      { mount: "computeDigitalOcean", name: "setup", args: asked },
+      { mount: "computeDigitalOcean", name: "setup", args: asked },
+    ]);
+    expect(activeGrants.size).toBe(0);
+  });
+
+  test.each([
+    {
+      name: "no immutable id",
+      resource: made,
+      reason:
+        'Connector digitalocean set up compute.filesystem "builders/mirrors" without answering its immutable id, so nothing could be bound to exactly that resource.',
+    },
+    { name: "an empty immutable id", resource: { ...made, immutableId: "" }, reason: INVALID_ID },
+    { name: "an immutable id that is no text", resource: { ...made, immutableId: 7 }, reason: INVALID_ID },
+  ])("fails the deploy where the connector says it made the resource with $name", async ({ resource, reason }) => {
+    const report = await (await start(answering({ status: "ready", resource }))).setUp(MIRRORS);
+    expect(report.status).toBe("refused");
+    expect(outcomes(report)).toEqual([`refused: ${reason}`]);
+  });
+
+  test("fails the deploy with the connector's reason where it can't tell which resource the declared id is", async () => {
+    const reason = "DigitalOcean has 2 shares named jive-builders-mirrors, so which one is builders/mirrors can't be told";
+    const report = await (await start(answering({ status: "refused", reason }))).setUp(MIRRORS);
+    expect(report.status).toBe("refused");
+    expect(outcomes(report)).toEqual([`refused: ${reason}`]);
+  });
+
+  test.each([
+    { name: "declares no size", args: { region: "nyc3" }, reason: 'Missing required setup argument "sizeGib" for compute.filesystem.' },
+    { name: "declares no region", args: { sizeGib: 100 }, reason: 'Missing required setup argument "region" for compute.filesystem.' },
+    {
+      name: "declares a size that is no number",
+      args: { sizeGib: "100", region: "nyc3" },
+      reason: 'Invalid value for setup argument "sizeGib" on compute.filesystem.',
+    },
+  ])("asks the connector for nothing where the manifest $name", async ({ args, reason }) => {
+    const { setUp, calls } = await start(answering({ status: "ready", resource: { ...made, immutableId: SHARE_ID } }));
+    expect(outcomes(await setUp({ ...MIRRORS, setup: { args } }))).toEqual([`refused: ${reason}`]);
+    expect(calls).toEqual([]);
+  });
+
+  test("passes on a resource still being made, with its connection, and calls nothing that removes one", async () => {
+    const { setUp, calls } = await start(answering({ status: "inProgress", retryAfterSeconds: 30 }));
+    expect(await setUp(MIRRORS)).toEqual({
+      status: "attention",
+      results: [{ ...DECLARED, status: "inProgress", connection: { ...connection, source: "default" }, retryAfterSeconds: 30 }],
+    });
+    expect(calls.map(({ name }) => name)).toEqual(["setup"]);
+  });
+});
