@@ -450,8 +450,82 @@ describe("typed workflowView client contract and codecs", () => {
         ],
         isDone: true,
         continueCursor: "end",
+        splitCursor: Option.none(),
+        pageStatus: Option.none(),
       }),
     );
+
+    // Pagination metadata (`pageStatus` and `splitCursor`) is preserved on both `tasks` and `taskNotes`, never stripped.
+    expect(decodedTasks.splitCursor).toEqual(Option.none());
+    expect(decodedTasks.pageStatus).toEqual(Option.none());
+
+    const splitTasks = Schema.decodeUnknownSync(WorkflowViewTasksResultSchema)({
+      page: [{ id: "t3", fields: { title: "three" }, at: { line: "triage" } }],
+      isDone: false,
+      continueCursor: "cur-1",
+      splitCursor: "split-tasks-1",
+      pageStatus: "SplitRequired",
+    });
+    expect(splitTasks.pageStatus).toEqual(Option.some("SplitRequired"));
+    expect(splitTasks.splitCursor).toEqual(Option.some("split-tasks-1"));
+
+    const recommendedTasks = Schema.decodeUnknownSync(WorkflowViewTasksResultSchema)({
+      page: [],
+      isDone: false,
+      continueCursor: "cur-2",
+      splitCursor: NULL,
+      pageStatus: "SplitRecommended",
+    });
+    expect(recommendedTasks.pageStatus).toEqual(Option.some("SplitRecommended"));
+    expect(recommendedTasks.splitCursor).toEqual(Option.none());
+
+    const nullStatusTasks = Schema.decodeUnknownSync(WorkflowViewTasksResultSchema)({
+      page: [],
+      isDone: true,
+      continueCursor: "",
+      splitCursor: NULL,
+      pageStatus: NULL,
+    });
+    expect(nullStatusTasks.pageStatus).toEqual(Option.none());
+    expect(nullStatusTasks.splitCursor).toEqual(Option.none());
+
+    const maybeSplitNotes = Schema.decodeUnknownSync(WorkflowViewTaskNotesResultSchema)({
+      page: [{ workflow: "alpha", note: "note-1", at: 10 }],
+      isDone: false,
+      continueCursor: "nc-1",
+      splitCursor: "split-notes-1",
+      pageStatus: "SplitRequired",
+    });
+    expect(maybeSplitNotes).toEqual(
+      Option.some({
+        page: [{ workflow: "alpha", step: Option.none(), note: "note-1", at: 10, by: Option.none() }],
+        isDone: false,
+        continueCursor: "nc-1",
+        splitCursor: Option.some("split-notes-1"),
+        pageStatus: Option.some("SplitRequired"),
+      }),
+    );
+
+    const maybeRecommendedNotes = Schema.decodeUnknownSync(WorkflowViewTaskNotesResultSchema)({
+      page: [],
+      isDone: false,
+      continueCursor: "nc-2",
+      splitCursor: NULL,
+      pageStatus: "SplitRecommended",
+    });
+    expect(maybeRecommendedNotes).toEqual(
+      Option.some({
+        page: [],
+        isDone: false,
+        continueCursor: "nc-2",
+        splitCursor: Option.none(),
+        pageStatus: Option.some("SplitRecommended"),
+      }),
+    );
+
+    const invalidStatusPage = { page: [], isDone: false, continueCursor: "c", pageStatus: "UnknownStatus" };
+    expect(() => Schema.decodeUnknownSync(WorkflowViewTasksResultSchema)(invalidStatusPage)).toThrow();
+    expect(() => Schema.decodeUnknownSync(WorkflowViewTaskNotesResultSchema)(invalidStatusPage)).toThrow();
 
     for (const answer of [
       { status: "moved", step: "merge" },
@@ -488,6 +562,8 @@ describe("typed workflowView client contract and codecs", () => {
       page: [],
       isDone: true,
       continueCursor: "",
+      splitCursor: Option.none(),
+      pageStatus: Option.none(),
     });
     expect(await client.task({ workflow: "alpha", task: "missing", sessionToken: "tok" })).toEqual(Option.none());
     expect(await client.createTask({ ...WORKFLOW_VIEW_CREATE_TASK_CALL_DEFAULTS, workflow: "alpha", fields: { title: "a" }, sessionToken: "tok" })).toEqual({
@@ -503,6 +579,44 @@ describe("typed workflowView client contract and codecs", () => {
       "mutation:customView:createTask",
       "mutation:customView:moveTaskTo",
     ]);
+
+    const splitProxy: WorkflowViewRunner = {
+      query: async (reference: WorkflowViewQueryReference) => {
+        const name = getFunctionName(reference);
+        if (name.endsWith(":tasks")) {
+          return { page: [], isDone: false, continueCursor: "c-t", splitCursor: "s-t", pageStatus: "SplitRequired" };
+        }
+        if (name.endsWith(":taskNotes")) {
+          return { page: [], isDone: false, continueCursor: "c-n", splitCursor: "s-n", pageStatus: "SplitRequired" };
+        }
+        return NULL;
+      },
+      mutation: async () => ({ status: "notFound" }),
+    };
+    const splitClient = createWorkflowViewClient(splitProxy);
+    expect(await splitClient.tasks({ ...WORKFLOW_VIEW_TASKS_CALL_DEFAULTS, workflow: "alpha", numItems: 10, sessionToken: "tok" })).toEqual({
+      page: [],
+      isDone: false,
+      continueCursor: "c-t",
+      splitCursor: Option.some("s-t"),
+      pageStatus: Option.some("SplitRequired"),
+    });
+    const maybeSplitNotesPage = await splitClient.taskNotes({
+      ...WORKFLOW_VIEW_TASK_NOTES_CALL_DEFAULTS,
+      workflow: "alpha",
+      task: "t1",
+      numItems: 10,
+      sessionToken: "tok",
+    });
+    expect(maybeSplitNotesPage).toEqual(
+      Option.some({
+        page: [],
+        isDone: false,
+        continueCursor: "c-n",
+        splitCursor: Option.some("s-n"),
+        pageStatus: Option.some("SplitRequired"),
+      }),
+    );
   });
 });
 
@@ -531,7 +645,7 @@ describe("authorized workflow task reads, creation, and step moves over real wor
       numItems: 10,
       sessionToken: readerToken,
     });
-    expect(maybeNotes).toEqual(Option.some({ page: [], isDone: true, continueCursor: "" }));
+    expect(maybeNotes).toEqual(Option.some({ page: [], isDone: true, continueCursor: "", splitCursor: Option.none(), pageStatus: Option.none() }));
 
     // Reader (`workflows:read` without `workflows:manage`) is refused on createTask and moveTaskTo.
     await expect(

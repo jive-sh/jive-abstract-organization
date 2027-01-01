@@ -296,10 +296,19 @@ export const workflowTaskSummaryValidator = v.object({
 });
 export type WorkflowTaskSummary = Infer<typeof workflowTaskSummaryValidator>;
 
+/** Convex pagination split status preserved on paginated query results (`SplitRecommended` or `SplitRequired`). */
+export const workflowPaginationStatusValidator = v.union(v.literal("SplitRecommended"), v.literal("SplitRequired"));
+export type WorkflowPaginationStatus = Infer<typeof workflowPaginationStatusValidator>;
+
+/** Effect Schema codec for Convex pagination split status (`SplitRecommended` or `SplitRequired`). */
+export const WorkflowPaginationStatusSchema = Schema.Union([Schema.Literal("SplitRecommended"), Schema.Literal("SplitRequired")]);
+
 export const workflowViewTasksResultValidator = v.object({
   page: v.array(workflowTaskSummaryValidator),
   isDone: v.boolean(),
   continueCursor: v.string(),
+  splitCursor: v.optional(v.union(v.string(), v.null())),
+  pageStatus: v.optional(v.union(workflowPaginationStatusValidator, v.null())),
 });
 export type WorkflowViewTasksResult = Infer<typeof workflowViewTasksResultValidator>;
 
@@ -312,11 +321,13 @@ export const WorkflowTaskSummarySchema = Schema.Struct({
 });
 export type DecodedWorkflowTaskSummary = typeof WorkflowTaskSummarySchema.Type;
 
-/** Effect Schema codec for `workflowView:tasks` paginated responses (newest first). */
+/** Effect Schema codec for `workflowView:tasks` paginated responses (newest first), preserving Convex split metadata. */
 export const WorkflowViewTasksResultSchema = Schema.Struct({
   page: Schema.Array(WorkflowTaskSummarySchema),
   isDone: Schema.Boolean,
   continueCursor: Schema.String,
+  splitCursor: Schema.OptionFromOptionalNullOr(Schema.String),
+  pageStatus: Schema.OptionFromOptionalNullOr(WorkflowPaginationStatusSchema),
 });
 export type DecodedWorkflowViewTasksResult = typeof WorkflowViewTasksResultSchema.Type;
 
@@ -357,6 +368,8 @@ export const workflowTaskNotesPageValidator = v.object({
   page: v.array(workflowTaskNoteValidator),
   isDone: v.boolean(),
   continueCursor: v.string(),
+  splitCursor: v.optional(v.union(v.string(), v.null())),
+  pageStatus: v.optional(v.union(workflowPaginationStatusValidator, v.null())),
 });
 export type WorkflowTaskNotesPage = Infer<typeof workflowTaskNotesPageValidator>;
 
@@ -381,12 +394,14 @@ export type DecodedWorkflowTaskNote = typeof WorkflowTaskNoteSchema.Type;
 
 /**
  * Effect Schema codec for a page of notes from `workflowView:taskNotes`. Notes page in record creation order
- * (run notes where their run started, left notes where they were left).
+ * (run notes where their run started, left notes where they were left), preserving Convex split metadata.
  */
 export const WorkflowTaskNotesPageSchema = Schema.Struct({
   page: Schema.Array(WorkflowTaskNoteSchema),
   isDone: Schema.Boolean,
   continueCursor: Schema.String,
+  splitCursor: Schema.OptionFromOptionalNullOr(Schema.String),
+  pageStatus: Schema.OptionFromOptionalNullOr(WorkflowPaginationStatusSchema),
 });
 export type DecodedWorkflowTaskNotesPage = typeof WorkflowTaskNotesPageSchema.Type;
 
