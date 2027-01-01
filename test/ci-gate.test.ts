@@ -1,7 +1,17 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { Option, Struct } from "effect";
 import { callerOf } from "../app/callers";
-import { JOB_TOKEN_MAX_AGE_MS, pipelineCiJobOf, pipelineIdentitiesOf, pipelineJobOf, type GateExpectation } from "../app/ci-gate/claims";
+import {
+  JOB_TOKEN_MAX_AGE_MS,
+  SOURCE_REPOSITORY_ID_VARIABLE,
+  organizationDeployJobOf,
+  pipelineCiJobOf,
+  pipelineIdentitiesOf,
+  pipelineJobOf,
+  sourceRepositoryIdOfServer,
+  type GateExpectation,
+  type OrganizationDeployGateExpectation,
+} from "../app/ci-gate/claims";
 import { NULL } from "./callers";
 import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./github-pipeline";
 
@@ -237,5 +247,123 @@ describe("the issuers and claim names come from the organization's installed git
     expect(pipelineJobOf(Option.some(token), renamedGate)).toMatchObject({ status: "allowed", job: { repository: { id: repository_id } } });
     expect(pipelineJobOf(Option.some({ ...token, git_ref: "refs/heads/feature" }), renamedGate).status).toBe("refused");
     expect(gate(token).status).toBe("refused");
+  });
+});
+
+describe("the organization deploy gate", () => {
+  const expectedOrgDeploy: OrganizationDeployGateExpectation = { ...expected, maybeExpectedSourceRepositoryId: Option.some("42") };
+  const orgDeployGate = (claims: Readonly<Record<string, unknown>>) => organizationDeployJobOf(Option.some(claims), expectedOrgDeploy);
+  const siblingJob = {
+    ...job,
+    subject: "repo:jive-sh/sibling-repo:environment:Production",
+    repository_id: "99",
+    repository: "jive-sh/sibling-repo",
+    workflow_ref: "jive-sh/sibling-repo/.github/workflows/pipeline.yml@refs/heads/main",
+  };
+
+  test("accepts a deploy job from the exact recorded infrastructure repository on main", () => {
+    expect(orgDeployGate(job)).toEqual({
+      status: "allowed",
+      job: {
+        repository: { id: "42", owner: "jive-sh", name: "jive-sh-organization" },
+        environment: "Production",
+        ref: "refs/heads/main",
+        repositoryOwnerId: OWNER,
+        workflowRef: job.workflow_ref,
+        eventName: "push",
+        jobWorkflowRef: "jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/main",
+      },
+    });
+    expect(orgDeployGate({ ...job, event_name: "workflow_dispatch" }).status).toBe("allowed");
+    expect(organizationDeployJobOf(Option.some(job), { ...expected, maybeExpectedSourceRepositoryId: Option.some(" 42 ") }).status).toBe("allowed");
+  });
+
+  test("refuses a sibling repository in the same GitHub owner while keeping pipelineJobOf and pipelineCiJobOf org-wide", () => {
+    expect(pipelineJobOf(Option.some(siblingJob), expected)).toMatchObject({ status: "allowed", job: { repository: { id: "99", name: "sibling-repo" } } });
+    expect(pipelineCiJobOf(Option.some(siblingJob), expected)).toMatchObject({ status: "allowed", job: { repository: { id: "99", name: "sibling-repo" } } });
+    expect(orgDeployGate(siblingJob)).toEqual({
+      status: "refused",
+      reason: "jive-sh/sibling-repo (repository id 99) is not this organization's recorded infrastructure repository (42)",
+    });
+  });
+
+  test.each([
+    ...REFUSED_BY_BOTH,
+    { name: "a pull request's run", claims: { ...job, event_name: "pull_request" }, reason: "a pull_request run may not call" },
+    {
+      name: "another branch",
+      claims: { ...job, ref: "refs/heads/feature", workflow_ref: "jive-sh/jive-sh-organization/.github/workflows/pipeline.yml@refs/heads/feature" },
+      reason: "only a job on the default branch",
+    },
+    { name: "a pull request's merge ref", claims: { ...job, ref: "refs/pull/7/merge" }, reason: "only a job on the default branch" },
+    { name: "a job with no environment (a build job)", claims: Struct.omit(job, ["environment"]), reason: "only a deploy job may call" },
+    { name: "a job whose environment is empty", claims: { ...job, environment: "" }, reason: "only a deploy job may call" },
+  ])("refuses $name", ({ claims, reason }) => {
+    expect(orgDeployGate(claims)).toEqual({ status: "refused", reason: expect.stringContaining(reason) });
+  });
+
+  test("fails closed when ORGANIZATION_SOURCE_REPOSITORY_ID is unset, blank, or non-numeric", () => {
+    for (const maybeExpectedSourceRepositoryId of [
+      Option.none(),
+      Option.some(""),
+      Option.some("   "),
+      Option.some("0"),
+      Option.some("042"),
+      Option.some("4 2"),
+      Option.some("jive-sh/jive-sh-organization"),
+    ]) {
+      expect(organizationDeployJobOf(Option.some(job), { ...expected, maybeExpectedSourceRepositoryId })).toEqual({
+        status: "refused",
+        reason: expect.stringContaining(SOURCE_REPOSITORY_ID_VARIABLE),
+      });
+    }
+  });
+
+  test("fails closed when the owner id or identity is missing", () => {
+    expect(organizationDeployJobOf(Option.none(), expectedOrgDeploy).status).toBe("refused");
+    expect(organizationDeployJobOf(Option.some(job), { ...expectedOrgDeploy, maybeGithubOwnerId: Option.none() })).toEqual({
+      status: "refused",
+      reason: expect.stringContaining("knows no GitHub owner"),
+    });
+  });
+
+  test("enforces the recorded repository id through connector-declared claim names", () => {
+    const renamed = {
+      ...GITHUB_PIPELINE,
+      issuer: "https://pipelines.example.test",
+      claims: { ...GITHUB_PIPELINE.claims, repositoryId: "project_id", ref: "git_ref" },
+    };
+    const { repository_id, ref, ...rest } = job;
+    const token = { ...rest, issuer: renamed.issuer, project_id: repository_id, git_ref: ref };
+    const renamedExpected: OrganizationDeployGateExpectation = { ...expectedOrgDeploy, pipelineIdentities: [renamed] };
+    expect(organizationDeployJobOf(Option.some(token), renamedExpected)).toMatchObject({ status: "allowed", job: { repository: { id: repository_id } } });
+    expect(organizationDeployJobOf(Option.some({ ...token, project_id: "99" }), renamedExpected)).toEqual({
+      status: "refused",
+      reason: expect.stringContaining("recorded infrastructure repository (42)"),
+    });
+  });
+});
+
+describe("sourceRepositoryIdOfServer", () => {
+  const maybeSourceRepoBefore = Option.fromUndefinedOr(process.env[SOURCE_REPOSITORY_ID_VARIABLE]);
+  afterEach(() => {
+    if (Option.isSome(maybeSourceRepoBefore)) process.env[SOURCE_REPOSITORY_ID_VARIABLE] = maybeSourceRepoBefore.value;
+    else Reflect.deleteProperty(process.env, SOURCE_REPOSITORY_ID_VARIABLE);
+  });
+
+  test("trims and returns a positive numeric repository id", () => {
+    process.env[SOURCE_REPOSITORY_ID_VARIABLE] = "42";
+    expect(sourceRepositoryIdOfServer()).toEqual(Option.some("42"));
+    process.env[SOURCE_REPOSITORY_ID_VARIABLE] = "  42 \n";
+    expect(sourceRepositoryIdOfServer()).toEqual(Option.some("42"));
+  });
+
+  test("returns none when unset, blank, or non-numeric", () => {
+    Reflect.deleteProperty(process.env, SOURCE_REPOSITORY_ID_VARIABLE);
+    expect(sourceRepositoryIdOfServer()).toEqual(Option.none());
+    for (const value of ["", "   ", "0", "042", "4 2", "jive-sh/jive-sh-organization", "-42"]) {
+      process.env[SOURCE_REPOSITORY_ID_VARIABLE] = value;
+      expect(sourceRepositoryIdOfServer()).toEqual(Option.none());
+    }
   });
 });

@@ -8,9 +8,11 @@ import {
   githubOwnerIdOfServer,
   jobHolder,
   lockPreparationJobOf,
+  organizationDeployJobOf,
   pipelineCiJobOf,
   pipelineIdentitiesOf,
   pipelineJobOf,
+  sourceRepositoryIdOfServer,
   type GateExpectation,
   type PipelineJob,
 } from "./claims";
@@ -43,6 +45,11 @@ interface CiPipelineOperation {
   readonly admits: "pipeline jobs";
   readonly run: CiOperation;
 }
+/** What only a deploy job of this organization's recorded infrastructure repository (`organizationDeployJobOf`) may ask. */
+interface CiOrganizationDeployOperation {
+  readonly admits: "organization deploy jobs";
+  readonly run: CiOperation;
+}
 
 const accepts =
   <Args extends Arguments>(checks: Checks<Args>) =>
@@ -72,6 +79,11 @@ export const ciPipelineOperation = <Args extends Arguments>(handler: Answers<Arg
   admits: "pipeline jobs",
   run: ciOperation(handler, checks),
 });
+/** An action only a deploy job of this organization's recorded infrastructure repository may call. */
+export const ciOrganizationDeployOperation = <Args extends Arguments>(handler: Answers<Args>, checks: Checks<Args>): CiOrganizationDeployOperation => ({
+  admits: "organization deploy jobs",
+  run: ciOperation(handler, checks),
+});
 
 export interface CiHttpInput {
   readonly organization: string;
@@ -81,7 +93,7 @@ export interface CiHttpInput {
    * Optional CI HTTP operations by path. Pass `@deprecated` `connectorFunctions(...).ci` during cutover to keep
    * `/ci/connectors/{discover,on,call,issue}` available until `jive login --ci` (`POST /ci/session`) ships everywhere.
    */
-  readonly operations: Readonly<Record<string, CiOperation | CiPipelineOperation>>;
+  readonly operations: Readonly<Record<string, CiOperation | CiPipelineOperation | CiOrganizationDeployOperation>>;
   /** Is told of each deploy job that asks who it is or exchanges an OIDC token for a CI session, before it is answered. */
   readonly maybeObserveJob: Option.Option<(ctx: CiContext, job: PipelineJob) => Promise<unknown>>;
   /** This callback alone admits a signed workflow dispatch without a deploy environment. */
@@ -154,8 +166,12 @@ export const installCiHttp = (http: HttpRouter, input: CiHttpInput): void => {
 
   for (const [path, operation] of Object.entries(operations)) {
     if (path === CI_CALLER_PATH || path === CI_SESSION_PATH) continue;
-    const { admits, run } = typeof operation === "function" ? { admits: "deploy jobs", run: operation } : operation;
+    const { admits, run } = typeof operation === "function" ? { admits: "deploy jobs" as const, run: operation } : operation;
     register(path, (maybeIdentity) => {
+      if (admits === "organization deploy jobs") {
+        const gate = organizationDeployJobOf(maybeIdentity, { ...expected(), maybeExpectedSourceRepositoryId: sourceRepositoryIdOfServer() });
+        return gate.status === "refused" ? gate : { status: "allowed", run };
+      }
       const deploys = pipelineJobOf(maybeIdentity, expected());
       const gate = deploys.status === "refused" && admits === "pipeline jobs" ? pipelineCiJobOf(maybeIdentity, expected()) : deploys;
       return gate.status === "refused" ? gate : { status: "allowed", run };

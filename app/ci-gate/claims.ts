@@ -1,6 +1,7 @@
 import { Array, Option, Predicate, String } from "effect";
 import type { GitHostPipelineIdentity } from "jive-resource-provider-git-host";
 import { GITHUB_OWNER_ID_VARIABLE } from "../../src/shared/organization-ci";
+import { SOURCE_REPOSITORY_ID_VARIABLE } from "../../src/shared/source-repository";
 import type { InstalledConnector } from "../connectors/inventory";
 
 /**
@@ -67,6 +68,7 @@ export const DEFAULT_BRANCH_REF = "refs/heads/main";
 export const JOB_TOKEN_MAX_AGE_MS = 60 * 60 * 1000;
 
 export { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../../src/shared/organization-ci";
+export { SOURCE_REPOSITORY_ID_VARIABLE } from "../../src/shared/source-repository";
 
 /** A job the gate let in: the repository it runs for, as GitHub's immutable ids name it, and its own claims. */
 export interface PipelineJob {
@@ -100,10 +102,23 @@ export interface GateExpectation {
   readonly pipelineIdentities: ReadonlyArray<PipelineIdentity>;
 }
 
+/** A deploy job of this organization's recorded infrastructure repository, admitted by `organizationDeployJobOf`. */
+export type OrganizationDeployJob = PipelineJob;
+
+/**
+ * What the organization deploy gate decides against: everything `GateExpectation` checks, plus the immutable id of the
+ * single recorded `infrastructureRepository` allowed to deploy this organization's server.
+ */
+export interface OrganizationDeployGateExpectation extends GateExpectation {
+  /** Unset until the organization's deploy records it; until then no organization deploy job is let in. */
+  readonly maybeExpectedSourceRepositoryId: Option.Option<string>;
+}
+
 type Refused = { readonly status: "refused"; readonly reason: string };
 type Gate<Job> = { readonly status: "allowed"; readonly job: Job } | Refused;
 export type GateAnswer = Gate<PipelineJob>;
 export type CiGateAnswer = Gate<PipelineCiJob>;
+export type OrganizationDeployGateAnswer = Gate<OrganizationDeployJob>;
 type JobClaims = Omit<PipelineJob, "environment">;
 
 /** The claims of a verified token, by name, or none for a call that carries no token. */
@@ -119,9 +134,15 @@ const workflowFileOf = (workflowRef: string): Option.Option<string> =>
 
 const PULL_REQUEST_MERGE_REF = /^refs\/pull\/[1-9][0-9]*\/merge$/;
 const BRANCH_REF = /^refs\/heads\/[^\s]+$/;
+const POSITIVE_NUMERIC_ID = /^[1-9][0-9]*$/;
+const validSourceRepositoryId = (value: string): Option.Option<string> => Option.filter(Option.some(value.trim()), (id) => POSITIVE_NUMERIC_ID.test(id));
 
 /** The GitHub owner whose repositories are this organization's, as its deploy set it on this server. */
 export const githubOwnerIdOfServer = (): Option.Option<string> => Option.fromUndefinedOr(process.env[GITHUB_OWNER_ID_VARIABLE]);
+
+/** The organization's own recorded infrastructure repository (its immutable GitHub id), as its deploy set it on this server. */
+export const sourceRepositoryIdOfServer = (): Option.Option<string> =>
+  Option.flatMap(Option.fromUndefinedOr(process.env[SOURCE_REPOSITORY_ID_VARIABLE]), validSourceRepositoryId);
 
 /** Runner, owner, workflow, shared-pipeline, and token-age checks common to all shared-pipeline CI gates. */
 const sharedPipelineClaimsOf = (
@@ -195,6 +216,28 @@ export const pipelineJobOf = (maybeIdentity: MaybeClaims, expected: GateExpectat
   const { maybeEnvironment, ...job } = gate.job;
   if (Option.isNone(maybeEnvironment)) return refused("the job runs in no GitHub Actions environment; only a deploy job may call");
   return { status: "allowed", job: { ...job, environment: maybeEnvironment.value } };
+};
+
+/**
+ * Dedicated organization deploy gate: layers on top of `pipelineJobOf` (keeping `pipelineJobOf` and `pipelineCiJobOf`
+ * org-wide for sibling repositories) and additionally requires the job's verified immutable repository id to match
+ * this server's recorded `infrastructureRepository` id (`ORGANIZATION_SOURCE_REPOSITORY_ID`). Fails closed when the
+ * expected repository id is unset, blank, or non-numeric.
+ */
+export const organizationDeployJobOf = (maybeIdentity: MaybeClaims, expected: OrganizationDeployGateExpectation): OrganizationDeployGateAnswer => {
+  const gate = pipelineJobOf(maybeIdentity, expected);
+  if (gate.status === "refused") return gate;
+  const maybeSourceRepositoryId = Option.flatMap(expected.maybeExpectedSourceRepositoryId, validSourceRepositoryId);
+  if (Option.isNone(maybeSourceRepositoryId)) {
+    return refused(`this server knows no recorded infrastructure repository id yet (${SOURCE_REPOSITORY_ID_VARIABLE}); the organization's deploy sets it`);
+  }
+  const { repository } = gate.job;
+  if (repository.id !== maybeSourceRepositoryId.value) {
+    return refused(
+      `${repository.owner}/${repository.name} (repository id ${repository.id}) is not this organization's recorded infrastructure repository (${maybeSourceRepositoryId.value})`,
+    );
+  }
+  return gate;
 };
 
 /**
