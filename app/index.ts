@@ -87,17 +87,22 @@ export {
   JOB_TOKEN_MAX_AGE_MS,
   SHARED_PIPELINE_WORKFLOW_REF,
   jobHolder,
+  organizationDeployJobOf,
   pipelineCiJobOf,
   pipelineIdentitiesOf,
   pipelineJobOf,
+  sourceRepositoryIdOfServer,
   type CiGateAnswer,
   type GateAnswer,
+  type OrganizationDeployGateAnswer,
+  type OrganizationDeployGateExpectation,
+  type OrganizationDeployJob,
   type PipelineCiJob,
   type PipelineIdentity,
   type PipelineJob,
 } from "./ci-gate/claims";
 export { CI_CALLER_PATH, CI_SESSION_PATH, namedHttpBase, organizationHttpBase } from "./ci-gate/http";
-export { CI_HTTP_DEFAULTS, ciPipelineOperation, installCiHttp, type CiHttpInput } from "./ci-gate/http";
+export { CI_HTTP_DEFAULTS, ciOrganizationDeployOperation, ciPipelineOperation, installCiHttp, type CiHttpInput } from "./ci-gate/http";
 export { computeFunctions } from "./compute/functions";
 export { computeLauncherFunctions } from "./compute/integration";
 export { computeLauncherReadback, computeLauncherReadbackValidator, type ComputeLauncherReadback, type ComputeLauncherReadbackInput } from "./compute/readback";

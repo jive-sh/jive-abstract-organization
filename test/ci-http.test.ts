@@ -2,13 +2,14 @@ import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bu
 import { defineSchema, httpRouter } from "convex/server";
 import { convexTest } from "convex-test";
 import { Option, Schema, Struct } from "effect";
-import { GITHUB_OWNER_ID_VARIABLE, JOB_TOKEN_MAX_AGE_MS } from "../app/ci-gate/claims";
+import { GITHUB_OWNER_ID_VARIABLE, JOB_TOKEN_MAX_AGE_MS, SOURCE_REPOSITORY_ID_VARIABLE } from "../app/ci-gate/claims";
 import {
   CI_CALLER_PATH,
   CI_HTTP_DEFAULTS,
   CI_SESSION_PATH,
   ciArguments,
   ciOperation,
+  ciOrganizationDeployOperation,
   ciPipelineOperation,
   installCiHttp,
   verifiedPipelineIdentity,
@@ -502,5 +503,119 @@ describe("exchanging OIDC for a stateless CI session (POST /ci/session)", () => 
     });
     const resolved = await sessionApp.run((ctx) => resolveSyncedSession(ctx, { organization: ORGANIZATION, sessionToken }));
     expect(resolved).toEqual({ status: "unauthenticated", reason: "That session token is not valid for this organization." });
+  });
+});
+
+describe("an organization deploy route", () => {
+  const ORG_DEPLOY = "/ci/org-deploy";
+  const SIBLING = {
+    ...DEPLOY,
+    sub: "repo:jive-sh/sibling:environment:Production",
+    repository_id: "99",
+    repository: "jive-sh/sibling",
+    workflow_ref: "jive-sh/sibling/.github/workflows/pipeline.yml@refs/heads/main",
+  };
+  const maybeSourceRepoBefore = Option.fromUndefinedOr(process.env[SOURCE_REPOSITORY_ID_VARIABLE]);
+  beforeEach(() => {
+    process.env[SOURCE_REPOSITORY_ID_VARIABLE] = deployJob.repository_id;
+  });
+  afterEach(() => {
+    if (Option.isSome(maybeSourceRepoBefore)) process.env[SOURCE_REPOSITORY_ID_VARIABLE] = maybeSourceRepoBefore.value;
+    else Reflect.deleteProperty(process.env, SOURCE_REPOSITORY_ID_VARIABLE);
+  });
+
+  const startOrgDeploy = () => {
+    const calls: Array<object> = [];
+    const result = start((usual) => ({
+      ...usual,
+      operations: {
+        ...usual.operations,
+        [ORG_DEPLOY]: ciOrganizationDeployOperation(
+          (ctx, args: { readonly release: string }) => {
+            calls.push({ args, identity: Option.getOrThrow(verifiedPipelineIdentity(ctx)) });
+            return Promise.resolve({ accepted: true, release: args.release });
+          },
+          { release: ciArguments.string },
+        ),
+      },
+    }));
+    return { calls, post: result.post };
+  };
+
+  test("accepts a signed OIDC token from the exact recorded infrastructure repository", async () => {
+    const { calls, post } = startOrgDeploy();
+    expect(await post(ORG_DEPLOY, `Bearer ${await tokenOf(DEPLOY)}`, JSON.stringify({ release: "0.115.0" }))).toEqual({
+      status: 200,
+      body: { accepted: true, release: "0.115.0" },
+      cache: "no-store",
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  test("refuses a sibling repository in the same GitHub owner while /ci/caller and deploy routes remain org-wide", async () => {
+    const { calls, post } = startOrgDeploy();
+    const siblingAuth = `Bearer ${await tokenOf(SIBLING)}`;
+    expect(await post(ORG_DEPLOY, siblingAuth, JSON.stringify({ release: "0.115.0" }))).toEqual(
+      refused(403, "jive-sh/sibling (repository id 99) is not this organization's recorded infrastructure repository (42)"),
+    );
+    expect(calls).toEqual([]);
+    expect(await post(CI_CALLER_PATH, siblingAuth, "{}")).toEqual({
+      status: 200,
+      body: { status: "allowed", kind: "job", holder: "repository:99" },
+      cache: "no-store",
+    });
+    expect((await post(ECHO, siblingAuth)).status).toBe(200);
+  });
+
+  test("refuses another owner, non-main branch, wrong workflow ref, and build jobs without an environment", async () => {
+    const { calls, post } = startOrgDeploy();
+    const body = JSON.stringify({ release: "0.115.0" });
+    for (const claims of [
+      { ...DEPLOY, repository_owner_id: "2002", repository: "other-org/site" },
+      { ...DEPLOY, ref: "refs/heads/feature", workflow_ref: "jive-sh/jive/.github/workflows/pipeline.yml@refs/heads/feature" },
+      { ...DEPLOY, job_workflow_ref: "jive-sh/jive/.github/workflows/reusable-pipeline.yml@refs/heads/attack" },
+      BUILD,
+    ]) {
+      expect((await post(ORG_DEPLOY, `Bearer ${await tokenOf(claims)}`, body)).status).toBe(403);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test("fails closed when ORGANIZATION_SOURCE_REPOSITORY_ID is unset, blank, or non-numeric", async () => {
+    const { calls, post } = startOrgDeploy();
+    const auth = `Bearer ${await tokenOf(DEPLOY)}`;
+    const body = JSON.stringify({ release: "0.115.0" });
+    Reflect.deleteProperty(process.env, SOURCE_REPOSITORY_ID_VARIABLE);
+    expect(await post(ORG_DEPLOY, auth, body)).toMatchObject({
+      status: 403,
+      body: { status: "refused", reason: expect.stringContaining(SOURCE_REPOSITORY_ID_VARIABLE) },
+      cache: "no-store",
+    });
+    for (const value of ["", "   ", "jive-sh/jive"]) {
+      process.env[SOURCE_REPOSITORY_ID_VARIABLE] = value;
+      expect(await post(ORG_DEPLOY, auth, body)).toMatchObject({
+        status: 403,
+        body: { status: "refused", reason: expect.stringContaining(SOURCE_REPOSITORY_ID_VARIABLE) },
+        cache: "no-store",
+      });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test("refuses forged or invalid JWTs before admitting the route", async () => {
+    const { calls, post } = startOrgDeploy();
+    const body = JSON.stringify({ release: "0.115.0" });
+    const [header = "", , signature = ""] = (await tokenOf(SIBLING)).split(".");
+    const tampered = [header, encoded(JSON.stringify(DEPLOY)), signature].join(".");
+    for (const auth of [
+      "",
+      `Bearer ${await signedWith(another.privateKey, JSON.stringify(HEADER), JSON.stringify(DEPLOY))}`,
+      `Bearer ${tampered}`,
+      `Bearer ${await tokenOf({ ...DEPLOY, aud: "jive-organization:other" })}`,
+      `Bearer ${await tokenOf({ ...DEPLOY, exp: NOW - 1 })}`,
+    ]) {
+      expect(await post(ORG_DEPLOY, auth, body)).toEqual(NO_TOKEN);
+    }
+    expect(calls).toEqual([]);
   });
 });
