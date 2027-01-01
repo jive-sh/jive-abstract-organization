@@ -989,7 +989,7 @@ describe("declarative require2FA IaC, validation, policy evaluation, and seriali
       maybeCompute: Option.none(),
       maybeRepositoryAccounts: Option.none(),
       maybeDependencies: Option.none(),
-      comments: false,
+      maybeComments: Option.none(),
       proposals: false,
       maybeExtensions: Option.none(),
     };

@@ -36,6 +36,12 @@ export interface BuildWorkflowReview {
   readonly failure: string;
 }
 
+/** The comments on an organization's workflow diagrams, when `src/index.ts` declares `comments: true`. */
+export interface BuildComments {
+  /** The installed workflow whose step lists `WorkflowComments`, whose runs answer comments: none when no workflow does. */
+  readonly maybeAnsweredBy: Option.Option<string>;
+}
+
 /** Complete serializable build specification extracted from an organization's `src/index.ts`. */
 export interface BuildOrganizationSpec {
   readonly name: string;
@@ -53,7 +59,7 @@ export interface BuildOrganizationSpec {
   readonly maybeCompute: Option.Option<OrganizationComputeConfig>;
   readonly maybeRepositoryAccounts: Option.Option<OrganizationRepositoryAccountsConfig>;
   readonly maybeDependencies: Option.Option<OrganizationDependenciesConfig>;
-  readonly comments: boolean;
+  readonly maybeComments: Option.Option<BuildComments>;
   readonly proposals: boolean;
   readonly maybeExtensions: Option.Option<OrganizationExtensionsConfig>;
 }
@@ -280,7 +286,7 @@ const renderSchema = (spec: BuildOrganizationSpec): string => {
     tableImports.push("repositoryAccountTables");
     spreads.push("  ...repositoryAccountTables,");
   }
-  if (spec.comments) {
+  if (Option.isSome(spec.maybeComments)) {
     tableImports.push("commentTables");
     spreads.push("  ...commentTables,");
   }
@@ -630,7 +636,14 @@ const renderPlatform = (): string =>
     "",
   ].join("\n");
 
-const renderWorkers = (workers: OrganizationWorkersConfig): string => {
+/** The organization's worker settings, and its comments, whose worker calls the generated `workers` module exports too. */
+interface WorkersModuleInput {
+  readonly workers: OrganizationWorkersConfig;
+  readonly maybeComments: Option.Option<BuildComments>;
+}
+
+const renderWorkers = ({ workers, maybeComments }: WorkersModuleInput): string => {
+  const hasComments = Option.isSome(maybeComments);
   const maybeRetraction = Option.flatMap(workers.maybeFeedback, (fb) =>
     Option.map(fb.maybeRetraction, (retraction) => ({ workflow: fb.workflow, retraction })),
   );
@@ -672,6 +685,7 @@ const renderWorkers = (workers: OrganizationWorkersConfig): string => {
     ...(hasRetraction ? ['import { v } from "convex/values";'] : []),
     'import { Option } from "effect";',
     'import { WORKER_ACCESS_DEFAULTS, authorizeWorkerSession, teamAuth, workerFunctions, type WorkerAccessInput } from "jive-abstract-organization/app/index.js";',
+    ...(hasComments ? ['import { comments } from "./comments";'] : []),
     'import { organization, workerModelResources } from "./installed";',
     'import { organizationDefinition } from "./organizationDefinition";',
     ...(hasRetraction ? ['import { platformOf } from "./platform";'] : []),
@@ -722,9 +736,51 @@ const renderWorkers = (workers: OrganizationWorkersConfig): string => {
     "  forgetFile,",
     "  references,",
     "} = workerFunctions(access);",
+    ...(hasComments
+      ? [
+          "",
+          "/** The comment calls of `WorkflowComments`, for the runs of the workflow that answers comments whose step lists it. */",
+          "export const { commentGet, commentReact, commentReply, commentEdit } = comments;",
+        ]
+      : []),
     "",
   ].join("\n");
 };
+
+const renderComments = (comments: BuildComments): string =>
+  [
+    HEADER,
+    'import { makeFunctionReference } from "convex/server";',
+    'import { Option } from "effect";',
+    'import { jiveAppCommentLink, teamAuth, workflowCommentFunctions } from "jive-abstract-organization/app/index.js";',
+    'import { organization } from "./installed";',
+    'import { organizationDefinition } from "./organizationDefinition";',
+    "",
+    "/**",
+    " * The comments people leave on the elements of the organization's workflow diagrams in the Jive app. `workflowComments`",
+    " * exports what members call, and `workers` what the runs of the workflow that answers comments call.",
+    " */",
+    "export const comments = workflowCommentFunctions(",
+    "  {",
+    "    organization,",
+    '    workflows: { createTask: makeFunctionReference<"mutation">("workflows:createTask"), workflow: makeFunctionReference<"query">("workflows:workflow") },',
+    `    maybeAnsweredBy: ${renderOptionString(comments.maybeAnsweredBy)},`,
+    "    linkOf: jiveAppCommentLink,",
+    "  },",
+    "  teamAuth(organizationDefinition.policy),",
+    ");",
+    "",
+  ].join("\n");
+
+const renderWorkflowComments = (): string =>
+  [
+    HEADER,
+    'import { comments } from "./comments";',
+    "",
+    "/** What a member calls on the app's workflow page: list a version's comments, add one, react, and edit their own. */",
+    "export const { list, add, react, edit } = comments;",
+    "",
+  ].join("\n");
 
 const renderCompute = (compute: OrganizationComputeConfig): string =>
   [
@@ -938,7 +994,11 @@ export const generateConvexApp = (spec: BuildOrganizationSpec): ReadonlyArray<Ge
     emit("platform", renderPlatform());
   }
   if (Option.isSome(spec.maybeWorkers)) {
-    emit("workers", renderWorkers(spec.maybeWorkers.value));
+    emit("workers", renderWorkers({ workers: spec.maybeWorkers.value, maybeComments: spec.maybeComments }));
+  }
+  if (Option.isSome(spec.maybeComments)) {
+    emit("comments", renderComments(spec.maybeComments.value));
+    emit("workflowComments", renderWorkflowComments());
   }
   if (Option.isSome(spec.maybeCompute)) {
     emit("compute", renderCompute(spec.maybeCompute.value));

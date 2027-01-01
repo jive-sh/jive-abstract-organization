@@ -22,6 +22,13 @@ type WorkflowCommentsBaseInput = Omit<PlatformWorkflowCommentsInput, "authorizeP
 
 export type WorkflowCommentsInput = WorkflowCommentsBaseInput | Omit<PlatformWorkflowCommentsInput, "authorizePerson">;
 
+/** Where a person opens a comment in the Jive app: the organization's Workflows tab, on that workflow, version and element. */
+export const jiveAppCommentLink: PlatformWorkflowCommentsInput["linkOf"] = ({ organization, workflow, version, element, comment }) => {
+  const encode = encodeURIComponent;
+  const shown = version.kind === "current" ? "current" : version.ref;
+  return `https://jive.sh/organizations?name=${encode(organization)}&tab=workflows&workflow=${encode(workflow)}&version=${encode(shown)}&element=${encode(element)}&comment=${encode(comment)}`;
+};
+
 /** Organization wiring around `@jive-sh/workflow-platform`'s `workflowCommentFunctions`. */
 export const workflowCommentFunctions = (input: WorkflowCommentsInput, teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS) =>
   platformWorkflowCommentFunctions({
