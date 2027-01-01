@@ -568,12 +568,14 @@ export const ORGANIZATION_REPOSITORY_ACCOUNTS_DEFAULTS: OrganizationRepositoryAc
 export interface OrganizationDependenciesConfig {
   readonly checkWriteAccess: boolean;
   readonly trackedLockAdd: boolean;
+  readonly verifyPublicSourceHead: boolean;
   readonly maybeInstallBlocked: Option.Option<string>;
 }
 
 export const ORGANIZATION_DEPENDENCIES_DEFAULTS: OrganizationDependenciesConfig = {
   checkWriteAccess: false,
   trackedLockAdd: false,
+  verifyPublicSourceHead: false,
   maybeInstallBlocked: Option.none(),
 };
 

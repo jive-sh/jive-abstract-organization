@@ -150,6 +150,7 @@ export {
   dependencyFunctions,
   dependencyTables,
   DEPENDENCIES_HOLDER,
+  findPublicSourceHead,
   type DependencyInput,
   SOURCE_OWNER_ID_VARIABLE,
   SOURCE_REPOSITORY_ID_VARIABLE,
