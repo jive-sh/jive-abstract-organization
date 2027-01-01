@@ -183,6 +183,9 @@ const connectionIdsMatch = (maybeStoredConnectionId: Option.Option<string>, mayb
     onSome: (requested) => Option.contains(maybeStoredConnectionId, requested),
   });
 
+const argsHashesMatch = (maybeStoredArgsHash: Option.Option<string>, requestedArgsHash: string): boolean =>
+  Option.exists(maybeStoredArgsHash, (stored) => constantTimeEqual(stored, requestedArgsHash));
+
 const submittedArgsHashesMatch = (maybeStoredSubmittedArgsHash: Option.Option<string>, maybeRequestedSubmittedArgsHash: Option.Option<string>): boolean =>
   Option.match(maybeRequestedSubmittedArgsHash, {
     onNone: () => Option.isNone(maybeStoredSubmittedArgsHash),
@@ -854,6 +857,9 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
         });
 
         if (Option.isSome(maybeApprovalId)) {
+          if (maybeApprovalId.value.trim().length === 0) {
+            return { status: "invalid_approval" as const, reason: "2FA approval ID must not be empty." };
+          }
           const maybeExplicit = Option.fromNullOr(
             await ctx.db
               .query("twoFactorChallenges")
@@ -865,7 +871,9 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
           }
           const explicit = maybeExplicit.value;
           if (
+            explicit.organization !== organization ||
             explicit.fingerprint !== fingerprint ||
+            !argsHashesMatch(Option.fromUndefinedOr(explicit.argsHash), args.argsHash) ||
             !connectionIdsMatch(Option.fromUndefinedOr(explicit.connectionId), maybeConnectionId) ||
             !submittedArgsHashesMatch(Option.fromUndefinedOr(explicit.submittedArgsHash), maybeSubmittedArgsHash)
           ) {
@@ -884,24 +892,8 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
             await ctx.db.patch(explicit._id, { status: "expired" });
             return { status: "invalid_approval" as const, reason: `2FA approval ${explicit.challengeId} has expired.` };
           }
-          if (explicit.status === "pending") {
-            const challengeNonce = await ensurePendingNonce(explicit);
-            const maybeWebAuthnChallenge = await computeSelfWebAuthnChallenge({
-              challengeId: explicit.challengeId,
-              challengeNonce,
-              maybeConnectionId: Option.fromUndefinedOr(explicit.connectionId),
-              maybeStep: Option.fromUndefinedOr(explicit.step),
-              argsHash: Option.getOrElse(Option.fromUndefinedOr(explicit.argsHash), () => args.argsHash),
-              maybeSubmittedArgsHash: Option.fromUndefinedOr(explicit.submittedArgsHash),
-              expiresAt: explicit.expiresAt,
-            });
-            return {
-              status: "pending" as const,
-              challengeId: explicit.challengeId,
-              challengeNonce,
-              ...Record.getSomes({ webAuthnChallenge: maybeWebAuthnChallenge }),
-              expiresAt: explicit.expiresAt,
-            };
+          if (explicit.status !== "approved") {
+            return { status: "invalid_approval" as const, reason: `2FA approval ${explicit.challengeId} has not been approved.` };
           }
           await ctx.db.patch(explicit._id, { status: "consumed", consumedAt: now });
           return { status: "approved" as const, challengeId: explicit.challengeId };
@@ -921,6 +913,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
           approvedRows,
           (row) =>
             row.expiresAt > now &&
+            argsHashesMatch(Option.fromUndefinedOr(row.argsHash), args.argsHash) &&
             connectionIdsMatch(Option.fromUndefinedOr(row.connectionId), maybeConnectionId) &&
             submittedArgsHashesMatch(Option.fromUndefinedOr(row.submittedArgsHash), maybeSubmittedArgsHash),
         );

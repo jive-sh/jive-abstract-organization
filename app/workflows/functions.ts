@@ -249,7 +249,11 @@ export const workflowFunctions = (
         return { status: "refused" as const, reason: "The requested operation is outside this resource binding." };
       }
 
-      if (Option.isSome(maybeTwoFactorPolicy) && hasAgentTwoFactorRuleForModule(maybeTwoFactorPolicy.value, asked.module, asked.function)) {
+      const maybeApprovalId = Option.fromUndefinedOr(asked.twoFactorApprovalId);
+      if (
+        Option.isSome(maybeApprovalId) ||
+        (Option.isSome(maybeTwoFactorPolicy) && hasAgentTwoFactorRuleForModule(maybeTwoFactorPolicy.value, asked.module, asked.function))
+      ) {
         const gate = await enforceResolvedActionTwoFactor(ctx, {
           settings: twoFactor,
           components,
@@ -269,7 +273,7 @@ export const workflowFunctions = (
           maybeWorkflow: Option.some(asked.workflow),
           maybeStep: Option.some(asked.step),
           maybeRun,
-          maybeApprovalId: Option.fromUndefinedOr(asked.twoFactorApprovalId),
+          maybeApprovalId,
         });
         if (gate.status === "two_factor_required") return gate.response;
         if (gate.status === "refused") return { status: "refused" as const, reason: gate.reason };

@@ -367,8 +367,9 @@ const hasCandidateRule = (policy: TwoFactorPolicy, actor: TwoFactorActor, connec
   policy.rules.some((rule) => (actor === "human" ? rule.human : rule.agent) && rule.connectorMount === connectorMount && rule.module === module);
 
 /**
- * Enforces declarative 2FA rules for a human action where `(provider, resourceType, permission)` are known
- * (`connectors:on`). Returns `{ status: "allowed" }` immediately when no rule matches.
+ * Enforces declarative 2FA rules for an action where `(provider, resourceType, permission)` are known (`connectors:on`
+ * and `connectors:call`). When `maybeApprovalId` is supplied, always verifies and consumes that explicit approval
+ * fail-closed even if no rule currently matches or 2FA policy is disabled.
  */
 export const enforceKnownActionTwoFactor = async (
   ctx: GenericActionCtx<GenericDataModel>,
@@ -395,28 +396,31 @@ export const enforceKnownActionTwoFactor = async (
     readonly maybeApprovalId: Option.Option<string>;
   },
 ): Promise<TwoFactorEnforcementOutcome> => {
-  if (Option.isNone(input.settings.maybeTwoFactor)) return { status: "allowed" };
-  const policy = input.settings.maybeTwoFactor.value;
-  if (!hasCandidateRule(policy, input.actor, input.connectorMount, input.module)) return { status: "allowed" };
-
-  const matched = Option.isSome(input.maybePermission)
-    ? matchingTwoFactorRules(policy, {
-        actor: input.actor,
-        provider: input.provider,
-        resourceType: input.resourceType,
-        connectorMount: input.connectorMount,
-        instance: input.instance,
-        permission: input.maybePermission.value,
-        maybeFunction: Option.some(input.functionName),
-      })
-    : matchingTwoFactorRulesByModule(policy, {
-        actor: input.actor,
-        connectorMount: input.connectorMount,
-        module: input.module,
-        instance: input.instance,
-        functionName: input.functionName,
-      });
-  if (matched.length === 0) return { status: "allowed" };
+  const hasExplicitApproval = Option.isSome(input.maybeApprovalId);
+  const matched: ReadonlyArray<ResourceTwoFactorRule> = Option.match(input.settings.maybeTwoFactor, {
+    onNone: () => [],
+    onSome: (policy) => {
+      if (!hasCandidateRule(policy, input.actor, input.connectorMount, input.module)) return [];
+      return Option.isSome(input.maybePermission)
+        ? matchingTwoFactorRules(policy, {
+            actor: input.actor,
+            provider: input.provider,
+            resourceType: input.resourceType,
+            connectorMount: input.connectorMount,
+            instance: input.instance,
+            permission: input.maybePermission.value,
+            maybeFunction: Option.some(input.functionName),
+          })
+        : matchingTwoFactorRulesByModule(policy, {
+            actor: input.actor,
+            connectorMount: input.connectorMount,
+            module: input.module,
+            instance: input.instance,
+            functionName: input.functionName,
+          });
+    },
+  });
+  if (!hasExplicitApproval && matched.length === 0) return { status: "allowed" };
   const permission = Option.getOrElse(input.maybePermission, () =>
     Option.getOrElse(
       Option.flatMap(Array.head(matched), (rule) => Array.head(rule.permissions)),
@@ -452,7 +456,9 @@ export const enforceKnownActionTwoFactor = async (
 /**
  * Enforces declarative 2FA rules when only `(connectorMount, module, functionName)` (and optionally `provider` /
  * `resourceType`) are directly given (`connectors:call` and `workflows:callResource`), resolving permission via
- * built-in providers and the connector's `connection.schema` before failing closed if unresolved.
+ * built-in providers and the connector's `connection.schema` before failing closed if unresolved. When
+ * `maybeApprovalId` is supplied, always verifies and consumes that explicit approval fail-closed even if no rule
+ * currently matches or 2FA policy is disabled.
  */
 export const enforceResolvedActionTwoFactor = async (
   ctx: GenericActionCtx<GenericDataModel>,
@@ -478,9 +484,11 @@ export const enforceResolvedActionTwoFactor = async (
     readonly maybeApprovalId: Option.Option<string>;
   },
 ): Promise<TwoFactorEnforcementOutcome> => {
-  if (Option.isNone(input.settings.maybeTwoFactor)) return { status: "allowed" };
-  const policy = input.settings.maybeTwoFactor.value;
-  if (!hasCandidateRule(policy, input.actor, input.connectorMount, input.module)) return { status: "allowed" };
+  const hasExplicitApproval = Option.isSome(input.maybeApprovalId);
+  const hasPolicyCandidate = Option.exists(input.settings.maybeTwoFactor, (policy) =>
+    hasCandidateRule(policy, input.actor, input.connectorMount, input.module),
+  );
+  if (!hasExplicitApproval && !hasPolicyCandidate) return { status: "allowed" };
 
   const maybeFromSchema = await resolveFromConnectorSchema(ctx, input.components, {
     connectorMount: input.connectorMount,
@@ -523,16 +531,51 @@ export const enforceResolvedActionTwoFactor = async (
     });
   }
 
-  const matched = matchingTwoFactorRulesByModule(policy, {
-    actor: input.actor,
-    connectorMount: input.connectorMount,
-    module: input.module,
-    instance: input.instance,
-    functionName: input.functionName,
+  const matched: ReadonlyArray<ResourceTwoFactorRule> = Option.match(input.settings.maybeTwoFactor, {
+    onNone: () => [],
+    onSome: (policy) =>
+      matchingTwoFactorRulesByModule(policy, {
+        actor: input.actor,
+        connectorMount: input.connectorMount,
+        module: input.module,
+        instance: input.instance,
+        functionName: input.functionName,
+      }),
   });
-  if (matched.length === 0) return { status: "allowed" };
   const maybeFirst = Array.head(matched);
-  if (Option.isNone(maybeFirst)) return { status: "allowed" };
+  if (Option.isNone(maybeFirst)) {
+    if (!hasExplicitApproval) return { status: "allowed" };
+    if (Option.isNone(input.maybeProvider) || Option.isNone(input.maybeResourceType)) {
+      return {
+        status: "refused",
+        reason: "Two-factor approval cannot be verified because the target resource action could not be resolved.",
+      };
+    }
+    return await checkAndRecordChallenge(ctx, {
+      settings: input.settings,
+      actor: input.actor,
+      requestedBy: input.requestedBy,
+      provider: input.maybeProvider.value,
+      resourceType: input.maybeResourceType.value,
+      module: input.module,
+      connectorMount: input.connectorMount,
+      maybeConnectionId: input.maybeConnectionId,
+      instance: input.instance,
+      permission: "*",
+      functionName: input.functionName,
+      actionArgs: input.actionArgs,
+      maybeSubmittedActionArgs: input.maybeSubmittedActionArgs,
+      maybeResourceTypeLabel: Option.none(),
+      maybeResourceName: Option.none(),
+      maybeDeviceId: input.maybeDeviceId,
+      maybeDeviceName: input.maybeDeviceName,
+      maybeWorkflow: input.maybeWorkflow,
+      maybeStep: input.maybeStep,
+      maybeRun: input.maybeRun,
+      maybeDescription: Option.none(),
+      maybeApprovalId: input.maybeApprovalId,
+    });
+  }
   const first = maybeFirst.value;
   return await checkAndRecordChallenge(ctx, {
     settings: input.settings,
