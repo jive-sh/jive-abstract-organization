@@ -1,5 +1,8 @@
-import { Effect, Option, Result, Schema } from "effect";
+import { Effect, Equal, Option, Result, Schema } from "effect";
 import { WORKFLOW_FUNCTIONS_MODULE } from "../shared/organization-workflows";
+
+/** Default Convex module exporting the organization's compute launcher (`computeLauncherFunctions`). */
+export const COMPUTE_LAUNCHER_MODULE = "computeLauncher";
 
 /** One connector mount the deploy expects to answer after pushing the organization. */
 export interface ExpectedConnector {
@@ -11,6 +14,14 @@ export interface ExpectedConnector {
 export interface ExpectedWorkflow {
   readonly name: string;
   readonly maybePackage: Option.Option<{ readonly name: string; readonly version: string }>;
+}
+
+/** The compute launcher installation the deploy expects to be active and scheduled after activation. */
+export interface ExpectedComputeLauncher {
+  readonly organization: string;
+  readonly mount: string;
+  readonly module: string;
+  readonly maybeWorkerScopedPool: Option.Option<string>;
 }
 
 /** What a connector component's `connection:types` answers on stdout. */
@@ -56,6 +67,44 @@ export type WorkflowBudgetEntry = typeof WorkflowBudgetEntry.Type;
 
 /** What `workflows:budgets` answers on stdout: one entry per installed workflow, with `budgets: null` when unregistered. */
 export const WorkflowBudgetsReport = Schema.fromJsonString(Schema.Array(WorkflowBudgetEntry));
+
+const WakeJobState = Schema.Literals(["pending", "inProgress", "success", "failed", "canceled", "unknown"]);
+
+/** What `computeLauncher:readback` answers for an organization's compute launcher readiness. */
+export const ComputeLauncherReadbackReportSchema = Schema.Struct({
+  expected: Schema.Struct({
+    organization: Schema.String,
+    mount: Schema.String,
+    module: Schema.String,
+    workerScopedPool: Schema.OptionFromOptionalKey(Schema.String),
+  }),
+  preparation: Schema.Union([
+    Schema.Struct({ status: Schema.Literal("missing") }),
+    Schema.Struct({ status: Schema.Literal("multiple") }),
+    Schema.Struct({
+      status: Schema.Literal("present"),
+      organization: Schema.String,
+      mount: Schema.String,
+      active: Schema.Boolean,
+      workerScopedPool: Schema.OptionFromOptionalKey(Schema.String),
+    }),
+  ]),
+  wake: Schema.Union([
+    Schema.Struct({ status: Schema.Literal("missing") }),
+    Schema.Struct({ status: Schema.Literal("multiple") }),
+    Schema.Struct({ status: Schema.Literal("jobAbsent") }),
+    Schema.Struct({
+      status: Schema.Literal("scheduled"),
+      nameMatches: Schema.Boolean,
+      generationMatches: Schema.Boolean,
+      state: WakeJobState,
+    }),
+  ]),
+});
+export type ComputeLauncherReadbackReport = typeof ComputeLauncherReadbackReportSchema.Type;
+
+/** What `computeLauncher:readback` answers on stdout as JSON. */
+export const ComputeLauncherReadbackAnswer = Schema.fromJsonString(ComputeLauncherReadbackReportSchema);
 
 /**
  * Checks a `connectors:readback` report against the organization's expected mounts. Fails on any reported failure,
@@ -121,32 +170,92 @@ export const verifyWorkflowBudgetsReport = (entries: ReadonlyArray<WorkflowBudge
   return problems;
 };
 
+const formatScopedPool = (maybePool: Option.Option<string>): string => Option.getOrElse(maybePool, () => "<none>");
+
+/**
+ * Checks a `computeLauncher:readback` report against the expected launcher installation.
+ * Fails naming `computePreparation` when the single preparation row is missing, duplicated, inactive, or mismatched on
+ * organization/mount/pool, and naming the recurring wake when `computeSchedules` or its scheduled `${module}:wake` job
+ * is missing, duplicated, mismatched on name or generation, or not pending/inProgress.
+ */
+export const verifyComputeLauncherReadbackReport = (report: ComputeLauncherReadbackReport, expected: ExpectedComputeLauncher): ReadonlyArray<string> => {
+  const problems: Array<string> = [];
+
+  if (report.preparation.status === "missing") {
+    problems.push("computePreparation row is missing");
+  } else if (report.preparation.status === "multiple") {
+    problems.push("computePreparation has more than one row");
+  } else {
+    if (!report.preparation.active) {
+      problems.push("computePreparation is inactive (machine starts are still held)");
+    }
+    if (report.preparation.organization !== expected.organization) {
+      problems.push(`computePreparation organization mismatch: expected ${expected.organization}, got ${report.preparation.organization}`);
+    }
+    if (report.preparation.mount !== expected.mount) {
+      problems.push(`computePreparation mount mismatch: expected ${expected.mount}, got ${report.preparation.mount}`);
+    }
+    if (!Equal.equals(report.preparation.workerScopedPool, expected.maybeWorkerScopedPool)) {
+      problems.push(
+        `computePreparation workerScopedPool mismatch: expected ${formatScopedPool(expected.maybeWorkerScopedPool)}, got ${formatScopedPool(report.preparation.workerScopedPool)}`,
+      );
+    }
+  }
+
+  if (report.expected.module !== expected.module) {
+    problems.push(`compute launcher recurring wake module mismatch: expected ${expected.module}, got ${report.expected.module}`);
+  }
+  if (report.wake.status === "missing") {
+    problems.push(`compute launcher recurring wake (${expected.module}:wake) is missing from computeSchedules`);
+  } else if (report.wake.status === "multiple") {
+    problems.push(`compute launcher recurring wake (${expected.module}:wake) has more than one computeSchedules row`);
+  } else if (report.wake.status === "jobAbsent") {
+    problems.push(`compute launcher recurring wake (${expected.module}:wake) scheduled job record is absent`);
+  } else {
+    if (!report.wake.nameMatches) {
+      problems.push(`compute launcher recurring wake scheduled job does not target ${expected.module}:wake`);
+    }
+    if (!report.wake.generationMatches) {
+      problems.push(`compute launcher recurring wake (${expected.module}:wake) scheduled job does not match the current computeSchedules generation`);
+    }
+    if (report.wake.state !== "pending" && report.wake.state !== "inProgress") {
+      problems.push(`compute launcher recurring wake (${expected.module}:wake) scheduled job is ${report.wake.state}, expected pending or inProgress`);
+    }
+  }
+
+  return problems;
+};
+
 export interface PostDeployReadbackInput {
   readonly runConvex: (args: ReadonlyArray<string>) => Effect.Effect<{ readonly stdout: string }, unknown>;
   readonly connectors: ReadonlyArray<ExpectedConnector>;
   readonly workflows: ReadonlyArray<ExpectedWorkflow>;
+  readonly maybeComputeLauncher: Option.Option<ExpectedComputeLauncher>;
   readonly hasConnectorReadbackAction: boolean;
   readonly hasWorkflowModuleExports: boolean;
   readonly hasWorkflowQuery: boolean;
   readonly hasWorkflowBudgetsQuery: boolean;
+  readonly hasComputeLauncherReadbackQuery: boolean;
 }
 
 export interface PostDeployReadbackSummary {
   readonly connectors: number;
   readonly workflows: number;
+  readonly computeLauncher: boolean;
 }
 
 /**
- * Reads back every connector mount and every workflow installed by the organization after registration.
- * Reads only zero-row `connection:types` queries (via `connectors:readback` or per-component fallback) and
- * single-document workflow registration rows (`workflows:workflow`, or `workflows:budgets` for legacy organizations
- * without `src/index.ts`), never tasks, step runs, or grants.
+ * Reads back every connector mount, every workflow installed by the organization, and (for organizations with a compute
+ * launcher) machine-start readiness after activation. Reads only zero-row `connection:types` queries, single-document
+ * workflow registration rows, and one atomic `computeLauncher:readback` query (at most 1 row each from
+ * `computePreparation`, `computeSchedules`, and `_scheduled_functions`), never tasks, step runs, launches, or grants.
  */
 export const runPostDeployReadback = (input: PostDeployReadbackInput): Effect.Effect<PostDeployReadbackSummary, Error> =>
   Effect.gen(function* () {
     const problems: Array<string> = [];
     let verifiedConnectors = 0;
     let verifiedWorkflows = 0;
+    let verifiedComputeLauncher = false;
 
     if (input.hasConnectorReadbackAction) {
       const read = yield* Effect.result(input.runConvex(["run", "connectors:readback", "{}"]));
@@ -215,8 +324,39 @@ export const runPostDeployReadback = (input: PostDeployReadbackInput): Effect.Ef
       }
     }
 
+    if (Option.isSome(input.maybeComputeLauncher) || input.hasComputeLauncherReadbackQuery) {
+      const module = Option.match(input.maybeComputeLauncher, {
+        onNone: () => COMPUTE_LAUNCHER_MODULE,
+        onSome: (expected) => expected.module,
+      });
+      const queryName = `${module}:readback`;
+      if (!input.hasComputeLauncherReadbackQuery) {
+        problems.push(`Export ${queryName} as an internal Query before reading back compute launcher readiness.`);
+      } else {
+        const read = yield* Effect.result(input.runConvex(["run", queryName, "{}"]));
+        if (Result.isFailure(read)) {
+          problems.push(`${queryName} did not answer`);
+        } else {
+          const decoded = yield* Effect.result(Schema.decodeUnknownEffect(ComputeLauncherReadbackAnswer)(read.success.stdout.trim()));
+          if (Result.isFailure(decoded)) {
+            problems.push(`${queryName} returned an unreadable report`);
+          } else {
+            const expected: ExpectedComputeLauncher = Option.getOrElse(input.maybeComputeLauncher, () => ({
+              organization: decoded.success.expected.organization,
+              mount: decoded.success.expected.mount,
+              module,
+              maybeWorkerScopedPool: decoded.success.expected.workerScopedPool,
+            }));
+            const computeProblems = verifyComputeLauncherReadbackReport(decoded.success, expected);
+            problems.push(...computeProblems);
+            if (computeProblems.length === 0) verifiedComputeLauncher = true;
+          }
+        }
+      }
+    }
+
     if (problems.length > 0) {
       return yield* Effect.fail(new Error(`Post-deploy readback failed: ${problems.join("; ")}`));
     }
-    return { connectors: verifiedConnectors, workflows: verifiedWorkflows };
+    return { connectors: verifiedConnectors, workflows: verifiedWorkflows, computeLauncher: verifiedComputeLauncher };
   });

@@ -9,6 +9,7 @@ import {
 import { Option } from "effect";
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory";
 import { ORGANIZATION_BOUND_CALL_PROVIDERS } from "../workflows/resource-call";
+import { computeLauncherReadback } from "./readback";
 
 interface ComputeInstallation extends Pick<
   ComputeHostLauncherInput,
@@ -35,7 +36,7 @@ export const computeLauncherFunctions = (input: ComputeInstallation) => {
     boundCalls: ORGANIZATION_BOUND_CALL_PROVIDERS,
   });
 
-  return computeHostLauncherFunctions({
+  const launcher = computeHostLauncherFunctions({
     organization,
     mount,
     workflows,
@@ -55,4 +56,9 @@ export const computeLauncherFunctions = (input: ComputeInstallation) => {
     getWorkerSessionToken,
     maybeMigrateLegacyBindings: Option.some(migrateLegacyVolumeBindings),
   });
+
+  return {
+    ...launcher,
+    readback: computeLauncherReadback({ organization, mount, module, maybeWorkerScopedPool }),
+  };
 };

@@ -756,7 +756,7 @@ const renderComputeLauncher = (compute: OrganizationComputeConfig): string =>
     'import { connectors, organization } from "./installed";',
     'import { workflows } from "./installedWorkflows";',
     "",
-    "export const { prepare, wake, launch, worker, claim, settle, launched, renew, waiting } = computeLauncherFunctions({",
+    "export const { prepare, wake, launch, worker, claim, settle, launched, renew, waiting, readback } = computeLauncherFunctions({",
     `  maybeWorkerScopedPool: ${renderOptionString(compute.maybeWorkerScopedPool)},`,
     "  organization,",
     '  module: "computeLauncher",',

@@ -15,9 +15,9 @@ import { resolveConvexDirectory } from "../build/build-organization";
 import { runCommand } from "./command";
 import { type DeploymentAccess, moveConnections } from "./connection-moves";
 import { importPendingGitHostHandoff, NO_PENDING_HANDOFF, type IPendingConnectorHandoff } from "./pending-handoff";
-import { runPostDeployReadback, type ExpectedConnector, type ExpectedWorkflow } from "./readback";
+import { COMPUTE_LAUNCHER_MODULE, runPostDeployReadback, type ExpectedComputeLauncher, type ExpectedConnector, type ExpectedWorkflow } from "./readback";
 
-export type { ExpectedConnector, ExpectedWorkflow };
+export type { ExpectedComputeLauncher, ExpectedConnector, ExpectedWorkflow };
 
 export class DeployFailed extends Data.TaggedError("DeployFailed")<{ readonly url: string; readonly cause: unknown }> {
   override get message() {
@@ -51,6 +51,8 @@ export interface DeploySetup {
   readonly connectors: ReadonlyArray<ExpectedConnector>;
   /** The workflows the organization installs, read back after registration at their pinned package versions. */
   readonly workflows: ReadonlyArray<ExpectedWorkflow>;
+  /** The compute launcher installation the organization declares, read back after activation; none when absent. */
+  readonly maybeComputeLauncher: Option.Option<ExpectedComputeLauncher>;
 }
 
 /** A deploy that sets up nothing the manifest could ask for. A caller spreads it before what it does set up. */
@@ -61,6 +63,7 @@ export const DEPLOY_SETUP_DEFAULTS: Omit<DeploySetup, "organization" | "githubOw
   connect: [],
   connectors: [],
   workflows: [],
+  maybeComputeLauncher: Option.none(),
 };
 
 export interface IConvexDeployer {
@@ -676,17 +679,24 @@ export class ConvexCliDeployer implements IConvexDeployer {
         );
         yield* activate;
       }
+      const computeLauncherModule = Option.match(setup.maybeComputeLauncher, {
+        onNone: () => COMPUTE_LAUNCHER_MODULE,
+        onSome: (launcher) => launcher.module,
+      });
       const readback = yield* runPostDeployReadback({
         runConvex: (args) => convex(args),
         connectors: setup.connectors,
         workflows: setup.workflows,
+        maybeComputeLauncher: setup.maybeComputeLauncher,
         hasConnectorReadbackAction: exportsInternal({ identifier: "connectors.js:readback", functionType: "Action" }),
         hasWorkflowModuleExports: functions.some((fn) => fn.identifier.startsWith(`${WORKFLOW_FUNCTIONS_MODULE}.js:`)),
         hasWorkflowQuery: exportsInternal({ identifier: `${WORKFLOW_FUNCTIONS_MODULE}.js:workflow`, functionType: "Query" }),
         hasWorkflowBudgetsQuery: exportsInternal({ identifier: `${WORKFLOW_FUNCTIONS_MODULE}.js:budgets`, functionType: "Query" }),
+        hasComputeLauncherReadbackQuery: exportsInternal({ identifier: `${computeLauncherModule}.js:readback`, functionType: "Query" }),
       });
-      if (readback.connectors > 0 || readback.workflows > 0) {
-        yield* Effect.logInfo(`Post-deploy readback verified ${readback.connectors} connector mount(s) and ${readback.workflows} workflow(s).`);
+      if (readback.connectors > 0 || readback.workflows > 0 || readback.computeLauncher) {
+        const launcher = readback.computeLauncher ? " and compute launcher readiness" : "";
+        yield* Effect.logInfo(`Post-deploy readback verified ${readback.connectors} connector mount(s), ${readback.workflows} workflow(s)${launcher}.`);
       }
       yield* Effect.gen(() => pendingHandoff.markOrganizationDeployed({ organization: setup.organization }));
     });

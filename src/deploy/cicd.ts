@@ -335,6 +335,7 @@ export const cicd = {
             connect: fromVariables,
             connectors: built.connectors,
             workflows: built.workflows,
+            maybeComputeLauncher: built.maybeComputeLauncher,
           }),
         ),
         Effect.provide(services),

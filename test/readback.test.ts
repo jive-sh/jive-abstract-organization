@@ -1,11 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { Cause, Effect, Exit, Option } from "effect";
 import {
+  COMPUTE_LAUNCHER_MODULE,
   runPostDeployReadback,
+  verifyComputeLauncherReadbackReport,
   verifyConnectorReadbackReport,
   verifyWorkflowBudgetsReport,
   verifyWorkflowReadbackAnswer,
+  type ComputeLauncherReadbackReport,
   type ConnectorReadbackEntry,
+  type ExpectedComputeLauncher,
   type ExpectedConnector,
   type ExpectedWorkflow,
   type RegisteredWorkflowSummary,
@@ -22,6 +26,42 @@ const COMMENT_ANSWERING: ExpectedWorkflow = {
   maybePackage: Option.some({ name: "jive-agentic-workflow-comment-answering", version: "0.4.0" }),
 };
 const INLINE_WORKFLOW: ExpectedWorkflow = { name: "tally", maybePackage: Option.none() };
+const LAUNCHER: ExpectedComputeLauncher = {
+  organization: "jive-sh",
+  mount: "computeDigitalOcean",
+  module: COMPUTE_LAUNCHER_MODULE,
+  maybeWorkerScopedPool: Option.some("jive-compute-test"),
+};
+const UNSCOPED_LAUNCHER: ExpectedComputeLauncher = { ...LAUNCHER, maybeWorkerScopedPool: Option.none() };
+
+const healthyLauncherReport = (expected: ExpectedComputeLauncher = LAUNCHER): ComputeLauncherReadbackReport => ({
+  expected: {
+    organization: expected.organization,
+    mount: expected.mount,
+    module: expected.module,
+    workerScopedPool: expected.maybeWorkerScopedPool,
+  },
+  preparation: {
+    status: "present",
+    organization: expected.organization,
+    mount: expected.mount,
+    active: true,
+    workerScopedPool: expected.maybeWorkerScopedPool,
+  },
+  wake: { status: "scheduled", nameMatches: true, generationMatches: true, state: "pending" },
+});
+
+const healthyLauncherJson = (expected: ExpectedComputeLauncher = LAUNCHER): string => {
+  const poolField = Option.match(expected.maybeWorkerScopedPool, {
+    onNone: () => ({}),
+    onSome: (workerScopedPool) => ({ workerScopedPool }),
+  });
+  return JSON.stringify({
+    expected: { organization: expected.organization, mount: expected.mount, module: expected.module, ...poolField },
+    preparation: { status: "present", organization: expected.organization, mount: expected.mount, active: true, ...poolField },
+    wake: { status: "scheduled", nameMatches: true, generationMatches: true, state: "pending" },
+  });
+};
 
 const okEntry = (mount: string, system: string): ConnectorReadbackEntry => ({
   status: "ok",
@@ -98,6 +138,110 @@ describe("verifyWorkflowBudgetsReport", () => {
   });
 });
 
+describe("verifyComputeLauncherReadbackReport", () => {
+  test("passes when computePreparation is active for the expected installation and the wake job is pending or inProgress", () => {
+    expect(verifyComputeLauncherReadbackReport(healthyLauncherReport(LAUNCHER), LAUNCHER)).toEqual([]);
+    expect(
+      verifyComputeLauncherReadbackReport(
+        { ...healthyLauncherReport(LAUNCHER), wake: { status: "scheduled", nameMatches: true, generationMatches: true, state: "inProgress" } },
+        LAUNCHER,
+      ),
+    ).toEqual([]);
+    expect(verifyComputeLauncherReadbackReport(healthyLauncherReport(UNSCOPED_LAUNCHER), UNSCOPED_LAUNCHER)).toEqual([]);
+  });
+
+  test("fails naming computePreparation when preparation is missing, duplicated, inactive, or mismatched", () => {
+    const base = healthyLauncherReport(LAUNCHER);
+    expect(verifyComputeLauncherReadbackReport({ ...base, preparation: { status: "missing" } }, LAUNCHER)).toEqual(["computePreparation row is missing"]);
+    expect(verifyComputeLauncherReadbackReport({ ...base, preparation: { status: "multiple" } }, LAUNCHER)).toEqual([
+      "computePreparation has more than one row",
+    ]);
+    expect(
+      verifyComputeLauncherReadbackReport(
+        {
+          ...base,
+          preparation: {
+            status: "present",
+            organization: "other-org",
+            mount: "otherMount",
+            active: false,
+            workerScopedPool: Option.some("other-pool"),
+          },
+        },
+        LAUNCHER,
+      ),
+    ).toEqual([
+      "computePreparation is inactive (machine starts are still held)",
+      "computePreparation organization mismatch: expected jive-sh, got other-org",
+      "computePreparation mount mismatch: expected computeDigitalOcean, got otherMount",
+      "computePreparation workerScopedPool mismatch: expected jive-compute-test, got other-pool",
+    ]);
+    expect(
+      verifyComputeLauncherReadbackReport(
+        {
+          ...base,
+          preparation: {
+            status: "present",
+            organization: LAUNCHER.organization,
+            mount: LAUNCHER.mount,
+            active: true,
+            workerScopedPool: Option.none(),
+          },
+        },
+        LAUNCHER,
+      ),
+    ).toEqual(["computePreparation workerScopedPool mismatch: expected jive-compute-test, got <none>"]);
+    expect(
+      verifyComputeLauncherReadbackReport(
+        {
+          ...healthyLauncherReport(UNSCOPED_LAUNCHER),
+          preparation: {
+            status: "present",
+            organization: UNSCOPED_LAUNCHER.organization,
+            mount: UNSCOPED_LAUNCHER.mount,
+            active: true,
+            workerScopedPool: Option.some("unexpected-pool"),
+          },
+        },
+        UNSCOPED_LAUNCHER,
+      ),
+    ).toEqual(["computePreparation workerScopedPool mismatch: expected <none>, got unexpected-pool"]);
+  });
+
+  test("fails naming the recurring wake when computeSchedules or its scheduled job is missing, mismatched, or not live", () => {
+    const base = healthyLauncherReport(LAUNCHER);
+    expect(verifyComputeLauncherReadbackReport({ ...base, wake: { status: "missing" } }, LAUNCHER)).toEqual([
+      "compute launcher recurring wake (computeLauncher:wake) is missing from computeSchedules",
+    ]);
+    expect(verifyComputeLauncherReadbackReport({ ...base, wake: { status: "multiple" } }, LAUNCHER)).toEqual([
+      "compute launcher recurring wake (computeLauncher:wake) has more than one computeSchedules row",
+    ]);
+    expect(verifyComputeLauncherReadbackReport({ ...base, wake: { status: "jobAbsent" } }, LAUNCHER)).toEqual([
+      "compute launcher recurring wake (computeLauncher:wake) scheduled job record is absent",
+    ]);
+    expect(
+      verifyComputeLauncherReadbackReport({ ...base, wake: { status: "scheduled", nameMatches: false, generationMatches: false, state: "failed" } }, LAUNCHER),
+    ).toEqual([
+      "compute launcher recurring wake scheduled job does not target computeLauncher:wake",
+      "compute launcher recurring wake (computeLauncher:wake) scheduled job does not match the current computeSchedules generation",
+      "compute launcher recurring wake (computeLauncher:wake) scheduled job is failed, expected pending or inProgress",
+    ]);
+    for (const state of ["success", "canceled", "unknown"] as const) {
+      expect(
+        verifyComputeLauncherReadbackReport({ ...base, wake: { status: "scheduled", nameMatches: true, generationMatches: true, state } }, LAUNCHER),
+      ).toEqual([`compute launcher recurring wake (computeLauncher:wake) scheduled job is ${state}, expected pending or inProgress`]);
+    }
+  });
+
+  test("reports both computePreparation and recurring wake failures together when both are invalid", () => {
+    const base = healthyLauncherReport(LAUNCHER);
+    expect(verifyComputeLauncherReadbackReport({ ...base, preparation: { status: "missing" }, wake: { status: "missing" } }, LAUNCHER)).toEqual([
+      "computePreparation row is missing",
+      "compute launcher recurring wake (computeLauncher:wake) is missing from computeSchedules",
+    ]);
+  });
+});
+
 describe("runPostDeployReadback", () => {
   const workflowJson = (name: string, maybePackage: Option.Option<{ readonly name: string; readonly version: string }>) =>
     JSON.stringify({
@@ -126,13 +270,15 @@ describe("runPostDeployReadback", () => {
         },
         connectors: [GITHUB, DO],
         workflows: [COMPUTE_CHECK, COMMENT_ANSWERING],
+        maybeComputeLauncher: Option.none(),
         hasConnectorReadbackAction: true,
         hasWorkflowModuleExports: true,
         hasWorkflowQuery: true,
         hasWorkflowBudgetsQuery: true,
+        hasComputeLauncherReadbackQuery: false,
       }),
     );
-    expect(summary).toEqual({ connectors: 2, workflows: 2 });
+    expect(summary).toEqual({ connectors: 2, workflows: 2, computeLauncher: false });
     expect(calls).toEqual([
       ["run", "connectors:readback", "{}"],
       ["run", "workflows:workflow", JSON.stringify({ workflow: "computeCheck" })],
@@ -150,13 +296,15 @@ describe("runPostDeployReadback", () => {
         },
         connectors: [GITHUB, DO],
         workflows: [],
+        maybeComputeLauncher: Option.none(),
         hasConnectorReadbackAction: false,
         hasWorkflowModuleExports: false,
         hasWorkflowQuery: false,
         hasWorkflowBudgetsQuery: false,
+        hasComputeLauncherReadbackQuery: false,
       }),
     );
-    expect(summary).toEqual({ connectors: 2, workflows: 0 });
+    expect(summary).toEqual({ connectors: 2, workflows: 0, computeLauncher: false });
     expect(calls).toEqual([
       ["run", "--component", "github", "connection:types", "{}"],
       ["run", "--component", "computeDigitalOcean", "connection:types", "{}"],
@@ -175,10 +323,12 @@ describe("runPostDeployReadback", () => {
         },
         connectors: [GITHUB, DO],
         workflows: [COMPUTE_CHECK, INLINE_WORKFLOW],
+        maybeComputeLauncher: Option.none(),
         hasConnectorReadbackAction: false,
         hasWorkflowModuleExports: true,
         hasWorkflowQuery: true,
         hasWorkflowBudgetsQuery: false,
+        hasComputeLauncherReadbackQuery: false,
       }),
     );
     expect(Exit.isFailure(exit)).toBe(true);
@@ -199,10 +349,12 @@ describe("runPostDeployReadback", () => {
         },
         connectors: [],
         workflows: [COMPUTE_CHECK],
+        maybeComputeLauncher: Option.none(),
         hasConnectorReadbackAction: false,
         hasWorkflowModuleExports: true,
         hasWorkflowQuery: false,
         hasWorkflowBudgetsQuery: false,
+        hasComputeLauncherReadbackQuery: false,
       }),
     );
     expect(Exit.isFailure(exit)).toBe(true);
@@ -218,26 +370,204 @@ describe("runPostDeployReadback", () => {
         runConvex: () => Effect.succeed({ stdout: JSON.stringify([{ workflow: "computeCheck", budgets: { agents: 0, cpu: 1 } }]) }),
         connectors: [],
         workflows: [],
+        maybeComputeLauncher: Option.none(),
         hasConnectorReadbackAction: false,
         hasWorkflowModuleExports: true,
         hasWorkflowQuery: true,
         hasWorkflowBudgetsQuery: true,
+        hasComputeLauncherReadbackQuery: false,
       }),
     );
-    expect(ok).toEqual({ connectors: 0, workflows: 1 });
+    expect(ok).toEqual({ connectors: 0, workflows: 1, computeLauncher: false });
 
     const missing = await Effect.runPromiseExit(
       runPostDeployReadback({
         runConvex: () => Effect.succeed({ stdout: `[{"workflow":"computeCheck","budgets":null}]` }),
         connectors: [],
         workflows: [],
+        maybeComputeLauncher: Option.none(),
         hasConnectorReadbackAction: false,
         hasWorkflowModuleExports: true,
         hasWorkflowQuery: true,
         hasWorkflowBudgetsQuery: true,
+        hasComputeLauncherReadbackQuery: false,
       }),
     );
     expect(Exit.isFailure(missing)).toBe(true);
     expect(String(Exit.isFailure(missing) ? Cause.squash(missing.cause) : "")).toContain("workflow computeCheck: not registered");
+  });
+
+  test("verifies compute launcher readiness when declared and skips it when absent", async () => {
+    const calls: Array<ReadonlyArray<string>> = [];
+    const ok = await Effect.runPromise(
+      runPostDeployReadback({
+        runConvex: (args) => {
+          calls.push(args);
+          return Effect.succeed({ stdout: healthyLauncherJson(LAUNCHER) });
+        },
+        connectors: [],
+        workflows: [],
+        maybeComputeLauncher: Option.some(LAUNCHER),
+        hasConnectorReadbackAction: false,
+        hasWorkflowModuleExports: false,
+        hasWorkflowQuery: false,
+        hasWorkflowBudgetsQuery: false,
+        hasComputeLauncherReadbackQuery: true,
+      }),
+    );
+    expect(ok).toEqual({ connectors: 0, workflows: 0, computeLauncher: true });
+    expect(calls).toEqual([["run", "computeLauncher:readback", "{}"]]);
+
+    const skippedCalls: Array<ReadonlyArray<string>> = [];
+    const skipped = await Effect.runPromise(
+      runPostDeployReadback({
+        runConvex: (args) => {
+          skippedCalls.push(args);
+          return Effect.succeed({ stdout: "{}" });
+        },
+        connectors: [],
+        workflows: [],
+        maybeComputeLauncher: Option.none(),
+        hasConnectorReadbackAction: false,
+        hasWorkflowModuleExports: false,
+        hasWorkflowQuery: false,
+        hasWorkflowBudgetsQuery: false,
+        hasComputeLauncherReadbackQuery: false,
+      }),
+    );
+    expect(skipped).toEqual({ connectors: 0, workflows: 0, computeLauncher: false });
+    expect(skippedCalls).toEqual([]);
+  });
+
+  test("fails cleanly when computeLauncher:readback is missing, unreachable, unreadable, or reports a failure", async () => {
+    const missingExportCalls: Array<ReadonlyArray<string>> = [];
+    const missingExport = await Effect.runPromiseExit(
+      runPostDeployReadback({
+        runConvex: (args) => {
+          missingExportCalls.push(args);
+          return Effect.succeed({ stdout: "{}" });
+        },
+        connectors: [],
+        workflows: [],
+        maybeComputeLauncher: Option.some(LAUNCHER),
+        hasConnectorReadbackAction: false,
+        hasWorkflowModuleExports: false,
+        hasWorkflowQuery: false,
+        hasWorkflowBudgetsQuery: false,
+        hasComputeLauncherReadbackQuery: false,
+      }),
+    );
+    expect(Exit.isFailure(missingExport)).toBe(true);
+    expect(String(Exit.isFailure(missingExport) ? Cause.squash(missingExport.cause) : "")).toContain(
+      "Export computeLauncher:readback as an internal Query before reading back compute launcher readiness.",
+    );
+    expect(missingExportCalls).toEqual([]);
+
+    const crashed = await Effect.runPromiseExit(
+      runPostDeployReadback({
+        runConvex: () => Effect.fail(new Error("boom")),
+        connectors: [],
+        workflows: [],
+        maybeComputeLauncher: Option.some(LAUNCHER),
+        hasConnectorReadbackAction: false,
+        hasWorkflowModuleExports: false,
+        hasWorkflowQuery: false,
+        hasWorkflowBudgetsQuery: false,
+        hasComputeLauncherReadbackQuery: true,
+      }),
+    );
+    expect(Exit.isFailure(crashed)).toBe(true);
+    expect(String(Exit.isFailure(crashed) ? Cause.squash(crashed.cause) : "")).toContain("computeLauncher:readback did not answer");
+
+    const unreadable = await Effect.runPromiseExit(
+      runPostDeployReadback({
+        runConvex: () => Effect.succeed({ stdout: "not-json" }),
+        connectors: [],
+        workflows: [],
+        maybeComputeLauncher: Option.some(LAUNCHER),
+        hasConnectorReadbackAction: false,
+        hasWorkflowModuleExports: false,
+        hasWorkflowQuery: false,
+        hasWorkflowBudgetsQuery: false,
+        hasComputeLauncherReadbackQuery: true,
+      }),
+    );
+    expect(Exit.isFailure(unreadable)).toBe(true);
+    expect(String(Exit.isFailure(unreadable) ? Cause.squash(unreadable.cause) : "")).toContain("computeLauncher:readback returned an unreadable report");
+
+    const inactivePrep = await Effect.runPromiseExit(
+      runPostDeployReadback({
+        runConvex: () =>
+          Effect.succeed({
+            stdout: JSON.stringify({
+              expected: { organization: "jive-sh", mount: "computeDigitalOcean", module: "computeLauncher", workerScopedPool: "jive-compute-test" },
+              preparation: {
+                status: "present",
+                organization: "jive-sh",
+                mount: "computeDigitalOcean",
+                active: false,
+                workerScopedPool: "jive-compute-test",
+              },
+              wake: { status: "scheduled", nameMatches: true, generationMatches: true, state: "pending" },
+            }),
+          }),
+        connectors: [],
+        workflows: [],
+        maybeComputeLauncher: Option.some(LAUNCHER),
+        hasConnectorReadbackAction: false,
+        hasWorkflowModuleExports: false,
+        hasWorkflowQuery: false,
+        hasWorkflowBudgetsQuery: false,
+        hasComputeLauncherReadbackQuery: true,
+      }),
+    );
+    expect(Exit.isFailure(inactivePrep)).toBe(true);
+    expect(String(Exit.isFailure(inactivePrep) ? Cause.squash(inactivePrep.cause) : "")).toContain("computePreparation is inactive");
+
+    const missingWake = await Effect.runPromiseExit(
+      runPostDeployReadback({
+        runConvex: () =>
+          Effect.succeed({
+            stdout: JSON.stringify({
+              expected: { organization: "jive-sh", mount: "computeDigitalOcean", module: "computeLauncher", workerScopedPool: "jive-compute-test" },
+              preparation: {
+                status: "present",
+                organization: "jive-sh",
+                mount: "computeDigitalOcean",
+                active: true,
+                workerScopedPool: "jive-compute-test",
+              },
+              wake: { status: "missing" },
+            }),
+          }),
+        connectors: [],
+        workflows: [],
+        maybeComputeLauncher: Option.some(LAUNCHER),
+        hasConnectorReadbackAction: false,
+        hasWorkflowModuleExports: false,
+        hasWorkflowQuery: false,
+        hasWorkflowBudgetsQuery: false,
+        hasComputeLauncherReadbackQuery: true,
+      }),
+    );
+    expect(Exit.isFailure(missingWake)).toBe(true);
+    expect(String(Exit.isFailure(missingWake) ? Cause.squash(missingWake.cause) : "")).toContain("recurring wake");
+  });
+
+  test("verifies computeLauncher:readback on legacy deployments that export it without src/index.ts", async () => {
+    const ok = await Effect.runPromise(
+      runPostDeployReadback({
+        runConvex: () => Effect.succeed({ stdout: healthyLauncherJson(LAUNCHER) }),
+        connectors: [],
+        workflows: [],
+        maybeComputeLauncher: Option.none(),
+        hasConnectorReadbackAction: false,
+        hasWorkflowModuleExports: false,
+        hasWorkflowQuery: false,
+        hasWorkflowBudgetsQuery: false,
+        hasComputeLauncherReadbackQuery: true,
+      }),
+    );
+    expect(ok).toEqual({ connectors: 0, workflows: 0, computeLauncher: true });
   });
 });

@@ -121,12 +121,14 @@ const start = async (compute: Compute) => {
   const rows = async (table: "computePreparation" | "resourceBindings" | "computeSchedules") =>
     await app.run(async ({ db }) => await db.query(table).withIndex("by_creation_time").take(256));
   return {
+    app,
     calls,
     launcher,
     workflows,
     rows,
     prepare: (args: object = {}): Promise<unknown> =>
       app.mutation(makeFunctionReference<"mutation">("computeLauncher:prepare"), { organization: ORGANIZATION, ...args }),
+    readback: (): Promise<unknown> => app.query(makeFunctionReference<"query">("computeLauncher:readback"), {}),
     provision: (args: object = {}): Promise<unknown> =>
       app.action(makeFunctionReference<"action">("workflows:provisionResource"), {
         organization: ORGANIZATION,
@@ -333,7 +335,90 @@ describe("making a declared filesystem", () => {
   });
 });
 
-test("both are for the deployment's admin alone", async () => {
+describe("compute launcher readback", () => {
+  test("reports active preparation and live wake job atomically after activation, both with and without a scoped pool", async () => {
+    const scoped = await start(COMPUTE);
+    expect(await scoped.readback()).toEqual({
+      expected: { organization: ORGANIZATION, mount: COMPUTE.mount, module: "computeLauncher", workerScopedPool: POOL },
+      preparation: { status: "missing" },
+      wake: { status: "missing" },
+    });
+
+    await scoped.prepare();
+    expect(await scoped.readback()).toEqual({
+      expected: { organization: ORGANIZATION, mount: COMPUTE.mount, module: "computeLauncher", workerScopedPool: POOL },
+      preparation: { status: "present", organization: ORGANIZATION, mount: COMPUTE.mount, active: false, workerScopedPool: POOL },
+      wake: { status: "missing" },
+    });
+
+    await scoped.prepare({ activate: true });
+    expect(await scoped.readback()).toEqual({
+      expected: { organization: ORGANIZATION, mount: COMPUTE.mount, module: "computeLauncher", workerScopedPool: POOL },
+      preparation: { status: "present", organization: ORGANIZATION, mount: COMPUTE.mount, active: true, workerScopedPool: POOL },
+      wake: { status: "scheduled", nameMatches: true, generationMatches: true, state: "pending" },
+    });
+
+    const unscoped = await start({ ...COMPUTE, maybePool: Option.none() });
+    await unscoped.prepare();
+    await unscoped.prepare({ activate: true });
+    expect(await unscoped.readback()).toEqual({
+      expected: { organization: ORGANIZATION, mount: COMPUTE.mount, module: "computeLauncher" },
+      preparation: { status: "present", organization: ORGANIZATION, mount: COMPUTE.mount, active: true },
+      wake: { status: "scheduled", nameMatches: true, generationMatches: true, state: "pending" },
+    });
+  });
+
+  test("reports duplicate preparation rows, canceled wake jobs, wrong wake target, and wrong wake generation", async () => {
+    const server = await start(COMPUTE);
+    await server.prepare();
+    await server.prepare({ activate: true });
+
+    const schedule = Option.getOrThrow(
+      Option.fromNullOr(
+        await server.app.run((ctx) =>
+          ctx.db
+            .query("computeSchedules")
+            .withIndex("by_module", (q) => q.eq("module", "computeLauncher"))
+            .unique(),
+        ),
+      ),
+    );
+    await server.app.run(async (ctx) => {
+      await ctx.scheduler.cancel(schedule.job);
+    });
+    expect(await server.readback()).toMatchObject({
+      preparation: { status: "present", active: true },
+      wake: { status: "scheduled", nameMatches: true, generationMatches: true, state: "canceled" },
+    });
+
+    await server.app.run(async (ctx) => {
+      const wrongGeneration = await ctx.scheduler.runAfter(60_000, makeFunctionReference<"mutation">("computeLauncher:wake"), { generation: "stale" });
+      await ctx.db.patch(schedule._id, { job: wrongGeneration });
+    });
+    expect(await server.readback()).toMatchObject({
+      wake: { status: "scheduled", nameMatches: true, generationMatches: false, state: "pending" },
+    });
+
+    await server.app.run(async (ctx) => {
+      const wrongName = await ctx.scheduler.runAfter(60_000, makeFunctionReference<"mutation">("computeLauncher:prepare"), { organization: ORGANIZATION });
+      await ctx.db.patch(schedule._id, { job: wrongName });
+    });
+    expect(await server.readback()).toMatchObject({
+      wake: { status: "scheduled", nameMatches: false, generationMatches: false, state: "pending" },
+    });
+
+    await server.app.run(async (ctx) => {
+      await ctx.db.insert("computePreparation", { organization: ORGANIZATION, mount: COMPUTE.mount, active: true, workerScopedPool: POOL });
+      await ctx.db.insert("computeSchedules", { module: "computeLauncher", generation: "extra", job: schedule.job });
+    });
+    expect(await server.readback()).toMatchObject({
+      preparation: { status: "multiple" },
+      wake: { status: "multiple" },
+    });
+  });
+});
+
+test("all three are for the deployment's admin alone", async () => {
   const { launcher, workflows } = await start(COMPUTE);
-  expect(Array.map([launcher.prepare, workflows.provisionResource], isInternal)).toEqual([true, true]);
+  expect(Array.map([launcher.prepare, launcher.readback, workflows.provisionResource], isInternal)).toEqual([true, true, true]);
 });
