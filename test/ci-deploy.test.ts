@@ -14,6 +14,7 @@ import { convexTest } from "convex-test";
 import { Array, Option, Result, Schema, Struct } from "effect";
 import {
   CI_DEPLOY_FINALIZE_PATH,
+  CI_DEPLOY_KEY_NOT_CONFIGURED_REASON,
   CI_DEPLOY_PUSH_PATH,
   CI_DEPLOY_UPLOAD_URL_PATH,
   CONNECTION_KEY_VARIABLE,
@@ -21,6 +22,7 @@ import {
   PROTECTED_DEPLOY_ENV_VARS,
   ciDeployFunctions,
   ciDeployHttpOperations,
+  hasConfiguredOrganizationDeployKey,
   resolveLoopbackCloudOrigin,
   sanitizeDeployError,
   updateLoopbackEnvironmentVariables,
@@ -124,6 +126,17 @@ describe("sanitizeDeployError", () => {
     const shortSegKey = sanitizeDeployError("ok part failed because abc|superLongSecret99 leaked", Option.some("abc|superLongSecret99"));
     expect(shortSegKey).toBe("ok part failed because [REDACTED] leaked");
     expect(shortSegKey).toContain("ok part");
+  });
+});
+
+describe("hasConfiguredOrganizationDeployKey", () => {
+  test("returns true only when ORGANIZATION_DEPLOY_KEY is a non-blank string", () => {
+    expect(hasConfiguredOrganizationDeployKey({})).toBe(false);
+    expect(hasConfiguredOrganizationDeployKey({ [ORGANIZATION_DEPLOY_KEY_VARIABLE]: "" })).toBe(false);
+    expect(hasConfiguredOrganizationDeployKey({ [ORGANIZATION_DEPLOY_KEY_VARIABLE]: "   " })).toBe(false);
+    expect(hasConfiguredOrganizationDeployKey({ [ORGANIZATION_DEPLOY_KEY_VARIABLE]: 123 })).toBe(false);
+    expect(hasConfiguredOrganizationDeployKey({ [ORGANIZATION_DEPLOY_KEY_VARIABLE]: TEST_DEPLOY_KEY })).toBe(true);
+    expect(hasConfiguredOrganizationDeployKey({ [ORGANIZATION_DEPLOY_KEY_VARIABLE]: `  ${TEST_DEPLOY_KEY}  ` })).toBe(true);
   });
 });
 
@@ -504,6 +517,40 @@ describe("ciDeployPushFunctions storage lifecycle", () => {
     await expect(appFail.action(pushRef, { storageId: storageIdFail, dryRun: false })).rejects.toThrow("HTTP 502");
     expect(Option.fromNullOr(await appFail.run((ctx) => ctx.storage.get(storageIdFail)))).toEqual(Option.none());
   });
+
+  test("returns structured deploy-key-not-configured refusal and deletes uploaded bundle when ORGANIZATION_DEPLOY_KEY is unset or blank", async () => {
+    process.env["CONVEX_CLOUD_URL"] = TEST_CLOUD_ORIGIN;
+    let fetchCalls = 0;
+    const neverFetch = mockFetchOf(async () => {
+      fetchCalls += 1;
+      return Response.json({});
+    });
+    const pushRef = makeFunctionReference<"action", DefaultFunctionArgs, unknown>("ciDeployNode:push");
+
+    for (const maybeConfigured of [Option.none<string>(), Option.some("   ")]) {
+      if (Option.isSome(maybeConfigured)) {
+        process.env[ORGANIZATION_DEPLOY_KEY_VARIABLE] = maybeConfigured.value;
+      } else {
+        Reflect.deleteProperty(process.env, ORGANIZATION_DEPLOY_KEY_VARIABLE);
+      }
+      const app = convexTest(defineSchema({}), {
+        "./convex/_generated/api.ts": () => Promise.resolve({}),
+        "./convex/ciDeployNode.ts": () =>
+          Promise.resolve(
+            ciDeployPushFunctions({
+              ...EXECUTE_DEPLOY2_PUSH_DEFAULTS,
+              fetchFn: neverFetch,
+              sleepFn: () => Promise.resolve(true),
+            }),
+          ),
+      });
+      const storageId = await app.run((ctx) => ctx.storage.store(new Blob([JSON.stringify({ appDefinition: {} })])));
+      const result = await app.action(pushRef, { storageId, dryRun: false });
+      expect(result).toEqual({ status: "refused", reason: CI_DEPLOY_KEY_NOT_CONFIGURED_REASON });
+      expect(Option.fromNullOr(await app.run((ctx) => ctx.storage.get(storageId)))).toEqual(Option.none());
+    }
+    expect(fetchCalls).toBe(0);
+  });
 });
 
 describe("updateLoopbackEnvironmentVariables", () => {
@@ -584,6 +631,7 @@ describe("ciDeployHttpOperations OIDC gating via installCiHttp", () => {
   beforeEach(() => {
     process.env[GITHUB_OWNER_ID_VARIABLE] = GITHUB_OWNER_ID;
     process.env[SOURCE_REPOSITORY_ID_VARIABLE] = deployJob.repository_id;
+    process.env[ORGANIZATION_DEPLOY_KEY_VARIABLE] = TEST_DEPLOY_KEY;
     globalThis.fetch = mockFetchOf(async () => Response.json({ keys: [PUBLIC] }));
   });
 
@@ -701,6 +749,69 @@ describe("ciDeployHttpOperations OIDC gating via installCiHttp", () => {
 
     expect(pushCalls).toEqual([]);
     expect(finalizeCalls).toEqual([]);
+  });
+
+  test("returns deploy-key-not-configured refusal on upload-url, push (deleting blob), and finalize when deploy key is unset", async () => {
+    Reflect.deleteProperty(process.env, ORGANIZATION_DEPLOY_KEY_VARIABLE);
+    process.env["CONVEX_CLOUD_URL"] = TEST_CLOUD_ORIGIN;
+    const finalizeCalls: Array<unknown> = [];
+    const http = httpRouter();
+    installCiHttp(http, {
+      ...CI_HTTP_DEFAULTS,
+      organization: ORGANIZATION,
+      installed: WITH_GITHUB,
+      operations: ciDeployHttpOperations(),
+    });
+    const app = convexTest(defineSchema({}), {
+      "./convex/_generated/api.ts": () => Promise.resolve({}),
+      "./convex/http.ts": () => Promise.resolve({ default: http }),
+      "./convex/ciDeployNode.ts": () =>
+        Promise.resolve(
+          ciDeployPushFunctions({
+            ...EXECUTE_DEPLOY2_PUSH_DEFAULTS,
+            fetchFn: mockFetchOf(async () => Response.json({})),
+            sleepFn: () => Promise.resolve(true),
+          }),
+        ),
+      "./convex/ciDeploy.ts": () =>
+        Promise.resolve({
+          finalize: internalActionGeneric({
+            args: {
+              sessionSyncSecret: v.optional(v.string()),
+              creatorAccountId: v.optional(v.string()),
+              verifiedRepository: v.string(),
+            },
+            handler: async (_ctx, args) => {
+              finalizeCalls.push(args);
+              return { status: "finalized", warnings: [], readback: { connectors: 0, workflows: 0, computeLauncher: false } };
+            },
+          }),
+        }),
+    });
+
+    const auth = `Bearer ${await signJwt(own.privateKey, JWT_HEADER, DEPLOY_CLAIMS)}`;
+    const post = async (path: string, body: string) => {
+      const response = await app.fetch(path, { method: "POST", headers: { Authorization: auth }, body });
+      const decoded: unknown = await response.json();
+      return { status: response.status, body: decoded };
+    };
+
+    const uploadRes = await post(CI_DEPLOY_UPLOAD_URL_PATH, "{}");
+    expect(uploadRes).toEqual({ status: 200, body: { status: "refused", reason: CI_DEPLOY_KEY_NOT_CONFIGURED_REASON } });
+
+    const storageId = await app.run((ctx) => ctx.storage.store(new Blob([JSON.stringify({ appDefinition: {} })])));
+    const pushRes = await post(CI_DEPLOY_PUSH_PATH, JSON.stringify({ storageId, dryRun: false }));
+    expect(pushRes).toEqual({ status: 200, body: { status: "refused", reason: CI_DEPLOY_KEY_NOT_CONFIGURED_REASON } });
+    expect(Option.fromNullOr(await app.run((ctx) => ctx.storage.get(storageId)))).toEqual(Option.none());
+
+    const finalizeRes = await post(CI_DEPLOY_FINALIZE_PATH, JSON.stringify({ creatorAccountId: "acct_1" }));
+    expect(finalizeRes).toEqual({ status: 200, body: { status: "refused", reason: CI_DEPLOY_KEY_NOT_CONFIGURED_REASON } });
+    expect(finalizeCalls).toEqual([]);
+
+    // Unauthorized OIDC callers are still refused with 403 even when ORGANIZATION_DEPLOY_KEY is unset.
+    const siblingAuth = `Bearer ${await signJwt(own.privateKey, JWT_HEADER, SIBLING_CLAIMS)}`;
+    const siblingRes = await app.fetch(CI_DEPLOY_UPLOAD_URL_PATH, { method: "POST", headers: { Authorization: siblingAuth }, body: "{}" });
+    expect(siblingRes.status).toBe(403);
   });
 });
 

@@ -3,6 +3,7 @@ import { Option, Result, Schema } from "effect";
 import { BoundResource, DeploySetupResource, SetupBindingSchema } from "../../src/shared/deploy-setup";
 import {
   CI_DEPLOY_FINALIZE_PATH,
+  CI_DEPLOY_KEY_NOT_CONFIGURED_REASON,
   CI_DEPLOY_PUSH_PATH,
   CI_DEPLOY_UPLOAD_URL_PATH,
   GITHUB_OWNER_ID_VARIABLE,
@@ -10,7 +11,7 @@ import {
 } from "../../src/shared/organization-ci";
 import { SOURCE_REPOSITORY_ID_VARIABLE } from "../../src/shared/source-repository";
 
-export { CI_DEPLOY_FINALIZE_PATH, CI_DEPLOY_PUSH_PATH, CI_DEPLOY_UPLOAD_URL_PATH, ORGANIZATION_DEPLOY_KEY_VARIABLE };
+export { CI_DEPLOY_FINALIZE_PATH, CI_DEPLOY_KEY_NOT_CONFIGURED_REASON, CI_DEPLOY_PUSH_PATH, CI_DEPLOY_UPLOAD_URL_PATH, ORGANIZATION_DEPLOY_KEY_VARIABLE };
 
 /** The key every connector seals its connections under: generated once on first deploy and never overwritten. */
 export const CONNECTION_KEY_VARIABLE = "CONNECTION_KEY";
@@ -54,6 +55,12 @@ export const sanitizeDeployError = (message: string, maybeDeployKey: Option.Opti
 
 const decodeString = Schema.decodeUnknownOption(Schema.String);
 
+/** Returns whether `ORGANIZATION_DEPLOY_KEY` is set to a non-blank string in the deployment environment. */
+export const hasConfiguredOrganizationDeployKey = (env: Readonly<Record<string, unknown>> = process.env): boolean => {
+  const maybeKey = Option.map(decodeString(env[ORGANIZATION_DEPLOY_KEY_VARIABLE]), (value) => value.trim());
+  return Option.isSome(maybeKey) && maybeKey.value.length > 0;
+};
+
 /**
  * Resolves and validates `CONVEX_CLOUD_URL` from the deployment environment for loopback Admin API calls:
  * requires a bare `https:` origin or loopback `http:` origin (`127.0.0.1`, `localhost`, `[::1]`), strips any
@@ -91,23 +98,40 @@ export const CiDeployPushArgsSchema = Schema.Struct({
 });
 export type CiDeployPushArgs = typeof CiDeployPushArgsSchema.Type;
 
-/** Response returned by `ciDeployNode:push` and `POST /ci/deploy/push`. */
-export const CiDeployPushResultSchema = Schema.Struct({
+/** Successful response returned by `executeDeploy2Push` and `ciDeployNode:push`. */
+export const CiDeployPushSuccessSchema = Schema.Struct({
   status: Schema.Literal("pushed"),
   dryRun: Schema.Boolean,
   changedComponents: Schema.Number,
   addedModules: Schema.Number,
   removedModules: Schema.Number,
 });
+export type CiDeployPushSuccess = typeof CiDeployPushSuccessSchema.Type;
+
+/** Structured refusal returned by `/ci/deploy/*` when `ORGANIZATION_DEPLOY_KEY` is not configured on this server. */
+export const CiDeployKeyNotConfiguredRefusalSchema = Schema.Struct({
+  status: Schema.Literal("refused"),
+  reason: Schema.Literal(CI_DEPLOY_KEY_NOT_CONFIGURED_REASON),
+});
+export type CiDeployKeyNotConfiguredRefusal = typeof CiDeployKeyNotConfiguredRefusalSchema.Type;
+
+/** Response returned by `ciDeployNode:push` and `POST /ci/deploy/push`. */
+export const CiDeployPushResultSchema = Schema.Union([CiDeployPushSuccessSchema, CiDeployKeyNotConfiguredRefusalSchema]);
 export type CiDeployPushResult = typeof CiDeployPushResultSchema.Type;
 
-export const ciDeployPushResultValidator = v.object({
-  status: v.literal("pushed"),
-  dryRun: v.boolean(),
-  changedComponents: v.number(),
-  addedModules: v.number(),
-  removedModules: v.number(),
-});
+export const ciDeployPushResultValidator = v.union(
+  v.object({
+    status: v.literal("pushed"),
+    dryRun: v.boolean(),
+    changedComponents: v.number(),
+    addedModules: v.number(),
+    removedModules: v.number(),
+  }),
+  v.object({
+    status: v.literal("refused"),
+    reason: v.literal(CI_DEPLOY_KEY_NOT_CONFIGURED_REASON),
+  }),
+);
 
 /** One pipeline-variable connector sign-in passed to `ciDeploy:finalize`. */
 export const CiDeployConnectEntrySchema = Schema.Struct({

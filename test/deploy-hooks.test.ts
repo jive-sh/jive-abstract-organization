@@ -249,23 +249,29 @@ describe("keyless org-server deploy cutover (Phase 3)", () => {
   });
 
   test("never falls back to DeploymentProvisioner on OIDC refusal or OrgServerDeployFailed", async () => {
-    const jive = fakeJive(ANSWERING);
-    const orgDeployer: IOrgServerDeployer = {
-      *deploy(request) {
-        return yield* Effect.fail(new OrgServerDeployFailed({ url: request.url, cause: "POST /ci/deploy/upload-url refused (HTTP 403): wrong repository" }));
-      },
-    };
-    const layer = Layer.merge(jive.layer, Layer.succeed(OrgServerDeployerService, orgDeployer));
-    const exit = await Effect.runPromiseExit(
-      pipe(
-        Effect.gen(() => deploy(acme)),
-        Effect.provide(layer),
-      ),
-    );
-    expect(Exit.isFailure(exit)).toBe(true);
-    expect(String(Exit.isFailure(exit) ? Cause.squash(exit.cause) : "")).toContain("HTTP 403");
-    expect(jive.provisioned).toEqual([]);
-    expect(jive.deployed).toEqual([]);
+    for (const cause of [
+      "POST /ci/deploy/upload-url refused (HTTP 403): wrong repository",
+      "POST /ci/deploy/push failed with HTTP 500: Server Error",
+      "POST /ci/deploy/push failed with HTTP 500: ORGANIZATION_DEPLOY_KEY is not configured on this server.",
+    ]) {
+      const jive = fakeJive(ANSWERING);
+      const orgDeployer: IOrgServerDeployer = {
+        *deploy(request) {
+          return yield* Effect.fail(new OrgServerDeployFailed({ url: request.url, cause }));
+        },
+      };
+      const layer = Layer.merge(jive.layer, Layer.succeed(OrgServerDeployerService, orgDeployer));
+      const exit = await Effect.runPromiseExit(
+        pipe(
+          Effect.gen(() => deploy(acme)),
+          Effect.provide(layer),
+        ),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(String(Exit.isFailure(exit) ? Cause.squash(exit.cause) : "")).toContain(cause);
+      expect(jive.provisioned).toEqual([]);
+      expect(jive.deployed).toEqual([]);
+    }
   });
 
   test("falls back to deprecated legacy provisioner only on OrgServerDeployUnavailable when fallback is allowed", async () => {

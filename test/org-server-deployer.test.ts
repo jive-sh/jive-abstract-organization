@@ -19,7 +19,7 @@ import {
   sanitizeOrgDeployError,
 } from "../src/deploy/org-server-deployer";
 import { NO_PENDING_HANDOFF, type ClaimedConnectorHandoff, type ClaimedSessionSyncSetup, type IPendingConnectorHandoff } from "../src/deploy/pending-handoff";
-import { CI_DEPLOY_FINALIZE_PATH, CI_DEPLOY_PUSH_PATH, CI_DEPLOY_UPLOAD_URL_PATH } from "../src/shared/organization-ci";
+import { CI_DEPLOY_FINALIZE_PATH, CI_DEPLOY_KEY_NOT_CONFIGURED_REASON, CI_DEPLOY_PUSH_PATH, CI_DEPLOY_UPLOAD_URL_PATH } from "../src/shared/organization-ci";
 
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "org-server-deployer-unit-")));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
@@ -258,7 +258,7 @@ describe("OrgServerDeployer", () => {
     return root;
   };
 
-  test("executes full keyless flow: OIDC -> offline bundle -> upload-url -> storage POST (no Auth) -> push -> finalize -> markDeployed", async () => {
+  test("executes full keyless flow: OIDC -> upload-url -> offline bundle -> storage POST (no Auth) -> push -> finalize -> markDeployed", async () => {
     const root = makeOrgRoot("happy-flow-");
     const audiences: Array<string> = [];
     const idTokens: IGitHubActionsIdTokens = {
@@ -302,6 +302,9 @@ describe("OrgServerDeployer", () => {
       },
     };
 
+    const recorded: Array<RecordedSpawn> = [];
+    let uploadUrlSpawnCount = -1;
+    let storageUploadSpawnCount = -1;
     const requests: Array<RecordedRequest> = [];
     const storageUploadUrl = "https://happy-otter-123.convex.cloud/api/storage/upload?token=upload-tok-1";
     const expectedBundle = JSON.stringify({ appDefinition: { modules: [{ path: "http.js" }] } });
@@ -327,9 +330,11 @@ describe("OrgServerDeployer", () => {
         body: rawBody,
       });
       if (url === `${TEST_SITE_URL}${CI_DEPLOY_UPLOAD_URL_PATH}`) {
+        uploadUrlSpawnCount = recorded.length;
         return Response.json({ status: "ready", uploadUrl: storageUploadUrl });
       }
       if (url === storageUploadUrl) {
+        storageUploadSpawnCount = recorded.length;
         return Response.json({ storageId: "kg2storageid123" });
       }
       if (url === `${TEST_SITE_URL}${CI_DEPLOY_PUSH_PATH}`) {
@@ -369,7 +374,6 @@ describe("OrgServerDeployer", () => {
       setupBindings: [{ workflow: "review", resource: "fs", name: "mirrors" }],
     };
 
-    const recorded: Array<RecordedSpawn> = [];
     const deployed = await runWithRealSpawner((realSpawner) => {
       const deployer = new OrgServerDeployer({
         ...ORG_SERVER_DEPLOYER_DEFAULTS,
@@ -397,6 +401,8 @@ describe("OrgServerDeployer", () => {
       return Effect.gen(() => deployer.deploy(deployRequest));
     });
 
+    expect(uploadUrlSpawnCount).toBe(0);
+    expect(storageUploadSpawnCount).toBe(1);
     expect(audiences).toEqual([`jive-organization:${TEST_ORG}`]);
     expect(handoffCalls).toEqual([`claimSessionSyncSetup:${TEST_ORG}`, `claimGitHostHandoff:${TEST_ORG}`, `markOrganizationDeployed:${TEST_ORG}`]);
     expect(handoffCalls).not.toContain(`claimConvexSelfConnection:${TEST_ORG}`);
@@ -747,16 +753,16 @@ describe("OrgServerDeployer", () => {
     expect(recorded).toHaveLength(0);
   });
 
-  test("distinguishes OrgServerDeployUnavailable (404 upload-url or unset ORGANIZATION_DEPLOY_KEY) from OrgServerDeployFailed (401/403/500)", async () => {
+  test("probes upload-url before bundling and classifies 404 and structured deploy-key-not-configured refusals as OrgServerDeployUnavailable", async () => {
     const root = makeOrgRoot("unavailable-checks-");
     const idTokens: IGitHubActionsIdTokens = {
       *idToken() {
         return Redacted.make(TEST_OIDC_TOKEN);
       },
     };
-    const recorded: Array<RecordedSpawn> = [];
-    const runWithFetch = (fetchFn: typeof fetch) =>
-      runWithRealSpawner((realSpawner) => {
+    const runScenario = async (fetchFn: typeof fetch) => {
+      const recorded: Array<RecordedSpawn> = [];
+      const outcome = await runWithRealSpawner((realSpawner) => {
         const deployer = new OrgServerDeployer({
           ...ORG_SERVER_DEPLOYER_DEFAULTS,
           spawner: makeFakeConvexSpawner({
@@ -775,41 +781,135 @@ describe("OrgServerDeployer", () => {
         });
         return Effect.result(Effect.gen(() => deployer.deploy({ ...ORG_SERVER_DEPLOY_REQUEST_DEFAULTS, url: TEST_CLOUD_URL, setup: TEST_DEPLOY_SETUP })));
       });
+      return { outcome, recorded };
+    };
 
-    const notFound = await runWithFetch(mockFetchOf(async () => new Response("Not Found", { status: 404 })));
-    expect(Result.isFailure(notFound)).toBe(true);
-    expect(Result.isFailure(notFound) && notFound.failure instanceof OrgServerDeployUnavailable && notFound.failure.reason === "endpoint-not-found").toBe(true);
-
-    const missingDeployKey = await runWithFetch(
-      mockFetchOf(async (url) => {
-        if (url.endsWith(CI_DEPLOY_UPLOAD_URL_PATH)) {
-          return Response.json({ status: "ready", uploadUrl: "https://happy-otter-123.convex.cloud/api/storage/upload?token=t" });
-        }
-        if (url.includes("/api/storage/upload")) return Response.json({ storageId: "kg2missingkey" });
-        return new Response("ORGANIZATION_DEPLOY_KEY is not configured on this server.", { status: 500 });
-      }),
-    );
-    expect(Result.isFailure(missingDeployKey)).toBe(true);
+    const notFound = await runScenario(mockFetchOf(async () => new Response("Not Found", { status: 404 })));
+    expect(Result.isFailure(notFound.outcome)).toBe(true);
     expect(
-      Result.isFailure(missingDeployKey) &&
-        missingDeployKey.failure instanceof OrgServerDeployUnavailable &&
-        missingDeployKey.failure.reason === "deploy-key-not-configured",
+      Result.isFailure(notFound.outcome) &&
+        notFound.outcome.failure instanceof OrgServerDeployUnavailable &&
+        notFound.outcome.failure.reason === "endpoint-not-found",
     ).toBe(true);
+    expect(notFound.recorded).toHaveLength(0);
 
-    const forbidden = await runWithFetch(mockFetchOf(async () => Response.json({ status: "refused", reason: "wrong repo" }, { status: 403 })));
-    expect(Result.isFailure(forbidden)).toBe(true);
-    expect(Result.isFailure(forbidden) && forbidden.failure instanceof OrgServerDeployFailed).toBe(true);
+    for (const status of [200, 503]) {
+      const uploadUrlRefused = await runScenario(
+        mockFetchOf(async () => Response.json({ status: "refused", reason: CI_DEPLOY_KEY_NOT_CONFIGURED_REASON }, { status })),
+      );
+      expect(
+        Result.isFailure(uploadUrlRefused.outcome) &&
+          uploadUrlRefused.outcome.failure instanceof OrgServerDeployUnavailable &&
+          uploadUrlRefused.outcome.failure.reason === CI_DEPLOY_KEY_NOT_CONFIGURED_REASON,
+      ).toBe(true);
+      expect(uploadUrlRefused.recorded).toHaveLength(0);
 
-    const genericPushError = await runWithFetch(
-      mockFetchOf(async (url) => {
-        if (url.endsWith(CI_DEPLOY_UPLOAD_URL_PATH)) {
-          return Response.json({ status: "ready", uploadUrl: "https://happy-otter-123.convex.cloud/api/storage/upload?token=t" });
-        }
-        if (url.includes("/api/storage/upload")) return Response.json({ storageId: "kg2generic" });
-        return new Response("schema validation failed", { status: 500 });
-      }),
-    );
-    expect(Result.isFailure(genericPushError)).toBe(true);
-    expect(Result.isFailure(genericPushError) && genericPushError.failure instanceof OrgServerDeployFailed).toBe(true);
+      const pushRefused = await runScenario(
+        mockFetchOf(async (url) => {
+          if (url.endsWith(CI_DEPLOY_UPLOAD_URL_PATH)) {
+            return Response.json({ status: "ready", uploadUrl: "https://happy-otter-123.convex.cloud/api/storage/upload?token=t" });
+          }
+          if (url.includes("/api/storage/upload")) return Response.json({ storageId: "kg2missingkey" });
+          return Response.json({ status: "refused", reason: CI_DEPLOY_KEY_NOT_CONFIGURED_REASON }, { status });
+        }),
+      );
+      expect(
+        Result.isFailure(pushRefused.outcome) &&
+          pushRefused.outcome.failure instanceof OrgServerDeployUnavailable &&
+          pushRefused.outcome.failure.reason === CI_DEPLOY_KEY_NOT_CONFIGURED_REASON,
+      ).toBe(true);
+      expect(pushRefused.recorded).toHaveLength(1);
+
+      const finalizeRefused = await runScenario(
+        mockFetchOf(async (url) => {
+          if (url.endsWith(CI_DEPLOY_UPLOAD_URL_PATH)) {
+            return Response.json({ status: "ready", uploadUrl: "https://happy-otter-123.convex.cloud/api/storage/upload?token=t" });
+          }
+          if (url.includes("/api/storage/upload")) return Response.json({ storageId: "kg2finalizekey" });
+          if (url.endsWith(CI_DEPLOY_PUSH_PATH)) {
+            return Response.json({ status: "pushed", dryRun: false, changedComponents: 1, addedModules: 1, removedModules: 0 });
+          }
+          return Response.json({ status: "refused", reason: CI_DEPLOY_KEY_NOT_CONFIGURED_REASON }, { status });
+        }),
+      );
+      expect(
+        Result.isFailure(finalizeRefused.outcome) &&
+          finalizeRefused.outcome.failure instanceof OrgServerDeployUnavailable &&
+          finalizeRefused.outcome.failure.reason === CI_DEPLOY_KEY_NOT_CONFIGURED_REASON,
+      ).toBe(true);
+      expect(finalizeRefused.recorded).toHaveLength(1);
+    }
+  });
+
+  test("fails with OrgServerDeployFailed on HTTP 500 Server Error, text-only key errors, and other refusals across all routes", async () => {
+    const root = makeOrgRoot("failed-checks-");
+    const idTokens: IGitHubActionsIdTokens = {
+      *idToken() {
+        return Redacted.make(TEST_OIDC_TOKEN);
+      },
+    };
+    const runScenario = async (fetchFn: typeof fetch) => {
+      const recorded: Array<RecordedSpawn> = [];
+      const outcome = await runWithRealSpawner((realSpawner) => {
+        const deployer = new OrgServerDeployer({
+          ...ORG_SERVER_DEPLOYER_DEFAULTS,
+          spawner: makeFakeConvexSpawner({
+            realSpawner,
+            bundleText: "{}",
+            writeMode: "dotJson",
+            exitCode: 0,
+            stderr: "",
+            recorded,
+          }),
+          convex: "/fake/convex",
+          cwd: root,
+          base: { PATH: "/usr/bin", HOME: "/tmp/home" },
+          idTokens,
+          fetchFn,
+        });
+        return Effect.result(Effect.gen(() => deployer.deploy({ ...ORG_SERVER_DEPLOY_REQUEST_DEFAULTS, url: TEST_CLOUD_URL, setup: TEST_DEPLOY_SETUP })));
+      });
+      return { outcome, recorded };
+    };
+
+    const forbidden = await runScenario(mockFetchOf(async () => Response.json({ status: "refused", reason: "wrong repo" }, { status: 403 })));
+    expect(Result.isFailure(forbidden.outcome) && forbidden.outcome.failure instanceof OrgServerDeployFailed).toBe(true);
+    expect(forbidden.recorded).toHaveLength(0);
+
+    const otherRefusal = await runScenario(mockFetchOf(async () => Response.json({ status: "refused", reason: "maintenance" }, { status: 200 })));
+    expect(Result.isFailure(otherRefusal.outcome) && otherRefusal.outcome.failure instanceof OrgServerDeployFailed).toBe(true);
+    expect(otherRefusal.recorded).toHaveLength(0);
+
+    // Production Convex redacts thrown errors to "Server Error"; we also never match on error text substrings.
+    for (const body of ["Server Error", "ORGANIZATION_DEPLOY_KEY is not configured on this server."]) {
+      const uploadUrl500 = await runScenario(mockFetchOf(async () => new Response(body, { status: 500 })));
+      expect(Result.isFailure(uploadUrl500.outcome) && uploadUrl500.outcome.failure instanceof OrgServerDeployFailed).toBe(true);
+      expect(uploadUrl500.recorded).toHaveLength(0);
+
+      const push500 = await runScenario(
+        mockFetchOf(async (url) => {
+          if (url.endsWith(CI_DEPLOY_UPLOAD_URL_PATH)) {
+            return Response.json({ status: "ready", uploadUrl: "https://happy-otter-123.convex.cloud/api/storage/upload?token=t" });
+          }
+          if (url.includes("/api/storage/upload")) return Response.json({ storageId: "kg2servererr" });
+          return new Response(body, { status: 500 });
+        }),
+      );
+      expect(Result.isFailure(push500.outcome) && push500.outcome.failure instanceof OrgServerDeployFailed).toBe(true);
+
+      const finalize500 = await runScenario(
+        mockFetchOf(async (url) => {
+          if (url.endsWith(CI_DEPLOY_UPLOAD_URL_PATH)) {
+            return Response.json({ status: "ready", uploadUrl: "https://happy-otter-123.convex.cloud/api/storage/upload?token=t" });
+          }
+          if (url.includes("/api/storage/upload")) return Response.json({ storageId: "kg2finalizeerr" });
+          if (url.endsWith(CI_DEPLOY_PUSH_PATH)) {
+            return Response.json({ status: "pushed", dryRun: false, changedComponents: 1, addedModules: 1, removedModules: 0 });
+          }
+          return new Response(body, { status: 500 });
+        }),
+      );
+      expect(Result.isFailure(finalize500.outcome) && finalize500.outcome.failure instanceof OrgServerDeployFailed).toBe(true);
+    }
   });
 });

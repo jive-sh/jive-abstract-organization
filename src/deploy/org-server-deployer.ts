@@ -7,9 +7,9 @@ import { resolveConvexDirectory } from "../build/build-organization";
 import { BoundResource, DeploySetupResource, SetupBindingSchema } from "../shared/deploy-setup";
 import {
   CI_DEPLOY_FINALIZE_PATH,
+  CI_DEPLOY_KEY_NOT_CONFIGURED_REASON,
   CI_DEPLOY_PUSH_PATH,
   CI_DEPLOY_UPLOAD_URL_PATH,
-  ORGANIZATION_DEPLOY_KEY_VARIABLE,
   namedHttpBase,
   organizationAudience,
   organizationHttpBase,
@@ -39,10 +39,11 @@ export class OrgServerDeployFailed extends Data.TaggedError("OrgServerDeployFail
 /**
  * Why a target organization server cannot yet accept a keyless deploy:
  * - `"endpoint-not-found"`: `POST /ci/deploy/upload-url` returned HTTP 404 (server runs `< 0.116.0` or has not been bootstrapped yet).
- * - `"deploy-key-not-configured"`: OIDC-gated `POST /ci/deploy/push` succeeded past the gate, then reported that
+ * - `"deploy-key-not-configured"`: OIDC-gated `POST /ci/deploy/upload-url`, `POST /ci/deploy/push`, or `POST /ci/deploy/finalize`
+ *   succeeded past the gate and returned the structured refusal `{ status: "refused", reason: "deploy-key-not-configured" }` because
  *   `ORGANIZATION_DEPLOY_KEY` is not yet set on the deployment.
  */
-export type OrgServerDeployUnavailableReason = "endpoint-not-found" | "deploy-key-not-configured";
+export type OrgServerDeployUnavailableReason = "endpoint-not-found" | typeof CI_DEPLOY_KEY_NOT_CONFIGURED_REASON;
 
 export class OrgServerDeployUnavailable extends Data.TaggedError("OrgServerDeployUnavailable")<{
   readonly url: string;
@@ -372,9 +373,8 @@ const buildFinalizePayload = (input: {
 interface EndpointFailure {
   readonly message: string;
   readonly maybeStatus: Option.Option<number>;
+  readonly maybeRefusedReason: Option.Option<string>;
 }
-
-const MISSING_ORG_DEPLOY_KEY_FRAGMENT = `${ORGANIZATION_DEPLOY_KEY_VARIABLE} is not configured on this server`;
 
 const postOrganizationEndpoint = async (input: {
   readonly endpointUrl: string;
@@ -400,6 +400,7 @@ const postOrganizationEndpoint = async (input: {
       return Result.fail<EndpointFailure>({
         message: `${step} request failed: ${sanitizeOrgDeployError(detail, secrets)}`,
         maybeStatus: Option.none(),
+        maybeRefusedReason: Option.none(),
       });
     },
   );
@@ -416,6 +417,7 @@ const postOrganizationEndpoint = async (input: {
       return Result.fail({
         message: `${step} refused (HTTP ${response.status}): ${sanitizeOrgDeployError(maybeRefused.value.reason, secrets)}`,
         maybeStatus: Option.some(response.status),
+        maybeRefusedReason: Option.some(maybeRefused.value.reason),
       });
     }
     const trimmed = rawText.trim();
@@ -423,15 +425,49 @@ const postOrganizationEndpoint = async (input: {
     return Result.fail({
       message: sanitizeOrgDeployError(`${step} failed with HTTP ${response.status}${suffix}`, secrets),
       maybeStatus: Option.some(response.status),
+      maybeRefusedReason: Option.none(),
     });
   }
   if (Option.isNone(maybeJson)) {
     return Result.fail({
       message: `${step} returned invalid JSON.`,
       maybeStatus: Option.some(response.status),
+      maybeRefusedReason: Option.none(),
+    });
+  }
+  const maybeRefused = decodeRefused(maybeJson.value);
+  if (Option.isSome(maybeRefused)) {
+    return Result.fail({
+      message: `${step} refused: ${sanitizeOrgDeployError(maybeRefused.value.reason, secrets)}`,
+      maybeStatus: Option.some(response.status),
+      maybeRefusedReason: Option.some(maybeRefused.value.reason),
     });
   }
   return Result.succeed(maybeJson.value);
+};
+
+const failForEndpointFailure = (input: {
+  readonly url: string;
+  readonly failure: EndpointFailure;
+  readonly allowNotFound: boolean;
+  readonly secrets: ReadonlyArray<string>;
+}): Error | OrgServerDeployUnavailable => {
+  const { url, failure, allowNotFound, secrets } = input;
+  if (allowNotFound && Option.contains(failure.maybeStatus, 404)) {
+    return new OrgServerDeployUnavailable({
+      url,
+      reason: "endpoint-not-found",
+      detail: sanitizeOrgDeployError(failure.message, secrets),
+    });
+  }
+  if (Option.contains(failure.maybeRefusedReason, CI_DEPLOY_KEY_NOT_CONFIGURED_REASON)) {
+    return new OrgServerDeployUnavailable({
+      url,
+      reason: CI_DEPLOY_KEY_NOT_CONFIGURED_REASON,
+      detail: sanitizeOrgDeployError(failure.message, secrets),
+    });
+  }
+  return new Error(failure.message);
 };
 
 const uploadBundleToStorage = async (input: {
@@ -478,9 +514,10 @@ const uploadBundleToStorage = async (input: {
 };
 
 /**
- * Keyless organization deployer: compiles the Convex push bundle offline without any deploy key, uploads it to the
- * organization's Convex file storage via OIDC-gated `POST /ci/deploy/upload-url`, triggers the server-side `"use node"`
- * push (`POST /ci/deploy/push`), and runs server-side post-push setup and readback (`POST /ci/deploy/finalize`).
+ * Keyless organization deployer: probes OIDC-gated `POST /ci/deploy/upload-url` first so unmigrated servers fail fast
+ * without bundling, then compiles the Convex push bundle offline without any deploy key, uploads it to the
+ * organization's Convex file storage, triggers the server-side `"use node"` push (`POST /ci/deploy/push`), and runs
+ * server-side post-push setup and readback (`POST /ci/deploy/finalize`).
  */
 export class OrgServerDeployer implements IOrgServerDeployer {
   constructor(private readonly options: OrgServerDeployerOptions) {}
@@ -508,8 +545,6 @@ export class OrgServerDeployer implements IOrgServerDeployer {
       );
       secrets.push(Redacted.value(idToken));
 
-      const bundleJson = yield* bundleOfflinePushRequest({ spawner, convex, cwd, base });
-
       const uploadUrlOutcome = yield* Effect.promise(() =>
         postOrganizationEndpoint({
           endpointUrl: new URL(CI_DEPLOY_UPLOAD_URL_PATH, httpOrigin).href,
@@ -521,25 +556,22 @@ export class OrgServerDeployer implements IOrgServerDeployer {
         }),
       );
       if (Result.isFailure(uploadUrlOutcome)) {
-        if (Option.contains(uploadUrlOutcome.failure.maybeStatus, 404)) {
-          return yield* Effect.fail(
-            new OrgServerDeployUnavailable({
-              url,
-              reason: "endpoint-not-found",
-              detail: sanitizeOrgDeployError(uploadUrlOutcome.failure.message, secrets),
-            }),
-          );
-        }
-        return yield* Effect.fail(new Error(uploadUrlOutcome.failure.message));
+        return yield* Effect.fail(failForEndpointFailure({ url, failure: uploadUrlOutcome.failure, allowNotFound: true, secrets }));
       }
       const maybeUploadUrl = decodeUploadUrl(uploadUrlOutcome.success);
       if (Option.isNone(maybeUploadUrl)) {
         return yield* Effect.fail(new Error(`POST ${CI_DEPLOY_UPLOAD_URL_PATH} returned an unreadable response.`));
       }
+      const validatedUploadUrl = validateStorageUploadUrl(maybeUploadUrl.value.uploadUrl);
+      if (Result.isFailure(validatedUploadUrl)) {
+        return yield* Effect.fail(new Error(validatedUploadUrl.failure));
+      }
+
+      const bundleJson = yield* bundleOfflinePushRequest({ spawner, convex, cwd, base });
 
       const storageIdOutcome = yield* Effect.promise(() =>
         uploadBundleToStorage({
-          uploadUrl: maybeUploadUrl.value.uploadUrl,
+          uploadUrl: validatedUploadUrl.success,
           bundleJson,
           fetchFn,
           secrets,
@@ -567,16 +599,7 @@ export class OrgServerDeployer implements IOrgServerDeployer {
         }),
       );
       if (Result.isFailure(pushOutcome)) {
-        if (pushOutcome.failure.message.includes(MISSING_ORG_DEPLOY_KEY_FRAGMENT)) {
-          return yield* Effect.fail(
-            new OrgServerDeployUnavailable({
-              url,
-              reason: "deploy-key-not-configured",
-              detail: sanitizeOrgDeployError(pushOutcome.failure.message, secrets),
-            }),
-          );
-        }
-        return yield* Effect.fail(new Error(pushOutcome.failure.message));
+        return yield* Effect.fail(failForEndpointFailure({ url, failure: pushOutcome.failure, allowNotFound: false, secrets }));
       }
       const maybePush = decodePushResponse(pushOutcome.success);
       if (Option.isNone(maybePush)) {
@@ -620,7 +643,7 @@ export class OrgServerDeployer implements IOrgServerDeployer {
         }),
       );
       if (Result.isFailure(finalizeOutcome)) {
-        return yield* Effect.fail(new Error(finalizeOutcome.failure.message));
+        return yield* Effect.fail(failForEndpointFailure({ url, failure: finalizeOutcome.failure, allowNotFound: false, secrets }));
       }
       const maybeFinalize = decodeFinalizeResponse(finalizeOutcome.success);
       if (Option.isNone(maybeFinalize)) {

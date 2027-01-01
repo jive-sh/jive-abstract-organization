@@ -127,8 +127,9 @@ export interface Deployed {
  *
  * Transitional safety during rollout (before `jive-sh/server#13` deploys one-time bootstrap pushes to every org):
  * - Only when `OrgServerDeployerService` reports `OrgServerDeployUnavailable` (HTTP 404 on `/ci/deploy/upload-url` or
- *   `ORGANIZATION_DEPLOY_KEY` unset on `/ci/deploy/push` after OIDC verification) and `allowLegacyFallback` is true,
- *   falls back to deprecated `DeploymentProvisioner` + `ConvexDeployer`.
+ *   structured `{ status: "refused", reason: "deploy-key-not-configured" }` on `/ci/deploy/{upload-url,push,finalize}`
+ *   after OIDC verification) and `allowLegacyFallback` is true, falls back to deprecated `DeploymentProvisioner` +
+ *   `ConvexDeployer`.
  * - OIDC refusals (401/403), invalid arguments (400), bundling/upload/schema/readback failures NEVER fall back.
  * - Explicit break-glass credentials (`maybeExplicitCredentials`) invoke `ConvexDeployer` directly without contacting
  *   `DeploymentProvisioner` or `@jive-sh/server`.
