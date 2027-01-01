@@ -235,6 +235,7 @@ const checkAndRecordChallenge = async (
     readonly resourceType: string;
     readonly module: string;
     readonly connectorMount: string;
+    readonly maybeConnectionId: Option.Option<string>;
     readonly instance: string;
     readonly permission: string;
     readonly functionName: string;
@@ -284,6 +285,7 @@ const checkAndRecordChallenge = async (
     resourceTypeLabel,
     targetLabel,
     ...Record.getSomes({
+      connectionId: input.maybeConnectionId,
       deviceId: input.maybeDeviceId,
       deviceName: input.maybeDeviceName,
       workflow: input.maybeWorkflow,
@@ -345,6 +347,7 @@ const checkAndRecordChallenge = async (
       targetLabel,
       expiresAt: answer.expiresAt,
       ...Record.getSomes({
+        connectionId: input.maybeConnectionId,
         webAuthnChallenge: answer.webAuthnChallenge,
         deviceId: input.maybeDeviceId,
         deviceName: input.maybeDeviceName,
@@ -371,6 +374,7 @@ export const enforceKnownActionTwoFactor = async (
     readonly resourceType: string;
     readonly module: string;
     readonly connectorMount: string;
+    readonly maybeConnectionId: Option.Option<string>;
     readonly instance: string;
     readonly maybePermission: Option.Option<string>;
     readonly functionName: string;
@@ -420,6 +424,7 @@ export const enforceKnownActionTwoFactor = async (
     resourceType: input.resourceType,
     module: input.module,
     connectorMount: input.connectorMount,
+    maybeConnectionId: input.maybeConnectionId,
     instance: input.instance,
     permission,
     functionName: input.functionName,
@@ -449,6 +454,7 @@ export const enforceResolvedActionTwoFactor = async (
     readonly actor: TwoFactorActor;
     readonly requestedBy: string;
     readonly connectorMount: string;
+    readonly maybeConnectionId: Option.Option<string>;
     readonly module: string;
     readonly functionName: string;
     readonly instance: string;
@@ -492,6 +498,7 @@ export const enforceResolvedActionTwoFactor = async (
       resourceType: maybeDescriptor.value.resourceType,
       module: input.module,
       connectorMount: input.connectorMount,
+      maybeConnectionId: input.maybeConnectionId,
       instance: input.instance,
       maybePermission: Option.some(maybeDescriptor.value.permission),
       functionName: input.functionName,
@@ -525,6 +532,7 @@ export const enforceResolvedActionTwoFactor = async (
     resourceType: Option.getOrElse(input.maybeResourceType, () => first.resourceType),
     module: input.module,
     connectorMount: input.connectorMount,
+    maybeConnectionId: input.maybeConnectionId,
     instance: input.instance,
     permission: Option.getOrElse(Array.head(first.permissions), () => "*"),
     functionName: input.functionName,

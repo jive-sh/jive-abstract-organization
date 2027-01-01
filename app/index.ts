@@ -554,6 +554,7 @@ export {
   type TwoFactorChallengeSummary,
   type TwoFactorCheckInput,
   type TwoFactorEnforcementOutcome,
+  type TwoFactorFingerprintInput,
   type TwoFactorFunctionsInput,
   type TwoFactorModel,
   type TwoFactorPolicy,

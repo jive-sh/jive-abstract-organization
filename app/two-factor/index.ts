@@ -22,6 +22,7 @@ export {
   twoFactorAuth,
   twoFactorFingerprint,
   type TwoFactorCheckInput,
+  type TwoFactorFingerprintInput,
   type TwoFactorSettings,
 } from "./policy";
 export {

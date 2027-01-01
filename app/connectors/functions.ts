@@ -237,6 +237,7 @@ export const connectorFunctions = (
         resourceType: maybeSchema.value.name,
         module: args.module,
         connectorMount: connector.mount,
+        maybeConnectionId: Option.some(`${connector.mount}:${componentConnection}`),
         instance: authzDecision.resolvedInstance,
         maybePermission: permissionForSchemaAction(maybeSchema.value, args.function),
         functionName: args.function,

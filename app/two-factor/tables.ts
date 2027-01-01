@@ -58,6 +58,8 @@ export const twoFactorTables = {
     resourceType: v.string(),
     module: v.string(),
     connectorMount: v.string(),
+    /** Exact resolved connection identifier (`<mount>:<componentConnection>`) bound to this challenge. */
+    connectionId: v.optional(v.string()),
     instance: v.string(),
     permission: v.string(),
     functionName: v.string(),
@@ -122,6 +124,7 @@ export const twoFactorChallengeSummaryValidator = v.object({
   resourceType: v.string(),
   module: v.string(),
   connectorMount: v.string(),
+  connectionId: v.optional(v.string()),
   instance: v.string(),
   permission: v.string(),
   functionName: v.string(),

@@ -251,6 +251,7 @@ export const workflowFunctions = (
           actor: "agent",
           requestedBy: `workflow:${asked.workflow}`,
           connectorMount: connector.mount,
+          maybeConnectionId: Option.some(`${connector.mount}:${componentConnection}`),
           module: asked.module,
           functionName: asked.function,
           instance: bound.instance,
