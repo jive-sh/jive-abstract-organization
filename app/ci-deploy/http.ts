@@ -3,7 +3,14 @@ import { Array, Option, Record, Schema } from "effect";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { ciArguments, ciOrganizationDeployOperation, verifiedPipelineIdentity, type CiOrganizationDeployOperation } from "../ci-gate/http";
 import type { InstalledConnector } from "../connectors/inventory";
-import { CI_DEPLOY_FINALIZE_PATH, CI_DEPLOY_PUSH_PATH, CI_DEPLOY_UPLOAD_URL_PATH, CiDeployFinalizeHttpArgsSchema } from "./protocol";
+import {
+  CI_DEPLOY_FINALIZE_PATH,
+  CI_DEPLOY_KEY_NOT_CONFIGURED_REASON,
+  CI_DEPLOY_PUSH_PATH,
+  CI_DEPLOY_UPLOAD_URL_PATH,
+  CiDeployFinalizeHttpArgsSchema,
+  hasConfiguredOrganizationDeployKey,
+} from "./protocol";
 
 export interface CiDeployHttpOptions {
   readonly pushModule: string;
@@ -49,6 +56,9 @@ export const ciDeployHttpOperations = (options: CiDeployHttpOptions = CI_DEPLOY_
 
   return {
     [CI_DEPLOY_UPLOAD_URL_PATH]: ciOrganizationDeployOperation(async (ctx) => {
+      if (!hasConfiguredOrganizationDeployKey()) {
+        return { status: "refused" as const, reason: CI_DEPLOY_KEY_NOT_CONFIGURED_REASON };
+      }
       const uploadUrl = await ctx.storage.generateUploadUrl();
       return { status: "ready" as const, uploadUrl };
     }, {}),
@@ -85,6 +95,9 @@ export const ciDeployHttpOperations = (options: CiDeployHttpOptions = CI_DEPLOY_
       ) => {
         const maybeDecoded = decodeFinalizeHttpArgs(rawArgs);
         if (Option.isNone(maybeDecoded)) return;
+        if (!hasConfiguredOrganizationDeployKey()) {
+          return { status: "refused" as const, reason: CI_DEPLOY_KEY_NOT_CONFIGURED_REASON };
+        }
         const maybeVerifiedRepo = Option.flatMap(verifiedPipelineIdentity(ctx), (identity) => verifiedRepositoryFromIdentity(identity, options.installed));
         if (Option.isNone(maybeVerifiedRepo)) {
           throw new Error("Verified pipeline identity does not include a repository claim.");

@@ -9,6 +9,8 @@ export const CI_DEPLOY_PUSH_PATH = "/ci/deploy/push";
 export const CI_DEPLOY_FINALIZE_PATH = "/ci/deploy/finalize";
 /** The deployment variable holding this server's own Convex deploy key, used only inside server-side deploy actions. */
 export const ORGANIZATION_DEPLOY_KEY_VARIABLE = "ORGANIZATION_DEPLOY_KEY";
+/** Structured refusal reason returned by `/ci/deploy/*` when `ORGANIZATION_DEPLOY_KEY` is not configured on this server. */
+export const CI_DEPLOY_KEY_NOT_CONFIGURED_REASON = "deploy-key-not-configured";
 
 const bareOriginOf = (address: string): URL => {
   const url = new URL(address);

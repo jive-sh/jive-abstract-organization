@@ -3,6 +3,7 @@ import { internalActionGeneric, type ActionBuilder, type GenericDataModel } from
 import { v } from "convex/values";
 import { Option, Predicate, Result, Schema } from "effect";
 import {
+  CI_DEPLOY_KEY_NOT_CONFIGURED_REASON,
   FinishPushDiffSchema,
   ORGANIZATION_DEPLOY_KEY_VARIABLE,
   WaitForSchemaStatusSchema,
@@ -10,6 +11,7 @@ import {
   resolveLoopbackCloudOrigin,
   sanitizeDeployError,
   type CiDeployPushResult,
+  type CiDeployPushSuccess,
   type FinishPushDiff,
 } from "./protocol";
 
@@ -162,10 +164,10 @@ const postDeploy2 = async (input: {
  * overwriting `adminKey` with the server's own deploy key, forcing `forCodegen: false`, compressing `start_push` and
  * `finish_push` with Brotli, and sanitizing all error output so the deploy key never leaks.
  */
-export const executeDeploy2Push = async (input: ExecuteDeploy2PushInput): Promise<CiDeployPushResult> => {
+export const executeDeploy2Push = async (input: ExecuteDeploy2PushInput): Promise<CiDeployPushSuccess> => {
   const { cloudOrigin, deployKey, rawBundleJson, dryRun, maybeMessage, fetchFn, compressFn, sleepFn, nowFn, schemaTimeoutMs } = input;
   const maybeKey = Option.some(deployKey);
-  const runPush = async (): Promise<CiDeployPushResult> => {
+  const runPush = async (): Promise<CiDeployPushSuccess> => {
     const bundle = parseJsonRecord(rawBundleJson, "Deploy bundle");
     const startPushPayload = {
       ...bundle,
@@ -298,7 +300,7 @@ export const ciDeployPushFunctions = (options: ExecuteDeploy2PushDependencies = 
           (value) => value.length > 0,
         );
         if (Option.isNone(maybeDeployKey)) {
-          throw new Error(`${ORGANIZATION_DEPLOY_KEY_VARIABLE} is not configured on this server.`);
+          return { status: "refused", reason: CI_DEPLOY_KEY_NOT_CONFIGURED_REASON };
         }
         const cloudOrigin = resolveLoopbackCloudOrigin(process.env);
         if (Result.isFailure(cloudOrigin)) {
