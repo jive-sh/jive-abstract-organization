@@ -1,4 +1,7 @@
 import { Array, Effect, Option, pipe, Predicate, Record, Result, Schema } from "effect";
+import { BoundResource, DeploySetupLinkedResource, DeploySetupResource, WorkflowBindings, bindingsByWorkflow, type SetupBinding } from "../shared/deploy-setup";
+
+export { BoundResource, DeploySetupResource, WorkflowBindings, bindingsByWorkflow, type DeploySetupLinkedResource, type SetupBinding };
 
 /** The surrounding package allows unrelated keys. Resource declarations must not discard a misspelled field. */
 function exact<Fields extends Schema.Struct.Fields>(fields: Fields) {
@@ -223,63 +226,11 @@ export const findRemovedComputeForm = (text: string): Option.Option<string> => {
   return Option.orElse(maybeNamedReason, () => maybeBindingReason);
 };
 
-/** A resource another one's setup acts on, as `connectors:runDeploySetup` takes it. */
-const DeploySetupLinkedResource = Schema.Struct({
-  provider: Schema.String,
-  resourceType: Schema.String,
-  id: Schema.String,
-  connector: Schema.OptionFromOptionalKey(Schema.String),
-  parts: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.String)),
-});
-export type DeploySetupLinkedResource = typeof DeploySetupLinkedResource.Type;
-
-/** One resource whose setup the deploy runs, as `connectors:runDeploySetup` takes it. */
-export const DeploySetupResource = Schema.Struct({
-  name: Schema.String,
-  provider: Schema.String,
-  resourceType: Schema.String,
-  id: Schema.String,
-  connector: Schema.OptionFromOptionalKey(Schema.String),
-  dependsOn: Schema.Array(Schema.String),
-  setup: Schema.Struct({
-    resources: Schema.Record(Schema.String, DeploySetupLinkedResource),
-    args: Schema.Record(Schema.String, Schema.Unknown),
-  }),
-});
-export type DeploySetupResource = typeof DeploySetupResource.Type;
-
 /** The argument of `connectors:runDeploySetup`, as JSON: a field a resource lacks is left out. */
 export const encodeDeploySetup = Schema.encodeEffect(Schema.fromJsonString(Schema.Struct({ resources: Schema.Array(DeploySetupResource) })));
 
-/** One of a workflow's resources and the connection and instance it is bound to, as `workflows:bindResources` takes each. */
-const resourceBinding = {
-  resource: Schema.String,
-  immutableId: Schema.OptionFromOptionalKey(Schema.String),
-  /** The kind of resource, for a binding the manifest makes by a compute resource's name. */
-  provider: Schema.OptionFromOptionalKey(Schema.String),
-  type: Schema.OptionFromOptionalKey(Schema.String),
-  connection: Schema.String,
-  instance: Schema.String,
-};
-/** One workflow resource and the connection and instance it is bound to. */
-export const BoundResource = Schema.Struct({ workflow: Schema.String, ...resourceBinding });
-export type BoundResource = typeof BoundResource.Type;
-
-/** Every binding the manifest makes of one workflow, which the deploy binds together in one `workflows:bindResources` call. */
-export const WorkflowBindings = Schema.Struct({ workflow: Schema.String, bindings: Schema.Array(Schema.Struct(resourceBinding)) });
-export type WorkflowBindings = typeof WorkflowBindings.Type;
-
 /** The argument of `workflows:bindResources`, as JSON: a field a binding lacks is left out. */
 export const encodeWorkflowBindings = Schema.encodeEffect(Schema.fromJsonString(WorkflowBindings));
-
-/** The manifest's bindings, all of each workflow's together, in the order the manifest first names each workflow. */
-export const bindingsByWorkflow = (bindings: ReadonlyArray<BoundResource>): ReadonlyArray<WorkflowBindings> => {
-  const byWorkflow = new Map<string, ReadonlyArray<WorkflowBindings["bindings"][number]>>();
-  for (const { workflow, ...binding } of bindings) {
-    byWorkflow.set(workflow, [...Option.getOrElse(Option.fromUndefinedOr(byWorkflow.get(workflow)), () => []), binding]);
-  }
-  return Array.map(Array.fromIterable(byWorkflow), ([workflow, ofWorkflow]) => ({ workflow, bindings: ofWorkflow }));
-};
 
 /** The resources of a manifest: each list is empty where the manifest leaves it out. */
 export interface ManifestResources {
@@ -439,14 +390,6 @@ export function resolveBindings(
     });
   }
   return Result.succeed(bound);
-}
-
-/** A workflow's resource the manifest binds by name to a named resource that declares `setup`. */
-export interface SetupBinding {
-  readonly workflow: string;
-  readonly resource: string;
-  /** The named resource, whose `connectors:runDeploySetup` result is reported under this name. */
-  readonly name: string;
 }
 
 /**

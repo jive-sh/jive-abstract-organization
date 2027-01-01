@@ -1,6 +1,14 @@
 export const CI_CALLER_PATH = "/ci/caller";
 /** HTTP endpoint exchanged once per CI job (`jive login --ci`): verifies GitHub OIDC (`aud: jive-organization:<org>`) and mints a short-lived CI session token. */
 export const CI_SESSION_PATH = "/ci/session";
+/** HTTP endpoint issuing a short-lived Convex storage upload URL for a compiled organization deploy bundle. */
+export const CI_DEPLOY_UPLOAD_URL_PATH = "/ci/deploy/upload-url";
+/** HTTP endpoint triggering the server-side `"use node"` `deploy2` push from an uploaded storage bundle. */
+export const CI_DEPLOY_PUSH_PATH = "/ci/deploy/push";
+/** HTTP endpoint running post-push environment updates, connector setup, workflow binding/registration, and readback. */
+export const CI_DEPLOY_FINALIZE_PATH = "/ci/deploy/finalize";
+/** The deployment variable holding this server's own Convex deploy key, used only inside server-side deploy actions. */
+export const ORGANIZATION_DEPLOY_KEY_VARIABLE = "ORGANIZATION_DEPLOY_KEY";
 
 const bareOriginOf = (address: string): URL => {
   const url = new URL(address);

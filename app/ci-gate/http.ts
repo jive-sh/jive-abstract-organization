@@ -46,7 +46,7 @@ interface CiPipelineOperation {
   readonly run: CiOperation;
 }
 /** What only a deploy job of this organization's recorded infrastructure repository (`organizationDeployJobOf`) may ask. */
-interface CiOrganizationDeployOperation {
+export interface CiOrganizationDeployOperation {
   readonly admits: "organization deploy jobs";
   readonly run: CiOperation;
 }

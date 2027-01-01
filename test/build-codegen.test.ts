@@ -123,11 +123,21 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/twoFactor.ts")).toContain("_commitApprove");
     expect(contentOf(files, "convex/schema.ts")).toContain("...twoFactorTables,");
     expect(contentOf(files, "convex/sessionSync.ts")).toContain("sessionSyncFunctions({ organization })");
+    expect(contentOf(files, "convex/ciDeployNode.ts")).toContain('"use node";');
+    expect(contentOf(files, "convex/ciDeployNode.ts")).toContain('import { ciDeployPushFunctions } from "jive-abstract-organization/app/ci-deploy/node.js";');
+    expect(contentOf(files, "convex/ciDeployNode.ts")).toContain("export const { push } = ciDeployPushFunctions();");
+    expect(contentOf(files, "convex/ciDeploy.ts")).toContain(
+      'import { ciDeployFunctions, expectedWorkflowsOf } from "jive-abstract-organization/app/index.js";',
+    );
+    expect(contentOf(files, "convex/ciDeploy.ts")).toContain("export const { finalize } = ciDeployFunctions({");
+    expect(contentOf(files, "convex/ciDeploy.ts")).toContain("maybeComputeLauncher: Option.none(),");
     expect(contentOf(files, "convex/workflows.ts")).toContain("deliverResourceEvent,");
     expect(contentOf(files, "convex/workflows.ts")).not.toContain("_platformCallResource");
     expect(contentOf(files, "convex/workflows.ts")).not.toContain("provisionResource");
     expect(contentOf(files, "convex/workflows.ts")).toContain("organizationAuthz(organizationDefinition.authzPolicy)");
     expect(contentOf(files, "convex/workflows.ts")).toContain("twoFactorAuth(organizationDefinition.twoFactorPolicy)");
+    expect(contentOf(files, "convex/http.ts")).toContain("ciDeployHttpOperations,");
+    expect(contentOf(files, "convex/http.ts")).toContain("  operations: { ...functions.ci, ...ciDeployHttpOperations() },");
     expect(contentOf(files, "convex/http.ts")).toContain("installConnectorEventsHttp(http,");
     expect(contentOf(files, "convex/http.ts")).toContain('"workflows:deliverResourceEvent"');
     expect(contentOf(files, "convex/organizationDefinition.ts")).toContain("hydrateOrganizationDefinition");
@@ -218,8 +228,24 @@ describe("generateConvexApp", () => {
     );
     expect(contentOf(files, "convex/http.ts")).toContain("compute.workerReportPath");
     expect(contentOf(files, "convex/http.ts")).toContain("...organizationAuthz(organizationDefinition.authzPolicy),");
-    expect(contentOf(files, "convex/http.ts")).toContain("  operations: functions.ci,");
+    expect(contentOf(files, "convex/http.ts")).toContain("  operations: { ...functions.ci, ...ciDeployHttpOperations() },");
     expect(contentOf(files, "convex/http.ts")).not.toContain("compute.ci");
+    expect(contentOf(files, "convex/ciDeploy.ts")).toContain('mount: "computeDigitalOcean",');
+    expect(contentOf(files, "convex/ciDeploy.ts")).toContain('module: "computeLauncher",');
+  });
+
+  test("honors overrideModules for ciDeploy and ciDeployNode", () => {
+    const files = fileMap({
+      ...baseSpec(),
+      maybeExtensions: Option.some({
+        ...ORGANIZATION_EXTENSIONS_DEFAULTS,
+        directory: "src/extensions",
+        overrideModules: ["ciDeploy", "ciDeployNode"],
+      }),
+    });
+    expect(files.has("convex/ciDeploy.ts")).toBe(false);
+    expect(files.has("convex/ciDeployNode.ts")).toBe(false);
+    expect(files.has("convex/http.ts")).toBe(true);
   });
 
   test("emits a launcher that also exports renew, waiting, and readback", () => {

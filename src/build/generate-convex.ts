@@ -833,6 +833,51 @@ const renderProposals = (): string =>
     "",
   ].join("\n");
 
+const renderCiDeployNode = (): string =>
+  [
+    '"use node";',
+    HEADER,
+    'import { ciDeployPushFunctions } from "jive-abstract-organization/app/ci-deploy/node.js";',
+    "",
+    "export const { push } = ciDeployPushFunctions();",
+    "",
+  ].join("\n");
+
+const renderCiDeploy = (spec: BuildOrganizationSpec): string => {
+  const maybeLauncherExpr = Option.match(spec.maybeCompute, {
+    onNone: () => "Option.none()",
+    onSome: (compute) =>
+      compute.launcher
+        ? [
+            "Option.some({",
+            "    organization,",
+            `    mount: ${JSON.stringify(compute.mount)},`,
+            '    module: "computeLauncher",',
+            `    maybeWorkerScopedPool: ${renderOptionString(compute.maybeWorkerScopedPool)},`,
+            "  })",
+          ].join("\n")
+        : "Option.none()",
+  });
+  return [
+    HEADER,
+    'import { Option } from "effect";',
+    'import { ciDeployFunctions, expectedWorkflowsOf } from "jive-abstract-organization/app/index.js";',
+    'import { connectors, organization } from "./installed";',
+    'import { workflows } from "./installedWorkflows";',
+    "",
+    "export const { finalize } = ciDeployFunctions({",
+    "  organization,",
+    "  connectors: connectors.map(({ mount, identity }) => ({ mount, system: identity.system })),",
+    "  workflows: expectedWorkflowsOf(workflows),",
+    "  hasKeys: true,",
+    "  hasTeams: true,",
+    "  hasWorkflows: true,",
+    `  maybeComputeLauncher: ${maybeLauncherExpr},`,
+    "});",
+    "",
+  ].join("\n");
+};
+
 const renderHttp = (spec: BuildOrganizationSpec): string => {
   const hasWorkers = Option.isSome(spec.maybeWorkers);
   const hasCompute = Option.isSome(spec.maybeCompute);
@@ -842,6 +887,7 @@ const renderHttp = (spec: BuildOrganizationSpec): string => {
     "CI_HTTP_DEFAULTS",
     "CONNECTOR_DEFAULTS",
     "CONNECTOR_EVENTS_HTTP_DEFAULTS",
+    "ciDeployHttpOperations",
     "connectorFunctions",
     "installCiHttp",
     "installConnectorEventsHttp",
@@ -904,7 +950,7 @@ const renderHttp = (spec: BuildOrganizationSpec): string => {
     "  organization,",
     "  installed: connectors,",
     ...(hasRepoAccounts ? ["  maybeObserveJob: Option.some(repositoryAccounts.observeJob),"] : []),
-    "  operations: functions.ci,",
+    "  operations: { ...functions.ci, ...ciDeployHttpOperations() },",
     '  maybeLockPreparation: Option.some(lockCallback("dependencies")),',
     "});",
     "installConnectorEventsHttp(http, {",
@@ -966,6 +1012,8 @@ export const generateConvexApp = (spec: BuildOrganizationSpec): ReadonlyArray<Ge
   emit("teams", renderTeams());
   emit("twoFactor", renderTwoFactor());
   emit("sessionSync", renderSessionSync());
+  emit("ciDeploy", renderCiDeploy(spec));
+  emit("ciDeployNode", renderCiDeployNode());
   emit("dependencies", renderDependencies(spec));
   emit("workflows", renderWorkflows(spec));
   emit("workflowView", renderWorkflowView());
