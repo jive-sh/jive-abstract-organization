@@ -855,6 +855,7 @@ describe("ciDeployFunctions finalize orchestration", () => {
       hasKeys: true,
       hasTeams: true,
       hasWorkflows: true,
+      hasObservability: false,
       maybeComputeLauncher: Option.some(LAUNCHER),
     },
     serverEnv: [{ name: "WORKER_REPORT_URL", value: "https://acme-org.convex.site/report" }],
@@ -1299,6 +1300,7 @@ describe("ciDeployFunctions finalize orchestration", () => {
         hasKeys: false,
         hasTeams: false,
         hasWorkflows: true,
+        hasObservability: false,
         maybeComputeLauncher: Option.none(),
       },
     }));

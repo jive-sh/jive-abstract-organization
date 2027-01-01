@@ -6,7 +6,7 @@ import { dashboardSpec, monitorSpec, namespaceId } from "jive-resource-provider-
 // The same provider validators govern declarations and replies. JSON is the build snapshot's wire format.
 const isJson = Schema.is(Schema.Json);
 export const providerValue = <V extends GenericValidator>(validator: V) =>
-  Schema.declare((value): value is Infer<V> => isJson(value) && validate(validator, value));
+  Schema.declare((value): value is Infer<V> => validate(validator, value) && isJson(value));
 
 export const OrganizationObservability = Schema.Struct({
   dashboards: Schema.Array(providerValue(dashboardSpec)),
@@ -14,13 +14,17 @@ export const OrganizationObservability = Schema.Struct({
 });
 export type OrganizationObservabilityConfig = typeof OrganizationObservability.Type;
 
+// Older snapshots omit this field. Keep the wire representation separate from the decoded Option.
+export const ObservabilitySnapshot = Schema.Struct({ observability: Schema.OptionFromOptionalKey(OrganizationObservability) });
+export type SerializedObservability = typeof ObservabilitySnapshot.Encoded;
+
 const decode = Schema.decodeUnknownOption(OrganizationObservability, { onExcessProperty: "error" });
 
 /** The deployment manages a unique name within a resource type and namespace. Empty declarations need no connection. */
-export const declaredObservability = (input: Option.Option<OrganizationObservabilityConfig>): Option.Option<OrganizationObservabilityConfig> => {
-  if (!Option.isOption(input)) throw new Error("Use Option.some or Option.none for maybeObservability.");
-  if (Option.isNone(input)) return Option.none();
-  const maybeConfig = decode(input.value);
+export const declaredObservability = (maybeInput: Option.Option<OrganizationObservabilityConfig>): Option.Option<OrganizationObservabilityConfig> => {
+  if (!Option.isOption(maybeInput)) throw new Error("Use Option.some or Option.none for maybeObservability.");
+  if (Option.isNone(maybeInput)) return Option.none();
+  const maybeConfig = decode(maybeInput.value);
   if (Option.isNone(maybeConfig)) {
     throw new Error("Invalid observability declaration. Supply dashboards and monitors using the observability provider specs without extra fields.");
   }

@@ -57,12 +57,13 @@ const matches = (desired: unknown, actual: unknown): boolean => {
 };
 
 const changesFor = (spec: Spec, resource: Resource) => {
-  const { namespace: _namespace, name: _name, ...fields } = spec;
+  const { namespace: _namespace, name: _name, ...fields }: Readonly<Record<string, unknown>> = spec;
   const changes: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(fields)) {
     // Keep tags a connector or operator has attached.
-    if (key === "tags" && "tags" in resource && "tags" in spec && spec.tags !== undefined) {
-      if (spec.tags.some((tag) => !resource.tags.includes(tag))) changes[key] = Arr.dedupe([...resource.tags, ...spec.tags]);
+    if (key === "tags" && "tags" in resource && "tags" in spec) {
+      const tags = Option.getOrElse(Option.fromUndefinedOr(spec.tags), () => []);
+      if (tags.some((tag) => !resource.tags.includes(tag))) changes[key] = Arr.dedupe([...resource.tags, ...tags]);
     } else if (!matches({ [key]: value }, resource)) {
       changes[key] = value;
     }
@@ -178,7 +179,7 @@ class Reconciliation {
         }
         const maybeWritten = ready(yield* invoke(write.name, write.args, label));
         if (Option.isNone(maybeWritten)) {
-          return yield* Effect.fail(new Error(`The connector did not confirm ${write.name} for ${label}. Check access and concurrent edits before redeploying.`));
+          return yield* Effect.fail(new Error(`The connector did not confirm ${write.name} for ${label}. Check access and concurrent edits.`));
         }
         const result = maybeWritten.value.resource;
         const identityMatches = Option.match(maybeExisting, {
@@ -206,7 +207,7 @@ class Reconciliation {
 
   *run(): Effect.fn.Return<true, Error> {
     const { maybeObservability } = this.deployment;
-    if (Option.isNone(maybeObservability)) return yield* Effect.fail(new Error("The deployed observability declaration is missing. Rebuild the organization."));
+    if (Option.isNone(maybeObservability)) return yield* Effect.fail(new Error("Missing observability declaration. Rebuild the organization."));
     const { dashboards, monitors } = maybeObservability.value;
     const kinds: Array<Kind> = [];
     if (dashboards.length > 0) kinds.push("dashboard");

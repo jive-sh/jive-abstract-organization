@@ -322,7 +322,7 @@ const renderSchema = (spec: BuildOrganizationSpec): string => {
 
 const renderConnectors = (spec: BuildOrganizationSpec): string => {
   const hasRepoAccounts = Option.isSome(spec.maybeRepositoryAccounts);
-  const hasObservability = spec.snapshot.observability !== undefined;
+  const hasObservability = Option.isSome(Option.fromUndefinedOr(spec.snapshot.observability));
   const exportsList = [
     "connections",
     "serverEnvironment",
@@ -902,7 +902,7 @@ const renderCiDeploy = (spec: BuildOrganizationSpec): string => {
     "  hasKeys: true,",
     "  hasTeams: true,",
     "  hasWorkflows: true,",
-    ...(spec.snapshot.observability === undefined ? [] : ["  hasObservability: true,"]),
+    `  hasObservability: ${Option.isSome(Option.fromUndefinedOr(spec.snapshot.observability))},`,
     `  maybeComputeLauncher: ${maybeLauncherExpr},`,
     "});",
     "",

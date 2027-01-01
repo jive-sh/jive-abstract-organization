@@ -110,7 +110,7 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/connectors.ts")).toContain("  readback,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  reconcileDeclaredResources,");
     expect(contentOf(files, "convex/connectors.ts")).not.toContain("reconcileObservability");
-    expect(contentOf(files, "convex/ciDeploy.ts")).not.toContain("hasObservability");
+    expect(contentOf(files, "convex/ciDeploy.ts")).toContain("hasObservability: false");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  startSetupStep,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  pollSetupStep,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  previewDisconnect,");
@@ -536,7 +536,15 @@ describe("buildOrganization", () => {
   test("returns generated=false for legacy organizations without src/index.ts", async () => {
     const legacy = mkdtempSync(join(scratch, "legacy-"));
     const result = await Effect.runPromise(build(legacy, Option.some("legacy-org")));
-    expect(result).toEqual({ generated: false, outputDirectory: legacy, fileCount: 0, connectors: [], workflows: [], maybeComputeLauncher: Option.none() });
+    expect(result).toEqual({
+      generated: false,
+      hasObservability: false,
+      outputDirectory: legacy,
+      fileCount: 0,
+      connectors: [],
+      workflows: [],
+      maybeComputeLauncher: Option.none(),
+    });
   });
 
   test("carries observability specs through extraction into the deployed definition and enables both deploy paths", async () => {

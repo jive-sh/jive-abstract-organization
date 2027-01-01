@@ -102,15 +102,15 @@ const dashboardOf = (spec: DashboardSpec): DashboardResource => ({
   ...spec,
   id: `${spec.namespace}/db1`,
   immutableId: "db1",
-  description: null,
+  description: "Service health",
   tags: ["managed", "service"],
   timeRange: { type: "relative", value: "1h" },
-  refreshIntervalSeconds: null,
+  refreshIntervalSeconds: 60,
   sections: [],
   variables: [],
   widgets: spec.widgets.map((widget) => (widget.query.kind === "promql" ? { ...widget, query: { ...widget.query, displayType: "stat" } } : widget)),
   version: 7,
-  url: null,
+  url: "https://example.org/dashboards/db1",
 });
 const monitorOf = (spec: MonitorSpec): MonitorResource => ({
   ...spec,
@@ -120,7 +120,7 @@ const monitorOf = (spec: MonitorSpec): MonitorResource => ({
   severity: "warning",
   mutedUntil: 123,
   state: "alert",
-  url: null,
+  url: "https://example.org/monitors/m1",
 });
 
 const harness = (config: OrganizationObservabilityConfig = desired) => {
@@ -202,7 +202,7 @@ const harness = (config: OrganizationObservabilityConfig = desired) => {
         handler: (_ctx, { id, changes }) => {
           const current = Option.getOrThrow(Arr.head(state.dashboards));
           state.writes.push({ id, changes });
-          if (state.refuseUpdate || changes.expectedVersion !== current.version) return refused;
+          if (state.refuseUpdate || !Option.contains(Option.fromUndefinedOr(changes.expectedVersion), current.version)) return refused;
           const { expectedVersion: _expectedVersion, ...patch } = changes;
           const resource = { ...current, ...patch, version: current.version + 1 };
           state.dashboards = [resource];

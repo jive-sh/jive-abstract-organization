@@ -22,7 +22,7 @@ import type {
   SerializedWorkflowGrantRule,
 } from "../shared/organization-declaration";
 import { validateOrganizationDefinition } from "../shared/organization-definition";
-import { OrganizationObservability } from "../shared/observability-declaration";
+import { ObservabilitySnapshot } from "../shared/observability-declaration";
 import { isOrgCapability, type OrgCapability } from "../shared/organization-permissions";
 import {
   generateConvexApp,
@@ -510,7 +510,7 @@ const ExtractOutputSchema = Schema.Union([
       repositoryGrants: Schema.Array(ExtractedRepositoryGrantSchema),
       workflowGrants: Schema.Array(ExtractedWorkflowGrantSchema),
       twoFactorRules: Schema.Array(ExtractedTwoFactorRuleSchema),
-      observability: Schema.optionalKey(OrganizationObservability),
+      ...ObservabilitySnapshot.fields,
       workers: WorkersOptSchema,
       compute: ComputeOptSchema,
       repositoryAccounts: RepoAccountsOptSchema,
@@ -598,7 +598,7 @@ export interface InstalledComputeLauncherSpec {
 
 export interface BuiltOrganization {
   readonly generated: boolean;
-  readonly hasObservability?: true;
+  readonly hasObservability: boolean;
   readonly outputDirectory: string;
   readonly fileCount: number;
   /** The connectors `src/index.ts` installs, by mount and the system each connects to: none for a legacy organization. */
@@ -641,7 +641,15 @@ export const buildOrganization = (input: {
     const entrypoint = resolve(input.root, ORGANIZATION_ENTRYPOINT_PATH);
     const distDir = resolve(input.root, GENERATED_DIST_DIRECTORY);
     if (!existsSync(entrypoint)) {
-      return { generated: false, outputDirectory: input.root, fileCount: 0, connectors: [], workflows: [], maybeComputeLauncher: Option.none() };
+      return {
+        generated: false,
+        hasObservability: false,
+        outputDirectory: input.root,
+        fileCount: 0,
+        connectors: [],
+        workflows: [],
+        maybeComputeLauncher: Option.none(),
+      };
     }
     const url = pathToFileURL(entrypoint).href;
     const result = yield* runCommand({
@@ -760,7 +768,7 @@ export const buildOrganization = (input: {
 
     const snapshot: SerializedOrganizationSnapshot = {
       name: extracted.name,
-      ...(extracted.observability === undefined ? {} : { observability: extracted.observability }),
+      ...Schema.encodeSync(ObservabilitySnapshot)({ observability: extracted.observability }),
       workflowNames: extracted.workflowNames,
       resources,
       teams,
@@ -908,6 +916,6 @@ export const buildOrganization = (input: {
       connectors: installed,
       workflows,
       maybeComputeLauncher,
-      ...(snapshot.observability === undefined ? {} : { hasObservability: true as const }),
+      hasObservability: Option.isSome(extracted.observability),
     };
   });
