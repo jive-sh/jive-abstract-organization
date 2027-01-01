@@ -3,6 +3,8 @@ import { relative, resolve } from "node:path";
 import { Array as Arr, Effect, Equivalence, Option, Result, Schema } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import { runCommand } from "../deploy/command";
+import { embeddedScript } from "../shared/embedded-script";
+import * as inspectWorkflows from "./inspect-workflows" with { type: "text" };
 
 /**
  * Where an organization may keep its finished workflow definitions, exported as `workflows`. `src/index.ts` passes that
@@ -17,42 +19,8 @@ export const ORGANIZATION_WORKFLOWS_IMPORT = "../../src/workflows";
 /** Whether the organization keeps its workflow list in `src/workflows.ts`. */
 export const hasOrganizationWorkflowsModule = (root: string): boolean => existsSync(resolve(root, ORGANIZATION_WORKFLOWS_PATH));
 
-/**
- * Reads the names `src/workflows.ts` exports, in order, and bundles it as Convex bundles its default runtime (for the
- * browser), recording each import of a Node or Bun built-in and the file making it instead of failing on the first.
- */
-const INSPECT_SCRIPT = `
-import { isBuiltin } from "node:module";
-
-const entry = process.argv[1];
-const mod = await import(entry);
-const list = Object.hasOwn(mod, "workflows") ? mod.workflows : undefined;
-const nodeOnlyImports = [];
-const result = await Bun.build({
-  entrypoints: [entry],
-  target: "browser",
-  throw: false,
-  plugins: [
-    {
-      name: "node-only-imports",
-      setup(build) {
-        build.onResolve({ filter: /.*/ }, (args) => {
-          if (!args.path.startsWith("bun:") && !isBuiltin(args.path)) return undefined;
-          nodeOnlyImports.push({ importer: args.importer, path: args.path });
-          return { path: args.path, external: true };
-        });
-      },
-    },
-  ],
-});
-process.stdout.write(
-  JSON.stringify({
-    names: Array.isArray(list) ? { present: true, value: list.map((workflow) => (workflow && typeof workflow.name === "string" ? workflow.name : "")) } : { present: false },
-    nodeOnlyImports,
-    bundleErrors: result.success ? [] : result.logs.map((log) => String(log)),
-  }),
-);
-`;
+/** inspect-workflows.ts, which reads what `src/workflows.ts` exports and whether it bundles for Convex. */
+const INSPECT_SCRIPT = embeddedScript(inspectWorkflows);
 
 const InspectOutput = Schema.Struct({
   names: Schema.Union([
