@@ -771,6 +771,10 @@ const LAUNCHER = [
     claim: "Mutation",
     settle: "Mutation",
     launched: "Query",
+    reportTaken: "Query",
+    report: "Mutation",
+    removed: "Mutation",
+    sweep: "Action",
   }).map(([name, functionType]) => ({ ...prepareExport, identifier: `computeLauncher.js:${name}`, functionType })),
   // A warm machine calls these two with its own session.
   ...Object.entries({ renew: "Mutation", waiting: "Query" }).map(([name, functionType]) => ({
@@ -830,11 +834,13 @@ test("deploy migrates before grants, binds without creating the proof share and 
   for (const failed of [
     { ...computeRun, fails: failing("run computeLauncher:prepare") },
     { ...computeRun, functionSpec: specOf([]) },
-    { ...computeRun, functionSpec: specOf(LAUNCHER.filter((fn) => fn.identifier !== "computeLauncher.js:wake")) },
-    {
-      ...computeRun,
-      functionSpec: specOf(LAUNCHER.map((fn) => (fn.identifier === "computeLauncher.js:wake" ? { ...fn, visibility: { kind: "public" } } : fn))),
-    },
+    ...["wake", "reportTaken", "report", "removed", "sweep"].flatMap((name) => [
+      { ...computeRun, functionSpec: specOf(LAUNCHER.filter((fn) => fn.identifier !== `computeLauncher.js:${name}`)) },
+      {
+        ...computeRun,
+        functionSpec: specOf(LAUNCHER.map((fn) => (fn.identifier === `computeLauncher.js:${name}` ? { ...fn, visibility: { kind: "public" } } : fn))),
+      },
+    ]),
     { ...computeRun, functionSpec: specOf([{ ...prepareExport, visibility: { kind: "public" } }]) },
     // A launcher without a warm machine's two public functions, or with either one internal.
     ...["renew", "waiting"].flatMap((name) => [

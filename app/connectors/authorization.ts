@@ -90,7 +90,15 @@ export const resolveConnectorImmutableId = async (
  * Compute-launcher-only connector actions that must never be invoked directly through `connectors:on` or
  * `connectors:call`, even by callers holding wildcard permissions.
  */
-export const LAUNCHER_ONLY_ACTIONS: ReadonlySet<string> = new Set(["createBound", "getBound", "removeBound"]);
+export const LAUNCHER_ONLY_ACTIONS: ReadonlySet<string> = new Set([
+  "createBound",
+  "getBound",
+  "removeBound",
+  "createMachine",
+  "getMachine",
+  "destroyMachine",
+  "listMachines",
+]);
 
 /**
  * Optional organization-specific dynamic grant authorizer (for example, DB-stored private npm trust targets enrolled

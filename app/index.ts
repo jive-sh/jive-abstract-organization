@@ -158,8 +158,10 @@ export {
   type UpdateLoopbackEnvironmentVariablesInput,
   type WaitForSchemaStatus,
 } from "./ci-deploy/index";
-export { computeFunctions } from "./compute/functions";
-export { computeLauncherFunctions } from "./compute/integration";
+export { findComputeConnectionsOfAccount, type AskedAccountPool, type FindConnectionsOfAccountInput } from "./compute/connections";
+export { COMPUTE_PROVIDER_PACKAGE, computeConnectorContract, isMachineContractProviderVersion, type ComputeConnectorContractInput } from "./compute/contract";
+export { computeFunctions, type ComputeFunctionsInput } from "./compute/functions";
+export { computeLauncherFunctions, type ComputeInstallation } from "./compute/integration";
 export { computeLauncherReadback, computeLauncherReadbackValidator, type ComputeLauncherReadback, type ComputeLauncherReadbackInput } from "./compute/readback";
 export {
   COMPUTE_PROVIDER,
@@ -196,6 +198,7 @@ export {
   type AuthorizeWorkflowPerson,
   type AuthorizeWorkflowPersonInput,
   type ChangeThatStays,
+  type ConnectorContract,
   type DeliverResourceEventResult,
   type FeedbackRetraction,
   type FeedbackSettings,

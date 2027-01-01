@@ -883,21 +883,26 @@ describe("CI telemetry built-in in-code authorization on observability.metric in
     );
   });
 
-  test.each([{ action: "createBound" }, { action: "getBound" }, { action: "removeBound" }])(
-    "refuses launcher-only action $action before calling any connector even for callers with wildcard grants",
-    async ({ action }) => {
-      const { owner: person, as, calls, reads } = await start(NAMED);
-      const request = { provider: "observability", resource: "metric", action, args: { id: "prod" } };
-      const expected = {
-        status: "refused",
-        reason: `Action ${action} is reserved for the compute launcher and cannot be called through connectors:on.`,
-      };
-      expect(await person.act("on", request)).toEqual(expected);
-      expect(await as(Option.some(deployJob)).act("on", request)).toEqual(expected);
-      expect(calls).toEqual([]);
-      expect(reads).toEqual([]);
-    },
-  );
+  test.each([
+    { action: "createBound" },
+    { action: "getBound" },
+    { action: "removeBound" },
+    { action: "createMachine" },
+    { action: "getMachine" },
+    { action: "destroyMachine" },
+    { action: "listMachines" },
+  ])("refuses launcher-only action $action before calling any connector even for callers with wildcard grants", async ({ action }) => {
+    const { owner: person, as, calls, reads } = await start(NAMED);
+    const request = { provider: "observability", resource: "metric", action, args: { id: "prod" } };
+    const expected = {
+      status: "refused",
+      reason: `Action ${action} is reserved for the compute launcher and cannot be called through connectors:on.`,
+    };
+    expect(await person.act("on", request)).toEqual(expected);
+    expect(await as(Option.some(deployJob)).act("on", request)).toEqual(expected);
+    expect(calls).toEqual([]);
+    expect(reads).toEqual([]);
+  });
 });
 
 describe("what a job's call reads of the accounts of the connector it runs on", () => {

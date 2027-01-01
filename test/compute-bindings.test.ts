@@ -264,6 +264,7 @@ const installation = {
   organization,
   mount,
   maybeWorkerScopedPool: Option.some("jive-compute-test"),
+  connector: { contract: "bound" as const },
   module: "computeLauncher",
   workerModule: "workers",
   components,

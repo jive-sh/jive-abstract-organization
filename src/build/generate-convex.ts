@@ -1,4 +1,4 @@
-import { Formatter, Option } from "effect";
+import { Array as Arr, Formatter, Option } from "effect";
 import type {
   OrganizationComputeConfig,
   OrganizationDependenciesConfig,
@@ -794,27 +794,52 @@ const renderWorkflowComments = (): string =>
     "",
   ].join("\n");
 
-const renderComputeLauncher = (compute: OrganizationComputeConfig): string =>
-  [
+const renderComputeLauncher = (spec: BuildOrganizationSpec, compute: OrganizationComputeConfig): string => {
+  const packageName = Option.match(
+    Arr.findFirst(spec.connectors, (conn) => conn.mount === compute.mount),
+    {
+      onNone: () => `jive-connector-${compute.system}`,
+      onSome: (conn) => conn.packageName,
+    },
+  );
+  return [
     HEADER,
     'import { componentsGeneric } from "convex/server";',
     'import { Option } from "effect";',
-    'import { computeLauncherFunctions } from "jive-abstract-organization/app/index.js";',
+    'import { computeConnectorContract, computeLauncherFunctions } from "jive-abstract-organization/app/index.js";',
+    `import computeConnectorManifest from ${JSON.stringify(`${packageName}/package.json`)};`,
     'import { connectors, organization } from "./installed";',
     'import { workflows } from "./installedWorkflows";',
     "",
-    "export const { prepare, wake, launch, worker, claim, settle, launched, renew, waiting, readback } = computeLauncherFunctions({",
+    "export const {",
+    "  prepare,",
+    "  wake,",
+    "  launch,",
+    "  worker,",
+    "  claim,",
+    "  settle,",
+    "  launched,",
+    "  renew,",
+    "  waiting,",
+    "  reportTaken,",
+    "  report,",
+    "  removed,",
+    "  sweep,",
+    "  readback,",
+    "} = computeLauncherFunctions({",
     `  maybeWorkerScopedPool: ${renderOptionString(compute.maybeWorkerScopedPool)},`,
     "  organization,",
     '  module: "computeLauncher",',
     `  mount: ${JSON.stringify(compute.mount)},`,
     '  workerModule: "workers",',
+    `  connector: computeConnectorContract({ manifest: computeConnectorManifest, system: ${JSON.stringify(compute.system)} }),`,
     "  workflows,",
     "  connectors: { organization, installed: connectors },",
     "  components: componentsGeneric(),",
     "});",
     "",
   ].join("\n");
+};
 
 const renderRepositoryAccounts = (repoAccounts: OrganizationRepositoryAccountsConfig): string =>
   [
@@ -946,6 +971,7 @@ const renderHttp = (spec: BuildOrganizationSpec): string => {
       `  mount: ${JSON.stringify(compute.mount)},`,
       `  system: ${JSON.stringify(compute.system)},`,
       "  components,",
+      '  launcherModule: "computeLauncher",',
       "});",
       'http.route({ path: compute.workerReportPath, method: "POST", handler: compute.workerReport });',
     );
@@ -1046,7 +1072,7 @@ export const generateConvexApp = (spec: BuildOrganizationSpec): ReadonlyArray<Ge
     emit("workflowComments", renderWorkflowComments());
   }
   if (Option.isSome(spec.maybeCompute) && spec.maybeCompute.value.launcher) {
-    emit("computeLauncher", renderComputeLauncher(spec.maybeCompute.value));
+    emit("computeLauncher", renderComputeLauncher(spec, spec.maybeCompute.value));
   }
   if (Option.isSome(spec.maybeRepositoryAccounts)) {
     emit("repositoryAccounts", renderRepositoryAccounts(spec.maybeRepositoryAccounts.value));

@@ -245,7 +245,7 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/http.ts")).toContain('import { installExtraHttp } from "./extraHttp";');
     expect(contentOf(files, "convex/http.ts")).toContain("installExtraHttp(http);");
     expect(contentOf(files, "convex/http.ts")).toContain(
-      'const compute = computeFunctions({\n  mount: "computeDigitalOcean",\n  system: "digitalocean",\n  components,\n});',
+      'const compute = computeFunctions({\n  mount: "computeDigitalOcean",\n  system: "digitalocean",\n  components,\n  launcherModule: "computeLauncher",\n});',
     );
     expect(contentOf(files, "convex/http.ts")).toContain("compute.workerReportPath");
     expect(contentOf(files, "convex/http.ts")).toContain("...organizationAuthz(organizationDefinition.authzPolicy),");
@@ -269,14 +269,48 @@ describe("generateConvexApp", () => {
     expect(files.has("convex/http.ts")).toBe(true);
   });
 
-  test("emits a launcher that also exports renew, waiting, and readback", () => {
+  test("emits a launcher exporting renew, waiting, 8.0.0 machine-lifecycle internals, readback, and manifest-derived contract", () => {
     const files = fileMap({
       ...baseSpec(),
-      maybeCompute: Option.some({ ...ORGANIZATION_COMPUTE_DEFAULTS, mount: "computeDigitalOcean", system: "digitalocean", launcher: true }),
+      connectors: [
+        ...baseSpec().connectors,
+        {
+          mount: "computeCustom",
+          packageName: "@acme/jive-connector-cloud",
+          maybeIdentityExport: Option.some("cloudIdentity"),
+          identityJson: "{}",
+          requestedResources: true,
+          modelGroups: false,
+          movesFromJson: "[]",
+          componentEnv: {},
+        },
+      ],
+      maybeCompute: Option.some({ ...ORGANIZATION_COMPUTE_DEFAULTS, mount: "computeCustom", system: "cloud", launcher: true }),
     });
-    expect(contentOf(files, "convex/computeLauncher.ts")).toContain(
-      "export const { prepare, wake, launch, worker, claim, settle, launched, renew, waiting, readback } = computeLauncherFunctions({",
+    const launcher = contentOf(files, "convex/computeLauncher.ts");
+    expect(launcher).toContain('import { computeConnectorContract, computeLauncherFunctions } from "jive-abstract-organization/app/index.js";');
+    expect(launcher).toContain('import computeConnectorManifest from "@acme/jive-connector-cloud/package.json";');
+    expect(launcher).toContain(
+      [
+        "export const {",
+        "  prepare,",
+        "  wake,",
+        "  launch,",
+        "  worker,",
+        "  claim,",
+        "  settle,",
+        "  launched,",
+        "  renew,",
+        "  waiting,",
+        "  reportTaken,",
+        "  report,",
+        "  removed,",
+        "  sweep,",
+        "  readback,",
+        "} = computeLauncherFunctions({",
+      ].join("\n"),
     );
+    expect(launcher).toContain('  connector: computeConnectorContract({ manifest: computeConnectorManifest, system: "cloud" }),');
   });
 
   test("omits computeLauncher when compute does not enable a launcher", () => {

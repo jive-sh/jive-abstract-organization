@@ -426,6 +426,7 @@ const startServer = (input: {
     mount: "computeDigitalOcean",
     system: "digitalocean",
     components: componentsGeneric(),
+    launcherModule: "computeLauncher",
   });
   const http = httpRouter();
   http.route({ path: compute.workerReportPath, method: "POST", handler: compute.workerReport });
@@ -1203,7 +1204,7 @@ describe("a job's credential", () => {
 
 describe("compute", () => {
   test("is never over a connector the app doesn't mount", () => {
-    expect(() => computeFunctions({ mount: "computeDigitalOcean", system: "digitalocean", components: {} })).toThrow(
+    expect(() => computeFunctions({ mount: "computeDigitalOcean", system: "digitalocean", components: {}, launcherModule: "computeLauncher" })).toThrow(
       "the compute connector computeDigitalOcean has no component",
     );
   });
