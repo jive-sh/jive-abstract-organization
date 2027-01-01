@@ -113,6 +113,7 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/connectors.ts")).toContain("  pollSetupStep,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  previewDisconnect,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  executeDisconnect,");
+    expect(contentOf(files, "convex/connectors.ts")).toContain("  resolveGitAuthor,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  _disconnectState,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("declaredResources: organizationDefinition.resources");
     expect(contentOf(files, "convex/connectors.ts")).toContain("...organizationAuthz(organizationDefinition.authzPolicy)");

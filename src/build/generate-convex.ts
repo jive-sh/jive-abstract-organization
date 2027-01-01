@@ -354,6 +354,7 @@ const renderConnectors = (spec: BuildOrganizationSpec): string => {
     "previewDisconnect",
     "executeDisconnect",
     "on",
+    "resolveGitAuthor",
     "setProviderDefault",
     "clearProviderDefault",
     "setBinding",

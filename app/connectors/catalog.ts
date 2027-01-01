@@ -36,6 +36,7 @@ export const discoveredConnectionValidator = v.object({
   account: v.object({ id: v.string(), name: v.string() }),
   expiresAt: v.union(v.number(), v.null()),
   enabled: v.array(requestedResourceValidator),
+  enabledRestricted: v.optional(v.boolean()),
   usedBy: v.array(v.string()),
 });
 export type DiscoveredConnection = Infer<typeof discoveredConnectionValidator>;
@@ -68,6 +69,7 @@ const AttachedAccount = Schema.Struct({
   ...ListedConnection.fields,
   account: Schema.Struct({ id: Schema.String, name: Schema.String }),
   expiresAt: Schema.OptionFromOptionalNullOr(Schema.Number),
+  reach: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
 });
 
 const Strings = Schema.mutable(Schema.Array(Schema.String));
@@ -209,6 +211,8 @@ export interface ActiveConnection extends NamedConnection {
   readonly maybeProviders: Option.Option<ReadonlyArray<ConnectorProviderSchema>>;
   /** Enabled `(provider, resourceType)` pairs reported by `connection.forOrganization`, or none if unrestricted. */
   readonly maybeEnabledResources: Option.Option<ReadonlyArray<{ readonly provider: string; readonly resourceType: string }>>;
+  /** Reach entries reported by `connection.forOrganization`, or none when the connector does not report reach. */
+  readonly maybeReach: Option.Option<ReadonlyArray<string>>;
 }
 
 /** The installed connectors, the organization's connections to them, and the one each provider is reached through by default. */
@@ -377,16 +381,17 @@ export const readCatalog = async (
         })),
       })),
     );
-    const connections = attached.map(({ connection, account, method, expiresAt, resources }) => {
+    const connections = attached.map(({ connection, account, method, expiresAt, resources, reach }) => {
       const named = nameConnection(connector, connection);
       const enabled = [...Option.getOrElse(resources, () => [])];
+      const enabledRestricted = Option.isSome(resources);
       const maybeCanonicalId = canonicalConnectionIdOf({
         options: connectOptions,
         maybeMethod: method,
         maybeVendorId: Option.some(account.id),
         fallbackVendorId: account.name,
       });
-      active.push({ ...named, types, maybeProviders, maybeEnabledResources: resources });
+      active.push({ ...named, types, maybeProviders, maybeEnabledResources: resources, maybeReach: reach });
       usageTargets.push({
         mount,
         connectionId: named.connectionId,
@@ -404,6 +409,7 @@ export const readCatalog = async (
         ...Record.getSomes({ method }),
         ...encodeExpiry({ expiresAt }),
         enabled,
+        enabledRestricted,
       };
     });
     rawConnectors.push({
