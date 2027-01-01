@@ -187,6 +187,8 @@ export const onFunction = (
     if (Option.isSome(maybeWorkflow) && who.caller.kind !== "person")
       return refused(who.caller.kind === "worker" ? "Cloud machines may not specify a workflow scope." : "CI jobs may not specify a workflow scope.");
     if (Option.exists(maybeWorkflow, ({ length }) => length === 0 || length > 200)) return refused("Expected a valid workflow name.");
+    if (Option.isSome(request.maybeTwoFactorApprovalId) && who.caller.kind !== "person")
+      return refused("Two-factor approval IDs may only be supplied by a signed-in person.");
 
     const startedAt = Date.now();
     let connectorSystem = "";
@@ -303,7 +305,7 @@ export const onFunction = (
       if (authzDecision.status === "refused") return await finishRefusedOn(authzDecision.reason);
       callerHolder = authzDecision.matchedBy;
       // TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
-      if (who.caller.kind === "person" && Option.isSome(input.maybeTwoFactor)) {
+      if (who.caller.kind === "person" && (Option.isSome(input.maybeTwoFactor) || Option.isSome(request.maybeTwoFactorApprovalId))) {
         const gate = await enforceKnownActionTwoFactor(ctx, {
           settings: input,
           actor: "human",

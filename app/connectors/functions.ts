@@ -189,6 +189,9 @@ export const connectorFunctions = (
       credential: args.credential,
     });
     if (who.status !== "allowed") return refused(who.reason);
+    if (Option.isSome(args.maybeTwoFactorApprovalId) && who.caller.kind !== "person") {
+      return refused("Two-factor approval IDs may only be supplied by a signed-in person.");
+    }
     const target = await resourceFunctionOf({
       findAddress: () => findOwnConnection(ctx, args.connection),
       components,
@@ -235,7 +238,7 @@ export const connectorFunctions = (
     });
     if (authzDecision.status === "refused") return refused(authzDecision.reason);
     // TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
-    if (who.caller.kind === "person" && Option.isSome(input.maybeTwoFactor)) {
+    if (who.caller.kind === "person" && (Option.isSome(input.maybeTwoFactor) || Option.isSome(args.maybeTwoFactorApprovalId))) {
       const gate = await enforceKnownActionTwoFactor(ctx, {
         settings: input,
         actor: "human",

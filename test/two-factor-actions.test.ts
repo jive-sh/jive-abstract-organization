@@ -6,6 +6,7 @@ import {
   resourceTables,
   spendingLimitTables,
   workflowAdmissionTables,
+  workflowHolder,
   type WorkflowGraph,
 } from "@jive-sh/workflow-platform";
 import {
@@ -16,9 +17,11 @@ import {
   makeFunctionReference,
   mutationGeneric,
   queryGeneric,
+  type ActionBuilder,
   type DataModelFromSchemaDefinition,
   type DefaultFunctionArgs,
   type FunctionVisibility,
+  type GenericDataModel,
   type MutationBuilder,
   type QueryBuilder,
   type RegisteredAction,
@@ -37,10 +40,14 @@ import {
   CONNECTOR_DEFAULTS,
   DEFAULT_TWO_FACTOR_WEBAUTHN_ORIGIN,
   DEFAULT_TWO_FACTOR_WEBAUTHN_RP_ID,
+  GITHUB_OWNER_ID_VARIABLE,
   ORGANIZATION_DEFAULTS,
   REQUIRE_2FA_DEFAULTS,
   RESOURCE_METADATA_DEFAULTS,
+  SESSION_SYNC_SECRET_VARIABLE,
+  SHARED_PIPELINE_WORKFLOW_REF,
   TEAM_DEFAULTS,
+  TWO_FACTOR_DEFAULTS,
   TWO_FACTOR_FUNCTIONS_DEFAULTS,
   androidOriginOfFingerprint,
   canonicalTwoFactorJson,
@@ -55,12 +62,14 @@ import {
   deriveOrgSessionToken,
   deriveOrgSessionTokenHash,
   encodeCoseEc2P256Key,
+  enforceResolvedActionTwoFactor,
   hashActionArgs,
   hashTwoFactorActionArgs,
   humanizeActionLabel,
   humanizeResourceTypeLabel,
   humanizeTargetLabel,
   hydrateOrganizationDefinition,
+  mintCiSessionToken,
   orgPermissions,
   organizationAuthz,
   rawP256SignatureToDer,
@@ -88,7 +97,9 @@ import {
   type VerifyTwoFactorProof,
   type WebAuthnAssertionPayload,
 } from "../app/index";
+import { DEFAULT_BRANCH_REF } from "../app/ci-gate/claims";
 import { componentFunction } from "../app/connectors/component-function";
+import { getWorkerSessionToken } from "../app/session-sync/crypto";
 import { generateConvexApp, type BuildOrganizationSpec } from "../src/build/generate-convex";
 import { hashTwoFactorActionArgs as rootHashTwoFactorActionArgs } from "../src/index";
 import { NULL } from "./callers";
@@ -4333,5 +4344,1011 @@ describe("submittedArgsHash and hashTwoFactorActionArgs dual argument digest bin
         verificationProof: "{}",
       }),
     ).rejects.toThrow(/TwoFactorVerificationFailed/);
+  });
+});
+
+describe("fail-closed explicit twoFactorApprovalId verification and consumption across policy changes", () => {
+  const probeAction: ActionBuilder<GenericDataModel, "public"> = actionGeneric;
+
+  const makePolicyChangeServer = async (options: { readonly mountTwoFactor: boolean }) => {
+    const executedCalls: Array<RecordedConnectorCall> = [];
+    const activeOrgDef = createOrganization({
+      ...ORGANIZATION_DEFAULTS,
+      name: ORGANIZATION,
+      connectors: [github],
+      workflows: [reviewWorkflow],
+      resources: [coreRepos],
+      teams: [engineering],
+      twoFactor: require2FA({
+        ...REQUIRE_2FA_DEFAULTS,
+        human: [git.permissions.repository["write-source"](apiRepo)],
+        agent: [git.permissions.repository["write-source"](apiRepo)],
+      }),
+    });
+    const narrowedOrgDef = createOrganization({
+      ...ORGANIZATION_DEFAULTS,
+      name: ORGANIZATION,
+      connectors: [github],
+      workflows: [reviewWorkflow],
+      resources: [coreRepos],
+      teams: [engineering],
+      twoFactor: require2FA({
+        ...REQUIRE_2FA_DEFAULTS,
+        human: [git.permissions.repository["write-source"](webRepo)],
+        agent: [git.permissions.repository["write-source"](webRepo)],
+      }),
+    });
+
+    const teamsApi = teamFunctions({ organization: activeOrgDef });
+    const sessionSyncApi = sessionSyncFunctions({ organization: ORGANIZATION });
+    const twoFactorApi = twoFactorFunctions({
+      ...TWO_FACTOR_FUNCTIONS_DEFAULTS,
+      organization: ORGANIZATION,
+      policy: activeOrgDef.twoFactorPolicy,
+      teams: teamAuth(activeOrgDef.policy),
+    });
+    const sharedConnectorInput = {
+      ...CONNECTOR_DEFAULTS,
+      ...organizationAuthz(activeOrgDef.authzPolicy),
+      organization: ORGANIZATION,
+      installed: [github],
+      declaredResources: activeOrgDef.resources,
+      workflows: activeOrgDef.workflows,
+      components: componentsGeneric(),
+    };
+    const connectorsActiveApi = connectorFunctions({
+      ...sharedConnectorInput,
+      ...twoFactorAuth(activeOrgDef.twoFactorPolicy),
+      module: "connectors",
+    });
+    const connectorsNarrowedApi = connectorFunctions({
+      ...sharedConnectorInput,
+      ...twoFactorAuth(narrowedOrgDef.twoFactorPolicy),
+      module: "connectorsNarrowed",
+    });
+    const connectorsDisabledApi = connectorFunctions({
+      ...sharedConnectorInput,
+      ...TWO_FACTOR_DEFAULTS,
+      module: "connectorsDisabled",
+    });
+    const sharedWorkflowInput = {
+      workflowNames: ["review"],
+      workflows: [reviewWorkflow],
+      components: componentsGeneric(),
+      connectors: { organization: ORGANIZATION, installed: [github] },
+      workerModelResources: {},
+      otherUses: [],
+    };
+    const workflowsActiveApi = workflowFunctions(
+      sharedWorkflowInput,
+      teamAuth(activeOrgDef.policy),
+      twoFactorAuth(activeOrgDef.twoFactorPolicy),
+      organizationAuthz(activeOrgDef.authzPolicy),
+    );
+    const workflowsNarrowedApi = workflowFunctions(
+      sharedWorkflowInput,
+      teamAuth(narrowedOrgDef.policy),
+      twoFactorAuth(narrowedOrgDef.twoFactorPolicy),
+      organizationAuthz(narrowedOrgDef.authzPolicy),
+    );
+    const workflowsDisabledApi = workflowFunctions(
+      sharedWorkflowInput,
+      teamAuth(activeOrgDef.policy),
+      TWO_FACTOR_DEFAULTS,
+      organizationAuthz(activeOrgDef.authzPolicy),
+    );
+    const probeApi = {
+      checkUnresolved: probeAction({
+        args: { approvalId: v.string() },
+        handler: async (ctx, args) =>
+          await enforceResolvedActionTwoFactor(ctx, {
+            settings: TWO_FACTOR_DEFAULTS,
+            components: componentsGeneric(),
+            actor: "agent",
+            requestedBy: "workflow:review",
+            connectorMount: "unknownMount",
+            maybeConnectionId: Option.none(),
+            module: "unknownModule",
+            functionName: "unknownAction",
+            instance: "acme/api",
+            actionArgs: {},
+            maybeSubmittedActionArgs: Option.none(),
+            maybeProvider: Option.none(),
+            maybeResourceType: Option.none(),
+            maybeDeviceId: Option.none(),
+            maybeDeviceName: Option.none(),
+            maybeWorkflow: Option.some("review"),
+            maybeStep: Option.some("write"),
+            maybeRun: Option.some("r1"),
+            maybeApprovalId: Option.some(args.approvalId),
+          }),
+      }),
+    };
+
+    const schema = defineSchema({
+      ...teamTables,
+      ...twoFactorTables,
+      ...sessionSyncTables,
+      ...connectorCliTables,
+      ...resourceTables,
+      ...computeLauncherTables,
+      ...spendingLimitTables,
+      ...workflowAdmissionTables,
+    });
+
+    const baseModules = {
+      "./convex/_generated/api.ts": async () => ({}),
+      "./convex/schema.ts": async () => ({ default: schema }),
+      "./convex/sessionSync.ts": async () => sessionSyncApi,
+      "./convex/teams.ts": async () => teamsApi,
+      "./convex/connectors.ts": async () => connectorsActiveApi,
+      "./convex/connectorsNarrowed.ts": async () => connectorsNarrowedApi,
+      "./convex/connectorsDisabled.ts": async () => connectorsDisabledApi,
+      "./convex/workflows.ts": async () => workflowsActiveApi,
+      "./convex/workflowsNarrowed.ts": async () => workflowsNarrowedApi,
+      "./convex/workflowsDisabled.ts": async () => workflowsDisabledApi,
+      "./convex/twoFactorProbe.ts": async () => probeApi,
+    };
+
+    const t = convexTest(schema, options.mountTwoFactor ? { ...baseModules, "./convex/twoFactor.ts": async () => twoFactorApi } : baseModules);
+
+    t.registerComponent("github", githubSchema, {
+      "./component/_generated/api.ts": async () => ({}),
+      "./component/schema.ts": async () => ({ default: githubSchema }),
+      "./component/connection.ts": async () => ({
+        types: fakeQuery({
+          args: {},
+          handler: async () => [{ provider: "git-host", type: "repository", permissions: ["read", "provision", "administer", "write-source"] }],
+        }),
+        schema: fakeQuery({
+          args: {},
+          handler: async () => [
+            {
+              provider: "git-host",
+              resourceTypes: [
+                {
+                  name: "repository",
+                  module: "repositories",
+                  label: "Repositories",
+                  description: "Git repositories",
+                  permissions: ["read", "provision", "administer", "write-source"],
+                  requires: { create: "provision", get: "read", list: "read", update: "administer", remove: "administer" },
+                  spec: {},
+                  resource: {},
+                  changes: {},
+                  parent: {},
+                  idParts: ["organization", "repository"],
+                  operations: [{ name: "commitSource", requires: "write-source", idArguments: [], args: {}, returns: {} }],
+                },
+              ],
+            },
+          ],
+        }),
+        forOrganization: fakeQuery({
+          args: { organization: v.string() },
+          handler: async (ctx, { organization }) => {
+            const rows = await ctx.db
+              .query("connections")
+              .withIndex("by_organization", (q) => q.eq("organization", organization))
+              .take(256);
+            return rows.map((row) => ({
+              connection: row._id,
+              account: { id: row.accountId, name: row.accountName },
+              ...encodeNullExpiresAt({ expiresAt: Option.none() }),
+            }));
+          },
+        }),
+        seed: fakeMutation({
+          args: { organization: v.string(), accountId: v.string(), accountName: v.string() },
+          handler: async (ctx, args) => await ctx.db.insert("connections", args),
+        }),
+      }),
+      "./component/repositories.ts": async () => ({
+        commitSource: actionGeneric((_ctx, args: Readonly<Record<string, unknown>>) => {
+          executedCalls.push({ fn: "repositories.commitSource", args });
+          return { status: "committed", id: String(args["id"]) };
+        }),
+      }),
+    });
+
+    t.registerComponent("review", defineSchema({}), {
+      "./review/_generated/api.ts": async () => ({}),
+      "./review/workflows.ts": async () => ({
+        get: queryGeneric(() => ({
+          graph: reviewGraph,
+          version: "v1",
+          budgets: { agents: 1, cpu: 1 },
+          package: { name: "review-workflow", version: "1.0.0" },
+        })),
+      }),
+      "./review/worker.ts": async () => ({
+        runOf: queryGeneric((_ctx, args: Readonly<Record<string, unknown>>) =>
+          args["run"] === "r1" ? { run: "r1", status: "running", workflow: "review", step: "write" } : NULL,
+        ),
+      }),
+    });
+
+    const connA = Schema.decodeUnknownSync(Schema.String)(
+      await t.run(
+        async (ctx) =>
+          await ctx.runMutation(componentFunction<"mutation">(componentsGeneric(), { mount: "github", module: "connection", name: "seed" }), {
+            organization: ORGANIZATION,
+            accountId: "gh-1",
+            accountName: "acme-primary-bot",
+          }),
+      ),
+    );
+    const connB = Schema.decodeUnknownSync(Schema.String)(
+      await t.run(
+        async (ctx) =>
+          await ctx.runMutation(componentFunction<"mutation">(componentsGeneric(), { mount: "github", module: "connection", name: "seed" }), {
+            organization: ORGANIZATION,
+            accountId: "gh-2",
+            accountName: "acme-secondary-bot",
+          }),
+      ),
+    );
+    const fullConnA = `github:${connA}`;
+    const fullConnB = `github:${connB}`;
+
+    await t.run(async ({ db }) => {
+      await db.insert("connectorConnectionAliases", {
+        organization: ORGANIZATION,
+        connector: "github",
+        mount: "github",
+        alias: "primary",
+        connectionId: fullConnA,
+        createdAt: 0,
+      });
+      await db.insert("connectorConnectionAliases", {
+        organization: ORGANIZATION,
+        connector: "github",
+        mount: "github",
+        alias: "secondary",
+        connectionId: fullConnB,
+        createdAt: 0,
+      });
+      await db.insert("connectorProviderDefaults", {
+        organization: ORGANIZATION,
+        provider: "git-host",
+        connectionId: fullConnA,
+        updatedAt: 1,
+      });
+      await db.insert("resourceBindings", {
+        workflow: "review",
+        resource: "code",
+        provider: "git-host",
+        type: "repository",
+        connection: fullConnA,
+        instance: "acme/api",
+        immutableId: "11",
+      });
+    });
+
+    const fns = {
+      sessionSync: { applyEvent: mutationOf("sessionSync:_applyEvent", sessionSyncApi._applyEvent) },
+      teams: {
+        bootstrapAdmin: mutationOf("teams:bootstrapAdmin", teamsApi.bootstrapAdmin),
+        setMemberTeams: mutationOf("teams:setMemberTeams", teamsApi.setMemberTeams),
+      },
+      twoFactor: {
+        getChallenge: queryOf("twoFactor:getChallenge", twoFactorApi.getChallenge),
+        approve: actionOf("twoFactor:approve", twoFactorApi.approve),
+        deny: mutationOf("twoFactor:deny", twoFactorApi.deny),
+      },
+      connectors: {
+        on: actionOf("connectors:on", connectorsActiveApi.on),
+        call: actionOf("connectors:call", connectorsActiveApi.call),
+      },
+      connectorsNarrowed: {
+        on: actionOf("connectorsNarrowed:on", connectorsNarrowedApi.on),
+        call: actionOf("connectorsNarrowed:call", connectorsNarrowedApi.call),
+      },
+      connectorsDisabled: {
+        on: actionOf("connectorsDisabled:on", connectorsDisabledApi.on),
+        call: actionOf("connectorsDisabled:call", connectorsDisabledApi.call),
+      },
+      workflows: {
+        callResource: actionOf("workflows:callResource", workflowsActiveApi.callResource),
+      },
+      workflowsNarrowed: {
+        callResource: actionOf("workflowsNarrowed:callResource", workflowsNarrowedApi.callResource),
+      },
+      workflowsDisabled: {
+        callResource: actionOf("workflowsDisabled:callResource", workflowsDisabledApi.callResource),
+      },
+      probe: {
+        checkUnresolved: actionOf("twoFactorProbe:checkUnresolved", probeApi.checkUnresolved),
+      },
+    };
+
+    const ownerToken = await seedSyncedSession(t.run.bind(t), {
+      ...SEED_SYNCED_SESSION_DEFAULTS,
+      organization: ORGANIZATION,
+      accountId: "acct-owner",
+    });
+    const aliceToken = await seedSyncedSession(t.run.bind(t), {
+      ...SEED_SYNCED_SESSION_DEFAULTS,
+      organization: ORGANIZATION,
+      accountId: "acct-alice",
+    });
+    const ownerPasskey = await createTestPasskey();
+    const alicePasskey = await createTestPasskey();
+    const now = Date.now();
+    await t.mutation(fns.sessionSync.applyEvent, {
+      seq: 1,
+      sentAt: now,
+      event: { kind: "syncPasskeys", accountId: "acct-owner", passkeys: [{ credentialId: ownerPasskey.credentialId, publicKey: ownerPasskey.publicKeyCose }] },
+    });
+    await t.mutation(fns.sessionSync.applyEvent, {
+      seq: 2,
+      sentAt: now,
+      event: { kind: "syncPasskeys", accountId: "acct-alice", passkeys: [{ credentialId: alicePasskey.credentialId, publicKey: alicePasskey.publicKeyCose }] },
+    });
+    await t.mutation(fns.teams.bootstrapAdmin, { account: "acct-owner" });
+    await t.mutation(fns.teams.setMemberTeams, { account: "acct-alice", teams: ["engineering"], sessionToken: ownerToken });
+
+    const approveChallenge = async (challengeId: string, passkey: TestPasskey, sessionToken: string) => {
+      const fetched = await t.query(fns.twoFactor.getChallenge, { challengeId, sessionToken });
+      if (fetched.status !== "found") throw new Error("Expected challenge to be found");
+      const assertion = await signTestWebAuthnAssertion({
+        ...SIGN_ASSERTION_DEFAULTS,
+        passkey,
+        challenge: fetched.challenge.webAuthnChallenge,
+      });
+      return await t.action(fns.twoFactor.approve, {
+        challengeId,
+        verification: { method: "passkey", assertion },
+        sessionToken,
+      });
+    };
+
+    const readChallengeRow = async (challengeId: string) =>
+      await t.run(async ({ db }) =>
+        Option.fromNullOr(
+          await db
+            .query("twoFactorChallenges")
+            .withIndex("by_org_challenge", (q) => q.eq("organization", ORGANIZATION).eq("challengeId", challengeId))
+            .first(),
+        ),
+      );
+
+    return {
+      t,
+      fns,
+      executedCalls,
+      fullConnA,
+      fullConnB,
+      ownerToken,
+      aliceToken,
+      ownerPasskey,
+      alicePasskey,
+      approveChallenge,
+      readChallengeRow,
+    };
+  };
+
+  test("verifies and consumes explicit twoFactorApprovalId after policy narrows across all three entrypoints and refuses replay", async () => {
+    const { t, fns, executedCalls, fullConnA, ownerToken, aliceToken, ownerPasskey, alicePasskey, approveChallenge, readChallengeRow } =
+      await makePolicyChangeServer({ mountTwoFactor: true });
+
+    // 1. connectors:on: challenge created & approved under active rule -> policy narrows to webRepo -> explicit approval is verified, consumed, and single-use.
+    const onArgs = { id: "acme/api", ...COMMIT_ARGS, title: "Policy-narrowed connectors:on" };
+    const challengeOn = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        args: onArgs,
+        sessionToken: aliceToken,
+      }),
+    );
+    await approveChallenge(challengeOn.challengeId, alicePasskey, aliceToken);
+
+    const allowedOn = await t.action(fns.connectorsNarrowed.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      args: onArgs,
+      twoFactorApprovalId: challengeOn.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(allowedOn.status).toBe("answered");
+    expect(executedCalls).toHaveLength(1);
+    const maybeConsumedOn = await readChallengeRow(challengeOn.challengeId);
+    expect(Option.map(maybeConsumedOn, (row) => row.status)).toEqual(Option.some("consumed"));
+    expect(Option.isSome(Option.flatMap(maybeConsumedOn, (row) => Option.fromUndefinedOr(row.consumedAt)))).toBe(true);
+
+    const replayOn = await t.action(fns.connectorsNarrowed.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      args: onArgs,
+      twoFactorApprovalId: challengeOn.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(replayOn).reason).toContain("already been used");
+    expect(executedCalls).toHaveLength(1);
+
+    // 2. connectors:call: same lifecycle across policy narrowing.
+    const callArgs = { id: "acme/api", ...COMMIT_ARGS, title: "Policy-narrowed connectors:call" };
+    const challengeCall = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.call, {
+        connection: fullConnA,
+        module: "repositories",
+        function: "commitSource",
+        args: callArgs,
+        sessionToken: aliceToken,
+      }),
+    );
+    await approveChallenge(challengeCall.challengeId, alicePasskey, aliceToken);
+
+    const allowedCall = await t.action(fns.connectorsNarrowed.call, {
+      connection: fullConnA,
+      module: "repositories",
+      function: "commitSource",
+      args: callArgs,
+      twoFactorApprovalId: challengeCall.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(allowedCall).toEqual({ status: "committed", id: "acme/api" });
+    expect(executedCalls).toHaveLength(2);
+    const maybeConsumedCall = await readChallengeRow(challengeCall.challengeId);
+    expect(Option.map(maybeConsumedCall, (row) => row.status)).toEqual(Option.some("consumed"));
+    expect(Option.isSome(Option.flatMap(maybeConsumedCall, (row) => Option.fromUndefinedOr(row.consumedAt)))).toBe(true);
+
+    const replayCall = await t.action(fns.connectorsNarrowed.call, {
+      connection: fullConnA,
+      module: "repositories",
+      function: "commitSource",
+      args: callArgs,
+      twoFactorApprovalId: challengeCall.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(replayCall).reason).toContain("already been used");
+    expect(executedCalls).toHaveLength(2);
+
+    // 3. workflows:callResource: same lifecycle across policy narrowing.
+    const wfArgs = { ...COMMIT_ARGS, title: "Policy-narrowed workflows:callResource" };
+    const challengeWf = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.workflows.callResource, {
+        workflow: "review",
+        step: "write",
+        run: "r1",
+        resource: "code",
+        module: "repositories",
+        function: "commitSource",
+        args: wfArgs,
+      }),
+    );
+    await approveChallenge(challengeWf.challengeId, ownerPasskey, ownerToken);
+
+    const allowedWf = await t.action(fns.workflowsNarrowed.callResource, {
+      workflow: "review",
+      step: "write",
+      run: "r1",
+      resource: "code",
+      module: "repositories",
+      function: "commitSource",
+      args: wfArgs,
+      twoFactorApprovalId: challengeWf.challengeId,
+    });
+    expect(allowedWf).toEqual({ status: "committed", id: "11" });
+    expect(executedCalls).toHaveLength(3);
+    const maybeConsumedWf = await readChallengeRow(challengeWf.challengeId);
+    expect(Option.map(maybeConsumedWf, (row) => row.status)).toEqual(Option.some("consumed"));
+    expect(Option.isSome(Option.flatMap(maybeConsumedWf, (row) => Option.fromUndefinedOr(row.consumedAt)))).toBe(true);
+
+    const replayWf = await t.action(fns.workflowsNarrowed.callResource, {
+      workflow: "review",
+      step: "write",
+      run: "r1",
+      resource: "code",
+      module: "repositories",
+      function: "commitSource",
+      args: wfArgs,
+      twoFactorApprovalId: challengeWf.challengeId,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(replayWf).reason).toContain("already been used");
+    expect(executedCalls).toHaveLength(3);
+
+    // 4. Calls WITHOUT twoFactorApprovalId under the narrowed policy execute normally.
+    const plainOn = await t.action(fns.connectorsNarrowed.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      args: onArgs,
+      sessionToken: aliceToken,
+    });
+    expect(plainOn.status).toBe("answered");
+
+    const plainCall = await t.action(fns.connectorsNarrowed.call, {
+      connection: fullConnA,
+      module: "repositories",
+      function: "commitSource",
+      args: callArgs,
+      sessionToken: aliceToken,
+    });
+    expect(plainCall).toEqual({ status: "committed", id: "acme/api" });
+
+    const plainWf = await t.action(fns.workflowsNarrowed.callResource, {
+      workflow: "review",
+      step: "write",
+      run: "r1",
+      resource: "code",
+      module: "repositories",
+      function: "commitSource",
+      args: wfArgs,
+    });
+    expect(plainWf).toEqual({ status: "committed", id: "11" });
+    expect(executedCalls).toHaveLength(6);
+  });
+
+  test("verifies and consumes explicit twoFactorApprovalId when policy is disabled and refuses invalid approvals with zero execution", async () => {
+    const { t, fns, executedCalls, fullConnA, fullConnB, ownerToken, aliceToken, ownerPasskey, alicePasskey, approveChallenge, readChallengeRow } =
+      await makePolicyChangeServer({ mountTwoFactor: true });
+
+    // 1. Valid approved challenges are still verified and consumed across all three entrypoints when maybeTwoFactor is Option.none().
+    const onArgs = { id: "acme/api", ...COMMIT_ARGS, title: "Disabled-policy valid on" };
+    const challengeOn = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        args: onArgs,
+        sessionToken: aliceToken,
+      }),
+    );
+    await approveChallenge(challengeOn.challengeId, alicePasskey, aliceToken);
+
+    const allowedOn = await t.action(fns.connectorsDisabled.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      args: onArgs,
+      twoFactorApprovalId: challengeOn.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(allowedOn.status).toBe("answered");
+    expect(Option.map(await readChallengeRow(challengeOn.challengeId), (row) => row.status)).toEqual(Option.some("consumed"));
+
+    const callArgs = { id: "acme/api", ...COMMIT_ARGS, title: "Disabled-policy valid call" };
+    const challengeCall = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.call, {
+        connection: fullConnA,
+        module: "repositories",
+        function: "commitSource",
+        args: callArgs,
+        sessionToken: aliceToken,
+      }),
+    );
+    await approveChallenge(challengeCall.challengeId, alicePasskey, aliceToken);
+
+    const allowedCall = await t.action(fns.connectorsDisabled.call, {
+      connection: fullConnA,
+      module: "repositories",
+      function: "commitSource",
+      args: callArgs,
+      twoFactorApprovalId: challengeCall.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(allowedCall).toEqual({ status: "committed", id: "acme/api" });
+    expect(Option.map(await readChallengeRow(challengeCall.challengeId), (row) => row.status)).toEqual(Option.some("consumed"));
+
+    const wfArgs = { ...COMMIT_ARGS, title: "Disabled-policy valid workflow" };
+    const challengeWf = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.workflows.callResource, {
+        workflow: "review",
+        step: "write",
+        run: "r1",
+        resource: "code",
+        module: "repositories",
+        function: "commitSource",
+        args: wfArgs,
+      }),
+    );
+    await approveChallenge(challengeWf.challengeId, ownerPasskey, ownerToken);
+
+    const allowedWf = await t.action(fns.workflowsDisabled.callResource, {
+      workflow: "review",
+      step: "write",
+      run: "r1",
+      resource: "code",
+      module: "repositories",
+      function: "commitSource",
+      args: wfArgs,
+      twoFactorApprovalId: challengeWf.challengeId,
+    });
+    expect(allowedWf).toEqual({ status: "committed", id: "11" });
+    expect(Option.map(await readChallengeRow(challengeWf.challengeId), (row) => row.status)).toEqual(Option.some("consumed"));
+    expect(executedCalls).toHaveLength(3);
+
+    // 2. Wrong-args and wrong-connection retries under disabled policy are refused with zero connector execution.
+    const mismatchArgs = { id: "acme/api", ...COMMIT_ARGS, title: "Disabled-policy mismatch base" };
+    const approvedMismatch = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        args: mismatchArgs,
+        sessionToken: aliceToken,
+      }),
+    );
+    await approveChallenge(approvedMismatch.challengeId, alicePasskey, aliceToken);
+
+    const wrongArgsOn = await t.action(fns.connectorsDisabled.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      args: { ...mismatchArgs, title: "Tampered args" },
+      twoFactorApprovalId: approvedMismatch.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(wrongArgsOn).reason).toContain("does not match this resource action");
+
+    const wrongConnOn = await t.action(fns.connectorsDisabled.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      connector: "github.secondary",
+      args: mismatchArgs,
+      twoFactorApprovalId: approvedMismatch.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(wrongConnOn).reason).toContain("does not match this resource action");
+
+    const wrongConnCall = await t.action(fns.connectorsDisabled.call, {
+      connection: fullConnB,
+      module: "repositories",
+      function: "commitSource",
+      args: mismatchArgs,
+      twoFactorApprovalId: approvedMismatch.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(wrongConnCall).reason).toContain("does not match this resource action");
+
+    // 3. Pending (unapproved) and denied challenges supplied explicitly are refused with zero execution.
+    const pendingArgs = { id: "acme/api", ...COMMIT_ARGS, title: "Disabled-policy pending human" };
+    const pendingHuman = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        args: pendingArgs,
+        sessionToken: aliceToken,
+      }),
+    );
+    const pendingOnRefused = await t.action(fns.connectorsDisabled.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      args: pendingArgs,
+      twoFactorApprovalId: pendingHuman.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(pendingOnRefused).reason).toContain("has not been approved");
+
+    const pendingCallRefused = await t.action(fns.connectorsDisabled.call, {
+      connection: fullConnA,
+      module: "repositories",
+      function: "commitSource",
+      args: pendingArgs,
+      twoFactorApprovalId: pendingHuman.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(pendingCallRefused).reason).toContain("has not been approved");
+
+    await t.mutation(fns.twoFactor.deny, { challengeId: pendingHuman.challengeId, sessionToken: aliceToken });
+    const deniedOnRefused = await t.action(fns.connectorsDisabled.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      args: pendingArgs,
+      twoFactorApprovalId: pendingHuman.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(deniedOnRefused).reason).toContain("was denied");
+
+    const pendingWfArgs = { ...COMMIT_ARGS, title: "Disabled-policy pending workflow" };
+    const pendingWf = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.workflows.callResource, {
+        workflow: "review",
+        step: "write",
+        run: "r1",
+        resource: "code",
+        module: "repositories",
+        function: "commitSource",
+        args: pendingWfArgs,
+      }),
+    );
+    const pendingWfRefused = await t.action(fns.workflowsDisabled.callResource, {
+      workflow: "review",
+      step: "write",
+      run: "r1",
+      resource: "code",
+      module: "repositories",
+      function: "commitSource",
+      args: pendingWfArgs,
+      twoFactorApprovalId: pendingWf.challengeId,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(pendingWfRefused).reason).toContain("has not been approved");
+
+    await t.mutation(fns.twoFactor.deny, { challengeId: pendingWf.challengeId, sessionToken: ownerToken });
+    const deniedWfRefused = await t.action(fns.workflowsDisabled.callResource, {
+      workflow: "review",
+      step: "write",
+      run: "r1",
+      resource: "code",
+      module: "repositories",
+      function: "commitSource",
+      args: pendingWfArgs,
+      twoFactorApprovalId: pendingWf.challengeId,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(deniedWfRefused).reason).toContain("was denied");
+
+    // 4. Expired approved challenge is refused and transitioned to status: "expired".
+    const maybeApprovedRow = await readChallengeRow(approvedMismatch.challengeId);
+    if (Option.isNone(maybeApprovedRow)) throw new Error("Expected approved mismatch row");
+    const expiredApprovalId = "tfa_disabled_policy_expired";
+    const past = Date.now() - 60_000;
+    await t.run(async ({ db }) => {
+      await db.insert("twoFactorChallenges", {
+        organization: ORGANIZATION,
+        challengeId: expiredApprovalId,
+        challengeNonce: "expired-disabled-nonce",
+        fingerprint: maybeApprovedRow.value.fingerprint,
+        argsHash: approvedMismatch.argsHash,
+        ...Record.getSomes({
+          submittedArgsHash: approvedMismatch.submittedArgsHash,
+          connectionId: approvedMismatch.connectionId,
+        }),
+        actor: "human",
+        requestedBy: "account:acct-alice",
+        provider: "git-host",
+        resourceType: "repository",
+        module: "repositories",
+        connectorMount: "github",
+        instance: "acme/api",
+        permission: "write-source",
+        functionName: "commitSource",
+        status: "approved",
+        createdAt: past - 1000,
+        expiresAt: past,
+      });
+    });
+    const expiredRefused = await t.action(fns.connectorsDisabled.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      args: mismatchArgs,
+      twoFactorApprovalId: expiredApprovalId,
+      sessionToken: aliceToken,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(expiredRefused).reason).toContain("has expired");
+    expect(Option.map(await readChallengeRow(expiredApprovalId), (row) => row.status)).toEqual(Option.some("expired"));
+
+    // 5. Nonexistent, empty, and whitespace-only approval IDs are refused fail-closed across all three entrypoints.
+    for (const [badApprovalId, expectedFragment] of [
+      ["tfa_does_not_exist", "was not found"],
+      ["", "must not be empty"],
+      ["   ", "must not be empty"],
+    ] as const) {
+      const badOn = await t.action(fns.connectorsDisabled.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        args: mismatchArgs,
+        twoFactorApprovalId: badApprovalId,
+        sessionToken: aliceToken,
+      });
+      expect(Schema.decodeUnknownSync(RefusedSchema)(badOn).reason).toContain(expectedFragment);
+
+      const badCall = await t.action(fns.connectorsDisabled.call, {
+        connection: fullConnA,
+        module: "repositories",
+        function: "commitSource",
+        args: mismatchArgs,
+        twoFactorApprovalId: badApprovalId,
+        sessionToken: aliceToken,
+      });
+      expect(Schema.decodeUnknownSync(RefusedSchema)(badCall).reason).toContain(expectedFragment);
+
+      const badWf = await t.action(fns.workflowsDisabled.callResource, {
+        workflow: "review",
+        step: "write",
+        run: "r1",
+        resource: "code",
+        module: "repositories",
+        function: "commitSource",
+        args: pendingWfArgs,
+        twoFactorApprovalId: badApprovalId,
+      });
+      expect(Schema.decodeUnknownSync(RefusedSchema)(badWf).reason).toContain(expectedFragment);
+    }
+
+    // 6. Unresolved target descriptor without provider/resourceType fails closed when explicit approvalId is provided.
+    const unresolvedOutcome = await t.action(fns.probe.checkUnresolved, { approvalId: approvedMismatch.challengeId });
+    expect(unresolvedOutcome).toEqual({
+      status: "refused",
+      reason: "Two-factor approval cannot be verified because the target resource action could not be resolved.",
+    });
+
+    expect(executedCalls).toHaveLength(3);
+  });
+
+  test("fails closed when policy is disabled and twoFactor module is unmounted, while allowing normal calls without twoFactorApprovalId", async () => {
+    const { t, fns, executedCalls, fullConnA, aliceToken } = await makePolicyChangeServer({ mountTwoFactor: false });
+
+    const onArgs = { id: "acme/api", ...COMMIT_ARGS, title: "Unmounted twoFactor test" };
+    for (const approvalId of ["tfa_unmounted_approval", ""]) {
+      const refusedOn = await t.action(fns.connectorsDisabled.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        args: onArgs,
+        twoFactorApprovalId: approvalId,
+        sessionToken: aliceToken,
+      });
+      expect(Schema.decodeUnknownSync(RefusedSchema)(refusedOn).reason).toContain("unavailable");
+
+      const refusedCall = await t.action(fns.connectorsDisabled.call, {
+        connection: fullConnA,
+        module: "repositories",
+        function: "commitSource",
+        args: onArgs,
+        twoFactorApprovalId: approvalId,
+        sessionToken: aliceToken,
+      });
+      expect(Schema.decodeUnknownSync(RefusedSchema)(refusedCall).reason).toContain("unavailable");
+
+      const refusedWf = await t.action(fns.workflowsDisabled.callResource, {
+        workflow: "review",
+        step: "write",
+        run: "r1",
+        resource: "code",
+        module: "repositories",
+        function: "commitSource",
+        args: COMMIT_ARGS,
+        twoFactorApprovalId: approvalId,
+      });
+      expect(Schema.decodeUnknownSync(RefusedSchema)(refusedWf).reason).toContain("unavailable");
+    }
+    expect(executedCalls).toHaveLength(0);
+
+    // Calls WITHOUT twoFactorApprovalId continue to execute normally.
+    const allowedOn = await t.action(fns.connectorsDisabled.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      args: onArgs,
+      sessionToken: aliceToken,
+    });
+    expect(allowedOn.status).toBe("answered");
+
+    const allowedCall = await t.action(fns.connectorsDisabled.call, {
+      connection: fullConnA,
+      module: "repositories",
+      function: "commitSource",
+      args: onArgs,
+      sessionToken: aliceToken,
+    });
+    expect(allowedCall).toEqual({ status: "committed", id: "acme/api" });
+
+    const allowedWf = await t.action(fns.workflowsDisabled.callResource, {
+      workflow: "review",
+      step: "write",
+      run: "r1",
+      resource: "code",
+      module: "repositories",
+      function: "commitSource",
+      args: COMMIT_ARGS,
+    });
+    expect(allowedWf).toEqual({ status: "committed", id: "11" });
+    expect(executedCalls).toHaveLength(3);
+  });
+
+  test("refuses explicit twoFactorApprovalId supplied by non-person callers (CI job and cloud machine) on connectors:on and connectors:call", async () => {
+    const { t, fns, executedCalls, fullConnA } = await makePolicyChangeServer({ mountTwoFactor: true });
+
+    const maybeSecretBefore = Option.fromUndefinedOr(process.env[SESSION_SYNC_SECRET_VARIABLE]);
+    const maybeOwnerBefore = Option.fromUndefinedOr(process.env[GITHUB_OWNER_ID_VARIABLE]);
+    const now = Date.now();
+    const deadline = now + 60_000;
+
+    try {
+      process.env[SESSION_SYNC_SECRET_VARIABLE] = "test-explicit-2fa-ci-worker-secret";
+      process.env[GITHUB_OWNER_ID_VARIABLE] = "1001";
+
+      const mintedCi = await mintCiSessionToken({
+        organization: ORGANIZATION,
+        kind: "job",
+        job: {
+          repository: { id: "11", owner: "acme", name: "api" },
+          repositoryOwnerId: "1001",
+          workflowRef: "acme/api/.github/workflows/pipeline.yml@refs/heads/main",
+          jobWorkflowRef: SHARED_PIPELINE_WORKFLOW_REF,
+          ref: DEFAULT_BRANCH_REF,
+          eventName: "push",
+          environment: "Production",
+        },
+        oidcExpSeconds: Math.floor(now / 1000) + 600,
+        oidcIatSeconds: Math.floor(now / 1000) - 10,
+        now,
+        maybeSecret: Option.none(),
+      });
+      if (mintedCi.status !== "authenticated") throw new Error("Expected CI session token to be minted");
+
+      await t.run(async ({ db }) => {
+        await db.insert("computeLaunches", {
+          worker: "pool/w1",
+          connection: "c1",
+          holder: workflowHolder("review"),
+          workflow: "review",
+          resource: "machines",
+          state: "running",
+          deadline,
+          startedAt: now,
+          receipt: { organization: ORGANIZATION, pool: "pool", getBound: "handle:get", removeBound: "handle:remove" },
+        });
+      });
+      const workerToken = await getWorkerSessionToken({
+        organization: ORGANIZATION,
+        worker: "pool/w1",
+        workflow: "review",
+        expiresAt: deadline,
+      });
+
+      const expectedNonPersonReason = "Two-factor approval IDs may only be supplied by a signed-in person.";
+      for (const nonPersonToken of [mintedCi.sessionToken, workerToken]) {
+        for (const approvalId of ["tfa_forged_non_person", ""]) {
+          const refusedOn = await t.action(fns.connectors.on, {
+            provider: "git-host",
+            resource: "repository",
+            action: "commitSource",
+            args: { id: "acme/api", ...COMMIT_ARGS },
+            twoFactorApprovalId: approvalId,
+            sessionToken: nonPersonToken,
+          });
+          expect(Schema.decodeUnknownSync(RefusedSchema)(refusedOn).reason).toBe(expectedNonPersonReason);
+
+          const refusedDisabledOn = await t.action(fns.connectorsDisabled.on, {
+            provider: "git-host",
+            resource: "repository",
+            action: "commitSource",
+            args: { id: "acme/api", ...COMMIT_ARGS },
+            twoFactorApprovalId: approvalId,
+            sessionToken: nonPersonToken,
+          });
+          expect(Schema.decodeUnknownSync(RefusedSchema)(refusedDisabledOn).reason).toBe(expectedNonPersonReason);
+
+          const refusedCall = await t.action(fns.connectors.call, {
+            connection: fullConnA,
+            module: "repositories",
+            function: "commitSource",
+            args: { id: "acme/api", ...COMMIT_ARGS },
+            twoFactorApprovalId: approvalId,
+            sessionToken: nonPersonToken,
+          });
+          expect(Schema.decodeUnknownSync(RefusedSchema)(refusedCall).reason).toBe(expectedNonPersonReason);
+
+          const refusedDisabledCall = await t.action(fns.connectorsDisabled.call, {
+            connection: fullConnA,
+            module: "repositories",
+            function: "commitSource",
+            args: { id: "acme/api", ...COMMIT_ARGS },
+            twoFactorApprovalId: approvalId,
+            sessionToken: nonPersonToken,
+          });
+          expect(Schema.decodeUnknownSync(RefusedSchema)(refusedDisabledCall).reason).toBe(expectedNonPersonReason);
+        }
+      }
+    } finally {
+      if (Option.isSome(maybeSecretBefore)) process.env[SESSION_SYNC_SECRET_VARIABLE] = maybeSecretBefore.value;
+      else Reflect.deleteProperty(process.env, SESSION_SYNC_SECRET_VARIABLE);
+      if (Option.isSome(maybeOwnerBefore)) process.env[GITHUB_OWNER_ID_VARIABLE] = maybeOwnerBefore.value;
+      else Reflect.deleteProperty(process.env, GITHUB_OWNER_ID_VARIABLE);
+    }
+
+    expect(executedCalls).toHaveLength(0);
   });
 });
