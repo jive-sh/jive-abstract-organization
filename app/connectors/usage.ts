@@ -29,14 +29,17 @@ const requiredResourceLabel = (required: (typeof ORGANIZATION_REQUIRED_RESOURCES
  * the organization's own required resources (`ORGANIZATION_REQUIRED_RESOURCES`), every installed workflow's declared
  * resources (`workflow.graph.resources`), and any live workflow `resourceBindings` rows.
  */
-export const neededForByResource = (input: {
-  readonly workflows: ReadonlyArray<OrganizationWorkflow>;
-  readonly workflowResourceBindings: ReadonlyArray<{
-    readonly workflow: string;
-    readonly provider: string;
-    readonly type: string;
-  }>;
-}): ((provider: string, resourceType: string) => Array<string>) => {
+export const neededForByResource = (
+  input: {
+    readonly workflows: ReadonlyArray<OrganizationWorkflow>;
+    readonly workflowResourceBindings: ReadonlyArray<{
+      readonly workflow: string;
+      readonly provider: string;
+      readonly type: string;
+    }>;
+  },
+  includeOrganizationRequired = true,
+): ((provider: string, resourceType: string) => Array<string>) => {
   const byKey = new Map<string, Set<string>>();
   const priorityLabels = ORGANIZATION_REQUIRED_RESOURCES.map(requiredResourceLabel);
   const record = (provider: string, resourceType: string, label: string) => {
@@ -47,8 +50,10 @@ export const neededForByResource = (input: {
     byKey.set(key, bucket);
   };
 
-  for (const required of ORGANIZATION_REQUIRED_RESOURCES) {
-    record(required.provider, required.type, requiredResourceLabel(required));
+  if (includeOrganizationRequired) {
+    for (const required of ORGANIZATION_REQUIRED_RESOURCES) {
+      record(required.provider, required.type, requiredResourceLabel(required));
+    }
   }
   for (const workflow of input.workflows) {
     for (const declared of Object.values(Option.getOrElse(Option.fromUndefinedOr(workflow.graph.resources), () => ({})))) {
@@ -78,27 +83,30 @@ const repositorySlug = /^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/;
  * Derives structured consumer lists (`workflows` and `repositories`) needing each `{ provider, resourceType }` pair
  * across the organization, optionally scoped to a specific connector `mount` for IaC-declared repositories.
  */
-export const neededByResource = (input: {
-  readonly workflows: ReadonlyArray<OrganizationWorkflow>;
-  readonly workflowResourceBindings: ReadonlyArray<{
-    readonly workflow: string;
-    readonly provider: string;
-    readonly type: string;
-  }>;
-  readonly cliBindings: ReadonlyArray<{
-    readonly scopeKind: "repository" | "workflow";
-    readonly scopeId: string;
-    readonly provider: string;
-    readonly maybeResource: Option.Option<string>;
-  }>;
-  readonly declaredResources: ReadonlyArray<OrganizationResource>;
-  readonly knownRepositories: ReadonlyArray<Repository>;
-  readonly repositoryAccounts: ReadonlyArray<{
-    readonly id: string;
-    readonly name: string;
-  }>;
-  readonly maybeSourceRepository: Option.Option<SourceRepository>;
-}) => {
+export const neededByResource = (
+  input: {
+    readonly workflows: ReadonlyArray<OrganizationWorkflow>;
+    readonly workflowResourceBindings: ReadonlyArray<{
+      readonly workflow: string;
+      readonly provider: string;
+      readonly type: string;
+    }>;
+    readonly cliBindings: ReadonlyArray<{
+      readonly scopeKind: "repository" | "workflow";
+      readonly scopeId: string;
+      readonly provider: string;
+      readonly maybeResource: Option.Option<string>;
+    }>;
+    readonly declaredResources: ReadonlyArray<OrganizationResource>;
+    readonly knownRepositories: ReadonlyArray<Repository>;
+    readonly repositoryAccounts: ReadonlyArray<{
+      readonly id: string;
+      readonly name: string;
+    }>;
+    readonly maybeSourceRepository: Option.Option<SourceRepository>;
+  },
+  includeOrganizationRequired = true,
+) => {
   const workflowsByKey = new Map<string, Set<string>>();
   const recordWorkflow = (provider: string, resourceType: string, workflow: string) => {
     const key = resourceKey(provider, resourceType);
@@ -139,9 +147,11 @@ export const neededByResource = (input: {
       if (!repositoryNames.has(key)) repositoryNames.set(key, name);
     };
 
-    for (const required of ORGANIZATION_REQUIRED_RESOURCES) {
-      if (required.provider !== provider || required.type !== resourceType) continue;
-      recordRepository(required.deploysServer && Option.isSome(maybeSourceRepository) ? maybeSourceRepository.value.id : requiredResourceLabel(required));
+    if (includeOrganizationRequired) {
+      for (const required of ORGANIZATION_REQUIRED_RESOURCES) {
+        if (required.provider !== provider || required.type !== resourceType) continue;
+        recordRepository(required.deploysServer && Option.isSome(maybeSourceRepository) ? maybeSourceRepository.value.id : requiredResourceLabel(required));
+      }
     }
 
     if (provider === "git-host" && resourceType === "repository") {

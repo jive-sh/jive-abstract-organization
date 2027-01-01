@@ -15,9 +15,11 @@ import type {
   OrganizationWorkersConfig,
   SerializedDeclaredResource,
   SerializedOrganizationSnapshot,
+  SerializedRepositoryGrantRule,
   SerializedResourceGrant,
   SerializedTeamDefinition,
   SerializedTwoFactorRule,
+  SerializedWorkflowGrantRule,
 } from "../shared/organization-declaration";
 import { validateOrganizationDefinition } from "../shared/organization-definition";
 import { isOrgCapability, type OrgCapability } from "../shared/organization-permissions";
@@ -117,6 +119,23 @@ const resources = Array.isArray(def.resources)
     })
   : [];
 
+const serializeGrant = (g) => {
+  const imm = optStr(g.maybeImmutableId);
+  const rname = optStr(g.maybeResourceName);
+  return {
+    provider: g.provider,
+    resourceType: g.resourceType,
+    module: g.module,
+    connectorMount: g.connectorMount,
+    instance: g.instance,
+    immutableId: imm.value,
+    hasImmutableId: imm.present,
+    resourceName: rname.value,
+    hasResourceName: rname.present,
+    permissions: Array.isArray(g.permissions) ? [...g.permissions] : [],
+  };
+};
+
 const teams = Array.isArray(def.teams)
   ? def.teams.map((t) => {
       const desc = optStr(t.maybeDescription);
@@ -126,26 +145,32 @@ const teams = Array.isArray(def.teams)
         hasDescription: desc.present,
         capabilities: Array.isArray(t.capabilities) ? [...t.capabilities] : [],
         passkeys: Array.isArray(t.passkeys) ? t.passkeys.map((p) => ({ kind: p.kind, rpId: p.rpId, action: p.action })) : [],
-        resourceGrants: Array.isArray(t.resourceGrants)
-          ? t.resourceGrants.map((g) => {
-              const imm = optStr(g.maybeImmutableId);
-              const rname = optStr(g.maybeResourceName);
-              return {
-                provider: g.provider,
-                resourceType: g.resourceType,
-                module: g.module,
-                connectorMount: g.connectorMount,
-                instance: g.instance,
-                immutableId: imm.value,
-                hasImmutableId: imm.present,
-                resourceName: rname.value,
-                hasResourceName: rname.present,
-                permissions: Array.isArray(g.permissions) ? [...g.permissions] : [],
-              };
-            })
-          : [],
+        resourceGrants: Array.isArray(t.resourceGrants) ? t.resourceGrants.map(serializeGrant) : [],
       };
     })
+  : [];
+
+const repositoryGrants = Array.isArray(def.repositoryGrants)
+  ? def.repositoryGrants.map((r) => {
+      const repo = optStr(r.maybeRepository);
+      const env = optStr(r.maybeEnvironment);
+      return {
+        repositoryId: r.repositoryId,
+        repository: repo.value,
+        hasRepository: repo.present,
+        scope: r.scope,
+        environment: env.value,
+        hasEnvironment: env.present,
+        resourceGrants: Array.isArray(r.resourceGrants) ? r.resourceGrants.map(serializeGrant) : [],
+      };
+    })
+  : [];
+
+const workflowGrants = Array.isArray(def.workflowGrants)
+  ? def.workflowGrants.map((w) => ({
+      workflow: w.workflow,
+      resourceGrants: Array.isArray(w.resourceGrants) ? w.resourceGrants.map(serializeGrant) : [],
+    }))
   : [];
 
 const twoFactorRules = Array.isArray(def.twoFactorRules)
@@ -268,6 +293,16 @@ process.stdout.write(
         resourceGrants: t.resourceGrants.map((g) => ({ connectorMount: g.connectorMount })),
       })),
       teamNames: Array.isArray(def.teamNames) ? [...def.teamNames] : [],
+      repositoryGrants: repositoryGrants.map((r) => ({
+        repositoryId: r.repositoryId,
+        scope: r.scope,
+        hasEnvironment: r.hasEnvironment,
+        resourceGrants: r.resourceGrants.map((g) => ({ connectorMount: g.connectorMount })),
+      })),
+      workflowGrants: workflowGrants.map((w) => ({
+        workflow: w.workflow,
+        resourceGrants: w.resourceGrants.map((g) => ({ connectorMount: g.connectorMount })),
+      })),
       twoFactorRules: twoFactorRules.map((r) => ({ connectorMount: r.connectorMount, human: r.human, agent: r.agent })),
     },
     extracted: {
@@ -277,6 +312,8 @@ process.stdout.write(
       workflowEntries,
       resources,
       teams,
+      repositoryGrants,
+      workflowGrants,
       twoFactorRules,
       workers: serializeWorkers(def.maybeWorkers),
       compute: serializeCompute(def.maybeCompute),
@@ -402,6 +439,21 @@ const ExtractedTeamSchema = Schema.Struct({
   resourceGrants: Schema.Array(ExtractedGrantSchema),
 });
 
+const ExtractedRepositoryGrantSchema = Schema.Struct({
+  repositoryId: Schema.String,
+  repository: Schema.String,
+  hasRepository: Schema.Boolean,
+  scope: Schema.Literals(["deploy", "ci"]),
+  environment: Schema.String,
+  hasEnvironment: Schema.Boolean,
+  resourceGrants: Schema.Array(ExtractedGrantSchema),
+});
+
+const ExtractedWorkflowGrantSchema = Schema.Struct({
+  workflow: Schema.String,
+  resourceGrants: Schema.Array(ExtractedGrantSchema),
+});
+
 const ExtractedTwoFactorRuleSchema = Schema.Struct({
   provider: Schema.String,
   resourceType: Schema.String,
@@ -453,6 +505,8 @@ const ExtractOutputSchema = Schema.Union([
       ),
       resources: Schema.Array(ExtractedResourceSchema),
       teams: Schema.Array(ExtractedTeamSchema),
+      repositoryGrants: Schema.Array(ExtractedRepositoryGrantSchema),
+      workflowGrants: Schema.Array(ExtractedWorkflowGrantSchema),
       twoFactorRules: Schema.Array(ExtractedTwoFactorRuleSchema),
       workers: WorkersOptSchema,
       compute: ComputeOptSchema,
@@ -690,6 +744,14 @@ export const buildOrganization = (input: {
       });
     }
 
+    const repositoryGrants: ReadonlyArray<SerializedRepositoryGrantRule> = extracted.repositoryGrants.map((rule) => ({
+      ...rule,
+      resourceGrants: rule.resourceGrants.map((g) => ({ ...g })),
+    }));
+    const workflowGrants: ReadonlyArray<SerializedWorkflowGrantRule> = extracted.workflowGrants.map((rule) => ({
+      ...rule,
+      resourceGrants: rule.resourceGrants.map((g) => ({ ...g })),
+    }));
     const twoFactorRules: ReadonlyArray<SerializedTwoFactorRule> = extracted.twoFactorRules.map((rule) => ({ ...rule }));
 
     const snapshot: SerializedOrganizationSnapshot = {
@@ -697,6 +759,8 @@ export const buildOrganization = (input: {
       workflowNames: extracted.workflowNames,
       resources,
       teams,
+      repositoryGrants,
+      workflowGrants,
       twoFactorRules,
     };
 

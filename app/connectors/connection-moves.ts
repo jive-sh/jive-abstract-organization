@@ -32,9 +32,6 @@ const movedConnectionValidator = v.object({
   resources: v.array(providedResource),
 });
 
-/** One grant a holder had on a replaced connector's connection, as a connector's `connection:allow` takes it. */
-const movedGrantValidator = v.object({ resourceType: v.string(), instance: v.string(), permission: v.string(), immutableId: v.optional(v.string()) });
-
 /**
  * How a connection of a connector the organization is replacing ended up: `moved` to the replacing connector with every
  * resource type its old connector provided; `needsSignIn` when it moved but the new connection lacks some of those
@@ -99,11 +96,10 @@ export const checkConnectionMoveSources = (installed: ReadonlyArray<InstalledCon
 
 /**
  * The functions that move the connections of connectors the organization is replacing (`movesFrom` in `installed.ts`).
- * The organization's deploy runs the move with the deployment's key, because the sealed credential and the grants are a
- * component's internal data, which no app function can read: `connectionMovePlan` says what to move, the deploy imports
- * each connection with `importMovedConnection`, copies its grants with `allowMovedConnection` (each calling the replacing
- * connector as this app, since a deploy key runs only internal functions), and records each result with
- * `recordConnectionMove`. Bindings follow with `workflows:moveBindings`.
+ * The organization's deploy runs the move with the deployment's key, because the sealed credential is a component's
+ * internal data, which no app function can read: `connectionMovePlan` says what to move, the deploy imports each
+ * connection with `importMovedConnection`, and records each result with `recordConnectionMove`. Bindings follow with
+ * `workflows:moveBindings`. (Authorization lives in organization code, so no connector grants are copied.)
  */
 export const connectionMoveFunctions = (input: {
   readonly installed: ReadonlyArray<InstalledConnector>;
@@ -111,11 +107,11 @@ export const connectionMoveFunctions = (input: {
   readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
 }) => {
   /** A connector a move imports into: only one installed as replacing another, never any other mount. */
-  const replacing = <Type extends "action" | "mutation">(mount: string, name: "importSealed" | "allow") => {
+  const replacing = (mount: string) => {
     if (!input.installed.some((connector) => connector.mount === mount && connector.movesFrom.length > 0)) {
       throw new Error(`${mount} replaces no installed connector, so no connection moves into it`);
     }
-    return componentFunction<Type>(input.components, { mount, module: "connection", name });
+    return componentFunction<"action">(input.components, { mount, module: "connection", name: "importSealed" });
   };
 
   return {
@@ -183,12 +179,7 @@ export const connectionMoveFunctions = (input: {
     /** Imports one moved connection into the connector replacing its old one, as this app, and answers what it answered. */
     importMovedConnection: internalAction({
       args: { mount: v.string(), connection: movedConnectionValidator },
-      handler: async (ctx, { mount, connection }): Promise<unknown> => await ctx.runAction(replacing<"action">(mount, "importSealed"), connection),
-    }),
-    /** Gives a holder, on a moved connection, the grants it held on the replaced connector's connection, as this app. */
-    allowMovedConnection: internalMutation({
-      args: { mount: v.string(), connection: v.string(), organization: v.string(), holder: v.string(), grants: v.array(movedGrantValidator) },
-      handler: async (ctx, { mount, ...grant }): Promise<unknown> => await ctx.runMutation(replacing<"mutation">(mount, "allow"), grant),
+      handler: async (ctx, { mount, connection }): Promise<unknown> => await ctx.runAction(replacing(mount), connection),
     }),
   };
 };

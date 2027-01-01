@@ -26,9 +26,6 @@ export const teamTables = {
 
 export type TeamModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof teamTables, true>>;
 
-/** Connector grant holder name for a team (`team:<teamName>`). */
-export const teamHolder = (team: string): string => `team:${team}`;
-
 export const passkeyPermissionValidator = v.object({
   kind: v.literal("passkey"),
   rpId: v.string(),

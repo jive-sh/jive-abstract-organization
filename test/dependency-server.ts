@@ -172,7 +172,7 @@ export interface Call {
 }
 const Grant = Schema.Struct({ instance: Schema.String, permission: Schema.String, immutableId: Schema.String });
 const Allowed = Schema.Struct({ holder: Schema.String, connection: Schema.String, organization: Schema.String, grants: Schema.Array(Grant) });
-const Asked = Schema.Struct({ connection: Schema.String, id: Schema.String, caller: Schema.Struct({ holder: Schema.String, organization: Schema.String }) });
+const Asked = Schema.Struct({ connection: Schema.String, organization: Schema.String, id: Schema.String });
 const Commit = Schema.Struct({
   branch: Schema.String,
   expectedHead: Schema.String,
@@ -251,8 +251,6 @@ export const start = (server: Server) => {
         teamFunctions({
           organization: ORGANIZATION,
           policy: createTeamPolicy(ORGANIZATION, []),
-          connectors: [],
-          components: {},
         }),
       ),
     "./convex/callback.ts": () =>
@@ -278,20 +276,10 @@ export const start = (server: Server) => {
     calls.push({ name, args });
     return answer(args);
   };
-  /** Whether the caller holds a permission on the repository, as this server's own holder. */
-  const holds = (asked: unknown, permission: string): boolean => {
-    const { id, connection, caller } = Schema.decodeUnknownSync(Asked)(asked);
-    return (
-      id === REPOSITORY.id &&
-      caller.organization === ORGANIZATION &&
-      Option.exists(
-        Option.fromUndefinedOr(grants.get(caller.holder)),
-        (allowed) =>
-          allowed.connection === connection &&
-          allowed.organization === ORGANIZATION &&
-          allowed.grants.some((grant) => grant.permission === permission && grant.instance === REPOSITORY.id && grant.immutableId === REPOSITORY.immutableId),
-      )
-    );
+  /** Whether the call names this organization and the repository's immutable id on a mounted connection (zero connector grants). */
+  const holds = (asked: unknown, connections: ReadonlyArray<string>): boolean => {
+    const { id, connection, organization } = Schema.decodeUnknownSync(Asked)(asked);
+    return id === REPOSITORY.immutableId && organization === ORGANIZATION && connections.includes(connection);
   };
   for (const [mount, connections] of Object.entries(server.connections))
     app.registerComponent(mount, defineSchema({}), {
@@ -323,7 +311,7 @@ export const start = (server: Server) => {
         Promise.resolve({
           archiveLink: actionGeneric(
             recording("archiveLink", (args) => {
-              if (!holds(args, "read")) return { status: "refused", reason: "no read grant" };
+              if (!holds(args, connections)) return { status: "refused", reason: "unexpected organization or repository id" };
               const commit = repository.git("rev-parse", Schema.decodeUnknownSync(Schema.Struct({ ref: Schema.String }))(args).ref);
               const url = `https://codeload.example/${REPOSITORY.id}/legacy.tar.gz/${commit}?token=${TOKEN}`;
               archives.set(url, () => repository.archive(commit));
@@ -332,13 +320,15 @@ export const start = (server: Server) => {
           ),
           sourceWriteAccess: actionGeneric(
             recording("sourceWriteAccess", (args) =>
-              holds(args, "read") ? server.access(Schema.decodeUnknownSync(Asked)(args).connection) : { status: "refused", reason: "no read grant" },
+              holds(args, connections)
+                ? server.access(Schema.decodeUnknownSync(Asked)(args).connection)
+                : { status: "refused", reason: "unexpected organization or repository id" },
             ),
           ),
           dispatchLockPreparation: actionGeneric(recording("dispatchLockPreparation", () => server.dispatched())),
           commitSource: actionGeneric(
             recording("commitSource", (args) => {
-              if (!holds(args, "write-source")) return { status: "refused", reason: "no write-source grant" };
+              if (!holds(args, connections)) return { status: "refused", reason: "unexpected organization or repository id" };
               const { branch, expectedHead, title, files, repositoryImmutableId, ownerImmutableId } = Schema.decodeUnknownSync(Commit)(args);
               if (repositoryImmutableId !== REPOSITORY.immutableId || ownerImmutableId !== REPOSITORY.ownerImmutableId) return { status: "missing" };
               for (const push of pushes.splice(0, 1)) push(repository);

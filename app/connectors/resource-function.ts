@@ -4,15 +4,16 @@ import type { ConnectionAddress } from "./inventory";
 
 /**
  * The modules of a connector component a caller never reaches through a call: the connection's own functions
- * (connecting, granting, disconnecting, opening) and the sign-in's. Every other public function of a connector is a
- * resource type's, which takes the `caller` this server names and checks that caller's grant before it opens anything.
+ * (connecting, disconnecting, opening) and the sign-in's. Every other public function of a connector is a
+ * resource type's, which takes the `connection` and `organization` this server supplies after authorizing the caller
+ * in organization code.
  */
 const CONNECTION_MODULES = ["connection", "deviceSignIn", "passkeyReference"];
 
 const NAME = /^[A-Za-z][A-Za-z0-9]{0,60}$/;
 
 /** The arguments a connector's function is given by this server, never by the caller. */
-const SERVER_ARGUMENTS = ["connection", "caller"];
+const SERVER_ARGUMENTS = ["connection", "organization", "caller"];
 
 export type ResourceFunction =
   | { readonly status: "refused"; readonly reason: string }
@@ -45,7 +46,7 @@ export const resourceFunctionOf = async (input: {
   if (input.function === "setup") return refused("setup runs only through organization deploy setup.");
   const own = Option.getOrElse(Option.fromNullishOr(input.args), () => ({}));
   if (!Predicate.isObject(own) || SERVER_ARGUMENTS.some((name) => Predicate.hasProperty(own, name))) {
-    return refused("a call's arguments are an object, and never name the connection or the caller: this server does");
+    return refused("a call's arguments are an object, and never name the connection, organization, or caller: this server does");
   }
   const maybeAddress = await input.findAddress();
   if (Option.isNone(maybeAddress)) return refused("that is no connection of this organization's");

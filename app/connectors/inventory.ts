@@ -1,4 +1,4 @@
-import { MODEL_BINDING_DEFAULTS, type ActivityModelBinding, type BoundResource } from "@jive-sh/workflow-platform";
+import { MODEL_BINDING_DEFAULTS, type ActivityModelBinding, type ModelTarget } from "@jive-sh/workflow-platform";
 import { v, type Infer } from "convex/values";
 import { Array, Option, Predicate, Record, Schema } from "effect";
 import type { ConnectionMoveSource, InstalledConnector, ProvidedResource } from "../../src/shared/connector-types";
@@ -20,22 +20,9 @@ export const connectionValidator = v.object({
 });
 export type Connection = Infer<typeof connectionValidator>;
 
-/** One grant on a connector, as its `connection.allow` takes it. */
-export interface ConnectorGrant {
-  readonly resourceType: string;
-  readonly instance: string;
-  readonly permission: string;
-  readonly maybeImmutableId: Option.Option<string>;
-}
-
 /** A query's or mutation's `runQuery`, the only thing the inventory reads through. */
 export interface InventoryReader {
   runQuery(reference: ComponentFunction<"query">, args: Record<string, unknown>): Promise<unknown>;
-}
-
-/** A mutation's `runMutation`, which the inventory writes grants through. */
-export interface InventoryWriter {
-  runMutation(reference: ComponentFunction<"mutation">, args: Record<string, unknown>): Promise<unknown>;
 }
 
 /** A connection id read into its mount and the component's own id. */
@@ -141,60 +128,35 @@ export class ConnectorInventory {
     return (await Promise.all(this.input.installed.map((connector) => this.ofConnector(ctx, connector)))).flat();
   }
 
-  /**
-   * Makes `grants` the only ones `holder` has on `connection`, one of the organization's connections (`<mount>:<id>`);
-   * an empty list takes them all away. The connector refuses a type, permission or instance it doesn't have.
-   */
-  async allow(
-    ctx: InventoryWriter,
-    input: { readonly connection: string; readonly holder: string; readonly grants: ReadonlyArray<ConnectorGrant> },
-  ): Promise<void> {
-    const { connector, componentConnection } = Option.getOrThrowWith(
-      this.findAddress(input.connection),
-      () => new Error(`${input.connection} is no connection of an installed connector`),
-    );
-    await ctx.runMutation(componentFunction<"mutation">(this.input.components, { mount: connector.mount, module: "connection", name: "allow" }), {
-      connection: componentConnection,
-      organization: this.input.organization,
-      holder: input.holder,
-      grants: input.grants.map(({ resourceType, instance, permission, maybeImmutableId }) => ({
-        resourceType,
-        instance,
-        permission,
-        ...Record.getSomes({ immutableId: maybeImmutableId }),
-      })),
-    });
-  }
-
-  /** Capacity reported by the bound inference connector for this installed instance and workflow grant. */
-  async inferenceAvailable(ctx: InventoryReader, bound: { readonly connection: string; readonly instance: string }, holder: string): Promise<boolean> {
-    const maybeAddress = this.findAddress(bound.connection);
-    if (Option.isNone(maybeAddress)) return false;
+  /** Capacity reported by the bound inference connector for this model target (no connector-side `caller`). */
+  async inferenceAvailable(ctx: InventoryReader, target: ModelTarget): Promise<boolean> {
+    const maybeAddress = this.findAddress(target.connection);
+    if (Option.isNone(maybeAddress) || target.id === "" || target.id === "*") return false;
     const {
       connector: { mount },
       componentConnection,
     } = maybeAddress.value;
     const capacity = await ctx.runQuery(componentFunction<"query">(this.input.components, { mount, module: "inference", name: "capacity" }), {
       connection: componentConnection,
-      caller: { organization: this.input.organization, holder },
-      id: bound.instance,
+      organization: this.input.organization,
+      id: target.id,
     });
     return Option.exists(Schema.decodeUnknownOption(ModelCapacity)(capacity), ({ available }) => available);
   }
 
-  /** Only an authorized reading can name a connector. Never forward the connector's raw response. */
-  async findModelCapacity(ctx: InventoryReader, binding: BoundResource, holder: string, model: string): Promise<Option.Option<ActivityModelBinding>> {
-    const maybeAddress = Option.filter(this.findAddress(binding.connection), ({ connector }) => connector.modelGroups && this.isMountedOnce(connector.mount));
-    if (Option.isNone(maybeAddress) || binding.instance === "" || binding.instance === "*") return Option.none();
+  /** Reads model capacity directly from the bound connector using the target's id (no `caller`). Never forward the connector's raw response. */
+  async findModelCapacity(ctx: InventoryReader, target: ModelTarget, model: string): Promise<Option.Option<ActivityModelBinding>> {
+    const maybeAddress = Option.filter(this.findAddress(target.connection), ({ connector }) => connector.modelGroups && this.isMountedOnce(connector.mount));
+    if (Option.isNone(maybeAddress) || target.id === "" || target.id === "*") return Option.none();
     const {
       connector: { mount, identity },
       componentConnection,
     } = maybeAddress.value;
-    const module = binding.provider === "classifier" ? "classifiers" : "inference";
+    const module = target.provider === "classifier" ? "classifiers" : "inference";
     const answer = await ctx.runQuery(componentFunction<"query">(this.input.components, { mount, module, name: "capacity" }), {
       connection: componentConnection,
-      caller: { organization: this.input.organization, holder },
-      id: binding.instance,
+      organization: this.input.organization,
+      id: target.id,
       model,
     });
     if (!Predicate.isObject(answer)) return Option.none();

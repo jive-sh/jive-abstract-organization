@@ -1,4 +1,6 @@
 export const CI_CALLER_PATH = "/ci/caller";
+/** HTTP endpoint exchanged once per CI job (`jive login --ci`): verifies GitHub OIDC (`aud: jive-organization:<org>`) and mints a short-lived CI session token. */
+export const CI_SESSION_PATH = "/ci/session";
 
 const bareOriginOf = (address: string): URL => {
   const url = new URL(address);

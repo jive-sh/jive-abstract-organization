@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
 import { convexTest } from "convex-test";
-import { Array, Option, Schema } from "effect";
 import { githubIdentity } from "jive-connector-github";
 import { gitHost } from "jive-resource-provider-git-host";
 import { requiredRepositoryFunctions } from "../app/connectors/required-repositories";
@@ -82,8 +81,6 @@ describe("repository choices on the organization's server", () => {
           teamFunctions({
             organization,
             policy: createTeamPolicy(organization, []),
-            connectors: [],
-            components: {},
           }),
         ),
       "./convex/connectors.ts": () =>
@@ -153,13 +150,8 @@ describe("repository choices on the organization's server", () => {
   test("the owner sees the repositories their account owns that deploy from main", async () => {
     const server = start(HOST);
     expect(await server.owner.choices({})).toEqual({ status: "listed", repositories: [{ id: "octo/main", name: "octo/main", defaultBranch: "main" }] });
-    const issued = { organization, connection: "own", holder: expect.stringMatching(/^organization:required-repository:/) };
-    expect(server.grants).toEqual([
-      { ...issued, grants: [{ resourceType: "repository", instance: "*", permission: "read" }] },
-      { ...issued, grants: [] },
-    ]);
-    const { holder } = Option.getOrThrow(Array.head(Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ holder: Schema.String })))(server.grants)));
-    expect(server.calls).toEqual([{ name: "list", args: { connection: "own", caller: { organization, holder }, parent: { organization: "octo" } } }]);
+    expect(server.grants).toEqual([]);
+    expect(server.calls).toEqual([{ name: "list", args: { connection: "own", organization, parent: { organization: "octo" } } }]);
   });
 
   test.each([
@@ -219,7 +211,7 @@ describe("repository choices on the organization's server", () => {
     expect(server.calls).toEqual([]);
   });
 
-  test("a failed list revokes its grant", async () => {
+  test("a failed list propagates its error with zero connector grants", async () => {
     const server = start({
       ...HOST,
       list: () => {
@@ -227,7 +219,7 @@ describe("repository choices on the organization's server", () => {
       },
     });
     await expect(server.owner.choices({})).rejects.toThrow("Git host unavailable");
-    expect(server.grants).toMatchObject([{ grants: [{ permission: "read" }] }, { grants: [] }]);
+    expect(server.grants).toEqual([]);
   });
 
   test("the host's own refusal is passed on", async () => {
@@ -275,6 +267,6 @@ describe("repository choices on the organization's server", () => {
   ])("verify the choice against its Git host: $name", async ({ host, answer }) => {
     const server = start(host);
     expect(await server.owner.verify({})).toEqual(answer);
-    expect(server.grants).toMatchObject([{ grants: [{ resourceType: "repository", instance: "*", permission: "read" }] }, { grants: [] }]);
+    expect(server.grants).toEqual([]);
   });
 });

@@ -1,8 +1,9 @@
 import { httpActionGeneric, type GenericActionCtx, type GenericDataModel, type HttpRouter, type UserIdentity } from "convex/server";
 import { Option, Predicate, Record } from "effect";
-import { CI_CALLER_PATH } from "../../src/shared/organization-ci";
+import { CI_CALLER_PATH, CI_SESSION_PATH } from "../../src/shared/organization-ci";
 import type { InstalledConnector } from "../connectors/inventory";
 import { PREPARATION_CALLBACK } from "../dependencies/lock-preparation";
+import { mintCiSessionToken } from "../session-sync/ci-session";
 import {
   githubOwnerIdOfServer,
   jobHolder,
@@ -15,7 +16,7 @@ import {
 } from "./claims";
 import { findVerifiedIdentity } from "./token";
 
-export { CI_CALLER_PATH, namedHttpBase, organizationHttpBase } from "../../src/shared/organization-ci";
+export { CI_CALLER_PATH, CI_SESSION_PATH, namedHttpBase, organizationHttpBase } from "../../src/shared/organization-ci";
 
 type CiContext = GenericActionCtx<GenericDataModel>;
 // Only the HTTP gate can attach a verified job to an invocation. RPC arguments cannot set this symbol.
@@ -76,9 +77,12 @@ export interface CiHttpInput {
   readonly organization: string;
   /** The connectors the organization installs: only its git host connectors' pipeline tokens are verified. */
   readonly installed: ReadonlyArray<InstalledConnector>;
-  /** What jobs may ask, by path. */
+  /**
+   * Optional CI HTTP operations by path. Pass `@deprecated` `connectorFunctions(...).ci` during cutover to keep
+   * `/ci/connectors/{discover,on,call,issue}` available until `jive login --ci` (`POST /ci/session`) ships everywhere.
+   */
   readonly operations: Readonly<Record<string, CiOperation | CiPipelineOperation>>;
-  /** Is told of each deploy job that asks who it is, before it is answered. */
+  /** Is told of each deploy job that asks who it is or exchanges an OIDC token for a CI session, before it is answered. */
   readonly maybeObserveJob: Option.Option<(ctx: CiContext, job: PipelineJob) => Promise<unknown>>;
   /** This callback alone admits a signed workflow dispatch without a deploy environment. */
   readonly maybeLockPreparation: Option.Option<Answers<Record<string, unknown>>>;
@@ -86,7 +90,8 @@ export interface CiHttpInput {
   readonly maybePipelineJwks: Option.Option<string>;
 }
 /** An organization whose jobs are observed by nothing and prepare no lockfile, and whose git hosts publish their own keys. Spread it first. */
-export const CI_HTTP_DEFAULTS: Pick<CiHttpInput, "maybeObserveJob" | "maybeLockPreparation" | "maybePipelineJwks"> = {
+export const CI_HTTP_DEFAULTS: Pick<CiHttpInput, "operations" | "maybeObserveJob" | "maybeLockPreparation" | "maybePipelineJwks"> = {
+  operations: {},
   maybeObserveJob: Option.none(),
   maybeLockPreparation: Option.none(),
   maybePipelineJwks: Option.none(),
@@ -96,16 +101,28 @@ type Admission = { readonly status: "allowed"; readonly run: CiOperation } | { r
 
 const NO_STORE = { "Cache-Control": "no-store" };
 const refused = (status: number, reason: string): Response => Response.json({ status: "refused", reason }, { status, headers: NO_STORE });
-/** A call's arguments, or none for a body that isn't a JSON object. */
-const readArguments = async (request: Request): Promise<Option.Option<Record<string, unknown>>> => {
+/** A call's arguments, or none for a body that isn't a JSON object. An empty body reads as `{}` when allowed. */
+const readArguments = async (request: Request, allowEmpty = false): Promise<Option.Option<Record<string, unknown>>> => {
   try {
-    return Option.liftPredicate(Predicate.isObject)(await request.json());
+    const text = await request.text();
+    if (allowEmpty && text.trim().length === 0) return Option.some({});
+    return Option.liftPredicate(Predicate.isObject)(JSON.parse(text));
   } catch {
     return Option.none();
   }
 };
 
-/** The routes a pipeline job calls, each of which checks the job's own signed token, then its claims, then its arguments. */
+const finiteNumber = Option.liftPredicate((value: unknown): value is number => typeof value === "number" && Number.isFinite(value));
+
+/**
+ * Registers the organization's CI HTTP routes:
+ * - `POST /ci/session`: exchanges a verified GitHub Actions OIDC JWT (`aud: jive-organization:<org>`) once per job for
+ *   a short-lived, stateless signed CI session token (`{ status: "authenticated", sessionToken, expiresAt, kind, holder }`)
+ *   used on session-only public connector functions (`connectors:discover`, `connectors:on`, `connectors:call`, `connectors:issue`).
+ * - `POST /ci/caller`: deploy-time CI gate verification route.
+ * - `POST /dependencies/lock-preparation` (when enabled): lock preparation callback.
+ * - Any `operations` supplied (e.g. `@deprecated` `/ci/connectors/{discover,on,call,issue}` cutover compatibility shim).
+ */
 export const installCiHttp = (http: HttpRouter, input: CiHttpInput): void => {
   const { organization, operations, maybeObserveJob, maybeLockPreparation, maybePipelineJwks } = input;
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
@@ -136,7 +153,7 @@ export const installCiHttp = (http: HttpRouter, input: CiHttpInput): void => {
   };
 
   for (const [path, operation] of Object.entries(operations)) {
-    if (path === CI_CALLER_PATH) continue;
+    if (path === CI_CALLER_PATH || path === CI_SESSION_PATH) continue;
     const { admits, run } = typeof operation === "function" ? { admits: "deploy jobs", run: operation } : operation;
     register(path, (maybeIdentity) => {
       const deploys = pipelineJobOf(maybeIdentity, expected());
@@ -144,6 +161,59 @@ export const installCiHttp = (http: HttpRouter, input: CiHttpInput): void => {
       return gate.status === "refused" ? gate : { status: "allowed", run };
     });
   }
+
+  http.route({
+    path: CI_SESSION_PATH,
+    method: "POST",
+    handler: httpActionGeneric(async (ctx, request) => {
+      const maybeIdentity = await findVerifiedIdentity(Option.fromNullOr(request.headers.get("Authorization")), {
+        organization,
+        pipelineIdentities,
+        maybePipelineJwks,
+      });
+      if (Option.isNone(maybeIdentity)) return refused(401, "A valid pipeline token for this organization is required.");
+      const maybeArgs = await readArguments(request, true);
+      if (Option.isNone(maybeArgs) || Object.keys(maybeArgs.value).length > 0) return refused(400, "Expected an empty JSON object.");
+      const now = Date.now();
+      const expectation: GateExpectation = { maybeGithubOwnerId: githubOwnerIdOfServer(), now, pipelineIdentities };
+      const maybeOidcTimes = Option.all({
+        exp: Option.flatMap(Option.fromNullishOr(maybeIdentity.value["exp"]), finiteNumber),
+        iat: Option.flatMap(Option.fromNullishOr(maybeIdentity.value["iat"]), finiteNumber),
+      });
+      if (Option.isNone(maybeOidcTimes)) return refused(401, "A valid pipeline token for this organization is required.");
+
+      const deployGate = pipelineJobOf(maybeIdentity, expectation);
+      if (deployGate.status === "allowed") {
+        if (Option.isSome(maybeObserveJob)) await maybeObserveJob.value(ctx, deployGate.job);
+        const minted = await mintCiSessionToken({
+          organization,
+          kind: "job",
+          job: deployGate.job,
+          oidcExpSeconds: maybeOidcTimes.value.exp,
+          oidcIatSeconds: maybeOidcTimes.value.iat,
+          now,
+          maybeSecret: Option.none(),
+        });
+        if (minted.status === "refused") return refused(minted.httpStatus, minted.reason);
+        return Response.json(minted, { headers: NO_STORE });
+      }
+
+      const ciGate = pipelineCiJobOf(maybeIdentity, expectation);
+      if (ciGate.status === "refused") return refused(403, ciGate.reason);
+      const minted = await mintCiSessionToken({
+        organization,
+        kind: "ci-job",
+        job: ciGate.job,
+        oidcExpSeconds: maybeOidcTimes.value.exp,
+        oidcIatSeconds: maybeOidcTimes.value.iat,
+        now,
+        maybeSecret: Option.none(),
+      });
+      if (minted.status === "refused") return refused(minted.httpStatus, minted.reason);
+      return Response.json(minted, { headers: NO_STORE });
+    }),
+  });
+
   register(CI_CALLER_PATH, (maybeIdentity) => {
     const gate = pipelineJobOf(maybeIdentity, expected());
     if (gate.status === "refused") return gate;

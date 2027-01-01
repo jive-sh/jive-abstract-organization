@@ -2,7 +2,7 @@ import { makeFunctionReference, type GenericActionCtx, type GenericDatabaseReade
 import { Option, Record, Schema } from "effect";
 import type { TeamPolicy } from "./declaration";
 import { ADMIN_TEAM, type OrgCapability } from "./permissions";
-import { teamHolder, type TeamModel } from "./tables";
+import type { TeamModel } from "./tables";
 
 /** Default Convex module name exporting `teamFunctions` (`src/convex/teams.ts`). */
 export const DEFAULT_TEAMS_MODULE = "teams";
@@ -49,16 +49,7 @@ const AccountTeamsLookupSchema = Schema.Struct({
   hasAdmins: Schema.Boolean,
 });
 
-const GrantRefusal = Schema.Struct({
-  status: Schema.Literal("refused"),
-  reason: Schema.String,
-});
-
 const EMPTY_LOOKUP: AccountTeamsLookup = { teams: [], hasAdmins: false };
-
-/** Whether a connector answer refused specifically because `holder` lacked a grant (so another team holder may still match). */
-export const isMissingGrantRefusal = (answer: unknown, holder: string): boolean =>
-  Option.exists(Schema.decodeUnknownOption(GrantRefusal)(answer), ({ reason }) => reason.startsWith(`${holder} has no grant`));
 
 /**
  * Reads an account's stored team names and whether the organization has any `admin` team membership recorded yet.
@@ -186,38 +177,4 @@ export const authorizePersonCapability = async (
     teamsModule: input.teams.teamsModule,
   });
   return hasOrgCapability(policy, effectiveTeams, input.capability);
-};
-
-/**
- * Returns the `team:<name>` connector grant holders for `person`'s effective teams that have IaC-declared resource
- * grants on `connectorMount` (and optionally matching `maybeModule`). Ordered deterministically by team name.
- */
-export const teamHoldersForConnector = async (
-  ctx: TeamAuthCtx,
-  input: {
-    readonly organization: string;
-    readonly person: PersonIdentity;
-    readonly teams: TeamAuthSettings;
-    readonly connectorMount: string;
-    readonly maybeModule: Option.Option<string>;
-  },
-): Promise<ReadonlyArray<string>> => {
-  if (Option.isNone(input.teams.maybeTeams)) return [];
-  const policy = input.teams.maybeTeams.value;
-  const effectiveTeams = await resolvePersonTeams(ctx, {
-    organization: input.organization,
-    person: input.person,
-    policy,
-    teamsModule: input.teams.teamsModule,
-  });
-  const holders: Array<string> = [];
-  for (const name of effectiveTeams) {
-    const maybeTeam = Record.get(policy.teamsByName, name);
-    if (Option.isNone(maybeTeam)) continue;
-    const matches = maybeTeam.value.resourceGrants.some(
-      (grant) => grant.connectorMount === input.connectorMount && (Option.isNone(input.maybeModule) || grant.module === input.maybeModule.value),
-    );
-    if (matches) holders.push(teamHolder(name));
-  }
-  return holders;
 };

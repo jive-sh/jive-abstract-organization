@@ -47,7 +47,7 @@ export const computeLauncherFunctions = (input: ComputeInstallation) => {
     maybeWorkerScopedPool,
     resources: {
       requirementsFor: (ctx, workflow) => resources.requirementsFor(ctx, workflow),
-      findAvailableModel: (ctx, workflow, names, bound) => models.findAvailableModel(ctx, workflow, names, bound),
+      findAvailableModel: (ctx, names, bound) => models.findAvailableModel(ctx, names, bound),
       modelChoiceAvailable: async (ctx, workflow, group, bound) => Option.isSome(await models.selectModel(ctx, workflow, group, bound, Option.none())),
       findBoundFor: (ctx, asked) => resources.findBoundOfStep(ctx, asked),
     },

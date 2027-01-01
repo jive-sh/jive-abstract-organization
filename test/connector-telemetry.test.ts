@@ -13,6 +13,11 @@ import type { InstalledConnector } from "../app/connectors/inventory";
 import {
   CONNECTOR_INVOCATION_COUNT_METRIC,
   CONNECTOR_INVOCATION_DURATION_METRIC,
+  CONNECTOR_RECONCILE_COUNT_METRIC,
+  CONNECTOR_SETUP_STEP_COUNT_METRIC,
+  CONNECTOR_SETUP_STEP_DURATION_METRIC,
+  CONNECTOR_SIGNIN_COUNT_METRIC,
+  CONNECTOR_SIGNIN_DURATION_METRIC,
   connectorLogStream,
   createConnectorTelemetryEmitter,
   sanitizeReason,
@@ -20,9 +25,22 @@ import {
   type ActiveConnectorObservabilityConnection,
   type ConnectorTelemetryEvent,
 } from "../app/connectors/telemetry";
+import { organizationAuthz } from "../app/connectors/authorization";
 import { keyFunctionsWith, keyTables } from "../app/keys/index";
 import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
-import { connector as declareConnector, createTeamPolicy, resourceProvider, teamFunctions, teamTables } from "../app/teams/index";
+import {
+  ADMIN_TEAM,
+  ORGANIZATION_AUTHZ_POLICY_DEFAULTS,
+  TEAM_DEFAULTS,
+  connector as declareConnector,
+  createOrganizationAuthzPolicy,
+  createTeamPolicy,
+  defineTeam,
+  orgPermissions,
+  resourceProvider,
+  teamFunctions,
+  teamTables,
+} from "../app/teams/index";
 import { assertionFor } from "./passkey-connectors";
 import { SEED_SYNCED_SESSION_DEFAULTS, seedSyncedSession } from "./synced-session-fixture";
 
@@ -92,7 +110,7 @@ const SAMPLE_INVOCATION: ConnectorTelemetryEvent = {
 
 const MetricCallSchema = Schema.Struct({
   connection: Schema.String,
-  caller: Schema.Struct({ holder: Schema.String, organization: Schema.String }),
+  organization: Schema.String,
   id: Schema.String,
   metrics: Schema.Array(
     Schema.Struct({
@@ -112,7 +130,7 @@ const MetricCallSchema = Schema.Struct({
 
 const LogCallSchema = Schema.Struct({
   connection: Schema.String,
-  caller: Schema.Struct({ holder: Schema.String, organization: Schema.String }),
+  organization: Schema.String,
   id: Schema.String,
   entries: Schema.Array(
     Schema.Struct({
@@ -305,7 +323,7 @@ describe("createConnectorTelemetryEmitter", () => {
       }),
       "/convex/metrics.ts": async () => ({
         ingestBatch: actionGeneric({
-          args: { connection: v.string(), caller: v.any(), id: v.string(), metrics: v.array(v.any()) },
+          args: { connection: v.string(), organization: v.string(), id: v.string(), metrics: v.array(v.any()) },
           handler: async (_ctx, args) => {
             metricCalls.push(args);
             if (options.metricThrows) throw new Error("metric ingest failed");
@@ -315,7 +333,7 @@ describe("createConnectorTelemetryEmitter", () => {
       }),
       "/convex/logs.ts": async () => ({
         ingest: actionGeneric({
-          args: { connection: v.string(), caller: v.any(), id: v.string(), entries: v.array(v.any()) },
+          args: { connection: v.string(), organization: v.string(), id: v.string(), entries: v.array(v.any()) },
           handler: async (_ctx, args) => {
             logCalls.push(args);
             if (options.logThrows) throw new Error("log ingest failed");
@@ -332,7 +350,7 @@ describe("createConnectorTelemetryEmitter", () => {
     return { emit, grants, metricCalls, logCalls };
   };
 
-  test("emits both metrics and logs under one ephemeral holder with scoped grants and revokes in finally", async () => {
+  test("emits both metrics and logs directly with { connection, organization } and zero connector grants or caller", async () => {
     const { emit, grants, metricCalls, logCalls } = startHarness(HARNESS_DEFAULTS);
     await emit(SAMPLE_INVOCATION);
 
@@ -341,9 +359,8 @@ describe("createConnectorTelemetryEmitter", () => {
     const metricCall = Schema.decodeUnknownSync(MetricCallSchema)(Option.getOrThrow(Arr.head(metricCalls)));
     const logCall = Schema.decodeUnknownSync(LogCallSchema)(Option.getOrThrow(Arr.head(logCalls)));
 
-    const holder = metricCall.caller.holder;
-    expect(holder.startsWith("organization:connector-telemetry:")).toBe(true);
-    expect(logCall.caller.holder).toBe(holder);
+    expect(metricCall.organization).toBe(ORGANIZATION);
+    expect(logCall.organization).toBe(ORGANIZATION);
     expect(metricCall.id).toBe("connectors");
     expect(metricCall.metrics.map(({ name }) => name)).toEqual([CONNECTOR_INVOCATION_COUNT_METRIC, CONNECTOR_INVOCATION_DURATION_METRIC]);
     const sample = Option.getOrThrow(Arr.head(Option.getOrThrow(Arr.head(metricCall.metrics)).samples));
@@ -365,16 +382,7 @@ describe("createConnectorTelemetryEmitter", () => {
     expect(entry.body).toContain("connector on git-host.repository.get on github (answered) in 42ms");
     expect(entry.attributes).toMatchObject({ organization: ORGANIZATION, kind: "invocation", connector: "github", outcome: "answered" });
 
-    expect(grants).toEqual([
-      {
-        holder,
-        grants: [
-          { resourceType: "metric", instance: "connectors", permission: "ingest" },
-          { resourceType: "log", instance: "connectors/github", permission: "ingest" },
-        ],
-      },
-      { holder, grants: [] },
-    ]);
+    expect(grants).toEqual([]);
   });
 
   test("supports metric-only observability connections (respecting enabled resources)", async () => {
@@ -386,9 +394,7 @@ describe("createConnectorTelemetryEmitter", () => {
 
     expect(metricCalls).toHaveLength(1);
     expect(logCalls).toHaveLength(0);
-    expect(grants).toHaveLength(2);
-    expect(Option.getOrThrow(Arr.head(grants)).grants).toEqual([{ resourceType: "metric", instance: "connectors", permission: "ingest" }]);
-    expect(Option.getOrThrow(Arr.get(grants, 1)).grants).toEqual([]);
+    expect(grants).toEqual([]);
   });
 
   test("supports log-only observability connections (respecting enabled resources)", async () => {
@@ -400,9 +406,7 @@ describe("createConnectorTelemetryEmitter", () => {
 
     expect(metricCalls).toHaveLength(0);
     expect(logCalls).toHaveLength(1);
-    expect(grants).toHaveLength(2);
-    expect(Option.getOrThrow(Arr.head(grants)).grants).toEqual([{ resourceType: "log", instance: "connectors/github", permission: "ingest" }]);
-    expect(Option.getOrThrow(Arr.get(grants, 1)).grants).toEqual([]);
+    expect(grants).toEqual([]);
   });
 
   test("enforces all 3 recursion-prevention layers", async () => {
@@ -434,18 +438,18 @@ describe("createConnectorTelemetryEmitter", () => {
     expect(logCalls).toEqual([]);
   });
 
-  test("fails open when metric or log ingest throws and still revokes grants", async () => {
+  test("fails open when metric or log ingest throws with zero connector grants", async () => {
     const metricFails = startHarness({ ...HARNESS_DEFAULTS, metricThrows: true });
     await expect(metricFails.emit(SAMPLE_INVOCATION)).resolves.toBeNull();
     expect(metricFails.metricCalls).toHaveLength(1);
     expect(metricFails.logCalls).toHaveLength(1);
-    expect(Option.getOrThrow(Arr.get(metricFails.grants, 1)).grants).toEqual([]);
+    expect(metricFails.grants).toEqual([]);
 
     const bothFail = startHarness({ ...HARNESS_DEFAULTS, metricThrows: true, logThrows: true });
     await expect(bothFail.emit(SAMPLE_INVOCATION)).resolves.toBeNull();
     expect(bothFail.metricCalls).toHaveLength(1);
     expect(bothFail.logCalls).toHaveLength(1);
-    expect(Option.getOrThrow(Arr.get(bothFail.grants, 1)).grants).toEqual([]);
+    expect(bothFail.grants).toEqual([]);
   });
 
   test("fails open with zero grant mutations when no active observability connection exists", async () => {
@@ -470,7 +474,7 @@ describe("end-to-end connector instrumentation via connectorFunctions", () => {
     delete process.env[GITHUB_OWNER_LOGIN_VARIABLE];
   });
 
-  test("keeps live connector telemetry paused until #64 removes per-call grant rows", async () => {
+  test("emits metrics and logs for on, sign-in, passkey/setup steps, and reconcileDeclaredResources", async () => {
     const metricCalls: Array<typeof MetricCallSchema.Type> = [];
     const logCalls: Array<typeof LogCallSchema.Type> = [];
     let configuredPasskeyKey = "";
@@ -478,9 +482,23 @@ describe("end-to-end connector instrumentation via connectorFunctions", () => {
     const git = resourceProvider(gitHost);
     const declaredRepo = git.resource("repository", { connector: declareConnector(GITHUB_CONNECTOR), id: "jive-sh/org" });
     const installed = [GITHUB_CONNECTOR, OBS_PRIMARY];
+    const teamPolicy = createTeamPolicy(ORGANIZATION, [
+      defineTeam({
+        ...TEAM_DEFAULTS,
+        name: ADMIN_TEAM,
+        permissions: [orgPermissions.all, git.permissions.repository.read(declaredRepo)],
+      }),
+    ]);
+    const authzPolicy = createOrganizationAuthzPolicy({
+      ...ORGANIZATION_AUTHZ_POLICY_DEFAULTS,
+      organization: ORGANIZATION,
+      teamPolicy,
+      declaredResources: [declaredRepo],
+    });
 
     const functions = connectorFunctions({
       ...CONNECTOR_DEFAULTS,
+      ...organizationAuthz(authzPolicy),
       organization: ORGANIZATION,
       installed,
       components: componentsGeneric(),
@@ -504,9 +522,7 @@ describe("end-to-end connector instrumentation via connectorFunctions", () => {
         "/convex/teams.ts": async () =>
           teamFunctions({
             organization: ORGANIZATION,
-            policy: createTeamPolicy(ORGANIZATION, []),
-            connectors: [],
-            components: {},
+            policy: teamPolicy,
           }),
       },
     );
@@ -606,14 +622,14 @@ describe("end-to-end connector instrumentation via connectorFunctions", () => {
       }),
       "/convex/repositories.ts": async () => ({
         get: actionGeneric({
-          args: { connection: v.string(), caller: v.any(), id: v.string() },
+          args: { connection: v.string(), organization: v.string(), id: v.string() },
           handler: async (_ctx, args) => ({
             status: "found",
             resource: { id: args.id, immutableId: "42", requireSignedCommits: false },
           }),
         }),
         update: actionGeneric({
-          args: { connection: v.string(), caller: v.any(), id: v.string(), changes: v.any() },
+          args: { connection: v.string(), organization: v.string(), id: v.string(), changes: v.any() },
           handler: async () => ({ status: "ready", resource: { requireSignedCommits: true } }),
         }),
       }),
@@ -652,7 +668,7 @@ describe("end-to-end connector instrumentation via connectorFunctions", () => {
       }),
       "/convex/metrics.ts": async () => ({
         ingestBatch: actionGeneric({
-          args: { connection: v.string(), caller: v.any(), id: v.string(), metrics: v.array(v.any()) },
+          args: { connection: v.string(), organization: v.string(), id: v.string(), metrics: v.array(v.any()) },
           handler: async (_ctx, args) => {
             metricCalls.push(Schema.decodeUnknownSync(MetricCallSchema)(args));
             return { status: "accepted", count: args.metrics.length };
@@ -661,7 +677,7 @@ describe("end-to-end connector instrumentation via connectorFunctions", () => {
       }),
       "/convex/logs.ts": async () => ({
         ingest: actionGeneric({
-          args: { connection: v.string(), caller: v.any(), id: v.string(), entries: v.array(v.any()) },
+          args: { connection: v.string(), organization: v.string(), id: v.string(), entries: v.array(v.any()) },
           handler: async (_ctx, args) => {
             logCalls.push(Schema.decodeUnknownSync(LogCallSchema)(args));
             return { status: "accepted", count: args.entries.length };
@@ -740,8 +756,25 @@ describe("end-to-end connector instrumentation via connectorFunctions", () => {
     const reconciled = await app.action(makeFunctionReference<"action">("connectors:reconcileDeclaredResources"), {});
     expect(reconciled).toEqual({ applied: 1, alreadyEnabled: 0, skipped: 0, warnings: [] });
 
-    // Live connector telemetry is temporarily paused until #64 removes per-call grant rows.
-    expect(metricCalls).toEqual([]);
-    expect(logCalls).toEqual([]);
+    // Verify all 4 metric families and log stream emissions occurred with zero secret leakage.
+    const metricNames = metricCalls.flatMap((call) => call.metrics.map(({ name }) => name));
+    expect(metricNames).toContain(CONNECTOR_INVOCATION_COUNT_METRIC);
+    expect(metricNames).toContain(CONNECTOR_INVOCATION_DURATION_METRIC);
+    expect(metricNames).toContain(CONNECTOR_SIGNIN_COUNT_METRIC);
+    expect(metricNames).toContain(CONNECTOR_SIGNIN_DURATION_METRIC);
+    expect(metricNames).toContain(CONNECTOR_SETUP_STEP_COUNT_METRIC);
+    expect(metricNames).toContain(CONNECTOR_SETUP_STEP_DURATION_METRIC);
+    expect(metricNames).toContain(CONNECTOR_RECONCILE_COUNT_METRIC);
+
+    expect(logCalls.length).toBeGreaterThanOrEqual(9);
+    for (const logCall of logCalls) {
+      expect(logCall.id).toBe("connectors/github");
+    }
+
+    const serializedTelemetry = JSON.stringify({ metricCalls, logCalls });
+    expect(serializedTelemetry).not.toContain(ownerToken);
+    expect(serializedTelemetry).not.toContain(configuredPasskeyKey);
+    expect(serializedTelemetry).not.toContain("SECRET-CODE-9999");
+    expect(serializedTelemetry).not.toContain("SETUP-SECRET-1234");
   });
 });

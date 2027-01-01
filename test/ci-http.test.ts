@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { defineSchema, httpRouter } from "convex/server";
 import { convexTest } from "convex-test";
-import { Option, Struct } from "effect";
-import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims";
+import { Option, Schema, Struct } from "effect";
+import { GITHUB_OWNER_ID_VARIABLE, JOB_TOKEN_MAX_AGE_MS } from "../app/ci-gate/claims";
 import {
   CI_CALLER_PATH,
   CI_HTTP_DEFAULTS,
+  CI_SESSION_PATH,
   ciArguments,
   ciOperation,
   ciPipelineOperation,
@@ -14,6 +15,14 @@ import {
   type CiHttpInput,
 } from "../app/ci-gate/http";
 import { PREPARATION_CALLBACK } from "../app/dependencies/lock-preparation";
+import {
+  CI_SESSION_PREFIX,
+  SESSION_SYNC_SECRET_VARIABLE,
+  resolveSyncedSession,
+  sessionSyncFunctions,
+  sessionSyncTables,
+  verifyCiSessionToken,
+} from "../app/session-sync/index";
 import { buildJob, deployJob, GITHUB_OWNER_ID, NULL, ORGANIZATION, pullRequestJob } from "./callers";
 import { GITHUB_ACTIONS_JWKS_URL, WITH_GITHUB } from "./github-pipeline";
 
@@ -380,5 +389,118 @@ describe("a prepared lockfile", () => {
     const token = `Bearer ${await tokenOf(PREPARING)}`;
     expect(await preparing(() => {}).post(PREPARATION_CALLBACK, token, "{}")).toEqual(refused(400, "Invalid arguments."));
     expect((await start().post(PREPARATION_CALLBACK, token, "{}")).status).toBe(404);
+  });
+});
+
+describe("exchanging OIDC for a stateless CI session (POST /ci/session)", () => {
+  const SECRET = "ci-session-signing-secret-for-tests";
+  const maybeSecretBefore = Option.fromUndefinedOr(process.env[SESSION_SYNC_SECRET_VARIABLE]);
+  beforeEach(() => {
+    process.env[SESSION_SYNC_SECRET_VARIABLE] = SECRET;
+  });
+  afterEach(() => {
+    if (Option.isSome(maybeSecretBefore)) process.env[SESSION_SYNC_SECRET_VARIABLE] = maybeSecretBefore.value;
+    else Reflect.deleteProperty(process.env, SESSION_SYNC_SECRET_VARIABLE);
+  });
+
+  const CiSessionBody = Schema.Struct({
+    status: Schema.Literal("authenticated"),
+    sessionToken: Schema.String,
+    expiresAt: Schema.Number,
+    kind: Schema.Literals(["job", "ci-job"]),
+    holder: Schema.String,
+  });
+  const decodeCiSessionBody = Schema.decodeUnknownSync(CiSessionBody);
+
+  test("mints a deploy CI session (kind: job), observes the job, accepts {} or empty body, and caps expiry", async () => {
+    const seen: Array<unknown> = [];
+    const { post } = start((usual) => ({
+      ...usual,
+      maybeObserveJob: Option.some((_ctx, job) => {
+        seen.push(job);
+        return Promise.resolve();
+      }),
+    }));
+    const longLived = { ...DEPLOY, exp: NOW + 7200, iat: NOW - 30 };
+    const auth = `Bearer ${await tokenOf(longLived)}`;
+    const first = await post(CI_SESSION_PATH, auth, "{}");
+    expect(first.status).toBe(200);
+    expect(first.cache).toBe("no-store");
+    const firstBody = decodeCiSessionBody(first.body);
+    expect(firstBody.status).toBe("authenticated");
+    expect(firstBody.kind).toBe("job");
+    expect(firstBody.holder).toBe("repository:42");
+    expect(firstBody.sessionToken.startsWith(CI_SESSION_PREFIX)).toBe(true);
+    expect(firstBody.expiresAt).toBeLessThanOrEqual(longLived.iat * 1000 + JOB_TOKEN_MAX_AGE_MS);
+
+    const verified = await verifyCiSessionToken({
+      organization: ORGANIZATION,
+      token: firstBody.sessionToken,
+      maybeGithubOwnerId: Option.some(GITHUB_OWNER_ID),
+      now: Date.now(),
+      maybeSecret: Option.none(),
+    });
+    expect(verified).toMatchObject({
+      status: "allowed",
+      kind: "job",
+      holder: "repository:42",
+      job: { repository: { id: "42", owner: "jive-sh", name: "jive" }, environment: "Production" },
+    });
+
+    const second = await post(CI_SESSION_PATH, auth, "");
+    expect(second.status).toBe(200);
+    expect(seen).toHaveLength(2);
+  });
+
+  test("mints a narrow CI session (kind: ci-job) for build and pull_request jobs without observing a deploy job", async () => {
+    const seen: Array<unknown> = [];
+    const { post } = start((usual) => ({
+      ...usual,
+      maybeObserveJob: Option.some((_ctx, job) => {
+        seen.push(job);
+        return Promise.resolve();
+      }),
+    }));
+    for (const claims of [BUILD, claimsOf(pullRequestJob)]) {
+      const resp = await post(CI_SESSION_PATH, `Bearer ${await tokenOf(claims)}`, "{}");
+      expect(resp.status).toBe(200);
+      const body = decodeCiSessionBody(resp.body);
+      expect(body.status).toBe("authenticated");
+      expect(body.kind).toBe("ci-job");
+      expect(body.holder).toBe("ci-job:42");
+      expect(body.sessionToken.startsWith(CI_SESSION_PREFIX)).toBe(true);
+    }
+    expect(seen).toEqual([]);
+  });
+
+  test("refuses pull_request_target, schedule, non-empty bodies, invalid OIDC, and missing signing secret", async () => {
+    const { post } = start();
+    expect((await post(CI_SESSION_PATH, "", "{}")).status).toBe(401);
+    expect((await post(CI_SESSION_PATH, `Bearer ${await tokenOf(DEPLOY)}`, `{"extra":1}`)).status).toBe(400);
+    expect((await post(CI_SESSION_PATH, `Bearer ${await tokenOf(DEPLOY)}`, "[]")).status).toBe(400);
+    expect((await post(CI_SESSION_PATH, `Bearer ${await tokenOf({ ...BUILD, event_name: "pull_request_target" })}`, "{}")).status).toBe(403);
+    expect((await post(CI_SESSION_PATH, `Bearer ${await tokenOf({ ...BUILD, event_name: "schedule" })}`, "{}")).status).toBe(403);
+    Reflect.deleteProperty(process.env, SESSION_SYNC_SECRET_VARIABLE);
+    expect((await post(CI_SESSION_PATH, `Bearer ${await tokenOf(DEPLOY)}`, "{}")).status).toBe(503);
+  });
+
+  test("cannot be shadowed by custom operations", async () => {
+    const { calls, post } = start((usual) => ({ ...usual, operations: { [CI_SESSION_PATH]: ciPipelineOperation(() => Promise.resolve("hijacked"), {}) } }));
+    const resp = await post(CI_SESSION_PATH, `Bearer ${await tokenOf(DEPLOY)}`, "{}");
+    expect(resp.status).toBe(200);
+    expect(resp.body).toMatchObject({ status: "authenticated", kind: "job", holder: "repository:42" });
+    expect(calls).toEqual([]);
+  });
+
+  test("strictly isolates jive_org_ci. tokens from human synced session resolution", async () => {
+    const { post } = start();
+    const resp = await post(CI_SESSION_PATH, `Bearer ${await tokenOf(DEPLOY)}`, "{}");
+    const { sessionToken } = decodeCiSessionBody(resp.body);
+    const sessionApp = convexTest(defineSchema(sessionSyncTables), {
+      "./convex/_generated/api.ts": () => Promise.resolve({}),
+      "./convex/sessionSync.ts": () => Promise.resolve(sessionSyncFunctions({ organization: ORGANIZATION })),
+    });
+    const resolved = await sessionApp.run((ctx) => resolveSyncedSession(ctx, { organization: ORGANIZATION, sessionToken }));
+    expect(resolved).toEqual({ status: "unauthenticated", reason: "That session token is not valid for this organization." });
   });
 });

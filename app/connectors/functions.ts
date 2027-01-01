@@ -3,33 +3,33 @@ import {
   actionGeneric,
   internalActionGeneric,
   internalQueryGeneric,
-  queryGeneric,
   type ActionBuilder,
-  type DataModelFromSchemaDefinition,
   type FunctionType,
   type GenericActionCtx,
   type GenericDataModel,
   type QueryBuilder,
-  type SchemaDefinition,
 } from "convex/server";
 import { v, type Infer } from "convex/values";
-import { Array, Option, Predicate, Record, Schema } from "effect";
+import { Array, Option, Predicate, Record, Result, Schema } from "effect";
 import { sealCredential } from "jive-abstract-connector";
+import { COMPUTE_PROVIDER, workerReportPath, type OrganizationWorkflow } from "@jive-sh/workflow-platform";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { ciArguments, ciOperation, ciPipelineOperation } from "../ci-gate/http";
-import { COMPUTE_PROVIDER, workerReportPath, type OrganizationWorkflow } from "@jive-sh/workflow-platform";
 import { DEFAULT_KEYS_MODULE } from "../keys/index";
-import type { sessionSyncTables } from "../session-sync/index";
+import { authorizePersonCapability, type OrganizationResource } from "../teams/index";
+import { TWO_FACTOR_DEFAULTS, enforceKnownActionTwoFactor, permissionForSchemaAction, type TwoFactorSettings } from "../two-factor/index";
 import {
-  TEAM_AUTH_DEFAULTS,
-  authorizePersonCapability,
-  isMissingGrantRefusal,
-  teamHoldersForConnector,
-  type OrganizationResource,
-  type TeamAuthSettings,
-} from "../teams/index";
-import { TWO_FACTOR_DEFAULTS, enforceResolvedActionTwoFactor, extractInstanceFromArgs, type TwoFactorSettings } from "../two-factor/index";
-import { callerArgument, callerOfCall } from "./caller";
+  ORGANIZATION_AUTHZ_DEFAULTS,
+  authorizeConnectorAction,
+  authorizeConnectorIssue,
+  readConnectionEnabledResources,
+  resolveAuthorizedActionImmutableIds,
+  resolveConnectorImmutableId,
+  resolveConnectorSchemaAction,
+  resolveImmutableId,
+  type OrganizationAuthzSettings,
+} from "./authorization";
+import { callerOfCall } from "./caller";
 import { cliFunctions } from "./cli";
 import { DEFAULT_CONNECTORS_MODULE, DEFAULT_DEPENDENCIES_MODULE } from "./cli-tables";
 import { componentFunction, findComponentFunction } from "./component-function";
@@ -44,13 +44,9 @@ import type { RepositoryAccounts } from "./repository-accounts";
 import { resourceFunctionOf } from "./resource-function";
 import { deploySetupFunctions } from "./setup";
 import { signInFunctions } from "./sign-in";
-import { withSingleGrant } from "./single-grant";
-import { NOOP_CONNECTOR_TELEMETRY_EMITTER } from "./telemetry";
-
-type ConnectorQueryModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof sessionSyncTables, true>>;
+import { createConnectorTelemetryEmitter } from "./telemetry";
 
 const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric;
-const query: QueryBuilder<ConnectorQueryModel, "public"> = queryGeneric;
 const internalAction: ActionBuilder<GenericDataModel, "internal"> = internalActionGeneric;
 const internalQuery: QueryBuilder<GenericDataModel, "internal"> = internalQueryGeneric;
 
@@ -75,7 +71,7 @@ export const connectorReadbackEntryValidator = v.union(
 export type ConnectorReadbackEntry = Infer<typeof connectorReadbackEntryValidator>;
 
 /** What an organization's app may say of its connectors beside their list. `CONNECTOR_DEFAULTS` is what one says that says nothing. */
-export interface ConnectorSettings extends TeamAuthSettings, TwoFactorSettings {
+export interface ConnectorSettings extends OrganizationAuthzSettings, TwoFactorSettings {
   /** The account of each connector that each repository uses, for an organization that keeps several (`repositoryAccountFunctions`). */
   readonly maybeRepositoryAccounts: Option.Option<RepositoryAccounts>;
   /** Why this organization takes no new connector, for the app to show. */
@@ -112,7 +108,7 @@ export const CONNECTOR_DEFAULTS: ConnectorSettings = {
   maybeInstallConnector: Option.none(),
   declaredResources: [],
   workflows: [],
-  ...TEAM_AUTH_DEFAULTS,
+  ...ORGANIZATION_AUTHZ_DEFAULTS,
   ...TWO_FACTOR_DEFAULTS,
 };
 
@@ -135,9 +131,6 @@ const isGrant = (value: unknown): value is Grant =>
   Predicate.isObject(value) && Object.keys(value).length === 3 && [value["resourceType"], value["instance"], value["permission"]].every(ciArguments.string);
 const maybeText = Option.liftPredicate(Predicate.isString);
 
-/** How GitHub names a repository for good, which a grant's holder is named by. */
-const REPOSITORY_ID = /^[0-9]{1,20}$/;
-
 /**
  * The Convex functions over the organization's connectors, given its list (`installed.ts`, the one `installConnectors`
  * mounts) and the app's `components`. `organization` is the name the connectors keep this organization's connections
@@ -153,15 +146,19 @@ export const connectorFunctions = (
   const { organization, components, maybeRepositoryAccounts } = input;
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
   const inventory = new ConnectorInventory(input);
-  // Temporarily paused until #64 removes per-call grant rows (`withScopedGrants` reads ~26 MB/day).
-  const emitTelemetry = NOOP_CONNECTOR_TELEMETRY_EMITTER;
+  const emitTelemetry = createConnectorTelemetryEmitter({
+    organization,
+    installed: input.installed,
+    components,
+    connectorsModule: input.module,
+  });
   const cli = cliFunctions(input, emitTelemetry);
   const connectorNamed = (mount: string): InstalledConnector =>
     Option.getOrThrowWith(
       Array.findFirst(input.installed, (one) => one.mount === mount),
       () => new Error(`${mount} is no connector this organization installs`),
     );
-  const connectionFunction = <Type extends FunctionType>(mount: string, name: "connect" | "allow" | "disconnect" | "issue") =>
+  const connectionFunction = <Type extends FunctionType>(mount: string, name: "connect" | "disconnect" | "issue") =>
     componentFunction<Type>(components, { mount: connectorNamed(mount).mount, module: "connection", name });
 
   /** The connection a caller named, if it is one of this organization's. */
@@ -193,20 +190,58 @@ export const connectorFunctions = (
       args: args.args,
     });
     if (target.status === "refused") return target;
+    const { connector, componentConnection } = target.address;
+    const maybeSchema = await resolveConnectorSchemaAction(ctx, components, {
+      connectorMount: connector.mount,
+      module: args.module,
+    });
+    if (Option.isNone(maybeSchema)) {
+      return refused(`Connector ${connector.identity.system} does not expose a verifiable schema for ${args.module}.${args.function}.`);
+    }
+    const maybeEnabledResources = await readConnectionEnabledResources(ctx, components, {
+      organization,
+      connectorMount: connector.mount,
+      componentConnection,
+    });
+    const rawAuthzDecision = await authorizeConnectorAction(ctx, {
+      organization,
+      settings: input,
+      caller: who.caller,
+      connectorMount: connector.mount,
+      schema: maybeSchema.value,
+      action: args.function,
+      source: "explicit",
+      args: target.args,
+      maybeEnabledResources,
+    });
+    if (rawAuthzDecision.status === "refused") return refused(rawAuthzDecision.reason);
+    const authzDecision = await resolveAuthorizedActionImmutableIds(ctx, components, {
+      organization,
+      settings: input,
+      connectorMount: connector.mount,
+      componentConnection,
+      schema: maybeSchema.value,
+      action: args.function,
+      originalArgs: target.args,
+      decision: rawAuthzDecision,
+      maybeResolveModule: Option.none(),
+    });
+    if (authzDecision.status === "refused") return refused(authzDecision.reason);
     // TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
     if (who.caller.kind === "person" && Option.isSome(input.maybeTwoFactor)) {
-      const gate = await enforceResolvedActionTwoFactor(ctx, {
+      const gate = await enforceKnownActionTwoFactor(ctx, {
         settings: input,
-        components,
         actor: "human",
         requestedBy: who.caller.holder,
-        connectorMount: target.address.connector.mount,
+        provider: maybeSchema.value.provider,
+        resourceType: maybeSchema.value.name,
         module: args.module,
+        connectorMount: connector.mount,
+        instance: authzDecision.resolvedInstance,
+        maybePermission: permissionForSchemaAction(maybeSchema.value, args.function),
         functionName: args.function,
-        instance: extractInstanceFromArgs(target.args),
-        actionArgs: target.args,
-        maybeProvider: Option.none(),
-        maybeResourceType: Option.none(),
+        actionArgs: authzDecision.resolvedArgs,
+        maybeResourceTypeLabel: Option.none(),
         maybeDeviceId: who.caller.maybeDeviceId,
         maybeDeviceName: who.caller.maybeDeviceName,
         maybeWorkflow: Option.none(),
@@ -217,27 +252,10 @@ export const connectorFunctions = (
       if (gate.status === "two_factor_required") return gate.response;
       if (gate.status === "refused") return refused(gate.reason);
     }
-    if (who.caller.kind === "person" && Option.isSome(input.maybeTeams)) {
-      const teamHolders = await teamHoldersForConnector(ctx, {
-        organization,
-        person: who.caller,
-        teams: input,
-        connectorMount: target.address.connector.mount,
-        maybeModule: Option.some(args.module),
-      });
-      for (const holder of teamHolders) {
-        const answer: unknown = await ctx.runAction(target.reference, {
-          ...target.args,
-          connection: target.address.componentConnection,
-          caller: { holder, organization },
-        });
-        if (!isMissingGrantRefusal(answer, holder)) return answer;
-      }
-    }
     return await ctx.runAction(target.reference, {
-      ...target.args,
-      connection: target.address.componentConnection,
-      caller: callerArgument(who.caller, organization),
+      ...authzDecision.resolvedArgs,
+      connection: componentConnection,
+      organization,
     });
   };
 
@@ -260,11 +278,25 @@ export const connectorFunctions = (
     const maybeAddress = await findOwnConnection(ctx, args.connection);
     if (Option.isNone(maybeAddress)) return refused("that is no connection of this organization's");
     const { connector, componentConnection } = maybeAddress.value;
+    const maybeEnabledResources = await readConnectionEnabledResources(ctx, components, {
+      organization,
+      connectorMount: connector.mount,
+      componentConnection,
+    });
+    const authzDecision = await authorizeConnectorIssue(ctx, {
+      organization,
+      settings: input,
+      caller: who.caller,
+      connectorMount: connector.mount,
+      grant: args.grant,
+      maybeEnabledResources,
+    });
+    if (authzDecision.status === "refused") return refused(authzDecision.reason);
     const { job } = who.caller;
     return await ctx.runAction(connectionFunction<"action">(connector.mount, "issue"), {
       connection: componentConnection,
-      caller: callerArgument(who.caller, organization),
-      grant: args.grant,
+      organization,
+      grant: authzDecision.resolvedGrant,
       job: { repository: job.repository, environment: job.environment, step: "deploy", ...encodeIdToken({ idToken: args.maybeIdToken }) },
     });
   };
@@ -307,7 +339,6 @@ export const connectorFunctions = (
       handler: async (ctx, args) => {
         const who = await callerOfCall(ctx, {
           organization,
-          pipelineIdentities,
           credential: { sessionToken: args.sessionToken },
         });
         if (who.status !== "allowed") return refused(who.reason);
@@ -402,68 +433,9 @@ export const connectorFunctions = (
       },
     }),
     /**
-     * An owner's grants on one of the organization's connections: makes `grants` the only ones `holder` has on it. A
-     * deploy job's repository is named by its GitHub repository id (`{ repository: "42" }` becomes `repository:42`), a
-     * non-deploy shared-pipeline CI job by `{ ciRepository: "42" }` (`ci-job:42`), and the owner may grant their own
-     * account (`{ account: "self" }`). The connector checks each grant's type, permission and id.
-     */
-    allow: action({
-      args: {
-        connection: v.string(),
-        holder: v.union(v.object({ repository: v.string() }), v.object({ ciRepository: v.string() }), v.object({ account: v.literal("self") })),
-        grants: v.array(
-          v.object({
-            resourceType: v.string(),
-            instance: v.string(),
-            permission: v.string(),
-            immutableId: v.optional(v.string()),
-          }),
-        ),
-        sessionToken: v.string(),
-      },
-      handler: async (ctx, args): Promise<unknown> => {
-        const who = await callerOfCall(ctx, {
-          organization,
-          pipelineIdentities,
-          credential: { sessionToken: args.sessionToken },
-        });
-        if (who.status !== "allowed") return refused(who.reason);
-        if (who.caller.kind !== "person") return refused("Only an owner of this organization may grant.");
-        const canGrant = await authorizePersonCapability(ctx, {
-          organization,
-          person: who.caller,
-          teams: input,
-          capability: "connectors:grant",
-          ownerOnlyFallback: true,
-        });
-        if (!canGrant) return refused("Only an owner of this organization may grant.");
-        if ("repository" in args.holder && !REPOSITORY_ID.test(args.holder.repository)) return refused("A repository is named by its GitHub repository id.");
-        if ("ciRepository" in args.holder && !REPOSITORY_ID.test(args.holder.ciRepository))
-          return refused("A repository is named by its GitHub repository id.");
-        const maybeDirect = await findOwnConnection(ctx, args.connection);
-        const maybeAddress = Option.isSome(maybeDirect) ? maybeDirect : await cli.findActive(ctx, args.connection);
-        if (Option.isNone(maybeAddress)) return refused("that is no connection of this organization's");
-        const { connector, componentConnection } = maybeAddress.value;
-        const holder =
-          "repository" in args.holder
-            ? `repository:${args.holder.repository}`
-            : "ciRepository" in args.holder
-              ? `ci-job:${args.holder.ciRepository}`
-              : who.caller.holder;
-        await ctx.runMutation(connectionFunction<"mutation">(connector.mount, "allow"), {
-          connection: componentConnection,
-          organization,
-          holder,
-          grants: args.grants,
-        });
-        return { status: "allowed" as const, holder };
-      },
-    }),
-    /**
      * Removes one resource through one of the organization's connections (`<connector>.<id>` or `<mount>:<id>`), as the
-     * organization: a holder made for this one call is granted what the connector's `connection.schema` says removing
-     * that type requires, on that one resource, and loses it when the call ends. Internal: only the deployment's admin
-     * runs it. It answers what the connector's `remove` answers, unchanged.
+     * organization, resolving any declared immutable ID before invoking the connector directly. Internal: only the
+     * deployment's admin runs it. It answers what the connector's `remove` answers, unchanged.
      */
     removeResource: internalAction({
       args: { connection: v.string(), provider: v.string(), resourceType: v.string(), id: v.string() },
@@ -479,21 +451,51 @@ export const connectorFunctions = (
           ({ resourceTypes }) => Array.findFirst(resourceTypes, ({ name }) => name === resourceType),
         );
         if (Option.isNone(maybeType)) return refused(`Connector ${system} does not provide ${provider}.${resourceType}.`);
-        const { module, requires } = maybeType.value;
-        const target = await resourceFunctionOf({ findAddress: () => Promise.resolve(maybeActive), components, module, function: "remove", args: { id } });
+        const { module } = maybeType.value;
+        const staticResolved = resolveImmutableId({
+          declaredResources: input.declaredResources,
+          matchedGrants: [],
+          connectorMount: connector.mount,
+          provider,
+          resourceType,
+          instance: id,
+        });
+        if (Result.isFailure(staticResolved)) return refused(staticResolved.failure);
+        let resolvedId = Option.getOrElse(staticResolved.success, () => id);
+        if (Option.isNone(staticResolved.success)) {
+          const dynamicResolved = await resolveConnectorImmutableId(ctx, components, {
+            mount: connector.mount,
+            module,
+            connection: maybeActive.value.componentConnection,
+            organization,
+            name: id,
+          });
+          switch (dynamicResolved.status) {
+            case "resolved":
+              resolvedId = dynamicResolved.immutableId;
+              break;
+            case "unsupported":
+              break;
+            case "not_found":
+              return refused(`${resourceType} "${id}" was not found.`);
+            case "refused":
+              return refused(dynamicResolved.reason.trim().length > 0 ? dynamicResolved.reason : `Could not resolve ${resourceType} "${id}".`);
+          }
+        }
+        const target = await resourceFunctionOf({
+          findAddress: () => Promise.resolve(maybeActive),
+          components,
+          module,
+          function: "remove",
+          args: { id: resolvedId },
+        });
         if (target.status === "refused") return target;
         const { address } = target;
-        return await withSingleGrant(
-          ctx,
-          {
-            organization,
-            components,
-            connection: address,
-            holderPrefix: "organization:resource-removal",
-            grant: { resourceType, instance: id, permission: requires.remove },
-          },
-          (caller) => ctx.runAction(target.reference, { ...target.args, connection: address.componentConnection, caller }),
-        );
+        return await ctx.runAction(target.reference, {
+          ...target.args,
+          connection: address.componentConnection,
+          organization,
+        });
       },
     }),
     /**
@@ -544,27 +546,10 @@ export const connectorFunctions = (
       },
     }),
     /**
-     * Who this server takes the caller for: a job the CI gate let in, as the holder its grants name, or why it refused.
-     * The organization's deploy calls it with its own job's token after each push, so a gate that refuses the
-     * organization's own deploy job fails the deploy. It says nothing a caller doesn't already hold.
-     */
-    caller: query({
-      args: { sessionToken: v.string() },
-      handler: async (ctx, args) => {
-        const who = await callerOfCall(ctx, {
-          organization,
-          pipelineIdentities,
-          credential: { sessionToken: args.sessionToken },
-        });
-        if (who.status !== "allowed") return refused(who.reason);
-        return { status: "allowed" as const, kind: who.caller.kind, holder: who.caller.holder };
-      },
-    }),
-    /**
      * Calls one function of one of the organization's connections for a job the CI gate let in or a person Jive signed a
      * token for: a resource type's function (`repositories.get`, `workers.create`), never the connection's own or `setup`.
-     * The connector is given the connection and the caller, as this server read them, and checks the caller's grant on what
-     * the call touches before it opens the credential; the credential itself never leaves the connector.
+     * Organization code authorizes the caller against the compiled policy, resolves the immutable resource ID, enforces
+     * declarative 2FA for humans, and invokes the connector directly without passing `caller`.
      */
     call: action({
       args: {
@@ -609,6 +594,12 @@ export const connectorFunctions = (
 
   return {
     ...functions,
+    /**
+     * @deprecated Cutover compatibility shim for legacy `/ci/connectors/{discover,on,call,issue}` HTTP routes until
+     * `jive login --ci` (`POST /ci/session`) completes rollout. Verifies GitHub OIDC via `installCiHttp` and delegates
+     * directly into in-code `authorization.ts` + `{ connection, organization, ... }` connector calls (zero
+     * `connection:allow`, `grants`, or `caller`).
+     */
     ci: {
       "/ci/connectors/call": ciOperation(
         (

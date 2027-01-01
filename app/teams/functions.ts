@@ -1,32 +1,21 @@
 import {
-  internalActionGeneric,
   internalMutationGeneric,
   internalQueryGeneric,
   mutationGeneric,
   queryGeneric,
-  type ActionBuilder,
   type GenericDatabaseReader,
   type MutationBuilder,
   type QueryBuilder,
 } from "convex/server";
 import { ConvexError, v } from "convex/values";
-import { Option, Record, Schema } from "effect";
+import { Option, Record } from "effect";
 import { resolvePersonCaller } from "../callers";
-import { findComponentFunction } from "../connectors/component-function";
-import { AttachedConnections } from "../connectors/connection-answers";
 import type { InstalledConnector } from "../connectors/inventory";
 import type { SessionSyncAuthCtx, SessionSyncModel } from "../session-sync/index";
 import { DEFAULT_TEAMS_MODULE, hasOrgCapability, lookupAccountTeams, resolvePersonTeams } from "./auth";
 import { type OrganizationDefinition, type TeamDefinition, type TeamPolicy } from "./declaration";
 import { ADMIN_TEAM, type OrgCapability } from "./permissions";
-import {
-  passkeyPermissionValidator,
-  resourceGrantPermissionValidator,
-  teamHolder,
-  teamMembershipEntryValidator,
-  teamSummaryValidator,
-  type TeamModel,
-} from "./tables";
+import { passkeyPermissionValidator, resourceGrantPermissionValidator, teamMembershipEntryValidator, teamSummaryValidator, type TeamModel } from "./tables";
 
 type TeamAndSessionModel = TeamModel & SessionSyncModel;
 
@@ -34,7 +23,6 @@ const query: QueryBuilder<TeamAndSessionModel, "public"> = queryGeneric;
 const mutation: MutationBuilder<TeamAndSessionModel, "public"> = mutationGeneric;
 const internalQuery: QueryBuilder<TeamAndSessionModel, "internal"> = internalQueryGeneric;
 const internalMutation: MutationBuilder<TeamAndSessionModel, "internal"> = internalMutationGeneric;
-const internalAction: ActionBuilder<TeamAndSessionModel, "internal"> = internalActionGeneric;
 
 const MAX_ORG_TEAM_MEMBERSHIPS = 1000;
 const MAX_TEAMS_PER_ACCOUNT = 100;
@@ -46,16 +34,24 @@ export type TeamFunctionsInput =
   | {
       /** Full declarative organization definition created with `createOrganization(...)`. */
       readonly organization: OrganizationDefinition;
-      /** Mounted connector components (used by `syncResourceGrants`). */
+    }
+  | {
+      /** Full declarative organization definition created with `createOrganization(...)`. */
+      readonly organization: OrganizationDefinition;
+      /** Deprecated unused field kept for source compatibility. */
       readonly components: Readonly<Record<string, object>>;
     }
   | {
       readonly organization: string;
       /** Team policy from `organizationDefinition.policy` or `createTeamPolicy(...)`. */
       readonly policy: TeamPolicy;
-      /** Installed connectors (used by `syncResourceGrants`). */
+    }
+  | {
+      readonly organization: string;
+      /** Team policy from `organizationDefinition.policy` or `createTeamPolicy(...)`. */
+      readonly policy: TeamPolicy;
+      /** Deprecated unused fields kept for source compatibility. */
       readonly connectors: ReadonlyArray<InstalledConnector>;
-      /** Mounted connector components (used by `syncResourceGrants`). */
       readonly components: Readonly<Record<string, object>>;
     };
 
@@ -87,17 +83,14 @@ const summarizeTeam = (team: TeamDefinition) => ({
  * - `setMemberTeams`, `removeMember`: manage which N teams each user belongs to (requires `teams:manage`).
  * - `bootstrapAdmin`: internal mutation run during organization creation/bootstrap to seed the creator's `accountId`
  *   into the built-in `admin` team.
- * - `syncResourceGrants`: internal action run on deploy to push each team's IaC-declared resource grants into the
- *   installed connectors under holder `team:<teamName>`.
- * - `_accountTeams`: internal query used by org actions (`keys`, `connectors`, `compute`, `dependencies`) to check
- *   team permissions.
+ * - `_accountTeams`: internal query used by org actions (`keys`, `connectors`, `dependencies`) to check team
+ *   permissions in organization code (zero connector grant syncing).
  */
 export const teamFunctions = (input: TeamFunctionsInput) => {
-  const { organization, policy, connectors } =
+  const { organization, policy } =
     "policy" in input
-      ? { organization: input.organization, policy: input.policy, connectors: input.connectors }
-      : { organization: input.organization.name, policy: input.organization.policy, connectors: input.organization.connectors };
-  const { components } = input;
+      ? { organization: input.organization, policy: input.policy }
+      : { organization: input.organization.name, policy: input.organization.policy };
 
   const requirePerson = async (ctx: SessionSyncAuthCtx, sessionToken: string) => {
     const answer = await resolvePersonCaller(ctx, {
@@ -354,59 +347,7 @@ export const teamFunctions = (input: TeamFunctionsInput) => {
       },
     }),
 
-    /**
-     * Syncs every IaC-declared team's resource grants into each installed connector's `connection:allow` table under
-     * holder `team:<teamName>`. Safe and idempotent to run on every deploy.
-     */
-    syncResourceGrants: internalAction({
-      args: {},
-      returns: v.object({
-        synced: v.array(v.object({ team: v.string(), mount: v.string(), connection: v.string(), grants: v.number() })),
-        skipped: v.array(v.string()),
-      }),
-      handler: async (ctx) => {
-        if (connectors.length === 0) {
-          return { synced: [], skipped: [] };
-        }
-        const synced: Array<{ team: string; mount: string; connection: string; grants: number }> = [];
-        const skipped: Array<string> = [];
-
-        for (const installed of connectors) {
-          const maybeForOrg = findComponentFunction<"query">(components, { mount: installed.mount, module: "connection", name: "forOrganization" });
-          const maybeAllow = findComponentFunction<"mutation">(components, { mount: installed.mount, module: "connection", name: "allow" });
-          if (Option.isNone(maybeForOrg) || Option.isNone(maybeAllow)) {
-            skipped.push(installed.mount);
-            continue;
-          }
-          const connections = Schema.decodeUnknownSync(AttachedConnections)(await ctx.runQuery(maybeForOrg.value, { organization }));
-          for (const { connection } of connections) {
-            for (const team of policy.teams) {
-              const mountGrants = team.resourceGrants.filter((grant) => grant.connectorMount === installed.mount);
-              const grants = mountGrants.flatMap((grant) =>
-                grant.permissions.map((permission) => ({
-                  resourceType: grant.resourceType,
-                  instance: grant.instance,
-                  permission,
-                  ...Record.getSomes({ immutableId: grant.maybeImmutableId }),
-                })),
-              );
-              await ctx.runMutation(maybeAllow.value, {
-                connection,
-                organization,
-                holder: teamHolder(team.name),
-                grants,
-              });
-              if (grants.length > 0) {
-                synced.push({ team: team.name, mount: installed.mount, connection, grants: grants.length });
-              }
-            }
-          }
-        }
-        return { synced, skipped };
-      },
-    }),
-
-    /** Internal lookup used by org actions (`keys`, `connectors`, `compute`, `dependencies`) to evaluate team access. */
+    /** Internal lookup used by org actions (`keys`, `connectors`, `dependencies`) to evaluate team access in code. */
     _accountTeams: internalQuery({
       args: { account: v.string() },
       returns: v.object({ teams: v.array(v.string()), hasAdmins: v.boolean() }),

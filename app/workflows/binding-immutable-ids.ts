@@ -8,10 +8,10 @@ import {
 import { internalActionGeneric, type ActionBuilder, type GenericActionCtx, type GenericDataModel } from "convex/server";
 import { v, type Infer } from "convex/values";
 import { Array, Option, pipe, Record, Result, Schema } from "effect";
+import { resolveConnectorImmutableId } from "../connectors/authorization";
 import { findComponentFunction } from "../connectors/component-function";
 import { ConnectorInventory, type InstalledConnector } from "../connectors/inventory";
-import { withSingleGrant } from "../connectors/single-grant";
-import { ORGANIZATION_PROVIDERS, pinnedPermissionsOf } from "./resource-call";
+import { ORGANIZATION_PROVIDERS, pinnedPermissionsOf, requiresImmutableId } from "./resource-call";
 
 const internalAction: ActionBuilder<GenericDataModel, "internal"> = internalActionGeneric;
 const CONTROL_CHAR_PATTERN = /[\p{Cc}\p{Cf}]/u;
@@ -28,9 +28,9 @@ type ManifestBinding = Infer<typeof manifestBinding>;
 
 /**
  * What the deploy binds a manifest binding with, with the provider the workflow declares the resource of. `read`: the
- * immutable id its connector answers. `given`: what the manifest says, since its provider pins none of the permissions it
- * declares, or its resource has no immutable id to read. `undeclared`: the workflow declares no such resource, which
- * `bindResource` refuses. `refused`: why the deploy can't bind it.
+ * immutable id its connector answers. `given`: what the manifest says, since its resource type has no immutable id to
+ * read (`requiresImmutableId` is false) and its provider pins none of the permissions it declares. `undeclared`: the
+ * workflow declares no such resource, which `bindResource` refuses. `refused`: why the deploy can't bind it.
  */
 export const bindingImmutableIdValidator = v.union(
   v.object({ workflow: v.string(), resource: v.string(), status: v.literal("read"), provider: v.string(), immutableId: v.string() }),
@@ -65,10 +65,10 @@ const isPlainId = (value: string): boolean => value.trim().length > 0 && value =
 
 /**
  * The internal action a deploy runs before it binds anything (`workflows:bindingImmutableIds`). For each manifest binding
- * of a resource whose provider pins a permission the workflow declares, it reads the immutable id the resource's connector
- * answers, through the type's `get`, as a holder made for this one call and granted only the permission `get` needs. An
- * id the manifest states must be the one the connector answers. A connector's error text never leaves, since it can repeat
- * what the connector was given.
+ * whose resource type requires an immutable id (`requiresImmutableId`) or whose provider pins a permission the workflow
+ * declares, it resolves the immutable id directly from the resource's connector (`resolve` with `get` fallback, zero
+ * connector grants or `caller`). An id the manifest states must be the one the connector answers. A connector's error
+ * text never leaves, since it can repeat what the connector was given.
  */
 export const bindingImmutableIdsFunction = (input: {
   readonly organization: string;
@@ -93,16 +93,32 @@ export const bindingImmutableIdsFunction = (input: {
     }
     const address = maybeAddress.value;
     const { system } = address.connector.identity;
+    const dynamicResolved = await resolveConnectorImmutableId(ctx, components, {
+      mount: address.connector.mount,
+      module: type.module,
+      connection: address.componentConnection,
+      organization,
+      name: instance,
+    });
+    switch (dynamicResolved.status) {
+      case "resolved":
+        return Result.succeed(dynamicResolved.immutableId);
+      case "not_found":
+        return Result.fail(`${system} has no ${declared.type} ${instance}`);
+      case "refused":
+        return Result.fail(
+          dynamicResolved.reason.trim().length > 0
+            ? `${system} refused to resolve ${instance}: ${dynamicResolved.reason}`
+            : `${system} refused to resolve ${instance}`,
+        );
+      case "unsupported":
+        break;
+    }
     const maybeGet = findComponentFunction<"action">(components, { mount: address.connector.mount, module: type.module, name: "get" });
     if (Option.isNone(maybeGet)) return Result.fail(`${system} has no ${type.module}:get to read the immutable id of ${instance}`);
     const get = maybeGet.value;
-    const grant = { resourceType: declared.type, instance, permission: type.requires.get };
     try {
-      const answer = await withSingleGrant(
-        ctx,
-        { organization, components, connection: address, holderPrefix: "organization:binding-pin-lookup", grant },
-        (caller) => ctx.runAction(get, { connection: address.componentConnection, caller, id: instance }),
-      );
+      const answer = await ctx.runAction(get, { connection: address.componentConnection, organization, id: instance });
       const maybeStatus = Option.map(Schema.decodeUnknownOption(Answer)(answer), ({ status }) => status);
       if (Option.contains(maybeStatus, "missing")) return Result.fail(`${system} has no ${declared.type} ${instance}`);
       if (Option.contains(maybeStatus, "refused")) {
@@ -134,7 +150,7 @@ export const bindingImmutableIdsFunction = (input: {
     const maybeDeclared = declarations.findResource(workflow, resource);
     if (Option.isNone(maybeDeclared)) return { workflow, resource, status: "undeclared" };
     const declared = maybeDeclared.value;
-    const maybeType = Option.filter(findTypeWithImmutableId(declared), () => pinnedPermissionsOf(declared).length > 0);
+    const maybeType = Option.filter(findTypeWithImmutableId(declared), () => requiresImmutableId(declared) || pinnedPermissionsOf(declared).length > 0);
     if (Option.isNone(maybeType)) return { workflow, resource, status: "given", provider: declared.provider };
     const read = await readImmutableId(ctx, binding, declared, maybeType.value);
     if (Result.isFailure(read)) return { workflow, resource, status: "refused", reason: read.failure };

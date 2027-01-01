@@ -9,8 +9,12 @@ export { DEFAULT_CONNECTORS_MODULE } from "../../src/shared/connectors-on";
 /** Default Convex module name exporting `dependencyFunctions` (matches `src/template/src/convex/dependencies.ts`). */
 export const DEFAULT_DEPENDENCIES_MODULE = "dependencies";
 
-/** CI HTTP paths for generic CLI v2 discovery and `on` dispatch (registered through `installCiHttp`). */
+/**
+ * @deprecated Cutover compatibility shim until `jive login --ci` (`POST /ci/session`) completes rollout.
+ * CI HTTP paths for generic CLI v2 discovery and `on` dispatch (registered through `installCiHttp`).
+ */
 export const CI_DISCOVER_PATH = "/ci/connectors/discover";
+/** @deprecated Cutover compatibility shim until `jive login --ci` (`POST /ci/session`) completes rollout. */
 export const CI_ON_PATH = "/ci/connectors/on";
 
 /**

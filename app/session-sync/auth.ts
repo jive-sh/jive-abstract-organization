@@ -1,5 +1,6 @@
 import { makeFunctionReference } from "convex/server";
 import { Option, Schema } from "effect";
+import { CI_SESSION_PREFIX } from "./ci-session";
 import { COMPUTE_SESSION_PREFIX, bearerTokenFromRequest, ORG_SESSION_TOKEN_PREFIX, sha256Hex, STALE_SYNC_CUTOFF_MS } from "./crypto";
 import { DEFAULT_SESSION_SYNC_MODULE, type SessionSyncAuthCtx, type SessionSyncDbReader } from "./tables";
 
@@ -136,6 +137,7 @@ export const resolveSyncedSession = async (
     typeof token !== "string" ||
     /\s/.test(token) ||
     token.startsWith(COMPUTE_SESSION_PREFIX) ||
+    token.startsWith(CI_SESSION_PREFIX) ||
     !token.startsWith(ORG_SESSION_TOKEN_PREFIX) ||
     token.length <= ORG_SESSION_TOKEN_PREFIX.length
   ) {

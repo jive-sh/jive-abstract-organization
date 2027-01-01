@@ -287,7 +287,6 @@ const requiredMoveExports = [
   { identifier: "connectors.js:connectionMovePlan", functionType: "Query" },
   { identifier: "connectors.js:recordConnectionMove", functionType: "Mutation" },
   { identifier: "connectors.js:importMovedConnection", functionType: "Action" },
-  { identifier: "connectors.js:allowMovedConnection", functionType: "Mutation" },
   { identifier: `${WORKFLOW_FUNCTIONS_MODULE}.js:moveBindings`, functionType: "Mutation" },
 ] as const;
 
@@ -458,9 +457,9 @@ export class ConvexCliDeployer implements IConvexDeployer {
     const setVariable = (name: string, value: Redacted.Redacted<string>) =>
       convex(["env", "set", name], Option.some(value)).pipe(Effect.mapError(() => new Error(`Could not set Convex environment variable ${name}`)));
     /**
-     * Each binding with the immutable id its resource's connector answers, where its provider pins a permission the
-     * workflow declares, read before anything is bound (`workflows:bindingImmutableIds`). A binding whose id the server
-     * can't read fails the deploy, naming each and why.
+     * Each binding with the immutable id its resource's connector answers, where its type requires an immutable id or
+     * its provider pins a permission the workflow declares, read before anything is bound
+     * (`workflows:bindingImmutableIds`). A binding whose id the server can't read fails the deploy, naming each and why.
      */
     const pinBindings = (given: ReadonlyArray<BoundResource>) =>
       Effect.gen(function* () {
@@ -576,7 +575,6 @@ export class ConvexCliDeployer implements IConvexDeployer {
       if (Option.isSome(maybeCreatorAccountId) && exportsInternal({ identifier: "teams.js:bootstrapAdmin", functionType: "Mutation" })) {
         yield* convex(["run", "teams:bootstrapAdmin", JSON.stringify({ account: maybeCreatorAccountId.value.trim() })]);
       }
-      if (exportsInternal({ identifier: "teams.js:syncResourceGrants", functionType: "Action" })) yield* convex(["run", "teams:syncResourceGrants", "{}"]);
       if (setup.setupResources.length > 0) {
         if (!exportsInternal({ identifier: "connectors.js:runDeploySetup", functionType: "Action" })) {
           return yield* Effect.fail(new Error("Export connectors:runDeploySetup as an internal Action before declaring manifest resource setup."));

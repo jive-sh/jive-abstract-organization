@@ -82,9 +82,9 @@ test("three workers that ask at once for three waiting tasks use the two models 
     "./connector/inference.ts": () =>
       Promise.resolve({
         capacity: queryGeneric({
-          args: { id: v.string(), connection: v.string(), caller: v.object({ holder: v.string(), organization: v.string() }) },
-          handler: (_ctx, { id, connection, caller }) => ({
-            available: instances.includes(id) && connection === "installed" && caller.holder === "workflow:thinking" && caller.organization === "acme",
+          args: { id: v.string(), connection: v.string(), organization: v.string() },
+          handler: (_ctx, { id, connection, organization }) => ({
+            available: instances.includes(id) && connection === "installed" && organization === "acme",
           }),
         }),
       }),

@@ -18,7 +18,7 @@ import { decodeOrganizationManifest } from "../src/deploy/manifest";
 import { type IOrganizationDirectory, NoConvexServer, OrganizationDirectory } from "../src/deploy/organization-directory";
 import { GateRefused, type IOrganizationServer, OrganizationServer } from "../src/deploy/organization-server";
 import { callsOf, ranNames } from "./cli-calls";
-import { BOUND, RESOURCES, SERVER as WORKFLOW_SERVER, start as startWorkflowServer, type Server } from "./workflow-server";
+import { BOUND, CODE_WITHOUT_ID, RESOURCES, SERVER as WORKFLOW_SERVER, start as startWorkflowServer, type Server } from "./workflow-server";
 
 // One deploy here starts a process for each call of the Convex CLI, and a busy machine starts them slowly.
 setDefaultTimeout(60_000);
@@ -414,7 +414,6 @@ describe("the Convex CLI deploy", () => {
       { identifier: "connectors.js:connectionMovePlan", functionType: "Query", visibility: { kind: "internal" } },
       { identifier: "connectors.js:recordConnectionMove", functionType: "Mutation", visibility: { kind: "internal" } },
       { identifier: "connectors.js:importMovedConnection", functionType: "Action", visibility: { kind: "internal" } },
-      { identifier: "connectors.js:allowMovedConnection", functionType: "Mutation", visibility: { kind: "internal" } },
       { identifier: "workflows.js:moveBindings", functionType: "Mutation", visibility: { kind: "internal" } },
     ];
     const realFetch = globalThis.fetch;
@@ -544,38 +543,30 @@ describe("the Convex CLI deploy", () => {
     expect(ranNames(publicExports.calls).includes("connectors:configurePasskeySigners")).toBe(false);
   });
 
-  test("runs teams:syncResourceGrants after connectors:configurePasskeySigners only when exported as an internal Action", async () => {
+  test("does not run legacy teams:syncResourceGrants during deploy (authorization lives in org code)", async () => {
     const internalInit = { identifier: "keys.js:initialize", functionType: "Action", visibility: { kind: "internal" } };
     const internalConfigure = {
       identifier: "connectors.js:configurePasskeySigners",
       functionType: "Action",
       visibility: { kind: "internal" },
     };
-    const internalSyncTeams = {
+    const legacySyncTeams = {
       identifier: "teams.js:syncResourceGrants",
       functionType: "Action",
       visibility: { kind: "internal" },
     };
     const withTeams = await cliRun({
       ...CLI_RUN,
-      functionSpec: JSON.stringify({ functions: [internalSyncTeams, internalConfigure, internalInit] }),
+      functionSpec: JSON.stringify({ functions: [legacySyncTeams, internalConfigure, internalInit] }),
     });
     expect(Exit.isSuccess(withTeams.exit)).toBe(true);
     expect(ranNames(withTeams.calls)).toEqual([
       "connectors:serverEnvironment",
       "keys:initialize",
       "connectors:configurePasskeySigners",
-      "teams:syncResourceGrants",
       "workflows:bindResources",
       "workflows:register",
     ]);
-
-    const withPublicTeams = await cliRun({
-      ...CLI_RUN,
-      functionSpec: JSON.stringify({ functions: [{ ...internalSyncTeams, visibility: { kind: "public" } }] }),
-    });
-    expect(Exit.isSuccess(withPublicTeams.exit)).toBe(true);
-    expect(ranNames(withPublicTeams.calls).includes("teams:syncResourceGrants")).toBe(false);
   });
 });
 
@@ -769,7 +760,6 @@ const moving = async (failing: { readonly table: string; readonly call: string }
     { identifier: "connectors.js:connectionMovePlan", functionType: "Query" },
     { identifier: "connectors.js:recordConnectionMove", functionType: "Mutation" },
     { identifier: "connectors.js:importMovedConnection", functionType: "Action" },
-    { identifier: "connectors.js:allowMovedConnection", functionType: "Mutation" },
     { identifier: "workflows.js:moveBindings", functionType: "Mutation" },
   ].map((fn) => ({ ...fn, visibility: { kind: "internal" } }));
   const answers = new Map<string, unknown>([
@@ -823,7 +813,7 @@ test("a connection moves with the deployment's key", async () => {
 
 test.each([
   { table: "connections", call: "none", named: "Could not read old's connections" },
-  { table: "grants", call: "none", named: "Could not read old's grants" },
+  { table: "connectionUses", call: "none", named: "Could not read old's connectionUses" },
   { table: "none", call: "connection:sealedOf", named: "old's connection:sealedOf failed" },
   { table: "none", call: "connectors:importMovedConnection", named: "connectors:importMovedConnection failed" },
 ])("a move that fails names what failed ($table, $call) and repeats nothing the server or the CLI said", async ({ named, ...failing }) => {
@@ -935,13 +925,15 @@ describe("a deploy that binds a workflow's resources together", () => {
   };
   const onG1 = (resource: string, instance: string) => ({ ...bound(resource, instance), connection: "github:g1" });
   const read = (resource: string, immutableId: string) => ({ workflow: "review", resource, status: "read", provider: "git-host", immutableId });
-  const grant = (instance: string, permission: string, more: object = {}) => ({ resourceType: "repository", instance, permission, ...more });
-  const given = (...grants: ReadonlyArray<object>) => Option.some(expect.objectContaining({ holder: "workflow:review", grants }));
   const refusedAs = (tag: string) => ({ data: expect.objectContaining({ tag }) });
   const MIRROR = { provider: "git-host", type: "repository", permissions: ["write-source"] };
 
   test("pins two resources of one repository to the id it read, where both were stored without it", async () => {
-    const server: Server = { ...WORKFLOW_SERVER, resources: { ...RESOURCES, mirror: MIRROR }, bindings: [BOUND.code, { ...BOUND.code, resource: "mirror" }] };
+    const server: Server = {
+      ...WORKFLOW_SERVER,
+      resources: { ...RESOURCES, mirror: MIRROR },
+      bindings: [CODE_WITHOUT_ID, { ...CODE_WITHOUT_ID, resource: "mirror" }],
+    };
     const sent = await sentBy({
       ...CLI_RUN,
       functionSpec: READS_PINS,
@@ -951,8 +943,7 @@ describe("a deploy that binds a workflow's resources together", () => {
     expect(sent).toHaveLength(1);
     const { change, rows, grantsOn } = await startWorkflowServer(server);
     for (const args of sent) await change("bindResources", args);
-    const pinnedWrite = grant("acme/app", "write-source", { immutableId: "11" });
-    expect(grantsOn("g1")).toEqual(given(grant("acme/app", "read"), pinnedWrite, pinnedWrite));
+    expect(grantsOn("g1")).toEqual(Option.none());
     expect(await rows()).toEqual([
       { ...BOUND.code, immutableId: "11" },
       { ...BOUND.code, resource: "mirror", immutableId: "11" },
@@ -963,11 +954,15 @@ describe("a deploy that binds a workflow's resources together", () => {
     await expect(oneAtATime.change("bindResource", first)).rejects.toMatchObject(refusedAs("ResourcePinConflict"));
   });
 
-  test("unpins a repository a release no longer writes to, whichever the manifest names first", async () => {
+  test("binds every repository with its immutable id and unpins a filesystem that drops mount, in either manifest order", async () => {
     const reader = { provider: "git-host", type: "repository", permissions: ["read"] };
     const docs = { provider: "git-host", type: "repository", permissions: ["read", "write-source"] };
-    const server: Server = { ...WORKFLOW_SERVER, resources: { ...RESOURCES, code: reader, docs }, bindings: [{ ...BOUND.code, immutableId: "11" }] };
-    const answers = { docs: read("docs", "12"), code: { workflow: "review", resource: "code", status: "given", provider: "git-host" } };
+    const server: Server = {
+      ...WORKFLOW_SERVER,
+      resources: { ...RESOURCES, code: reader, docs },
+      bindings: [{ ...BOUND.code, immutableId: "11" }],
+    };
+    const answers = { docs: read("docs", "12"), code: read("code", "11") };
     const orders = [
       ["docs", "code"],
       ["code", "docs"],
@@ -981,18 +976,45 @@ describe("a deploy that binds a workflow's resources together", () => {
       });
       const { change, rows, grantsOn } = await startWorkflowServer(server);
       for (const args of sent) await change("bindResources", args);
-      const pinnedWrite = grant("acme/docs", "write-source", { immutableId: "12" });
-      expect(grantsOn("g1")).toEqual(given(grant("acme/app", "read"), grant("acme/docs", "read"), pinnedWrite));
-      expect(await rows()).toEqual([BOUND.code, { ...BOUND.code, resource: "docs", instance: "acme/docs", immutableId: "12" }]);
+      expect(grantsOn("g1")).toEqual(Option.none());
+      expect(await rows()).toEqual([
+        { ...BOUND.code, immutableId: "11" },
+        { ...BOUND.code, resource: "docs", instance: "acme/docs", immutableId: "12" },
+      ]);
     }
-    // Bound one at a time, as jive-abstract-organization 0.95.0 deployed, the repository that keeps its pin is refused first.
-    const oneAtATime = await startWorkflowServer(server);
-    const first = { workflow: "review", resource: "docs", connection: "github:g1", instance: "acme/docs", immutableId: "12" };
+    // A compute filesystem whose release drops `mount` to `administer` unpins in one `bindResources` call,
+    // while binding another filesystem one at a time first is refused with `ResourcePinInvalid`.
+    const scratch = { provider: "compute", type: "filesystem", permissions: ["administer"] };
+    const fsServer: Server = {
+      ...WORKFLOW_SERVER,
+      resources: { ...RESOURCES, data: scratch, sibling: { provider: "compute", type: "filesystem", permissions: ["mount"] } },
+      bindings: [{ ...BOUND.data, immutableId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" }],
+    };
+    const oneAtATime = await startWorkflowServer(fsServer);
+    const first = {
+      workflow: "review",
+      resource: "sibling",
+      connection: "compute:c1",
+      instance: "pool/sibling",
+      immutableId: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+    };
     await expect(oneAtATime.change("bindResource", first)).rejects.toMatchObject(refusedAs("ResourcePinInvalid"));
+    const together = await startWorkflowServer(fsServer);
+    await together.change("bindResources", {
+      workflow: "review",
+      bindings: [
+        { resource: "sibling", connection: "compute:c1", instance: "pool/sibling", immutableId: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb" },
+        { resource: "data", connection: "compute:c1", instance: "pool/data" },
+      ],
+    });
+    expect(await together.rows()).toEqual([
+      BOUND.data,
+      { ...BOUND.data, resource: "sibling", instance: "pool/sibling", immutableId: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb" },
+    ]);
   });
 
   test("a workflow whose bindings are refused keeps its rows and its grants", async () => {
-    const stored = [BOUND.code, { ...BOUND.code, resource: "mirror" }];
+    const stored = [CODE_WITHOUT_ID, { ...CODE_WITHOUT_ID, resource: "mirror" }];
     const sent = await sentBy({
       ...CLI_RUN,
       functionSpec: READS_PINS,

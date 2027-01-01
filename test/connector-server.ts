@@ -13,7 +13,7 @@ import { convexTest } from "convex-test";
 import { Array, Option, Predicate, Record } from "effect";
 import type { ConnectorConnectDeclaration } from "jive-abstract-connector";
 import { githubIdentity } from "jive-connector-github";
-import { CI_HTTP_DEFAULTS, installCiHttp } from "../app/ci-gate/http";
+import { CI_CALLER_PATH, CI_HTTP_DEFAULTS, CI_SESSION_PATH, installCiHttp } from "../app/ci-gate/http";
 import { CI_DISCOVER_PATH, CI_ON_PATH, connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import type { InstalledConnector } from "../app/connectors/inventory";
@@ -78,6 +78,7 @@ const provided = (provider: string, resourceTypes: ReadonlyArray<ReturnType<type
   types: resourceTypes.map(({ name, permissions }) => ({ provider, type: name, permissions })),
   maybeSchema: Option.some(() => [{ provider, resourceTypes }]),
   maybeOptions: Option.none(),
+  maybeResolve: Option.none(),
   accounts: [],
   answer: { status: "done" },
   signIn: SIGN_IN,
@@ -97,6 +98,8 @@ export interface Connector {
   readonly maybeSchema: Option.Option<() => unknown>;
   /** What it answers to `connection.options`: none for a connector that has no such function. */
   readonly maybeOptions: Option.Option<() => unknown>;
+  /** What its resource modules answer to `resolve({ connection, organization, name })`: none when not exported. */
+  readonly maybeResolve: Option.Option<(args: Readonly<Record<string, unknown>>) => unknown>;
   /** The organization's accounts, as `connection.forOrganization` lists them. */
   readonly accounts: ReadonlyArray<object>;
   /** What every function of its resource types answers. */
@@ -238,9 +241,7 @@ export const start = async (server: Server) => {
       Promise.resolve(
         teamFunctions({
           organization: ORGANIZATION,
-          policy: createTeamPolicy(ORGANIZATION, []),
-          connectors: [],
-          components: {},
+          policy: Option.getOrElse(server.settings.maybeTeams, () => createTeamPolicy(ORGANIZATION, [])),
         }),
       ),
     "./convex/http.ts": () => Promise.resolve({ default: routes }),
@@ -332,14 +333,17 @@ export const start = async (server: Server) => {
         RESOURCE_MODULES.map((module) => [
           `./${mount}/${module}.ts`,
           () =>
-            Promise.resolve(
-              Object.fromEntries(
+            Promise.resolve({
+              ...Object.fromEntries(
                 ["create", "get", "list", "update", "remove", "ingestBatch", "setup"].map((name) => [
                   name,
                   actionGeneric(recording(`${module}.${name}`, () => connector.answer)),
                 ]),
               ),
-            ),
+              ...Object.fromEntries(
+                Array.fromOption(connector.maybeResolve).map((handler) => ["resolve", actionGeneric(recording(`${module}.resolve`, handler))]),
+              ),
+            }),
         ]),
       ),
     });
@@ -392,11 +396,13 @@ export const start = async (server: Server) => {
         const { caller, args: withAuth } = await resolveCall(args);
         return caller.mutation(makeFunctionReference<"mutation">(`connectors:${name}`), withAuth);
       },
-      act: async (name: "connect" | "pollConnect" | "disconnect" | "allow" | "on", args: object): Promise<unknown> => {
+      act: async (name: "connect" | "pollConnect" | "disconnect" | "on", args: object): Promise<unknown> => {
         if (isJob && name === "on") return ci(CI_ON_PATH, args);
         const { caller, args: withAuth } = await resolveCall(args);
         return caller.action(makeFunctionReference<"action">(`connectors:${name}`), withAuth);
       },
+      exchangeCiSession: async (): Promise<unknown> => ci(CI_SESSION_PATH, {}),
+      ciCaller: async (): Promise<unknown> => ci(CI_CALLER_PATH, {}),
     };
   };
   /** The rows of one table, without what Convex adds and when they were written. */

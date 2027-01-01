@@ -5,7 +5,6 @@ import { readCliState, type CliState } from "./cli-state";
 import { findComponentFunction } from "./component-function";
 import { ListedConnection, ProvidedTypes } from "./connection-answers";
 import type { InstalledConnector } from "./inventory";
-import { withScopedGrants, type ScopedGrant } from "./single-grant";
 import {
   CONNECTOR_TELEMETRY_HOLDER_PREFIX,
   CONNECTOR_TELEMETRY_NAMESPACE,
@@ -239,15 +238,15 @@ const discoverObservability = async (
 
 /**
  * Emits connector runtime metrics (`observability.metric` `ingestBatch`, `id: "connectors"`) and structured logs
- * (`observability.log` `ingest`, `id: "connectors/<stream>"`) through the organization's active observability
- * connector using a single ephemeral scoped grant holder. Strictly vendor-agnostic, recursion-safe, allowlist-first,
+ * (`observability.log` `ingest`, `id: "connectors/<stream>"`) directly through the organization's active observability
+ * connector (zero connector-side grants or `caller`). Strictly vendor-agnostic, recursion-safe, allowlist-first,
  * and fail-open: missing connectors, disconnected accounts, or upstream errors never throw or alter connector results.
  */
 export function createConnectorTelemetryEmitter(input: ConnectorTelemetryInput): ConnectorTelemetryEmitter {
   return async (ctx: ConnectorTelemetryActionCtx, event: ConnectorTelemetryEvent): Promise<void> => {
     // Recursion prevention layer 1: never emit telemetry for calls targeting the observability provider itself.
     if ((event.kind === "invocation" || event.kind === "reconcile") && event.provider === OBSERVABILITY_PROVIDER) return;
-    // Recursion prevention layer 3: never emit telemetry for ephemeral telemetry holders.
+    // Recursion prevention layer 3: never emit telemetry for internal/CI telemetry emitters.
     if (isTelemetryHolder(callerHolderOf(event))) return;
 
     try {
@@ -269,55 +268,37 @@ export function createConnectorTelemetryEmitter(input: ConnectorTelemetryInput):
       };
       const maybeMetricCall = Option.flatMap(chosen.maybeMetric, (spec) => findAction(spec, OBSERVABILITY_INGEST_BATCH_ACTION));
       const maybeLogCall = Option.flatMap(chosen.maybeLog, (spec) => findAction(spec, OBSERVABILITY_LOG_INGEST_ACTION));
+      if (Option.isNone(maybeMetricCall) && Option.isNone(maybeLogCall)) return;
 
       const logStreamId = connectorLogStream(event.connectorSystem);
-      const grants: Array<ScopedGrant> = [];
-      if (Option.isSome(maybeMetricCall)) {
-        grants.push({
-          resourceType: OBSERVABILITY_METRIC_RESOURCE,
-          instance: CONNECTOR_TELEMETRY_NAMESPACE,
-          permission: maybeMetricCall.value.spec.requiresPermission,
-        });
-      }
-      if (Option.isSome(maybeLogCall)) {
-        grants.push({ resourceType: OBSERVABILITY_LOG_RESOURCE, instance: logStreamId, permission: maybeLogCall.value.spec.requiresPermission });
-      }
-      if (grants.length === 0) return;
-
       const timestamp = Date.now();
       const metrics = Option.isSome(maybeMetricCall) ? metricsForEvent(input.organization, event, timestamp) : [];
       const maybeLogEntry = Option.isSome(maybeLogCall) ? Option.some(logEntryForEvent(input.organization, event, timestamp)) : Option.none();
 
-      await withScopedGrants(
-        ctx,
-        {
-          organization: input.organization,
-          components: input.components,
-          connection: { connector: chosen.connector, componentConnection: chosen.componentConnection },
-          holderPrefix: CONNECTOR_TELEMETRY_HOLDER_PREFIX,
-          grants,
-        },
-        async (caller) => {
-          if (Option.isSome(maybeMetricCall)) {
-            try {
-              const metricAction = maybeMetricCall.value.action;
-              const metricArgs = { connection: chosen.componentConnection, caller, id: CONNECTOR_TELEMETRY_NAMESPACE, metrics };
-              await ctx.runAction(metricAction, metricArgs);
-            } catch {
-              // Fail open: metric ingest errors must never block log emission or caller execution.
-            }
-          }
-          if (Option.isSome(maybeLogCall) && Option.isSome(maybeLogEntry)) {
-            try {
-              const logAction = maybeLogCall.value.action;
-              const logArgs = { connection: chosen.componentConnection, caller, id: logStreamId, entries: [maybeLogEntry.value] };
-              await ctx.runAction(logAction, logArgs);
-            } catch {
-              // Fail open: log ingest errors must never affect caller execution.
-            }
-          }
-        },
-      );
+      if (Option.isSome(maybeMetricCall)) {
+        try {
+          await ctx.runAction(maybeMetricCall.value.action, {
+            connection: chosen.componentConnection,
+            organization: input.organization,
+            id: CONNECTOR_TELEMETRY_NAMESPACE,
+            metrics,
+          });
+        } catch {
+          // Fail open: metric ingest errors must never block log emission or caller execution.
+        }
+      }
+      if (Option.isSome(maybeLogCall) && Option.isSome(maybeLogEntry)) {
+        try {
+          await ctx.runAction(maybeLogCall.value.action, {
+            connection: chosen.componentConnection,
+            organization: input.organization,
+            id: logStreamId,
+            entries: [maybeLogEntry.value],
+          });
+        } catch {
+          // Fail open: log ingest errors must never affect caller execution.
+        }
+      }
     } catch {
       // Observability emission must always fail open so connector or backend issues never impact connector operations.
     }

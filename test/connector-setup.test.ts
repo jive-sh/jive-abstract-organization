@@ -61,6 +61,8 @@ interface FakeConnector {
   readonly omitsRequires: boolean;
   /** Whether the component module actually exports `get`. */
   readonly exportsGet: boolean;
+  /** Whether the component module exports `resolve({ connection, organization, name })`. */
+  readonly exportsResolve: boolean;
   /** Whether the connector was built with `connection.schema`. */
   readonly saysItsSchema: boolean;
   readonly connections: ReadonlyArray<string>;
@@ -75,6 +77,7 @@ const GITHUB: FakeConnector = {
   maybeGetPermission: Option.some("read"),
   omitsRequires: false,
   exportsGet: true,
+  exportsResolve: false,
   saysItsSchema: true,
   connections: ["gh-1"],
 };
@@ -88,6 +91,7 @@ const NPM: FakeConnector = {
   maybeGetPermission: Option.some("manage"),
   omitsRequires: false,
   exportsGet: true,
+  exportsResolve: false,
   saysItsSchema: true,
   connections: ["npm-1"],
 };
@@ -101,6 +105,7 @@ const VENDOR: FakeConnector = {
   maybeGetPermission: Option.some("manage"),
   omitsRequires: false,
   exportsGet: true,
+  exportsResolve: false,
   saysItsSchema: true,
   connections: ["acme-1"],
 };
@@ -108,7 +113,7 @@ const VENDOR: FakeConnector = {
 /** One call a connector got while the deploy set resources up. */
 interface Call {
   readonly mount: string;
-  readonly name: "allow" | "get" | "setup" | "remove" | "update";
+  readonly name: "allow" | "get" | "resolve" | "setup" | "remove" | "update";
   readonly args: Readonly<Record<string, unknown>>;
 }
 const idOf = ({ args }: Call): unknown => args["id"];
@@ -241,6 +246,9 @@ const start = async (server: typeof SERVER) => {
                 ...(connector.exportsGet
                   ? { get: actionGeneric((_ctx, args: Readonly<Record<string, unknown>>) => answer({ mount, name: "get", args })) }
                   : {}),
+                ...(connector.exportsResolve
+                  ? { resolve: actionGeneric((_ctx, args: Readonly<Record<string, unknown>>) => answer({ mount, name: "resolve", args })) }
+                  : {}),
               }),
           }),
     });
@@ -284,7 +292,7 @@ describe("connectors:reconcileDeclaredResources", () => {
   test.each([
     { state: "disabled", fields: { requireSignedCommits: false } },
     { state: "omitted", fields: {} },
-  ])("enables signed commits once when $state and revokes both grants", async ({ fields }) => {
+  ])("enables signed commits once when $state with { connection, organization, id } and zero connector grants", async ({ fields }) => {
     let enabled = false;
     const { app, connectors, calls, activeGrants } = await start({
       ...SERVER,
@@ -298,16 +306,11 @@ describe("connectors:reconcileDeclaredResources", () => {
     expect(connectors.reconcileDeclaredResources).toHaveProperty("isInternal", true);
     expect(connectors.reconcileDeclaredResources).not.toHaveProperty("isPublic", true);
     expect(await app.action(action, {})).toEqual({ ...counts, applied: 1 });
-    expect(named(calls, "allow").map(({ args }) => args["grants"])).toEqual([
-      [{ resourceType: "repository", instance: declared.id, permission: "read" }],
-      [],
-      [{ resourceType: "repository", instance: declared.id, permission: "administer" }],
-      [],
+    expect(named(calls, "allow")).toEqual([]);
+    expect(named(calls, "get")).toEqual([{ mount: GITHUB.mount, name: "get", args: { id: declared.id, connection: "gh-1", organization: ORGANIZATION } }]);
+    expect(named(calls, "update")).toEqual([
+      { mount: GITHUB.mount, name: "update", args: { id: "42", connection: "gh-1", organization: ORGANIZATION, changes: { requireSignedCommits: true } } },
     ]);
-    const caller = { organization: ORGANIZATION, holder: expect.stringMatching(/^organization:repository-signatures:/) };
-    const args = { id: declared.id, connection: "gh-1", caller };
-    expect(named(calls, "get")).toEqual([{ mount: GITHUB.mount, name: "get", args }]);
-    expect(named(calls, "update")).toEqual([{ mount: GITHUB.mount, name: "update", args: { ...args, changes: { requireSignedCommits: true } } }]);
     expect(await app.action(action, {})).toEqual({ ...counts, alreadyEnabled: 1 });
     expect(named(calls, "get")).toHaveLength(2);
     expect(named(calls, "update")).toHaveLength(1);
@@ -331,7 +334,7 @@ describe("connectors:reconcileDeclaredResources", () => {
     expect(await app.action(action, {})).toEqual({ ...counts, skipped: 1, warnings: [{ repository: declared.id, reason: SIGNATURE_WARNINGS.sshKey }] });
     expect(named(calls, "get").map(({ args }) => args["connection"])).toEqual(["gh-1"]);
     expect(named(calls, "update")).toEqual([]);
-    expect(named(calls, "allow").map(({ args }) => args["grants"])).toEqual([[{ resourceType: "repository", instance: declared.id, permission: "read" }], []]);
+    expect(named(calls, "allow")).toEqual([]);
     expect(activeGrants.size).toBe(0);
   });
 
@@ -398,14 +401,16 @@ describe("connectors:reconcileDeclaredResources", () => {
   });
 
   test("keeps processing after a refusal, an older validator and a missing repository, without echoing credentials", async () => {
+    const immutableOf = (name: unknown) => `imm:${String(name)}`;
     const { app, calls, activeGrants } = await start({
       ...SERVER,
       declaredResources: [repo("org/private"), repo("org/legacy"), repo("org/missing"), declared],
       answer: (call) => {
         if (call.name === "get" && idOf(call) === "org/missing") return { status: "missing" };
+        if (call.name === "get") return { status: "found", resource: { id: idOf(call), immutableId: immutableOf(idOf(call)) } };
         if (call.name !== "update") return SERVER.answer(call);
-        if (idOf(call) === "org/private") return { status: "refused", reason: "plan denied, token=secret" };
-        if (idOf(call) === "org/legacy") throw new Error("ArgumentValidationError: requireSignedCommits, token=secret");
+        if (idOf(call) === immutableOf("org/private")) return { status: "refused", reason: "plan denied, token=secret" };
+        if (idOf(call) === immutableOf("org/legacy")) throw new Error("ArgumentValidationError: requireSignedCommits, token=secret");
         return ready;
       },
     });
@@ -419,7 +424,7 @@ describe("connectors:reconcileDeclaredResources", () => {
         { repository: "org/missing", reason: SIGNATURE_WARNINGS.read },
       ],
     });
-    expect(named(calls, "update").map(idOf)).toEqual(["org/private", "org/legacy", declared.id]);
+    expect(named(calls, "update").map(idOf)).toEqual([immutableOf("org/private"), immutableOf("org/legacy"), immutableOf(declared.id)]);
     expect(activeGrants.size).toBe(0);
   });
 });
@@ -432,7 +437,7 @@ describe("what a connector is asked", () => {
     expect(Object.keys(connectors.ci).filter((path) => path.toLowerCase().includes("setup"))).toEqual([]);
   });
 
-  test("its setup, as a holder that may do that one thing to that one resource while it runs", async () => {
+  test("its setup directly with { connection, organization, ... } and zero connector grants or caller", async () => {
     const { setUp, calls, activeGrants } = await start(SERVER);
     const report = await setUp({
       ...PACKAGE,
@@ -456,46 +461,22 @@ describe("what a connector is asked", () => {
         },
       ],
     });
-    const lookupHolder = expect.stringMatching(/^organization:deploy-setup-lookup:[0-9a-f-]{36}$/);
-    const setupHolder = expect.stringMatching(/^organization:deploy-setup:[0-9a-f-]{36}$/);
-    const allowedLookup = (grants: ReadonlyArray<object>): Call => ({
-      mount: "github",
-      name: "allow",
-      args: { organization: ORGANIZATION, connection: "gh-1", holder: lookupHolder, grants },
-    });
-    const allowedSetup = (grants: ReadonlyArray<object>): Call => ({
-      mount: "packageRegistryNpm",
-      name: "allow",
-      args: { organization: ORGANIZATION, connection: "npm-1", holder: setupHolder, grants },
-    });
     expect(calls).toEqual([
-      allowedLookup([{ resourceType: "repository", instance: "jive-sh/jive", permission: "read" }]),
-      { mount: "github", name: "get", args: { connection: "gh-1", caller: { organization: ORGANIZATION, holder: lookupHolder }, id: "jive-sh/jive" } },
-      allowedLookup([]),
-      allowedSetup([{ resourceType: "package", instance: "@jive-sh/jive", permission: "publish" }]),
+      { mount: "github", name: "get", args: { connection: "gh-1", organization: ORGANIZATION, id: "jive-sh/jive" } },
       {
         mount: "packageRegistryNpm",
         name: "setup",
         args: {
           connection: "npm-1",
-          caller: { organization: ORGANIZATION, holder: setupHolder },
+          organization: ORGANIZATION,
           id: "@jive-sh/jive",
           repository: { ...repository, system: "github", parts: { owner: "jive-sh" }, immutableId: "987654321" },
           access: "public",
           workflowFile: "pipeline.yml",
         },
       },
-      allowedSetup([]),
     ]);
-    const holderOf = ({ name, args }: Call) =>
-      name === "allow"
-        ? Schema.decodeUnknownSync(Schema.String)(args["holder"])
-        : Schema.decodeUnknownSync(Schema.Struct({ holder: Schema.String }))(args["caller"]).holder;
-    const lookupHolders = calls.filter(({ mount }) => mount === "github").map(holderOf);
-    const setupHolders = calls.filter(({ mount }) => mount === "packageRegistryNpm").map(holderOf);
-    expect(new Set(lookupHolders).size).toBe(1);
-    expect(new Set(setupHolders).size).toBe(1);
-    expect(new Set([...lookupHolders, ...setupHolders]).size).toBe(2);
+    expect(named(calls, "allow")).toEqual([]);
     expect(activeGrants.size).toBe(0);
   });
 
@@ -505,18 +486,7 @@ describe("what a connector is asked", () => {
     expect(calls).toEqual([]);
   });
 
-  test("nothing when it can't give the holder its grant", async () => {
-    const { setUp, calls } = await start({
-      ...SERVER,
-      answer: ({ name }) => {
-        if (name === "allow") throw new Error("no");
-      },
-    });
-    expect(outcomes(await setUp(target("one")))).toEqual(["refused: Running targets:setup on acme-cloud failed."]);
-    expect(named(calls, "setup")).toEqual([]);
-  });
-
-  test("to end the grant when its setup fails, and the error's text goes no further", async () => {
+  test("fails closed when setup throws without leaking error text or writing connector grants", async () => {
     const { setUp, calls } = await start({
       ...SERVER,
       answer: ({ name }) => {
@@ -526,20 +496,7 @@ describe("what a connector is asked", () => {
     const report = await setUp(target("one"));
     expect(outcomes(report)).toEqual(["refused: Running targets:setup on acme-cloud failed."]);
     expect(JSON.stringify(report)).not.toContain("secret-credential");
-    expect(named(calls, "allow").map(({ args }) => args["grants"])).toEqual([[{ resourceType: "target", instance: "one", permission: "manage" }], []]);
-  });
-
-  test("to end the grant, whose failure leaves the setup's outcome as it is", async () => {
-    const { setUp } = await start({
-      ...SERVER,
-      answer: ({ name, args }) => {
-        if (name === "allow" && JSON.stringify(args["grants"]) === "[]") throw new Error("no");
-        return { status: "ready" };
-      },
-    });
-    const report = await setUp(target("one"));
-    expect(report.status).toBe("ready");
-    expect(outcomes(report)).toEqual(["ready"]);
+    expect(named(calls, "allow")).toEqual([]);
   });
 });
 
@@ -754,7 +711,7 @@ describe("the arguments a manifest gives", () => {
     expect(calls).toEqual([]);
   });
 
-  test.each([{ name: "caller" }, { name: "connection" }, { name: "id" }, { name: "constructor" }])(
+  test.each([{ name: "caller" }, { name: "connection" }, { name: "organization" }, { name: "id" }, { name: "constructor" }])(
     "never stand in for the server's own $name, even in a contract that takes one",
     async ({ name }) => {
       const { setUp, calls } = await start(withContract({ args: { [name]: { fieldType: { type: "any" }, optional: true } } }));
@@ -853,13 +810,6 @@ describe("what a connector answers", () => {
 });
 
 describe("resolving a linked resource's immutable id", () => {
-  const holderOf = ({ name, args }: Call) =>
-    name === "allow"
-      ? Schema.decodeUnknownSync(Schema.String)(args["holder"])
-      : Schema.decodeUnknownSync(Schema.Struct({ holder: Schema.String }))(args["caller"]).holder;
-  const githubAllowGrants = (calls: ReadonlyArray<Call>) =>
-    calls.filter(({ mount, name }) => mount === "github" && name === "allow").map(({ args }) => args["grants"]);
-
   test("omits immutableId when the linked resource's get returns found without one", async () => {
     const { setUp, calls, activeGrants } = await start({
       ...SERVER,
@@ -867,7 +817,7 @@ describe("resolving a linked resource's immutable id", () => {
     });
     expect(outcomes(await setUp(PACKAGE))).toEqual(["ready"]);
     expect(named(calls, "setup").map(({ args }) => args["repository"])).toEqual([{ ...repository, system: "github" }]);
-    expect(githubAllowGrants(calls)).toEqual([[{ resourceType: "repository", instance: "jive-sh/jive", permission: "read" }], []]);
+    expect(named(calls, "allow")).toEqual([]);
     expect(activeGrants.size).toBe(0);
   });
 
@@ -888,7 +838,7 @@ describe("resolving a linked resource's immutable id", () => {
     expect(outcomes(report)).toEqual(['refused: Connector github returned an invalid immutableId for linked resource "repository" (git-host.repository).']);
     for (const fragment of leaked) expect(JSON.stringify(report)).not.toContain(fragment);
     expect(calls.filter(({ mount }) => mount === "packageRegistryNpm")).toEqual([]);
-    expect(githubAllowGrants(calls)).toEqual([[{ resourceType: "repository", instance: "jive-sh/jive", permission: "read" }], []]);
+    expect(named(calls, "allow")).toEqual([]);
     expect(activeGrants.size).toBe(0);
   });
 
@@ -910,7 +860,7 @@ describe("resolving a linked resource's immutable id", () => {
     expect(outcomes(report)).toEqual(['refused: Connector github returned an invalid immutableId for linked resource "repository" (git-host.repository).']);
     for (const fragment of leaked) expect(JSON.stringify(report)).not.toContain(fragment);
     expect(calls.filter(({ mount }) => mount === "packageRegistryNpm")).toEqual([]);
-    expect(githubAllowGrants(calls)).toEqual([[{ resourceType: "repository", instance: "jive-sh/jive", permission: "read" }], []]);
+    expect(named(calls, "allow")).toEqual([]);
     expect(activeGrants.size).toBe(0);
   });
 
@@ -955,7 +905,7 @@ describe("resolving a linked resource's immutable id", () => {
       reply: { status: "found", resource: [] },
       reason: 'Connector github returned an invalid found result for linked resource "repository" (git-host.repository).',
     },
-  ])("fails closed, revokes its lookup grant, and never calls setup when linked get returns $name", async ({ reply, reason }) => {
+  ])("fails closed and never calls setup when linked get returns $name", async ({ reply, reason }) => {
     const { setUp, calls, activeGrants } = await start({
       ...SERVER,
       answer: (call) => (call.name === "get" ? reply : { status: "ready" }),
@@ -964,12 +914,11 @@ describe("resolving a linked resource's immutable id", () => {
     expect(report.status).toBe("refused");
     expect(outcomes(report)).toEqual([`refused: ${reason}`]);
     expect(calls.filter(({ mount }) => mount === "packageRegistryNpm")).toEqual([]);
-    expect(githubAllowGrants(calls)).toEqual([[{ resourceType: "repository", instance: "jive-sh/jive", permission: "read" }], []]);
-    expect(new Set(calls.filter(({ mount }) => mount === "github").map(holderOf)).size).toBe(1);
+    expect(named(calls, "allow")).toEqual([]);
     expect(activeGrants.size).toBe(0);
   });
 
-  test("fails closed without leaking error text, revokes its lookup grant, and never calls setup when linked get throws", async () => {
+  test("fails closed without leaking error text and never calls setup when linked get throws", async () => {
     const { setUp, calls, activeGrants } = await start({
       ...SERVER,
       answer: (call) => {
@@ -985,40 +934,11 @@ describe("resolving a linked resource's immutable id", () => {
     ]);
     expect(JSON.stringify(report)).not.toContain("secret-github-token");
     expect(named(calls, "setup")).toEqual([]);
-    expect(githubAllowGrants(calls)).toEqual([[{ resourceType: "repository", instance: "jive-sh/jive", permission: "read" }], []]);
+    expect(named(calls, "allow")).toEqual([]);
     expect(activeGrants.size).toBe(0);
   });
 
-  test("fails closed and calls neither linked get nor target setup when the lookup grant fails", async () => {
-    const { setUp, calls, activeGrants } = await start({
-      ...SERVER,
-      answer: (call) => {
-        if (call.mount === "github" && call.name === "allow") throw new Error("grant-denied");
-        return { status: "ready" };
-      },
-    });
-    const report = await setUp(PACKAGE);
-    expect(report.status).toBe("refused");
-    expect(outcomes(report)).toEqual(['refused: Reading linked resource "repository" via repositories:get on github failed.']);
-    expect(named(calls, "get")).toEqual([]);
-    expect(named(calls, "setup")).toEqual([]);
-    expect(activeGrants.size).toBe(0);
-  });
-
-  test("keeps the lookup outcome when revoking the ephemeral lookup grant fails", async () => {
-    const { setUp, calls } = await start({
-      ...SERVER,
-      answer: (call) => {
-        if (call.mount === "github" && call.name === "allow" && JSON.stringify(call.args["grants"]) === "[]") throw new Error("revoke-failed");
-        return SERVER.answer(call);
-      },
-    });
-    const report = await setUp(PACKAGE);
-    expect(report.status).toBe("ready");
-    expect(named(calls, "setup").map(({ args }) => args["repository"])).toEqual([{ ...repository, system: "github", immutableId: "987654321" }]);
-  });
-
-  test("fails closed before granting when linked schema declares requires.get but components omit get", async () => {
+  test("fails closed before calling anything when linked schema declares requires.get but components omit get", async () => {
     const github = Option.getOrThrow(Option.fromUndefinedOr(componentsGeneric()["github"]));
     const connection = Option.getOrThrow(Option.fromUndefinedOr(github["connection"]));
     const npmComponent = Option.getOrThrow(Option.fromUndefinedOr(componentsGeneric()["packageRegistryNpm"]));
@@ -1038,7 +958,7 @@ describe("resolving a linked resource's immutable id", () => {
     expect(calls).toEqual([]);
   });
 
-  test("fails closed and revokes its lookup grant when linked schema declares requires.get on a component that does not export get", async () => {
+  test("fails closed when linked schema declares requires.get on a component that does not export get", async () => {
     const { setUp, calls, activeGrants } = await start({
       ...SERVER,
       connectors: [{ ...GITHUB, exportsGet: false }, NPM],
@@ -1047,12 +967,12 @@ describe("resolving a linked resource's immutable id", () => {
     expect(report.status).toBe("refused");
     expect(outcomes(report)).toEqual(['refused: Reading linked resource "repository" via repositories:get on github failed.']);
     expect(named(calls, "setup")).toEqual([]);
-    expect(githubAllowGrants(calls)).toEqual([[{ resourceType: "repository", instance: "jive-sh/jive", permission: "read" }], []]);
+    expect(named(calls, "allow")).toEqual([]);
     expect(activeGrants.size).toBe(0);
   });
 
   test.each([{ module: "connection" }, { module: "deviceSignIn" }, { module: "passkeyReference" }, { module: "_repositories" }])(
-    "fails closed before granting when linked schema declares requires.get in module $module",
+    "fails closed when linked schema declares requires.get in module $module",
     async ({ module }) => {
       const { setUp, calls } = await start({
         ...SERVER,
@@ -1065,7 +985,7 @@ describe("resolving a linked resource's immutable id", () => {
     },
   );
 
-  test("resolves multiple linked resources with distinct ephemeral holders, propagating immutableId only where supplied", async () => {
+  test("resolves multiple linked resources directly with { connection, organization }, propagating immutableId only where supplied", async () => {
     const SITE: FakeConnector = {
       mount: "pages",
       system: "pages-host",
@@ -1076,6 +996,7 @@ describe("resolving a linked resource's immutable id", () => {
       maybeGetPermission: Option.some("publish"),
       omitsRequires: false,
       exportsGet: true,
+      exportsResolve: false,
       saysItsSchema: true,
       connections: ["pages-1"],
     };
@@ -1100,17 +1021,15 @@ describe("resolving a linked resource's immutable id", () => {
         site: { ...site, system: "pages-host" },
       },
     ]);
-    const lookupHolders = named(calls, "get").map(holderOf);
-    const setupHolders = named(calls, "setup").map(holderOf);
-    expect(new Set([...lookupHolders, ...setupHolders]).size).toBe(3);
-    expect(calls.filter(({ mount, name }) => mount === "pages" && name === "allow").map(({ args }) => args["grants"])).toEqual([
-      [{ resourceType: "site", instance: "jive-sh/site", permission: "publish" }],
-      [],
+    expect(named(calls, "get")).toEqual([
+      { mount: "github", name: "get", args: { connection: "gh-1", organization: ORGANIZATION, id: "jive-sh/jive" } },
+      { mount: "pages", name: "get", args: { connection: "pages-1", organization: ORGANIZATION, id: "jive-sh/site" } },
     ]);
+    expect(named(calls, "allow")).toEqual([]);
     expect(activeGrants.size).toBe(0);
   });
 
-  test("fails closed and leaves zero grants when the second of two linked lookups fails", async () => {
+  test("fails closed with zero connector grants when the second of two linked lookups fails", async () => {
     const SITE: FakeConnector = {
       mount: "pages",
       system: "pages-host",
@@ -1121,6 +1040,7 @@ describe("resolving a linked resource's immutable id", () => {
       maybeGetPermission: Option.some("publish"),
       omitsRequires: false,
       exportsGet: true,
+      exportsResolve: false,
       saysItsSchema: true,
       connections: ["pages-1"],
     };
@@ -1173,16 +1093,6 @@ describe("removing a resource as the organization", () => {
   const NEEDED = { status: "personNeeded", reason: "npm asks for its security key to unpublish old-package", url: "https://www.npmjs.com/login?next=/auth/x" };
   const REMOVING = { ...SERVER, answer: (call: Call): unknown => (call.name === "remove" ? NEEDED : SERVER.answer(call)) };
   const OLD_PACKAGE = { provider: "package-registry", resourceType: "package", id: "old-package" };
-  const holder = expect.stringMatching(/^organization:resource-removal:[0-9a-f-]{36}$/);
-  const holderOf = ({ name, args }: Call) =>
-    name === "allow"
-      ? Schema.decodeUnknownSync(Schema.String)(args["holder"])
-      : Schema.decodeUnknownSync(Schema.Struct({ holder: Schema.String }))(args["caller"]).holder;
-  const allowed = (grants: ReadonlyArray<object>): Call => ({
-    mount: "packageRegistryNpm",
-    name: "allow",
-    args: { organization: ORGANIZATION, connection: "npm-1", holder, grants },
-  });
   /** The server with this in place of its npm connector. */
   const withNpm = (npm: FakeConnector): typeof SERVER => ({ ...SERVER, connectors: [GITHUB, npm, VENDOR] });
 
@@ -1193,21 +1103,16 @@ describe("removing a resource as the organization", () => {
   });
 
   test.each([{ connection: "packageRegistryNpm:npm-1" }, { connection: "npm.default" }])(
-    "on $connection, runs the connector's remove as a holder that may do what its schema says removing requires to that one resource while it runs, and answers what the connector answers",
+    "on $connection, invokes remove directly with { connection, organization, id } and zero connector grants or caller",
     async ({ connection }) => {
       const { app, calls, activeGrants } = await start(REMOVING);
       expect(await app.action(removal, { connection, ...OLD_PACKAGE })).toEqual(NEEDED);
-      expect(calls).toEqual([
-        allowed([{ resourceType: "package", instance: "old-package", permission: "administer" }]),
-        { mount: "packageRegistryNpm", name: "remove", args: { connection: "npm-1", caller: { organization: ORGANIZATION, holder }, id: "old-package" } },
-        allowed([]),
-      ]);
-      expect(new Set(calls.map(holderOf)).size).toBe(1);
+      expect(calls).toEqual([{ mount: "packageRegistryNpm", name: "remove", args: { connection: "npm-1", organization: ORGANIZATION, id: "old-package" } }]);
       expect(activeGrants.size).toBe(0);
     },
   );
 
-  test("ends the grant when the connector's remove fails", async () => {
+  test("propagates remove errors cleanly with zero connector grants", async () => {
     const { app, calls, activeGrants } = await start({
       ...SERVER,
       answer: (call) => {
@@ -1215,10 +1120,7 @@ describe("removing a resource as the organization", () => {
       },
     });
     await expect(app.action(removal, { connection: "npm.default", ...OLD_PACKAGE })).rejects.toThrow("npm is down");
-    expect(named(calls, "allow").map(({ args }) => args["grants"])).toEqual([
-      [{ resourceType: "package", instance: "old-package", permission: "administer" }],
-      [],
-    ]);
+    expect(named(calls, "allow")).toEqual([]);
     expect(activeGrants.size).toBe(0);
   });
 
@@ -1262,5 +1164,65 @@ describe("removing a resource as the organization", () => {
     const { app, calls } = await start(server);
     expect(await app.action(removal, { connection, ...asked })).toEqual({ status: "refused", reason });
     expect(calls).toEqual([]);
+  });
+});
+
+describe("connector resolve({ connection, organization, name }) in deploy setup", () => {
+  test("resolves linked and target immutable IDs through optional resolve and fails closed on not_found or refused", async () => {
+    const resolvingGithub = { ...GITHUB, exportsResolve: true };
+    const resolvingNpm = { ...NPM, exportsResolve: true };
+    const pkg: DeploySetupResourceInput = {
+      name: "pkg",
+      provider: "package-registry",
+      resourceType: "package",
+      id: "@jive-sh/widget",
+      setup: {
+        resources: {
+          repository: { provider: "git-host", resourceType: "repository", id: "jive-sh/widget" },
+        },
+        args: { access: "public" },
+      },
+    };
+    const { setUp, calls } = await start({
+      ...SERVER,
+      connectors: [resolvingGithub, resolvingNpm, VENDOR],
+      answer: (call) => {
+        if (call.name === "resolve" && call.mount === "github") return { status: "resolved", immutableId: "imm-repo-77" };
+        if (call.name === "resolve" && call.mount === "packageRegistryNpm") return { status: "resolved", immutableId: "imm-pkg-88" };
+        return { status: "ready", resource: { id: idOf(call) } };
+      },
+    });
+    const report = await setUp(pkg);
+    expect(report.status).toBe("ready");
+    expect(calls).toEqual([
+      { mount: "github", name: "resolve", args: { connection: "gh-1", organization: ORGANIZATION, name: "jive-sh/widget" } },
+      { mount: "packageRegistryNpm", name: "resolve", args: { connection: "npm-1", organization: ORGANIZATION, name: "@jive-sh/widget" } },
+      {
+        mount: "packageRegistryNpm",
+        name: "setup",
+        args: {
+          access: "public",
+          repository: { provider: "git-host", resourceType: "repository", id: "jive-sh/widget", system: "github", immutableId: "imm-repo-77" },
+          connection: "npm-1",
+          organization: ORGANIZATION,
+          id: "imm-pkg-88",
+        },
+      },
+    ]);
+
+    for (const bad of [
+      { reply: { status: "not_found" }, expected: 'Linked resource "repository" (git-host.repository "jive-sh/widget") was not found on github.' },
+      { reply: { status: "refused", reason: "No access." }, expected: 'Connector github refused resolving linked resource "repository": No access.' },
+    ]) {
+      const failing = await start({
+        ...SERVER,
+        connectors: [resolvingGithub, NPM, VENDOR],
+        answer: (call) => (call.name === "resolve" ? bad.reply : { status: "ready" }),
+      });
+      const failedReport = await failing.setUp(pkg);
+      expect(failedReport.status).toBe("refused");
+      expect(failedReport.results).toMatchObject([{ status: "refused", reason: bad.expected }]);
+      expect(failing.calls.filter(({ name }) => name === "setup" || name === "get")).toEqual([]);
+    }
   });
 });

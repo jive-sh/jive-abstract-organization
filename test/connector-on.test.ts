@@ -1,26 +1,31 @@
-import { CI_HTTP_DEFAULTS, installCiHttp, sessionSyncFunctions, sessionSyncTables, teamTables, teamFunctions, createTeamPolicy } from "../app/index";
+import {
+  ADMIN_TEAM,
+  CI_HTTP_DEFAULTS,
+  CI_SESSION_PATH,
+  ORGANIZATION_AUTHZ_POLICY_DEFAULTS,
+  REPOSITORY_GRANTS_DEFAULTS,
+  SESSION_SYNC_SECRET_VARIABLE,
+  TEAM_DEFAULTS,
+  connectorResourceGrant,
+  createOrganizationAuthzPolicy,
+  createTeamPolicy,
+  defineRepositoryGrants,
+  defineTeam,
+  installCiHttp,
+  orgPermissions,
+  organizationAuthz,
+  sessionSyncFunctions,
+  sessionSyncTables,
+  teamFunctions,
+  teamTables,
+} from "../app/index";
 import { seedSyncedCallerToken } from "./synced-session-fixture";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import {
-  actionGeneric,
-  componentsGeneric,
-  defineSchema,
-  defineTable,
-  httpRouter,
-  makeFunctionReference,
-  mutationGeneric,
-  queryGeneric,
-  type ActionBuilder,
-  type DataModelFromSchemaDefinition,
-  type MutationBuilder,
-  type QueryBuilder,
-  type SchemaDefinition,
-} from "convex/server";
+import { actionGeneric, componentsGeneric, defineSchema, httpRouter, makeFunctionReference, queryGeneric } from "convex/server";
 import { v } from "convex/values";
 import { convexTest } from "convex-test";
-import { Array as Arr, Option, Schema } from "effect";
+import { Array, Option, Schema } from "effect";
 import { CI_DISCOVER_PATH, CI_ON_PATH, connectorCliTables } from "../app/connectors/cli-tables";
-import { componentFunction } from "../app/connectors/component-function";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims";
 import { resourceTables } from "@jive-sh/workflow-platform";
@@ -47,17 +52,84 @@ import {
 beforeEach(() => {
   process.env[GITHUB_OWNER_ID_VARIABLE] = GITHUB_OWNER_ID;
   process.env[GITHUB_OWNER_LOGIN_VARIABLE] = "jive-sh";
+  process.env[SESSION_SYNC_SECRET_VARIABLE] = "test-ci-session-secret";
 });
 afterEach(() => {
   delete process.env[GITHUB_OWNER_ID_VARIABLE];
   delete process.env[GITHUB_OWNER_LOGIN_VARIABLE];
+  delete process.env[SESSION_SYNC_SECRET_VARIABLE];
 });
 
+const obsGrant = (connector: string, resourceTypeName: string, module: string, instance: string, permissions: ReadonlyArray<string>) =>
+  connectorResourceGrant({
+    connector,
+    provider: "observability",
+    resourceType: resourceTypeName,
+    module,
+    instance,
+    maybeImmutableId: Option.none(),
+    permissions,
+  });
+
+const fullObservabilityGrants = [
+  obsGrant("observabilityMaple", "monitor", "monitors", "*", ["read", "write"]),
+  obsGrant("observabilityMaple", "metric", "metrics", "*", ["read", "write"]),
+  obsGrant("observabilityMaple", "metric", "metrics", "prod", ["read", "write"]),
+  obsGrant("observabilityDatadog", "monitor", "monitors", "*", ["read", "write"]),
+  obsGrant("observabilityDatadog", "metric", "metrics", "*", ["read", "write"]),
+  obsGrant("observabilityDatadog", "metric", "metrics", "prod", ["read", "write"]),
+];
+
+const authorizedMember = { ...member, teams: ["operators"] };
+const defaultAuthzPolicy = createOrganizationAuthzPolicy({
+  ...ORGANIZATION_AUTHZ_POLICY_DEFAULTS,
+  organization: ORGANIZATION,
+  teamPolicy: createTeamPolicy(ORGANIZATION, [
+    defineTeam({
+      ...TEAM_DEFAULTS,
+      name: ADMIN_TEAM,
+      permissions: [orgPermissions.all, ...fullObservabilityGrants],
+    }),
+    defineTeam({
+      ...TEAM_DEFAULTS,
+      name: "operators",
+      permissions: [orgPermissions.connectors.read, ...fullObservabilityGrants],
+    }),
+  ]),
+  repositoryGrants: [
+    defineRepositoryGrants({
+      ...REPOSITORY_GRANTS_DEFAULTS,
+      repositoryId: "42",
+      scope: "deploy",
+      permissions: fullObservabilityGrants,
+    }),
+    defineRepositoryGrants({
+      ...REPOSITORY_GRANTS_DEFAULTS,
+      repositoryId: "42",
+      scope: "ci",
+      permissions: fullObservabilityGrants,
+    }),
+  ],
+});
+
+const AUTHZ_SETTINGS = { ...SERVER.settings, ...organizationAuthz(defaultAuthzPolicy) };
 const named = [alias(MAPLE, "prod", "m-1"), alias(MAPLE, "staging", "m-2"), alias(DATADOG, "main", "dd-1")];
-const withRows = (rows: typeof NO_ROWS): Server => ({ ...SERVER, maybeRows: Option.some({ ...rows, connectorConnectionAliases: named }) });
+const withRows = (rows: typeof NO_ROWS): Server => ({
+  ...SERVER,
+  settings: AUTHZ_SETTINGS,
+  maybeRows: Option.some({ ...rows, connectorConnectionAliases: named }),
+});
 const NAMED = withRows(NO_ROWS);
 const withMaple = (observabilityMaple: Connector): Server => ({ ...NAMED, connectors: { ...SERVER.connectors, observabilityMaple } });
 const maple = SERVER.connectors.observabilityMaple;
+
+const CiSessionResponse = Schema.Struct({
+  status: Schema.Literal("authenticated"),
+  sessionToken: Schema.String,
+  expiresAt: Schema.Number,
+  kind: Schema.Literals(["job", "ci-job"]),
+  holder: Schema.String,
+});
 
 const MONITORS = { provider: "observability", resource: "monitor", action: "list" };
 const INGEST = { provider: "observability", resource: "metric", action: "ingestBatch", args: { id: "prod" } };
@@ -72,17 +144,36 @@ const on = async (server: Server, identity: object, request: object) => {
 
 describe("who runs an action", () => {
   test.each([
-    { name: "an owner", identity: owner, holder: "account:account-owner" },
-    { name: "a member", identity: member, holder: "account:account-member" },
-    { name: "a deploy job", identity: deployJob, holder: "repository:42" },
-    { name: "a build job", identity: buildJob, holder: "ci-job:42" },
-    { name: "a pull request's job", identity: pullRequestJob, holder: "ci-job:42" },
-  ])("is $name, as the holder the connector's grants name", async ({ identity, holder }) => {
+    { name: "an owner", identity: owner },
+    { name: "an authorized member", identity: authorizedMember },
+    { name: "a deploy job", identity: deployJob },
+    { name: "a build job", identity: buildJob },
+    { name: "a pull request's job", identity: pullRequestJob },
+  ])("is $name, authorized in org code with { connection, organization, ... } and zero caller", async ({ identity }) => {
     const { answer, calls } = await on(NAMED, identity, INGEST);
     expect(answer).toEqual(answered(PROD, "default"));
-    expect(calls).toEqual([
-      { mount: "observabilityMaple", name: "metrics.ingestBatch", args: { id: "prod", connection: "m-1", caller: { holder, organization: ORGANIZATION } } },
-    ]);
+    expect(calls).toEqual([{ mount: "observabilityMaple", name: "metrics.ingestBatch", args: { id: "prod", connection: "m-1", organization: ORGANIZATION } }]);
+  });
+
+  test("authorizes CI jobs via session-only connectors:on after POST /ci/session", async () => {
+    for (const identity of [deployJob, buildJob, pullRequestJob]) {
+      const { app, calls, as } = await start(NAMED);
+      const exchanged = Schema.decodeUnknownSync(CiSessionResponse)(await as(Option.some(identity)).exchangeCiSession());
+      const answer = await app.action(makeFunctionReference<"action">("connectors:on"), {
+        ...INGEST,
+        sessionToken: exchanged.sessionToken,
+      });
+      expect(answer).toEqual(answered(PROD, "default"));
+      expect(calls).toEqual([
+        { mount: "observabilityMaple", name: "metrics.ingestBatch", args: { id: "prod", connection: "m-1", organization: ORGANIZATION } },
+      ]);
+    }
+  });
+
+  test("refuses an authenticated member with no matching team grant before calling the connector", async () => {
+    const { answer, calls } = await on(NAMED, member, INGEST);
+    expect(answer).toMatchObject({ status: "refused", connection: { ...PROD, source: "default" } });
+    expect(calls).toEqual([]);
   });
 
   test.each([...STRANGERS])("is never $name", async ({ maybeIdentity }) => {
@@ -91,17 +182,20 @@ describe("who runs an action", () => {
     expect(calls).toEqual([]);
   });
 
-  test.each([{ given: { caller: { holder: "repository:1" } } }, { given: { connection: "m-2" } }, { given: [] }, { given: "all" }])(
-    "is never named by the call's own arguments: $given",
-    async ({ given }) => {
-      const { answer, calls } = await on(NAMED, owner, { ...MONITORS, args: given });
-      expect(answer).toEqual({
-        ...refusal("a call's arguments are an object, and never name the connection or the caller: this server does"),
-        connection: { ...PROD, source: "default" },
-      });
-      expect(calls).toEqual([]);
-    },
-  );
+  test.each([
+    { given: { caller: { holder: "repository:1" } } },
+    { given: { connection: "m-2" } },
+    { given: { organization: "other-org" } },
+    { given: [] },
+    { given: "all" },
+  ])("is never named by the call's own arguments: $given", async ({ given }) => {
+    const { answer, calls } = await on(NAMED, owner, { ...MONITORS, args: given });
+    expect(answer).toEqual({
+      ...refusal("a call's arguments are an object, and never name the connection, organization, or caller: this server does"),
+      connection: { ...PROD, source: "default" },
+    });
+    expect(calls).toEqual([]);
+  });
 });
 
 describe("which connection it runs on", () => {
@@ -134,8 +228,8 @@ describe("which connection it runs on", () => {
   });
 
   test("is the organization's default where nothing is bound, then the first that provides the resource", async () => {
-    expect((await on(bound(), member, MONITORS)).answer).toEqual(answered(MAIN, "default"));
-    expect((await on(NAMED, member, MONITORS)).answer).toEqual(answered(PROD, "default"));
+    expect((await on(bound(), authorizedMember, MONITORS)).answer).toEqual(answered(MAIN, "default"));
+    expect((await on(NAMED, authorizedMember, MONITORS)).answer).toEqual(answered(PROD, "default"));
     const onlyMetrics = {
       ...bound(),
       connectors: {
@@ -143,7 +237,7 @@ describe("which connection it runs on", () => {
         observabilityDatadog: { ...SERVER.connectors.observabilityDatadog, types: [{ provider: "observability", type: "metric" }] },
       },
     };
-    expect((await on(onlyMetrics, member, MONITORS)).answer).toEqual(answered(PROD, "default"));
+    expect((await on(onlyMetrics, authorizedMember, MONITORS)).answer).toEqual(answered(PROD, "default"));
   });
 
   test("is none where no connection provides the resource", async () => {
@@ -202,7 +296,7 @@ describe("which connection it runs on", () => {
       instance: "prod",
       ...more,
     });
-    const inWorkflow = async (server: Server, workflow = "alerts") => (await on(server, member, { ...MONITORS, workflow })).answer;
+    const inWorkflow = async (server: Server, workflow = "alerts") => (await on(server, authorizedMember, { ...MONITORS, workflow })).answer;
     const declaring = (...resourceBindings: ReadonlyArray<object>) => withRows({ ...NO_ROWS, resourceBindings });
 
     test("is the one it is bound to, before what its own resources are bound to", async () => {
@@ -258,7 +352,7 @@ describe("which connection it runs on", () => {
       const server: Server = {
         ...bound(...rows),
         settings: {
-          ...SERVER.settings,
+          ...AUTHZ_SETTINGS,
           maybeRepositoryAccounts: Option.some({
             supportsMultipleAccounts: () => true,
             knownRepositories: unused,
@@ -310,20 +404,23 @@ describe("which connection it runs on", () => {
 });
 
 describe("what runs", () => {
-  test.each([{ action: "create" }, { action: "get" }, { action: "list" }, { action: "update" }, { action: "remove" }])(
-    "is $action, which every resource type has",
-    async ({ action }) => {
-      const { answer, calls } = await on(NAMED, owner, { ...MONITORS, action });
-      expect(answer).toEqual(answered(PROD, "default"));
-      expect(calls).toEqual([
-        {
-          mount: "observabilityMaple",
-          name: `monitors.${action}`,
-          args: { connection: "m-1", caller: { holder: "account:account-owner", organization: ORGANIZATION } },
-        },
-      ]);
-    },
-  );
+  test.each([
+    { action: "create", args: {}, expectedArgs: { connection: "m-1", organization: ORGANIZATION } },
+    { action: "get", args: { id: "mon-1" }, expectedArgs: { id: "mon-1", connection: "m-1", organization: ORGANIZATION } },
+    { action: "list", args: {}, expectedArgs: { connection: "m-1", organization: ORGANIZATION } },
+    { action: "update", args: { id: "mon-1" }, expectedArgs: { id: "mon-1", connection: "m-1", organization: ORGANIZATION } },
+    { action: "remove", args: { id: "mon-1" }, expectedArgs: { id: "mon-1", connection: "m-1", organization: ORGANIZATION } },
+  ])("is $action, which every resource type has", async ({ action, args, expectedArgs }) => {
+    const { answer, calls } = await on(NAMED, owner, { ...MONITORS, action, args });
+    expect(answer).toEqual(answered(PROD, "default"));
+    expect(calls).toEqual([
+      {
+        mount: "observabilityMaple",
+        name: `monitors.${action}`,
+        args: expectedArgs,
+      },
+    ]);
+  });
 
   const refusedOn = (reason: string) => ({ ...refusal(reason), connection: { ...PROD, source: "default" } });
   test("is nothing the connector's schema doesn't declare", async () => {
@@ -420,13 +517,13 @@ describe("the routes a CI job calls", () => {
     const said = await response.text();
     return { status: response.status, said, calls };
   };
-  const callOn = { connection: PROD.connectionId, module: "metrics", function: "ingestBatch", args: {} };
+  const callOn = { connection: PROD.connectionId, module: "metrics", function: "ingestBatch", args: { id: "prod" } };
 
   test.each([
-    { name: "a deploy job", identity: deployJob, holder: "repository:42", mayCall: 200 },
-    { name: "a build job", identity: buildJob, holder: "ci-job:42", mayCall: 403 },
-    { name: "a pull request's job", identity: pullRequestJob, holder: "ci-job:42", mayCall: 403 },
-  ])("let $name discover and run an action as $holder, and only a deploy call a connection directly", async ({ identity, holder, mayCall }) => {
+    { name: "a deploy job", identity: deployJob, mayCall: 200 },
+    { name: "a build job", identity: buildJob, mayCall: 403 },
+    { name: "a pull request's job", identity: pullRequestJob, mayCall: 403 },
+  ])("let $name discover and run an action via /ci/connectors/* shim, and only a deploy call a connection directly", async ({ identity, mayCall }) => {
     const discovered = await post(CI_DISCOVER_PATH, identity, {});
     expect(discovered.status).toBe(200);
     expect(JSON.parse(discovered.said)).toMatchObject({ status: "discovered", canManage: false });
@@ -434,7 +531,7 @@ describe("the routes a CI job calls", () => {
     expect(ran.status).toBe(200);
     expect(JSON.parse(ran.said)).toEqual(answered(MAIN, "explicit"));
     expect(ran.calls).toEqual([
-      { mount: "observabilityDatadog", name: "metrics.ingestBatch", args: { id: "prod", connection: "dd-1", caller: { holder, organization: ORGANIZATION } } },
+      { mount: "observabilityDatadog", name: "metrics.ingestBatch", args: { id: "prod", connection: "dd-1", organization: ORGANIZATION } },
     ]);
     expect((await post("/ci/connectors/call", identity, callOn)).status).toBe(mayCall);
   });
@@ -485,14 +582,18 @@ describe("the routes a CI job calls", () => {
   });
 });
 
-describe("CI telemetry single-call grant on observability.metric ingestBatch (id: cicd)", () => {
+describe("CI telemetry built-in in-code authorization on observability.metric ingestBatch (id: cicd)", () => {
   const CICD_INGEST = {
     provider: "observability",
     resource: "metric",
     action: "ingestBatch",
     args: { id: "cicd", metrics: [{ name: "cicd.step.duration", unit: "ms", samples: [] }] },
   };
-  const PAUSED_REASON = "CI metric telemetry is temporarily paused.";
+  const UNGRANTED_NAMED: Server = {
+    ...SERVER,
+    settings: CONNECTOR_DEFAULTS,
+    maybeRows: Option.some({ ...NO_ROWS, connectorConnectionAliases: named }),
+  };
 
   const binding = (scopeId: string, connectionId: string) => ({
     organization: ORGANIZATION,
@@ -507,132 +608,96 @@ describe("CI telemetry single-call grant on observability.metric ingestBatch (id
     { name: "a deploy job", identity: deployJob },
     { name: "a build job", identity: buildJob },
     { name: "a pull request job", identity: pullRequestJob },
-  ])("temporarily pauses cicd metric ingest without connector calls for $name on org default", async ({ identity }) => {
-    const { answer, calls } = await on(NAMED, identity, CICD_INGEST);
-    expect(answer).toEqual(refusal(PAUSED_REASON));
-    expect(calls).toEqual([]);
+  ])("authorizes cicd metric ingest in org code with zero explicit grants or connection:allow for $name on org default", async ({ identity }) => {
+    const { answer, calls } = await on(UNGRANTED_NAMED, identity, CICD_INGEST);
+    expect(answer).toEqual(answered(PROD, "default"));
+    expect(calls).toEqual([
+      {
+        mount: "observabilityMaple",
+        name: "metrics.ingestBatch",
+        args: { id: "cicd", metrics: CICD_INGEST.args.metrics, connection: "m-1", organization: ORGANIZATION },
+      },
+    ]);
   });
 
-  test("temporarily pauses cicd metric ingest without connector calls when a repository binding exists", async () => {
-    const server = withRows({
-      ...NO_ROWS,
-      connectorRepositoryBindings: [binding("42", STAGING.connectionId)],
-      connectorProviderDefaults: [chosenDefault("observability", MAIN.connectionId)],
-    });
+  test("authorizes cicd metric ingest in org code when a repository binding exists", async () => {
+    const server: Server = {
+      ...UNGRANTED_NAMED,
+      maybeRows: Option.some({
+        ...NO_ROWS,
+        connectorConnectionAliases: named,
+        connectorRepositoryBindings: [binding("42", STAGING.connectionId)],
+        connectorProviderDefaults: [chosenDefault("observability", MAIN.connectionId)],
+      }),
+    };
     const { answer, calls } = await on(server, deployJob, CICD_INGEST);
-    expect(answer).toEqual(refusal(PAUSED_REASON));
-    expect(calls).toEqual([]);
+    expect(answer).toEqual(answered(STAGING, "binding"));
+    expect(calls).toEqual([
+      {
+        mount: "observabilityMaple",
+        name: "metrics.ingestBatch",
+        args: { id: "cicd", metrics: CICD_INGEST.args.metrics, connection: "m-2", organization: ORGANIZATION },
+      },
+    ]);
   });
 
-  test("temporarily pauses cicd metric ingest over POST /ci/connectors/on for verified CI jobs", async () => {
-    const { app, calls } = await start(NAMED);
-    const response = await app.fetch(CI_ON_PATH, {
+  test("authorizes cicd metric ingest over both session-only connectors:on (POST /ci/session) and deprecated POST /ci/connectors/on", async () => {
+    const { app, calls } = await start(UNGRANTED_NAMED);
+    const sessionResp = await app.fetch(CI_SESSION_PATH, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${await tokenOf(buildJob)}`, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const session = Schema.decodeUnknownSync(CiSessionResponse)(await sessionResp.json());
+    const viaSession = await app.action(makeFunctionReference<"action">("connectors:on"), {
+      ...CICD_INGEST,
+      sessionToken: session.sessionToken,
+    });
+    expect(viaSession).toEqual(answered(PROD, "default"));
+
+    const viaShim = await app.fetch(CI_ON_PATH, {
       method: "POST",
       headers: { Authorization: `Bearer ${await tokenOf(deployJob)}`, "Content-Type": "application/json" },
       body: JSON.stringify(CICD_INGEST),
     });
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual(refusal(PAUSED_REASON));
-    expect(calls).toEqual([]);
+    expect(viaShim.status).toBe(200);
+    expect(await viaShim.json()).toEqual(answered(PROD, "default"));
+    expect(calls.filter((c) => c.name === "allow")).toEqual([]);
+    expect(calls).toHaveLength(2);
   });
 
   test.each([
-    { name: "an owner calling cicd ingestBatch", identity: owner, request: CICD_INGEST, holder: "account:account-owner", connection: PROD, source: "default" },
-    {
-      name: "a member calling cicd ingestBatch",
-      identity: member,
-      request: CICD_INGEST,
-      holder: "account:account-member",
-      connection: PROD,
-      source: "default",
-    },
-    {
-      name: "a deploy job passing an explicit connector override",
-      identity: deployJob,
-      request: { ...CICD_INGEST, connector: "datadog.main" },
-      holder: "repository:42",
-      connection: MAIN,
-      source: "explicit",
-    },
-    {
-      name: "a build job passing an explicit connector override",
-      identity: buildJob,
-      request: { ...CICD_INGEST, connector: "maple.prod" },
-      holder: "ci-job:42",
-      connection: PROD,
-      source: "explicit",
-    },
-    {
-      name: "a deploy job calling ingestBatch for another namespace (workflows)",
-      identity: deployJob,
-      request: { ...CICD_INGEST, args: { id: "workflows" } },
-      holder: "repository:42",
-      connection: PROD,
-      source: "default",
-    },
-    {
-      name: "a deploy job calling ingestBatch for wildcard id (*)",
-      identity: deployJob,
-      request: { ...CICD_INGEST, args: { id: "*" } },
-      holder: "repository:42",
-      connection: PROD,
-      source: "default",
-    },
-    {
-      name: "a deploy job calling ingestBatch with uppercase CICD",
-      identity: deployJob,
-      request: { ...CICD_INGEST, args: { id: "CICD" } },
-      holder: "repository:42",
-      connection: PROD,
-      source: "default",
-    },
-    {
-      name: "a deploy job calling ingestBatch without an id",
-      identity: deployJob,
-      request: { ...CICD_INGEST, args: {} },
-      holder: "repository:42",
-      connection: PROD,
-      source: "default",
-    },
+    { name: "an owner with no team grant calling cicd ingestBatch", identity: owner, request: CICD_INGEST },
+    { name: "a member with no team grant calling cicd ingestBatch", identity: member, request: CICD_INGEST },
+    { name: "a deploy job passing an explicit connector override", identity: deployJob, request: { ...CICD_INGEST, connector: "datadog.main" } },
+    { name: "a build job passing an explicit connector override", identity: buildJob, request: { ...CICD_INGEST, connector: "maple.prod" } },
+    { name: "a deploy job calling ingestBatch for another namespace (workflows)", identity: deployJob, request: { ...CICD_INGEST, args: { id: "workflows" } } },
+    { name: "a deploy job calling ingestBatch for wildcard id (*)", identity: deployJob, request: { ...CICD_INGEST, args: { id: "*" } } },
+    { name: "a deploy job calling ingestBatch with uppercase CICD", identity: deployJob, request: { ...CICD_INGEST, args: { id: "CICD" } } },
+    { name: "a deploy job calling ingestBatch without an id", identity: deployJob, request: { ...CICD_INGEST, args: {} } },
     {
       name: "a deploy job calling observability.metric list with id cicd",
       identity: deployJob,
       request: { provider: "observability", resource: "metric", action: "list", args: { id: "cicd" } },
-      holder: "repository:42",
-      connection: PROD,
-      source: "default",
     },
     {
       name: "a deploy job calling observability.monitor list with id cicd",
       identity: deployJob,
       request: { provider: "observability", resource: "monitor", action: "list", args: { id: "cicd" } },
-      holder: "repository:42",
-      connection: PROD,
-      source: "default",
     },
-  ])("does not use ephemeral single-grant for $name", async ({ identity, request, holder, connection, source }) => {
-    const { answer, calls } = await on(NAMED, identity, request);
-    expect(answer).toEqual(answered(connection, source));
-    expect(calls.filter((c) => c.name === "allow")).toEqual([]);
-    expect(calls).toHaveLength(1);
-    const callArgs = Option.getOrThrow(Arr.head(calls)).args;
-    expect(Schema.decodeUnknownSync(Schema.Struct({ caller: Schema.Struct({ holder: Schema.String }) }))(callArgs).caller.holder).toBe(holder);
-  });
-
-  test("pauses cicd metric ingest before calling the connector even if it would refuse", async () => {
-    const reason = "upstream observability backend unavailable";
-    const { answer, calls } = await on(withMaple({ ...maple, answer: refusal(reason) }), deployJob, CICD_INGEST);
-    expect(answer).toEqual(refusal(PAUSED_REASON));
+  ])("refuses without explicit policy grant for $name (never bypasses org authz)", async ({ identity, request }) => {
+    const { answer, calls } = await on(UNGRANTED_NAMED, identity, request);
+    expect(answer).toMatchObject({ status: "refused" });
     expect(calls).toEqual([]);
   });
 
-  test("refuses strangers and pull_request_target without issuing any grant", async () => {
+  test("refuses strangers and pull_request_target without calling the connector", async () => {
     for (const { maybeIdentity } of STRANGERS) {
-      const { as, calls } = await start(NAMED);
+      const { as, calls } = await start(UNGRANTED_NAMED);
       expect(await as(maybeIdentity).act("on", CICD_INGEST)).toEqual({ status: "refused", reason: expect.any(String) });
       expect(calls).toEqual([]);
     }
-    const { app, calls } = await start(NAMED);
+    const { app, calls } = await start(UNGRANTED_NAMED);
     const response = await app.fetch(CI_ON_PATH, {
       method: "POST",
       headers: { Authorization: `Bearer ${await tokenOf({ ...buildJob, event_name: "pull_request_target" })}`, "Content-Type": "application/json" },
@@ -642,186 +707,135 @@ describe("CI telemetry single-call grant on observability.metric ingestBatch (id
     expect(calls).toEqual([]);
   });
 
-  test("enforces grants end-to-end: CI cicd ingestBatch succeeds with zero leftover grants while other calls and owner reads still require explicit grants", async () => {
-    const grantTables = {
-      grants: defineTable({
-        connection: v.string(),
-        organization: v.string(),
-        holder: v.string(),
-        resourceType: v.string(),
-        instance: v.string(),
-        permission: v.string(),
-      }).index("by_connection_holder", ["connection", "holder"]),
-    };
-    const grantSchema = defineSchema(grantTables);
-    type GrantModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof grantTables, true>>;
-    const compQuery: QueryBuilder<GrantModel, "public"> = queryGeneric;
-    const compMutation: MutationBuilder<GrantModel, "public"> = mutationGeneric;
-    const compAction: ActionBuilder<GrantModel, "public"> = actionGeneric;
-    const readGrants = makeFunctionReference<
-      "query",
-      { connection: string; holder: string },
-      ReadonlyArray<{ resourceType: string; instance: string; permission: string }>
-    >("connection:readGrants");
-
-    const functions = connectorFunctions({
-      ...CONNECTOR_DEFAULTS,
-      organization: ORGANIZATION,
-      installed: [GITHUB, MAPLE],
-      components: componentsGeneric(),
-    });
-    const routes = httpRouter();
-    installCiHttp(routes, {
-      ...CI_HTTP_DEFAULTS,
-      organization: ORGANIZATION,
-      installed: [GITHUB, MAPLE],
-      operations: functions.ci,
-      maybePipelineJwks: Option.some(PIPELINE_KEYS),
-    });
-    const app = convexTest(
-      defineSchema({
-        ...connectorCliTables,
-        ...resourceTables,
-        ...teamTables,
-        ...sessionSyncTables,
-      }),
-      {
-        "./convex/http.ts": async () => ({ default: routes }),
-        "./convex/sessionSync.ts": async () => sessionSyncFunctions({ organization: ORGANIZATION }),
-        "./convex/teams.ts": async () =>
-          teamFunctions({
-            organization: ORGANIZATION,
-            policy: createTeamPolicy(ORGANIZATION, []),
-            connectors: [],
-            components: {},
-          }),
-        "./convex/_generated/api.ts": () => Promise.resolve({}),
-        "./convex/connectors.ts": () => Promise.resolve(functions),
-      },
-    );
+  test("enforces in-code grants: CI cicd ingestBatch succeeds with zero connector grants while non-cicd and owner reads need declared grants", async () => {
+    const recorded: Array<{ readonly fn: string; readonly args: Readonly<Record<string, unknown>> }> = [];
     const encodeNullExpiry = Schema.encodeSync(Schema.Struct({ expiresAt: Schema.OptionFromNullOr(Schema.Number) }));
-    app.registerComponent("github", defineSchema({}), {
-      "./github/_generated/api.ts": () => Promise.resolve({}),
-      "./github/connection.ts": () =>
-        Promise.resolve({
-          types: queryGeneric({ args: {}, handler: () => [{ provider: "git-host", type: "repository", permissions: ["read"] }] }),
-          schema: queryGeneric({ args: {}, handler: () => [{ provider: "git-host", resourceTypes: [resourceType("repository", "repositories")] }] }),
-          forOrganization: queryGeneric({ args: { organization: v.string() }, handler: () => [] }),
+    const makeApp = (withOwnerReadGrant: boolean) => {
+      const teamPolicy = createTeamPolicy(
+        ORGANIZATION,
+        withOwnerReadGrant
+          ? [
+              defineTeam({
+                ...TEAM_DEFAULTS,
+                name: ADMIN_TEAM,
+                permissions: [orgPermissions.all, obsGrant("observabilityMaple", "metric", "metrics", "*", ["read"])],
+              }),
+            ]
+          : [],
+      );
+      const authzPolicy = createOrganizationAuthzPolicy({
+        ...ORGANIZATION_AUTHZ_POLICY_DEFAULTS,
+        organization: ORGANIZATION,
+        teamPolicy,
+      });
+      const functions = connectorFunctions({
+        ...CONNECTOR_DEFAULTS,
+        ...organizationAuthz(authzPolicy),
+        organization: ORGANIZATION,
+        installed: [GITHUB, MAPLE],
+        components: componentsGeneric(),
+      });
+      const routes = httpRouter();
+      installCiHttp(routes, {
+        ...CI_HTTP_DEFAULTS,
+        organization: ORGANIZATION,
+        installed: [GITHUB, MAPLE],
+        operations: functions.ci,
+        maybePipelineJwks: Option.some(PIPELINE_KEYS),
+      });
+      const app = convexTest(
+        defineSchema({
+          ...connectorCliTables,
+          ...resourceTables,
+          ...teamTables,
+          ...sessionSyncTables,
         }),
-    });
-    app.registerComponent("observabilityMaple", grantSchema, {
-      "./observabilityMaple/_generated/api.ts": () => Promise.resolve({}),
-      "./observabilityMaple/schema.ts": () => Promise.resolve({ default: grantSchema }),
-      "./observabilityMaple/connection.ts": () =>
-        Promise.resolve({
-          types: compQuery({ args: {}, handler: () => [{ provider: "observability", type: "metric", permissions: ["read", "ingest"] }] }),
-          schema: compQuery({
-            args: {},
-            handler: () => [
-              {
-                provider: "observability",
-                resourceTypes: [
-                  {
-                    ...resourceType("metric", "metrics", [
-                      {
-                        name: "ingestBatch",
-                        requires: "ingest",
-                        authorizeAt: "createdIn",
-                        idArguments: [],
-                        args: { id: { fieldType: { type: "string" }, optional: false } },
-                        returns: { type: "object", value: {} },
-                      },
-                    ]),
-                    permissions: ["read", "ingest"],
-                  },
-                ],
+        {
+          "./convex/http.ts": async () => ({ default: routes }),
+          "./convex/sessionSync.ts": async () => sessionSyncFunctions({ organization: ORGANIZATION }),
+          "./convex/teams.ts": async () => teamFunctions({ organization: ORGANIZATION, policy: teamPolicy }),
+          "./convex/_generated/api.ts": () => Promise.resolve({}),
+          "./convex/connectors.ts": () => Promise.resolve(functions),
+        },
+      );
+      app.registerComponent("github", defineSchema({}), {
+        "./github/_generated/api.ts": () => Promise.resolve({}),
+        "./github/connection.ts": () =>
+          Promise.resolve({
+            types: queryGeneric({ args: {}, handler: () => [{ provider: "git-host", type: "repository", permissions: ["read"] }] }),
+            schema: queryGeneric({ args: {}, handler: () => [{ provider: "git-host", resourceTypes: [resourceType("repository", "repositories")] }] }),
+            forOrganization: queryGeneric({ args: { organization: v.string() }, handler: () => [] }),
+          }),
+      });
+      app.registerComponent("observabilityMaple", defineSchema({}), {
+        "./observabilityMaple/_generated/api.ts": () => Promise.resolve({}),
+        "./observabilityMaple/connection.ts": () =>
+          Promise.resolve({
+            types: queryGeneric({ args: {}, handler: () => [{ provider: "observability", type: "metric", permissions: ["read", "ingest"] }] }),
+            schema: queryGeneric({
+              args: {},
+              handler: () => [
+                {
+                  provider: "observability",
+                  resourceTypes: [
+                    {
+                      ...resourceType("metric", "metrics", [
+                        {
+                          name: "ingestBatch",
+                          requires: "ingest",
+                          authorizeAt: "createdIn",
+                          idArguments: [],
+                          args: { id: { fieldType: { type: "string" }, optional: false } },
+                          returns: { type: "object", value: {} },
+                        },
+                      ]),
+                      permissions: ["read", "ingest"],
+                    },
+                  ],
+                },
+              ],
+            }),
+            forOrganization: queryGeneric({
+              args: { organization: v.string() },
+              handler: (_ctx, { organization }) =>
+                organization === ORGANIZATION
+                  ? [{ connection: "m-1", account: { id: "id-m-1", name: "Maple Default" }, ...encodeNullExpiry({ expiresAt: Option.none() }) }]
+                  : [],
+            }),
+          }),
+        "./observabilityMaple/metrics.ts": () =>
+          Promise.resolve({
+            ingestBatch: actionGeneric({
+              args: {
+                connection: v.string(),
+                organization: v.string(),
+                id: v.string(),
+                metrics: v.optional(v.any()),
               },
-            ],
+              handler: (_ctx, args) => {
+                recorded.push({ fn: "metrics.ingestBatch", args });
+                return { status: "ingested", id: args.id };
+              },
+            }),
+            list: actionGeneric({
+              args: {
+                connection: v.string(),
+                organization: v.string(),
+                namespace: v.optional(v.string()),
+              },
+              handler: (_ctx, args) => {
+                recorded.push({ fn: "metrics.list", args });
+                return { status: "listed", metrics: [] };
+              },
+            }),
           }),
-          forOrganization: compQuery({
-            args: { organization: v.string() },
-            handler: (_ctx, { organization }) =>
-              organization === ORGANIZATION
-                ? [{ connection: "m-1", account: { id: "id-m-1", name: "Maple Default" }, ...encodeNullExpiry({ expiresAt: Option.none() }) }]
-                : [],
-          }),
-          allow: compMutation({
-            args: {
-              connection: v.string(),
-              organization: v.string(),
-              holder: v.string(),
-              grants: v.array(v.object({ resourceType: v.string(), instance: v.string(), permission: v.string() })),
-            },
-            handler: async (ctx, args) => {
-              const existing = await ctx.db
-                .query("grants")
-                .withIndex("by_connection_holder", (q) => q.eq("connection", args.connection).eq("holder", args.holder))
-                .take(256);
-              for (const row of existing) await ctx.db.delete(row._id);
-              for (const grant of args.grants) {
-                await ctx.db.insert("grants", {
-                  connection: args.connection,
-                  organization: args.organization,
-                  holder: args.holder,
-                  resourceType: grant.resourceType,
-                  instance: grant.instance,
-                  permission: grant.permission,
-                });
-              }
-            },
-          }),
-          readGrants: compQuery({
-            args: { connection: v.string(), holder: v.string() },
-            handler: async (ctx, args) =>
-              await ctx.db
-                .query("grants")
-                .withIndex("by_connection_holder", (q) => q.eq("connection", args.connection).eq("holder", args.holder))
-                .take(256),
-          }),
-          allGrants: compQuery({
-            args: {},
-            handler: async (ctx) => await ctx.db.query("grants").withIndex("by_creation_time").take(256),
-          }),
-        }),
-      "./observabilityMaple/metrics.ts": () =>
-        Promise.resolve({
-          ingestBatch: compAction({
-            args: {
-              connection: v.string(),
-              caller: v.object({ holder: v.string(), organization: v.string() }),
-              id: v.string(),
-              metrics: v.optional(v.any()),
-              shouldThrow: v.optional(v.boolean()),
-            },
-            handler: async (ctx, args) => {
-              const grants = await ctx.runQuery(readGrants, { connection: args.connection, holder: args.caller.holder });
-              const allowed = grants.some((g) => g.resourceType === "metric" && g.permission === "ingest" && (g.instance === "*" || g.instance === args.id));
-              if (!allowed) return refusal(`${args.caller.holder} has no grant of "ingest" on the metric "${args.id}"`);
-              if (Option.contains(Option.fromUndefinedOr(args.shouldThrow), true)) throw new Error("upstream ingest exploded");
-              return { status: "ingested", id: args.id };
-            },
-          }),
-          list: compAction({
-            args: {
-              connection: v.string(),
-              caller: v.object({ holder: v.string(), organization: v.string() }),
-              namespace: v.optional(v.string()),
-            },
-            handler: async (ctx, args) => {
-              const grants = await ctx.runQuery(readGrants, { connection: args.connection, holder: args.caller.holder });
-              const allowed = grants.some((g) => g.resourceType === "metric" && g.permission === "read" && g.instance === "*");
-              if (!allowed) return refusal(`${args.caller.holder} has no grant of "read" on the metric "*"`);
-              return { status: "listed", metrics: [] };
-            },
-          }),
-        }),
-    });
+      });
+      return app;
+    };
 
     const onRef = makeFunctionReference<"action">("connectors:on");
-    const allowRef = makeFunctionReference<"action">("connectors:allow");
-
-    // 1. Verified CI deploy job and build job ingest cicd metrics with zero manual grants and leave zero grants behind.
-    const ciOn = async (job: typeof buildJob, args: object) => {
+    const appWithoutOwnerGrant = makeApp(false);
+    const ciOn = async (app: ReturnType<typeof makeApp>, job: typeof buildJob, args: object) => {
       const response = await app.fetch(CI_ON_PATH, {
         method: "POST",
         headers: { Authorization: `Bearer ${await tokenOf(job)}` },
@@ -829,55 +843,61 @@ describe("CI telemetry single-call grant on observability.metric ingestBatch (id
       });
       return response.json();
     };
-    const sessionToken = await seedSyncedCallerToken(app.run, owner, ORGANIZATION);
-    const deployResult = await ciOn(deployJob, CICD_INGEST);
-    expect(deployResult).toEqual(refusal(PAUSED_REASON));
-    const buildResult = await ciOn(buildJob, CICD_INGEST);
-    expect(buildResult).toEqual(refusal(PAUSED_REASON));
-    const remainingAfterCi = await app.run(
-      async (ctx) =>
-        await ctx.runQuery(componentFunction<"query">(componentsGeneric(), { mount: "observabilityMaple", module: "connection", name: "allGrants" }), {}),
+
+    // 1. Verified CI deploy and build jobs ingest cicd metrics directly with zero connector grants.
+    expect(await ciOn(appWithoutOwnerGrant, deployJob, CICD_INGEST)).toMatchObject({ status: "answered", result: { status: "ingested", id: "cicd" } });
+    expect(await ciOn(appWithoutOwnerGrant, buildJob, CICD_INGEST)).toMatchObject({ status: "answered", result: { status: "ingested", id: "cicd" } });
+
+    // 2. Non-cicd metric ingestBatch and metric list remain refused in org code without declared policy grants.
+    expect(await ciOn(appWithoutOwnerGrant, deployJob, { ...CICD_INGEST, args: { id: "prod" } })).toMatchObject({ status: "refused" });
+    expect(await ciOn(appWithoutOwnerGrant, deployJob, { provider: "observability", resource: "metric", action: "list" })).toMatchObject({ status: "refused" });
+
+    // 3. Organization owner without a metric read team grant is refused; with team grant declared in code, succeeds with { connection, organization }.
+    const ownerTokenWithout = await seedSyncedCallerToken(appWithoutOwnerGrant.run, owner, ORGANIZATION);
+    expect(
+      await appWithoutOwnerGrant.action(onRef, {
+        sessionToken: ownerTokenWithout,
+        provider: "observability",
+        resource: "metric",
+        action: "list",
+        args: { namespace: "cicd" },
+      }),
+    ).toMatchObject({ status: "refused" });
+
+    const appWithOwnerGrant = makeApp(true);
+    const ownerTokenWith = await seedSyncedCallerToken(appWithOwnerGrant.run, owner, ORGANIZATION);
+    expect(
+      await appWithOwnerGrant.action(onRef, {
+        sessionToken: ownerTokenWith,
+        provider: "observability",
+        resource: "metric",
+        action: "list",
+        args: { namespace: "cicd" },
+      }),
+    ).toMatchObject({ status: "answered", result: { status: "listed", metrics: [] } });
+    expect(Array.last(recorded)).toEqual(
+      Option.some({
+        fn: "metrics.list",
+        args: { connection: "m-1", organization: ORGANIZATION, namespace: "cicd" },
+      }),
     );
-    expect(remainingAfterCi).toEqual([]);
-
-    // 2. Non-cicd metric ingestBatch and metric list remain refused for CI jobs without explicit grants.
-    const nonCicd = await ciOn(deployJob, {
-      ...CICD_INGEST,
-      args: { id: "prod" },
-    });
-    expect(nonCicd).toMatchObject(refusal('repository:42 has no grant of "ingest" on the metric "prod"'));
-    const ciList = await ciOn(deployJob, {
-      provider: "observability",
-      resource: "metric",
-      action: "list",
-    });
-    expect(ciList).toMatchObject(refusal('repository:42 has no grant of "read" on the metric "*"'));
-
-    // 3. Organization owner still needs an explicit grant (or team grant) to list metrics, and succeeds once granted via connectors:allow.
-    const ownerBeforeGrant = await app.action(onRef, {
-      sessionToken,
-      provider: "observability",
-      resource: "metric",
-      action: "list",
-      args: { namespace: "cicd" },
-    });
-    expect(ownerBeforeGrant).toMatchObject(refusal('account:account-owner has no grant of "read" on the metric "*"'));
-
-    await app.action(allowRef, {
-      sessionToken,
-      connection: "observabilityMaple:m-1",
-      holder: { account: "self" },
-      grants: [{ resourceType: "metric", instance: "*", permission: "read" }],
-    });
-    const ownerAfterGrant = await app.action(onRef, {
-      sessionToken,
-      provider: "observability",
-      resource: "metric",
-      action: "list",
-      args: { namespace: "cicd" },
-    });
-    expect(ownerAfterGrant).toMatchObject({ status: "answered", result: { status: "listed", metrics: [] } });
   });
+
+  test.each([{ action: "createBound" }, { action: "getBound" }, { action: "removeBound" }])(
+    "refuses launcher-only action $action before calling any connector even for callers with wildcard grants",
+    async ({ action }) => {
+      const { owner: person, as, calls, reads } = await start(NAMED);
+      const request = { provider: "observability", resource: "metric", action, args: { id: "prod" } };
+      const expected = {
+        status: "refused",
+        reason: `Action ${action} is reserved for the compute launcher and cannot be called through connectors:on.`,
+      };
+      expect(await person.act("on", request)).toEqual(expected);
+      expect(await as(Option.some(deployJob)).act("on", request)).toEqual(expected);
+      expect(calls).toEqual([]);
+      expect(reads).toEqual([]);
+    },
+  );
 });
 
 describe("what a job's call reads of the accounts of the connector it runs on", () => {
@@ -922,5 +942,99 @@ describe("what a job's call reads of the accounts of the connector it runs on", 
       accountReads: 2,
       remembered: JOB_REPOSITORY,
     });
+  });
+});
+
+describe("connector resolve({ connection, organization, name }) immutable ID resolution", () => {
+  const GET_METRIC = { provider: "observability", resource: "metric", action: "get", args: { id: "prod" } };
+
+  test("resolves name to immutableId via connector resolve and passes id: immutableId to the target action", async () => {
+    const resolving = withMaple({
+      ...maple,
+      maybeResolve: Option.some(() => ({ status: "resolved", immutableId: "imm-metric-42" })),
+    });
+    const { answer, calls } = await on(resolving, owner, GET_METRIC);
+    expect(answer).toEqual(answered(PROD, "default"));
+    expect(calls).toEqual([
+      { mount: "observabilityMaple", name: "metrics.resolve", args: { connection: "m-1", organization: ORGANIZATION, name: "prod" } },
+      { mount: "observabilityMaple", name: "metrics.get", args: { id: "imm-metric-42", connection: "m-1", organization: ORGANIZATION } },
+    ]);
+  });
+
+  test("skips connector resolve when a static grant already pins the immutableId", async () => {
+    const pinnedGrant = connectorResourceGrant({
+      connector: "observabilityMaple",
+      provider: "observability",
+      resourceType: "metric",
+      module: "metrics",
+      instance: "prod",
+      maybeImmutableId: Option.some("static-imm-99"),
+      permissions: ["read"],
+    });
+    const pinnedPolicy = createOrganizationAuthzPolicy({
+      ...ORGANIZATION_AUTHZ_POLICY_DEFAULTS,
+      organization: ORGANIZATION,
+      teamPolicy: createTeamPolicy(ORGANIZATION, [defineTeam({ ...TEAM_DEFAULTS, name: ADMIN_TEAM, permissions: [orgPermissions.all, pinnedGrant] })]),
+    });
+    const server: Server = {
+      ...withMaple({
+        ...maple,
+        maybeResolve: Option.some(() => ({ status: "resolved", immutableId: "should-not-be-called" })),
+      }),
+      settings: { ...SERVER.settings, ...organizationAuthz(pinnedPolicy) },
+    };
+    const { answer, calls } = await on(server, owner, GET_METRIC);
+    expect(answer).toEqual(answered(PROD, "default"));
+    expect(calls).toEqual([{ mount: "observabilityMaple", name: "metrics.get", args: { id: "static-imm-99", connection: "m-1", organization: ORGANIZATION } }]);
+  });
+
+  test("fails closed when connector resolve returns not_found without calling the target action", async () => {
+    const resolving = withMaple({
+      ...maple,
+      maybeResolve: Option.some(() => ({ status: "not_found" })),
+    });
+    const { answer, calls } = await on(resolving, owner, GET_METRIC);
+    expect(answer).toEqual({
+      ...refusal('metric "prod" was not found.'),
+      connection: { ...PROD, source: "default" },
+    });
+    expect(calls).toEqual([{ mount: "observabilityMaple", name: "metrics.resolve", args: { connection: "m-1", organization: ORGANIZATION, name: "prod" } }]);
+  });
+
+  test("fails closed when connector resolve returns refused without calling the target action", async () => {
+    const resolving = withMaple({
+      ...maple,
+      maybeResolve: Option.some(() => ({ status: "refused", reason: "Token cannot inspect metrics." })),
+    });
+    const { answer, calls } = await on(resolving, owner, GET_METRIC);
+    expect(answer).toEqual({
+      ...refusal("Token cannot inspect metrics."),
+      connection: { ...PROD, source: "default" },
+    });
+    expect(calls).toEqual([{ mount: "observabilityMaple", name: "metrics.resolve", args: { connection: "m-1", organization: ORGANIZATION, name: "prod" } }]);
+  });
+
+  test("falls back cleanly to the caller-supplied name when the connector does not expose resolve", async () => {
+    const { answer, calls } = await on(NAMED, owner, GET_METRIC);
+    expect(answer).toEqual(answered(PROD, "default"));
+    expect(calls).toEqual([{ mount: "observabilityMaple", name: "metrics.get", args: { id: "prod", connection: "m-1", organization: ORGANIZATION } }]);
+  });
+
+  test("refuses direct caller invocation of resolve through connectors:on when not declared in operations", async () => {
+    const resolving = withMaple({
+      ...maple,
+      maybeResolve: Option.some(() => ({ status: "resolved", immutableId: "imm-metric-42" })),
+    });
+    const { answer, calls } = await on(resolving, owner, {
+      provider: "observability",
+      resource: "metric",
+      action: "resolve",
+      args: { name: "prod" },
+    });
+    expect(answer).toEqual({
+      ...refusal("observability.metric has no action resolve on maple."),
+      connection: { ...PROD, source: "default" },
+    });
+    expect(calls).toEqual([]);
   });
 });

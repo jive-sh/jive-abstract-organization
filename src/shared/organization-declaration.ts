@@ -1,5 +1,5 @@
 import { Option, Predicate, Record } from "effect";
-import { isOrganizationDefinitionShape, TEAM_NAME_PATTERN, validateOrganizationDefinition } from "./organization-definition";
+import { isOrganizationDefinitionShape, REPOSITORY_ID_PATTERN, TEAM_NAME_PATTERN, validateOrganizationDefinition } from "./organization-definition";
 import type { ConnectionMoveSource, InstalledConnector } from "./connector-types";
 import type { OrganizationWorkflow } from "@jive-sh/workflow-platform";
 import {
@@ -19,7 +19,7 @@ import {
  * and `createOrganization(...)` which validates the whole declaration.
  */
 
-export { validateOrganizationDefinition };
+export { validateOrganizationDefinition, type ResourceGrantPermission };
 
 const RESOURCE_GROUP_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
 
@@ -820,6 +820,180 @@ export const createTwoFactorPolicy = (organization: string, rules: ReadonlyArray
   });
 };
 
+export type ResourceGrantEntry = ResourceGrantPermission | ReadonlyArray<ResourceGrantPermission>;
+
+export interface ConnectorResourceGrantInput {
+  readonly connector: OrganizationConnector | string;
+  readonly provider: string;
+  readonly resourceType: string;
+  readonly module: string;
+  readonly instance: string;
+  readonly maybeImmutableId: Option.Option<string>;
+  readonly permissions: ReadonlyArray<string>;
+}
+
+/**
+ * Declares a resource permission grant directly against an installed connector mount (useful for wildcard or
+ * provider-agnostic rules alongside typed `provider.grant(...)` / `provider.permissions.*` grants).
+ */
+export const connectorResourceGrant = (input: ConnectorResourceGrantInput): ResourceGrantPermission => {
+  const connectorMount = typeof input.connector === "string" ? input.connector : input.connector.mount;
+  if (connectorMount.trim().length === 0) {
+    throw new Error("A connector resource grant must name a non-empty connector mount.");
+  }
+  if (input.resourceType.trim().length === 0) {
+    throw new Error(`A connector resource grant on ${JSON.stringify(connectorMount)} must name a resourceType.`);
+  }
+  if (input.instance.trim().length === 0) {
+    throw new Error(`A connector resource grant on ${JSON.stringify(connectorMount)}/${JSON.stringify(input.resourceType)} must name an instance.`);
+  }
+  if (input.instance === "*" && Option.isSome(input.maybeImmutableId)) {
+    throw new Error(`Wildcard grant "*" for ${connectorMount}/${input.resourceType} cannot specify an immutableId.`);
+  }
+  const unique = [...new Set(input.permissions.filter((perm) => perm.trim().length > 0))].sort();
+  if (unique.length === 0) {
+    throw new Error(`At least one permission must be granted on ${connectorMount}/${input.resourceType} ${JSON.stringify(input.instance)}.`);
+  }
+  return Object.freeze({
+    kind: "resource" as const,
+    provider: input.provider,
+    resourceType: input.resourceType,
+    module: input.module,
+    connectorMount,
+    instance: input.instance,
+    maybeImmutableId: input.maybeImmutableId,
+    maybeResourceName: Option.none(),
+    permissions: Object.freeze(unique),
+  });
+};
+
+export type RepositoryGrantScope = "deploy" | "ci";
+
+export interface DefineRepositoryGrantsInput {
+  /** Immutable GitHub repository ID (numeric string, e.g. `"1518534141"`). */
+  readonly repositoryId: string;
+  /** Optional human-readable repository label (e.g. `"jive-sh/edge"`). */
+  readonly maybeRepository: Option.Option<string>;
+  /** `"deploy"` admits verified deploy jobs (`pipelineJobOf`); `"ci"` admits non-deploy shared-pipeline CI jobs (`pipelineCiJobOf`). */
+  readonly scope: RepositoryGrantScope;
+  /** Optional GitHub Actions environment restriction (only valid when `scope === "deploy"`). */
+  readonly maybeEnvironment: Option.Option<string>;
+  /** Resource permissions from `provider.permissions.*`, `provider.grant(...)`, or `connectorResourceGrant(...)`. */
+  readonly permissions: ReadonlyArray<ResourceGrantEntry>;
+}
+
+export const REPOSITORY_GRANTS_DEFAULTS: Pick<DefineRepositoryGrantsInput, "maybeRepository" | "scope" | "maybeEnvironment"> = {
+  maybeRepository: Option.none(),
+  scope: "deploy",
+  maybeEnvironment: Option.none(),
+};
+
+/** Declarative CI/deploy repository resource permissions evaluated in organization code (never synced to connectors). */
+export interface RepositoryGrantRule {
+  readonly _tag: "RepositoryGrantRule";
+  readonly repositoryId: string;
+  readonly maybeRepository: Option.Option<string>;
+  readonly scope: RepositoryGrantScope;
+  readonly maybeEnvironment: Option.Option<string>;
+  readonly resourceGrants: ReadonlyArray<ResourceGrantPermission>;
+}
+
+export interface DefineWorkflowGrantsInput {
+  readonly workflow: string;
+  readonly permissions: ReadonlyArray<ResourceGrantEntry>;
+}
+
+/** Declarative workflow resource permissions evaluated in organization code (never synced to connectors). */
+export interface WorkflowGrantRule {
+  readonly _tag: "WorkflowGrantRule";
+  readonly workflow: string;
+  readonly resourceGrants: ReadonlyArray<ResourceGrantPermission>;
+}
+
+const flattenResourceGrantEntries = (entries: ReadonlyArray<ResourceGrantEntry>): ReadonlyArray<ResourceGrantPermission> => {
+  const flat: Array<ResourceGrantPermission> = [];
+  for (const entry of entries) {
+    if (isReadonlyArray(entry)) flat.push(...entry);
+    else flat.push(entry);
+  }
+  return flat;
+};
+
+/** Declares connector resource permissions for one repository's deploy jobs (`scope: "deploy"`) or narrow CI jobs (`scope: "ci"`). */
+export const defineRepositoryGrants = (input: DefineRepositoryGrantsInput): RepositoryGrantRule => {
+  if (!REPOSITORY_ID_PATTERN.test(input.repositoryId)) {
+    throw new Error(`Invalid repositoryId ${JSON.stringify(input.repositoryId)}: expected a numeric GitHub repository ID.`);
+  }
+  if (input.scope === "ci" && Option.isSome(input.maybeEnvironment)) {
+    throw new Error(`Repository grant rule for ${JSON.stringify(input.repositoryId)} with scope "ci" cannot specify an environment.`);
+  }
+  if (Option.exists(input.maybeEnvironment, (env) => env.trim().length === 0 || env !== env.trim())) {
+    throw new Error(`Invalid environment on repository grant rule for ${JSON.stringify(input.repositoryId)}.`);
+  }
+  return Object.freeze({
+    _tag: "RepositoryGrantRule" as const,
+    repositoryId: input.repositoryId,
+    maybeRepository: input.maybeRepository,
+    scope: input.scope,
+    maybeEnvironment: input.maybeEnvironment,
+    resourceGrants: Object.freeze(mergeResourceGrants(flattenResourceGrantEntries(input.permissions))),
+  });
+};
+
+/** Declares connector resource permissions for a named workflow, evaluated in organization code. */
+export const defineWorkflowGrants = (input: DefineWorkflowGrantsInput): WorkflowGrantRule => {
+  if (input.workflow.trim().length === 0 || input.workflow !== input.workflow.trim()) {
+    throw new Error(`Invalid workflow name ${JSON.stringify(input.workflow)} in \`defineWorkflowGrants(...)\`.`);
+  }
+  return Object.freeze({
+    _tag: "WorkflowGrantRule" as const,
+    workflow: input.workflow,
+    resourceGrants: Object.freeze(mergeResourceGrants(flattenResourceGrantEntries(input.permissions))),
+  });
+};
+
+/**
+ * Immutable in-code authorization policy compiled from `createOrganization(...)`.
+ *
+ * Evaluated directly in organization Convex actions/queries with zero connector-side `grants` tables: human team
+ * memberships are read from `organizationTeamMemberships`, while repository deploy/CI grants, workflow grants, and
+ * declared resource immutable IDs live in code here.
+ */
+export interface OrganizationAuthzPolicy {
+  readonly _tag: "OrganizationAuthzPolicy";
+  readonly organization: string;
+  readonly teamPolicy: TeamPolicy;
+  readonly declaredResources: ReadonlyArray<OrganizationResource>;
+  readonly repositoryGrants: ReadonlyArray<RepositoryGrantRule>;
+  readonly workflowGrants: ReadonlyArray<WorkflowGrantRule>;
+}
+
+export const ORGANIZATION_AUTHZ_POLICY_DEFAULTS: {
+  readonly declaredResources: ReadonlyArray<OrganizationResource>;
+  readonly repositoryGrants: ReadonlyArray<RepositoryGrantRule>;
+  readonly workflowGrants: ReadonlyArray<WorkflowGrantRule>;
+} = {
+  declaredResources: [],
+  repositoryGrants: [],
+  workflowGrants: [],
+};
+
+export const createOrganizationAuthzPolicy = (input: {
+  readonly organization: string;
+  readonly teamPolicy: TeamPolicy;
+  readonly declaredResources: ReadonlyArray<OrganizationResource>;
+  readonly repositoryGrants: ReadonlyArray<RepositoryGrantRule>;
+  readonly workflowGrants: ReadonlyArray<WorkflowGrantRule>;
+}): OrganizationAuthzPolicy =>
+  Object.freeze({
+    _tag: "OrganizationAuthzPolicy" as const,
+    organization: input.organization,
+    teamPolicy: input.teamPolicy,
+    declaredResources: Object.freeze([...input.declaredResources]),
+    repositoryGrants: Object.freeze([...input.repositoryGrants]),
+    workflowGrants: Object.freeze([...input.workflowGrants]),
+  });
+
 export interface CreateOrganizationInput<
   Connectors extends ReadonlyArray<InstalledConnector> = ReadonlyArray<InstalledConnector>,
   Workflows extends ReadonlyArray<OrganizationWorkflow> = ReadonlyArray<OrganizationWorkflow>,
@@ -830,6 +1004,8 @@ export interface CreateOrganizationInput<
   readonly workflows: Workflows;
   readonly resources: ReadonlyArray<OrganizationResource | OrganizationResourceGroup>;
   readonly teams: ReadonlyArray<TeamDefinition>;
+  readonly repositoryGrants: ReadonlyArray<RepositoryGrantRule>;
+  readonly workflowGrants: ReadonlyArray<WorkflowGrantRule>;
   readonly twoFactor: ReadonlyArray<TwoFactorRuleEntry>;
   readonly maybeWorkers: Option.Option<OrganizationWorkersConfig>;
   readonly maybeCompute: Option.Option<OrganizationComputeConfig>;
@@ -847,6 +1023,8 @@ export const ORGANIZATION_DEFAULTS: Omit<CreateOrganizationInput, "name"> = {
   workflows: [],
   resources: [],
   teams: [],
+  repositoryGrants: [],
+  workflowGrants: [],
   twoFactor: require2FA(REQUIRE_2FA_DEFAULTS),
   maybeWorkers: Option.none(),
   maybeCompute: Option.none(),
@@ -870,6 +1048,9 @@ export interface OrganizationDefinition<
   readonly teams: ReadonlyArray<TeamDefinition>;
   readonly teamNames: ReadonlyArray<string>;
   readonly policy: TeamPolicy;
+  readonly repositoryGrants: ReadonlyArray<RepositoryGrantRule>;
+  readonly workflowGrants: ReadonlyArray<WorkflowGrantRule>;
+  readonly authzPolicy: OrganizationAuthzPolicy;
   readonly twoFactorRules: ReadonlyArray<ResourceTwoFactorRule>;
   readonly twoFactorPolicy: TwoFactorPolicy;
   readonly maybeWorkers: Option.Option<OrganizationWorkersConfig>;
@@ -950,6 +1131,36 @@ export const createOrganization = <
     }
   }
 
+  const repositoryGrants = Object.freeze([...input.repositoryGrants]);
+  for (const rule of repositoryGrants) {
+    for (const grant of rule.resourceGrants) {
+      if (input.connectors.length > 0 && !connectorMounts.has(grant.connectorMount)) {
+        throw new Error(
+          `Repository grant rule for ${JSON.stringify(rule.repositoryId)} grants ${grant.provider}/${grant.resourceType} (${JSON.stringify(grant.instance)}) on connector mount ${JSON.stringify(grant.connectorMount)}, which is not installed in ${JSON.stringify(input.name)}.`,
+        );
+      }
+    }
+  }
+
+  const workflowGrants = Object.freeze([...input.workflowGrants]);
+  for (const rule of workflowGrants) {
+    for (const grant of rule.resourceGrants) {
+      if (input.connectors.length > 0 && !connectorMounts.has(grant.connectorMount)) {
+        throw new Error(
+          `Workflow grant rule for ${JSON.stringify(rule.workflow)} grants ${grant.provider}/${grant.resourceType} (${JSON.stringify(grant.instance)}) on connector mount ${JSON.stringify(grant.connectorMount)}, which is not installed in ${JSON.stringify(input.name)}.`,
+        );
+      }
+    }
+  }
+
+  const authzPolicy = createOrganizationAuthzPolicy({
+    organization: input.name,
+    teamPolicy: policy,
+    declaredResources,
+    repositoryGrants,
+    workflowGrants,
+  });
+
   const twoFactorPolicy = createTwoFactorPolicy(input.name, input.twoFactor);
   for (const rule of twoFactorPolicy.rules) {
     if (input.connectors.length > 0 && !connectorMounts.has(rule.connectorMount)) {
@@ -969,6 +1180,9 @@ export const createOrganization = <
     teams: policy.teams,
     teamNames: policy.teamNames,
     policy,
+    repositoryGrants,
+    workflowGrants,
+    authzPolicy,
     twoFactorRules: twoFactorPolicy.rules,
     twoFactorPolicy,
     maybeWorkers: input.maybeWorkers,
@@ -1036,11 +1250,28 @@ export interface SerializedTwoFactorRule {
   readonly hasDescription: boolean;
 }
 
+export interface SerializedRepositoryGrantRule {
+  readonly repositoryId: string;
+  readonly repository: string;
+  readonly hasRepository: boolean;
+  readonly scope: RepositoryGrantScope;
+  readonly environment: string;
+  readonly hasEnvironment: boolean;
+  readonly resourceGrants: ReadonlyArray<SerializedResourceGrant>;
+}
+
+export interface SerializedWorkflowGrantRule {
+  readonly workflow: string;
+  readonly resourceGrants: ReadonlyArray<SerializedResourceGrant>;
+}
+
 export interface SerializedOrganizationSnapshot {
   readonly name: string;
   readonly workflowNames: ReadonlyArray<string>;
   readonly resources: ReadonlyArray<SerializedDeclaredResource>;
   readonly teams: ReadonlyArray<SerializedTeamDefinition>;
+  readonly repositoryGrants: ReadonlyArray<SerializedRepositoryGrantRule>;
+  readonly workflowGrants: ReadonlyArray<SerializedWorkflowGrantRule>;
   readonly twoFactorRules: ReadonlyArray<SerializedTwoFactorRule>;
 }
 
@@ -1075,6 +1306,18 @@ export const hydrateOrganizationDefinition = (input: {
       availablePermissions: Object.freeze([...item.availablePermissions]),
     });
   });
+  const hydrateGrant = (grant: SerializedResourceGrant): ResourceGrantPermission =>
+    Object.freeze({
+      kind: "resource" as const,
+      provider: grant.provider,
+      resourceType: grant.resourceType,
+      module: grant.module,
+      connectorMount: grant.connectorMount,
+      instance: grant.instance,
+      maybeImmutableId: grant.hasImmutableId ? Option.some(grant.immutableId) : Option.none(),
+      maybeResourceName: grant.hasResourceName ? Option.some(grant.resourceName) : Option.none(),
+      permissions: Object.freeze([...grant.permissions]),
+    });
   const teams: ReadonlyArray<TeamDefinition> = input.snapshot.teams.map((item) =>
     Object.freeze({
       _tag: "TeamDefinition" as const,
@@ -1082,21 +1325,24 @@ export const hydrateOrganizationDefinition = (input: {
       maybeDescription: item.hasDescription ? Option.some(item.description) : Option.none(),
       capabilities: Object.freeze([...item.capabilities]),
       passkeys: Object.freeze(item.passkeys.map((passkey) => Object.freeze({ ...passkey }))),
-      resourceGrants: Object.freeze(
-        item.resourceGrants.map((grant) =>
-          Object.freeze({
-            kind: "resource" as const,
-            provider: grant.provider,
-            resourceType: grant.resourceType,
-            module: grant.module,
-            connectorMount: grant.connectorMount,
-            instance: grant.instance,
-            maybeImmutableId: grant.hasImmutableId ? Option.some(grant.immutableId) : Option.none(),
-            maybeResourceName: grant.hasResourceName ? Option.some(grant.resourceName) : Option.none(),
-            permissions: Object.freeze([...grant.permissions]),
-          }),
-        ),
-      ),
+      resourceGrants: Object.freeze(item.resourceGrants.map(hydrateGrant)),
+    }),
+  );
+  const repositoryGrants: ReadonlyArray<RepositoryGrantRule> = input.snapshot.repositoryGrants.map((rule) =>
+    Object.freeze({
+      _tag: "RepositoryGrantRule" as const,
+      repositoryId: rule.repositoryId,
+      maybeRepository: rule.hasRepository ? Option.some(rule.repository) : Option.none(),
+      scope: rule.scope,
+      maybeEnvironment: rule.hasEnvironment ? Option.some(rule.environment) : Option.none(),
+      resourceGrants: Object.freeze(rule.resourceGrants.map(hydrateGrant)),
+    }),
+  );
+  const workflowGrants: ReadonlyArray<WorkflowGrantRule> = input.snapshot.workflowGrants.map((rule) =>
+    Object.freeze({
+      _tag: "WorkflowGrantRule" as const,
+      workflow: rule.workflow,
+      resourceGrants: Object.freeze(rule.resourceGrants.map(hydrateGrant)),
     }),
   );
   const twoFactorRules: ReadonlyArray<ResourceTwoFactorRule> = input.snapshot.twoFactorRules.map((rule) =>
@@ -1124,6 +1370,8 @@ export const hydrateOrganizationDefinition = (input: {
     workflows: input.workflows,
     resources,
     teams,
+    repositoryGrants,
+    workflowGrants,
     twoFactor: twoFactorRules,
   });
 };

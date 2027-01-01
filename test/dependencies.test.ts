@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { Array, Option, Predicate, Record, Result, Schema } from "effect";
-import { DEPENDENCIES_HOLDER } from "../app/dependencies/git-host";
 import { CONVEX_CONFIG_FILE, INSTALLED_FILE, INSTALLED_WORKFLOWS_FILE, type PublishedPackage, type SourceFiles } from "../app/dependencies/kinds";
 import { canonicalJson, PREPARATION_WORKFLOW, type LockAnswer, type LockDispatch } from "../app/dependencies/lock-preparation";
 import { withDependency } from "../app/dependencies/source-edits";
@@ -95,21 +94,16 @@ describe("an owner adds a connector", () => {
     ]);
   });
 
-  test("holding a read and a write-source grant alone, both on its own repository by its id", async () => {
-    const { add, asked } = start(SERVER);
+  test("reaches the git host with organization and never writes connector grants or caller", async () => {
+    const { add, asked, calls } = start(SERVER);
     await add(JIRA);
-    const pin = { instance: REPOSITORY.id, resourceType: "repository", immutableId: REPOSITORY.immutableId };
-    expect(asked("allow")).toEqual([
-      {
-        connection: "connection-1",
-        organization: ORGANIZATION,
-        holder: DEPENDENCIES_HOLDER,
-        grants: [
-          { ...pin, permission: "read" },
-          { ...pin, permission: "write-source" },
-        ],
-      },
-    ]);
+    expect(asked("allow")).toEqual([]);
+    const repoCalls = calls.filter(({ name }) => name !== "forOrganization" && name !== "types" && name !== "allow");
+    expect(repoCalls.length).toBeGreaterThan(0);
+    for (const call of repoCalls) {
+      expect(call.args).toMatchObject({ organization: ORGANIZATION });
+      expect(call.args).not.toHaveProperty("caller");
+    }
   });
 
   test("and the git host's token stays in its connector", async () => {
@@ -447,36 +441,16 @@ describe("the account that commits", () => {
     expect(await start({ ...SERVER, connections: two, settings: accounts(Option.none()) }).add(JIRA)).toMatchObject({ status: "needsGitHost" });
   });
 
-  test("shows that it can write first, where that is asked, under a grant to read that ends with the answer", async () => {
+  test("shows that it can write first, directly with { connection, organization, id: immutableId } and zero connector grants", async () => {
     const settings: Server["settings"] = (usual) => ({ ...accounts(Option.some("connection-2"))(usual), checkWriteAccess: true });
     const started = start({ ...SERVER, connections: two, settings });
     expect(await started.add(JIRA)).toMatchObject({ status: "committed" });
-    const [given, taken] = started.asked("allow");
-    const holder = expect.stringMatching(new RegExp(`^${DEPENDENCIES_HOLDER}:access:[0-9a-f-]{36}$`));
-    expect(given).toEqual({
-      connection: "connection-2",
-      organization: ORGANIZATION,
-      holder,
-      grants: [
-        {
-          resourceType: "repository",
-          instance: REPOSITORY.id,
-          permission: "read",
-          immutableId: REPOSITORY.immutableId,
-        },
-      ],
-    });
-    expect(taken).toEqual({
-      connection: "connection-2",
-      organization: ORGANIZATION,
-      holder,
-      grants: [],
-    });
+    expect(started.asked("allow")).toEqual([]);
     expect(started.asked("sourceWriteAccess")).toEqual([
       {
         connection: "connection-2",
-        caller: { organization: ORGANIZATION, holder },
-        id: REPOSITORY.id,
+        organization: ORGANIZATION,
+        id: REPOSITORY.immutableId,
         repositoryImmutableId: REPOSITORY.immutableId,
         ownerImmutableId: REPOSITORY.ownerImmutableId,
       },
@@ -543,9 +517,7 @@ describe("the deployed branch's head, read apart from the connector", () => {
     ]);
     const byName = start(SERVER);
     await byName.add(JIRA);
-    expect(byName.asked("archiveLink")).toEqual([
-      { connection: "connection-1", caller: { holder: DEPENDENCIES_HOLDER, organization: ORGANIZATION }, id: REPOSITORY.id, ref: "main" },
-    ]);
+    expect(byName.asked("archiveLink")).toEqual([{ connection: "connection-1", organization: ORGANIZATION, id: REPOSITORY.immutableId, ref: "main" }]);
   });
 
   test.each([
@@ -810,8 +782,8 @@ describe("a lockfile the organization's pipeline prepares", () => {
     expect(started.asked("dispatchLockPreparation")).toEqual([
       {
         connection: "connection-1",
-        caller: { holder: DEPENDENCIES_HOLDER, organization: ORGANIZATION },
-        id: REPOSITORY.id,
+        organization: ORGANIZATION,
+        id: REPOSITORY.immutableId,
         branch: "main",
         repositoryImmutableId: REPOSITORY.immutableId,
         ownerImmutableId: REPOSITORY.ownerImmutableId,

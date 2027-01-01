@@ -13,7 +13,7 @@ import {
 } from "convex/server";
 import { v, type Infer } from "convex/values";
 import { Array, Option, Result, Schema } from "effect";
-import { pipelineIdentitiesOf, type PipelineJob } from "../ci-gate/claims";
+import type { PipelineJob } from "../ci-gate/claims";
 import { sourceRepositoryOf } from "../dependencies/source-repository";
 import type { sessionSyncTables } from "../session-sync/index";
 import { TEAM_AUTH_DEFAULTS, authorizePersonCapability, type TeamAuthSettings, type teamTables } from "../teams/index";
@@ -101,7 +101,6 @@ export const repositoryAccountFunctions = (
   teams: TeamAuthSettings = TEAM_AUTH_DEFAULTS,
 ) => {
   const { organization, components, module, additionalAccountMounts } = input;
-  const pipelineIdentities = pipelineIdentitiesOf(input.installed);
   const isManagedMount = (mount: string): boolean => additionalAccountMounts.includes(mount);
 
   const findConnectionFunction = <Type extends "query" | "mutation">(mount: string, name: string): Option.Option<ComponentFunction<Type>> =>
@@ -194,7 +193,6 @@ export const repositoryAccountFunctions = (
         const { mount, repositoryId, connectionId } = args;
         const who = await callerOfCall(ctx, {
           organization,
-          pipelineIdentities,
           credential: { sessionToken: args.sessionToken },
         });
         if (who.status !== "allowed" || who.caller.kind !== "person") return false;

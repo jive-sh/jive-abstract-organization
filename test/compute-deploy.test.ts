@@ -1,27 +1,19 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { computeLauncherTables, resourceTables } from "@jive-sh/workflow-platform";
-import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
+import { componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
 import { convexTest } from "convex-test";
-import { Array, Option, Record } from "effect";
+import { Option, Record } from "effect";
 import { computeLauncherFunctions } from "../app/compute/integration";
 import type { InstalledConnector } from "../app/connectors/inventory";
 import { workflowFunctions } from "../app/workflows/functions";
 import { NULL } from "./callers";
 import { PLAIN } from "./github-pipeline";
 
-/** What a deploy does with the organization's compute before it starts any machine: it moves old grants, and makes a declared filesystem. */
+/** What a deploy does with the organization's compute before it starts any machine: it moves old grants and activates the scheduler. */
 const ORGANIZATION = "org";
 const POOL = "jive-compute-test";
 const INSTANCE = `${POOL}/data`;
-const SOURCE = { ORGANIZATION_SOURCE_REPOSITORY: "org/repo", ORGANIZATION_SOURCE_REPOSITORY_ID: "42", ORGANIZATION_GITHUB_OWNER_ID: "9" };
-beforeEach(() => {
-  Object.assign(process.env, SOURCE);
-});
-afterEach(() => {
-  for (const name of Object.keys(SOURCE)) delete process.env[name];
-});
 
-const ready = { id: INSTANCE, region: "nyc3", sizeGib: 100, state: "ready" };
 interface Compute {
   readonly mount: string;
   /** The accounts the organization has, by connection id, and what the connector exports of each. */
@@ -29,9 +21,6 @@ interface Compute {
   /** What may be granted on a filesystem, and the types the account has enabled. */
   readonly permissions: ReadonlyArray<string>;
   readonly enabled: ReadonlyArray<string>;
-  /** What it answers to `filesystems.get` and `filesystems.create`. */
-  readonly get: object;
-  readonly create: object;
   /** The pool the organization keeps its workers to, where it has one. */
   readonly maybePool: Option.Option<string>;
   /** The rows the server starts with. */
@@ -44,8 +33,6 @@ const COMPUTE: Compute = {
   accounts: { owned: own },
   permissions: ["mount", "administer"],
   enabled: ["worker", "filesystem"],
-  get: { status: "missing" },
-  create: { status: "ready", resource: ready },
   maybePool: Option.some(POOL),
   prepared: [],
   bindings: [],
@@ -102,8 +89,6 @@ const start = async (compute: Compute) => {
         exportSealed: queryGeneric((_ctx, { connection }: { readonly connection: string }) => Option.getOrNull(Record.get(compute.accounts, connection))),
         migrateFilesystems: mutationGeneric(recording("migrateFilesystems", { grants: 2, resources: 1 })),
       }),
-    [`./${mount}/filesystems.ts`]: () =>
-      Promise.resolve({ get: actionGeneric(recording("get", compute.get)), create: actionGeneric(recording("create", compute.create)) }),
   });
   await app.run(async ({ db }) => {
     for (const row of compute.prepared) await db.insert("computePreparation", { organization: ORGANIZATION, mount, active: false, ...row });
@@ -129,16 +114,6 @@ const start = async (compute: Compute) => {
     prepare: (args: object = {}): Promise<unknown> =>
       app.mutation(makeFunctionReference<"mutation">("computeLauncher:prepare"), { organization: ORGANIZATION, ...args }),
     readback: (): Promise<unknown> => app.query(makeFunctionReference<"query">("computeLauncher:readback"), {}),
-    provision: (args: object = {}): Promise<unknown> =>
-      app.action(makeFunctionReference<"action">("workflows:provisionResource"), {
-        organization: ORGANIZATION,
-        repository: "42",
-        connection: `${mount}:owned`,
-        instance: INSTANCE,
-        sizeGib: 100,
-        region: "nyc3",
-        ...args,
-      }),
   };
 };
 const isInternal = (definition: object) => new Map(Object.entries(definition)).get("isInternal") === true;
@@ -197,38 +172,16 @@ describe("preparing compute", () => {
     expect(await server.rows("resourceBindings")).toMatchObject([{ type: "volume" }]);
   });
 
-  const outside = "Filesystem provisioning is outside the compute installation";
-  test.each([
-    { name: "another organization", args: { organization: "other-org" }, reason: "Compute deployment belongs to another organization" },
-    { name: "another connector's filesystem", args: { provision: [{ connection: "otherCompute:owned", instance: INSTANCE }] }, reason: outside },
-    { name: "a filesystem in another pool", args: { provision: [{ connection: `${COMPUTE.mount}:owned`, instance: "other/data" }] }, reason: outside },
-    {
-      name: "a pool whose name only starts the same",
-      args: { provision: [{ connection: `${COMPUTE.mount}:owned`, instance: `${POOL}-2/data` }] },
-      reason: outside,
-    },
-    { name: "a filesystem inside another", args: { provision: [{ connection: `${COMPUTE.mount}:owned`, instance: `${INSTANCE}/inner` }] }, reason: outside },
-    { name: "every filesystem at once", args: { provision: [{ connection: `${COMPUTE.mount}:owned`, instance: "*" }] }, reason: outside },
-    {
-      name: "one right filesystem and one wrong",
-      args: {
-        provision: [
-          { connection: `${COMPUTE.mount}:owned`, instance: INSTANCE },
-          { connection: `${COMPUTE.mount}:owned`, instance: POOL },
-        ],
-      },
-      reason: outside,
-    },
-  ])("refuses a deploy for $name before it touches anything", async ({ args, reason }) => {
+  test("refuses a deploy for another organization before it touches anything", async () => {
     const server = await start(COMPUTE);
-    await expect(server.prepare(args)).rejects.toThrow(reason);
+    await expect(server.prepare({ organization: "other-org" })).rejects.toThrow("Compute deployment belongs to another organization");
     expect(server.calls).toEqual([]);
     expect(await server.rows("computePreparation")).toEqual([]);
   });
 
   test("takes any pool where the organization keeps to none, and forgets the pool it kept to", async () => {
     const server = await start({ ...COMPUTE, maybePool: Option.none(), prepared: [{ workerScopedPool: POOL, active: true }] });
-    await server.prepare({ provision: [{ connection: `${COMPUTE.mount}:owned`, instance: "other/data" }] });
+    await server.prepare();
     const states = await server.rows("computePreparation");
     expect(states).toMatchObject([{ active: false }]);
     for (const state of states) expect(state).not.toHaveProperty("workerScopedPool");
@@ -251,87 +204,6 @@ describe("preparing compute", () => {
     expect(await server.rows("computePreparation")).toMatchObject([{ active: true, workerScopedPool: POOL }]);
     expect(await server.rows("computeSchedules")).toMatchObject([{ module: "computeLauncher" }]);
     expect(server.calls).toEqual([]);
-  });
-});
-
-describe("making a declared filesystem", () => {
-  const access = { connection: "owned", caller: { organization: ORGANIZATION, holder: "repository:42" } };
-  const looked = { name: "get", args: { ...access, id: INSTANCE } };
-
-  test("asks for it as the organization's own repository, once, with the size and region declared", async () => {
-    const server = await start(COMPUTE);
-    expect(await server.provision()).toEqual(NULL);
-    expect(server.calls).toEqual([looked, { name: "create", args: { ...access, spec: { pool: POOL, name: "data", sizeGib: 100, region: "nyc3" } } }]);
-  });
-
-  test("leaves one that is there as it is", async () => {
-    const server = await start({ ...COMPUTE, get: { status: "found", resource: ready }, permissions: ["mount"] });
-    expect(await server.provision()).toEqual(NULL);
-    expect(server.calls).toEqual([looked]);
-  });
-
-  test.each([
-    { name: "of another size", get: { status: "found", resource: { ...ready, sizeGib: 50 } }, reason: "did not confirm" },
-    { name: "in another region", get: { status: "found", resource: { ...ready, region: "ams3" } }, reason: "did not confirm" },
-    { name: "of another name", get: { status: "found", resource: { ...ready, id: `${POOL}/other` } }, reason: "did not confirm" },
-    { name: "the connector refuses to show", get: { status: "refused", reason: "No grant." }, reason: "did not confirm" },
-    { name: "that isn't ready", get: { status: "found", resource: { ...ready, state: "creating" } }, reason: "still being created" },
-  ])("fails the deploy for one $name, and makes none", async ({ get, reason }) => {
-    const server = await start({ ...COMPUTE, get });
-    await expect(server.provision()).rejects.toThrow(reason);
-    expect(server.calls).toEqual([looked]);
-  });
-
-  test.each([
-    { name: "the connector refuses to make", create: { status: "refused", reason: "No grant." }, reason: "did not confirm" },
-    { name: "the connector makes otherwise", create: { status: "ready", resource: { ...ready, sizeGib: 1 } }, reason: "did not confirm" },
-    { name: "the connector is still making", create: { status: "ready", resource: { ...ready, state: "creating" } }, reason: "still being created" },
-  ])("fails the deploy for one $name", async ({ create, reason }) => {
-    await expect((await start({ ...COMPUTE, create })).provision()).rejects.toThrow(reason);
-  });
-
-  const invalid = "Invalid organization filesystem binding";
-  test.each([
-    { args: { organization: "other-org" } },
-    { args: { repository: "43" } },
-    { args: { connection: "gone:owned" } },
-    { args: { connection: "owned" } },
-    { args: { instance: "*" } },
-    { args: { instance: POOL } },
-    { args: { sizeGib: 0 } },
-    { args: { sizeGib: -1 } },
-    { args: { sizeGib: 1.5 } },
-    { args: { region: " " } },
-  ])("asks nothing for $args", async ({ args }) => {
-    const server = await start(COMPUTE);
-    await expect(server.provision(args)).rejects.toThrow(invalid);
-    expect(server.calls).toEqual([]);
-  });
-
-  test("asks nothing on a server that doesn't know its own repository", async () => {
-    delete process.env["ORGANIZATION_SOURCE_REPOSITORY_ID"];
-    const server = await start(COMPUTE);
-    await expect(server.provision()).rejects.toThrow(invalid);
-    expect(server.calls).toEqual([]);
-  });
-
-  test.each([
-    { name: "the account has no filesystems enabled", compute: { ...COMPUTE, enabled: ["worker"] }, reason: "Filesystem unavailable on this connection" },
-    {
-      name: "the connector grants nobody to look one up",
-      compute: { ...COMPUTE, permissions: ["administer"] },
-      reason: "The connector cannot look up this filesystem",
-    },
-  ])("asks nothing when $name", async ({ compute, reason }) => {
-    const server = await start(compute);
-    await expect(server.provision()).rejects.toThrow(reason);
-    expect(server.calls).toEqual([]);
-  });
-
-  test("makes none where the connector grants nobody to make one", async () => {
-    const server = await start({ ...COMPUTE, permissions: ["mount"] });
-    await expect(server.provision()).rejects.toThrow("The connector does not support creating this filesystem");
-    expect(server.calls).toEqual([looked]);
   });
 });
 
@@ -418,7 +290,9 @@ describe("compute launcher readback", () => {
   });
 });
 
-test("all three are for the deployment's admin alone", async () => {
+test("prepare and readback are internal and workflows:provisionResource is removed in 7.0.0", async () => {
   const { launcher, workflows } = await start(COMPUTE);
-  expect(Array.map([launcher.prepare, launcher.readback, workflows.provisionResource], isInternal)).toEqual([true, true, true]);
+  expect(isInternal(launcher.prepare)).toBe(true);
+  expect(isInternal(launcher.readback)).toBe(true);
+  expect("provisionResource" in workflows).toBe(false);
 });

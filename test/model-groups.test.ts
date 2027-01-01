@@ -185,7 +185,7 @@ const start = async (isLocal: boolean) => {
   ]);
   const probes: Array<string> = [];
   const calls: Array<string> = [];
-  const args = { connection: v.string(), caller: v.object({ organization: v.string(), holder: v.string() }), id: v.string() };
+  const args = { connection: v.string(), organization: v.string(), id: v.string() };
   /** The first account has used up its week, the second says nothing of its allowance, and the third has the classifier. */
   const windowsOf = new Map<string, unknown>([
     ["one", [{ window: "Weekly", remainingPercent: 0, resetsAt, private: "never return me" }]],
@@ -194,9 +194,9 @@ const start = async (isLocal: boolean) => {
   ]);
   const read = queryGeneric({
     args: { ...args, model: v.string() },
-    handler: (_ctx, { connection, id, caller, model }) => {
+    handler: (_ctx, { connection, id, organization: org, model }) => {
       probes.push(connection);
-      const isAllowed = capacity.has(connection) && caller.organization === organization && caller.holder === "workflow:editing";
+      const isAllowed = capacity.has(connection) && org === organization;
       if (!isAllowed || (connection === "three" ? id !== JUDGE.model || model !== id : model !== "opus" || id !== "account")) return NULL;
       return {
         available: Option.contains(Option.fromUndefinedOr(capacity.get(connection)), true),
@@ -424,7 +424,7 @@ test("a classifier is the very model that is named, by a grant of this run, and 
   expect(taken).toMatchObject({ modelChoice: { ...JUDGE, connector: "Fixture" } });
   expect(first((await f.groups()).checking.choices)).toMatchObject({ windows: [] });
   const data = { state: {}, questions: {} };
-  for (const other of [{ model: "other" }, { id: JUDGE.model }, { caller: {} }])
+  for (const other of [{ model: "other" }, { id: JUDGE.model }, { caller: {} }, { organization: "other" }])
     expect(await f.call(run, "judge", { ...data, ...other }, true)).toEqual(refused);
   expect(await f.call(run, "judge", data, true)).toBe(JUDGE.model);
   await f.finish(run);

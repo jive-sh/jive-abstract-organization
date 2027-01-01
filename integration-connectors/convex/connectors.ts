@@ -1,6 +1,7 @@
 import { componentsGeneric } from "convex/server";
-import { CONNECTOR_DEFAULTS, connectorFunctions } from "../../app/index";
+import { CONNECTOR_DEFAULTS, connectorFunctions, organizationAuthz } from "../../app/index";
 import { connectors, organization } from "./installed";
+import { authzPolicy } from "./teams";
 
 export const {
   connections,
@@ -8,8 +9,8 @@ export const {
   readback,
   call,
   issue,
-  caller,
-  allow,
+  discover,
+  on,
   connectFromVariable,
   pendingConvexSelfConnectionTarget,
   connectConvexSelf,
@@ -24,4 +25,10 @@ export const {
   pollSetupStep,
   _storePasskeySigners,
   _passkeySignerMount,
-} = connectorFunctions({ ...CONNECTOR_DEFAULTS, organization, installed: connectors, components: componentsGeneric() });
+} = connectorFunctions({
+  ...CONNECTOR_DEFAULTS,
+  ...organizationAuthz(authzPolicy),
+  organization,
+  installed: connectors,
+  components: componentsGeneric(),
+});

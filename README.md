@@ -210,9 +210,9 @@ identity or a missing argument cannot authorize a request. Keep GitHub Actions j
 - For the app's function modules:
   - `connectorFunctions({ ...CONNECTOR_DEFAULTS, organization, installed, components })`, the functions over the connectors (below).
     What an organization says of its own (`ConnectorSettings`, `signInOf` for one) follows the defaults.
-  - `computeFunctions({ organization, installed, mount, system, components }, teams?)`: delegates to `@jive-sh/workflow-platform`'s
-    `computeFunctions` with this organization's CI gate and optional team policy, exposing only an owner's `allow` over
-    the organization's compute connector (0.98.0). Workers and filesystems run through the generic `connectors:on`
+  - `computeFunctions({ mount, system, components })`: delegates to `@jive-sh/workflow-platform`'s
+    `computeFunctions`, exposing only the worker report HTTP route (`workerReportPath`, `workerReport`) for the
+    organization's compute connector. Workers and filesystems run through the generic `connectors:on`
     (Compute, below). The HTTP action `workerReport` is routed by `http.ts` at
     `workerReportPath` (`/connectors/compute/digitalocean/worker-report` for DigitalOcean).
   - `workflowFunctions({ workflowNames, workflows, components, connectors, workerModelResources, otherUses }, teams?)`: delegates
@@ -605,7 +605,7 @@ other variable in the connector's `jive.connector.environment` (such as `WORKER_
 any custom connector's variables) is declared on the app by `connectorAppEnv(components)` and wired to that connector
 alone by `installConnectors` alongside `CONNECTION_KEY`.
 
-Add connector writes only these lines. A compute connector also needs `computeFunctions` (an owner's `allow`) and its worker report route in
+Add connector writes only these lines. A compute connector also needs `computeFunctions` (its worker report route) in
 `http.ts` (Compute, below). The npm connector's sign-in from a pipeline variable also needs `jive.organization.connect`
 (Deploying an organization, below). An organization adds those by hand.
 
@@ -1155,8 +1155,8 @@ to read a worker's status. People and CI jobs run, read and remove workers and f
 Name the connection with `connector` (`<connector>.<id>` or `<mount>:<connection>`). A call that names none runs on the
 connection the caller's repository or workflow is bound to, else on the organization's default for `compute`, else on
 the first connected one, where the old commands refused once the organization had several: callers of the old commands
-should name it. `connectors:on` also asks a person for 2FA where a rule requires it, and admits a non-deploy CI job as
-`ci-job:<repoId>`, which may act only under grants an owner gives that holder. Only an owner can call `compute:allow`.
+should name it. `connectors:on` also asks a person for 2FA where a rule requires it, and authorizes callers in
+organization code against the compiled organization policy (zero connector `grants` tables or `compute:allow`).
 Each worker reports once with its own secret through `/connectors/compute/digitalocean/worker-report`.
 
 ## Resource calls (0.14.0)
@@ -1237,9 +1237,9 @@ The manifest binds such a repository like any other resource, by connection and 
 ```
 
 Before it binds anything, the deploy runs the internal `workflows:bindingImmutableIds` action with the manifest's bindings.
-For each binding whose provider pins a permission the workflow declares, and whose resource has an immutable id
-(`git-host.repository`), the action reads the id through the connector's `get`. It reads as a holder made for that one call,
-granted only the permission `get` needs, and revoked in `finally`. The deploy then binds with that id.
+For every binding whose resource type has an immutable id (`requiresImmutableId`, e.g. `git-host.repository`) or whose
+provider pins a declared permission, the action resolves the immutable id directly from the connector (`resolve` with
+`get` fallback, zero connector grants or `caller`). The deploy then binds with that id.
 
 - An `immutableId` the binding states must be the one the connector answers. On a direct or named binding it may be any
   text without spaces at its ends or control characters (0.97.0; before, a named compute binding took only a DigitalOcean

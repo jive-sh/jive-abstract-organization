@@ -94,7 +94,7 @@ export const dependencyFunctions = (input: DependencyInput) => {
           registry: variable("NPM_REGISTRY_URL", NPM_REGISTRY_URL),
         }),
     );
-  const { writersOf, grantCommit, accessThrough } = gitHosts(input);
+  const { writersOf, accessThrough } = gitHosts(input);
   const commitOnce = dependencyCommitter({ module, tracksLock, maybeSourceHead, maybeResolveBunLock });
 
   /** The person of this organization a call is from, or none for a call without a valid session/token, with another organization's, a worker's or a job's. */
@@ -130,12 +130,11 @@ export const dependencyFunctions = (input: DependencyInput) => {
     );
 
   /** One try to commit a package through the one connection that may write to the repository. */
-  const committing = async (
+  const committing = (
     ctx: DependencyContext,
     writer: Parameters<typeof accessThrough>[0],
     asked: { readonly repository: SourceRepository; readonly kind: DependencyKind; readonly published: PublishedPackage; readonly isProof: boolean },
   ) => {
-    await grantCommit(ctx, writer, asked.repository);
     const access = accessThrough(writer, asked.repository);
     return (): Promise<Outcome> => commitOnce(ctx, { access, ...asked });
   };
@@ -168,7 +167,7 @@ export const dependencyFunctions = (input: DependencyInput) => {
           return checkWriteAccess || writers.length === 0 ? needsWriter(repository) : refused("Choose one GitHub account for this repository.");
         const published = await catalog().latest(name);
         if (Result.isFailure(published)) return refused(published.failure);
-        const commit = await committing(ctx, maybeWriter.value, { repository, kind, published: published.success, isProof: false });
+        const commit = committing(ctx, maybeWriter.value, { repository, kind, published: published.success, isProof: false });
         for (const _ of Array.range(1, ATTEMPTS)) {
           const outcome = await commit();
           if (outcome.status === "conflict") continue;
@@ -220,7 +219,7 @@ export const dependencyFunctions = (input: DependencyInput) => {
         const writers = await writersOf(ctx, repository);
         const maybeWriter = Option.filter(Array.head(writers), () => writers.length === 1);
         if (Option.isNone(maybeWriter)) return needsWriter(repository);
-        const prove = await committing(ctx, maybeWriter.value, { repository, kind, published: published.success, isProof: true });
+        const prove = committing(ctx, maybeWriter.value, { repository, kind, published: published.success, isProof: true });
         const outcome = await prove();
         return outcome.status === "conflict" ? refused("The source branch changed during preparation.") : outcome;
       },

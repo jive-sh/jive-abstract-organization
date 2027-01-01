@@ -204,6 +204,8 @@ export interface ActiveConnection extends NamedConnection {
   readonly types: typeof ProvidedTypes.Type;
   /** None for a connector that doesn't say its schema. */
   readonly maybeProviders: Option.Option<ReadonlyArray<ConnectorProviderSchema>>;
+  /** Enabled `(provider, resourceType)` pairs reported by `connection.forOrganization`, or none if unrestricted. */
+  readonly maybeEnabledResources: Option.Option<ReadonlyArray<{ readonly provider: string; readonly resourceType: string }>>;
 }
 
 /** The installed connectors, the organization's connections to them, and the one each provider is reached through by default. */
@@ -244,6 +246,8 @@ export interface CatalogUsageContext {
     readonly connectionId: Option.Option<string>;
   }>;
   readonly hasRepositoryAccounts: boolean;
+  /** When set (for CI job callers), restricts all usage metadata (`usedBy`, `neededFor`, `neededBy`) strictly to this repository. */
+  readonly maybeScopedRepository: Option.Option<Repository>;
 }
 
 export const CATALOG_USAGE_DEFAULTS: CatalogUsageContext = {
@@ -252,6 +256,7 @@ export const CATALOG_USAGE_DEFAULTS: CatalogUsageContext = {
   knownRepositories: [],
   repositoryAccounts: [],
   hasRepositoryAccounts: false,
+  maybeScopedRepository: Option.none(),
 };
 
 /** Reads every installed connector as it is now, and names its connections by what the organization calls them (`state`). */
@@ -279,20 +284,50 @@ export const readCatalog = async (
       return Option.none();
     }
   };
-  const maybeSourceRepository = Result.getSuccess(sourceRepositoryOf(process.env));
-  const neededForOf = neededForByResource({
-    workflows: usage.workflows,
-    workflowResourceBindings: state.workflowResourceBindings,
+  const maybeRawSourceRepository = Result.getSuccess(sourceRepositoryOf(process.env));
+  const matchesScopedRepository = (scoped: Repository, candidate: { readonly id: string; readonly name: string }): boolean =>
+    candidate.id === scoped.id || candidate.name.toLowerCase() === scoped.name.toLowerCase();
+  const matchesScopedScopeId = (scoped: Repository, scopeId: string): boolean => scopeId === scoped.id || scopeId.toLowerCase() === scoped.name.toLowerCase();
+  const maybeSourceRepository = Option.match(usage.maybeScopedRepository, {
+    onNone: () => maybeRawSourceRepository,
+    onSome: (scoped) =>
+      Option.filter(maybeRawSourceRepository, (source) => matchesScopedScopeId(scoped, source.immutableId) || matchesScopedScopeId(scoped, source.id)),
   });
-  const neededByOf = neededByResource({
-    workflows: usage.workflows,
-    workflowResourceBindings: state.workflowResourceBindings,
-    cliBindings: state.bindings,
-    declaredResources: usage.declaredResources,
-    knownRepositories: usage.knownRepositories,
-    repositoryAccounts: usage.repositoryAccounts,
-    maybeSourceRepository,
+  const includeOrganizationRequired = Option.isNone(usage.maybeScopedRepository) || Option.isSome(maybeSourceRepository);
+  const scopedWorkflows = Option.isSome(usage.maybeScopedRepository) ? [] : usage.workflows;
+  const scopedWorkflowResourceBindings = Option.isSome(usage.maybeScopedRepository) ? [] : state.workflowResourceBindings;
+  const scopedCliBindings = Option.match(usage.maybeScopedRepository, {
+    onNone: () => state.bindings,
+    onSome: (scoped) => state.bindings.filter((binding) => binding.scopeKind === "repository" && matchesScopedScopeId(scoped, binding.scopeId)),
   });
+  const scopedDeclaredResources = Option.isSome(usage.maybeScopedRepository) ? [] : usage.declaredResources;
+  const scopedKnownRepositories = Option.match(usage.maybeScopedRepository, {
+    onNone: () => usage.knownRepositories,
+    onSome: (scoped) => [scoped, ...usage.knownRepositories.filter((repo) => matchesScopedRepository(scoped, repo))],
+  });
+  const scopedRepositoryAccounts = Option.match(usage.maybeScopedRepository, {
+    onNone: () => usage.repositoryAccounts,
+    onSome: (scoped) => usage.repositoryAccounts.filter((repo) => matchesScopedRepository(scoped, repo)),
+  });
+  const neededForOf = neededForByResource(
+    {
+      workflows: scopedWorkflows,
+      workflowResourceBindings: scopedWorkflowResourceBindings,
+    },
+    includeOrganizationRequired,
+  );
+  const neededByOf = neededByResource(
+    {
+      workflows: scopedWorkflows,
+      workflowResourceBindings: scopedWorkflowResourceBindings,
+      cliBindings: scopedCliBindings,
+      declaredResources: scopedDeclaredResources,
+      knownRepositories: scopedKnownRepositories,
+      repositoryAccounts: scopedRepositoryAccounts,
+      maybeSourceRepository,
+    },
+    includeOrganizationRequired,
+  );
   const nameConnection = nameConnections(state);
   const rawConnectors: Array<{
     readonly connector: InstalledConnector;
@@ -348,7 +383,7 @@ export const readCatalog = async (
         maybeVendorId: Option.some(account.id),
         fallbackVendorId: account.name,
       });
-      active.push({ ...named, types, maybeProviders });
+      active.push({ ...named, types, maybeProviders, maybeEnabledResources: resources });
       usageTargets.push({
         mount,
         connectionId: named.connectionId,
@@ -379,11 +414,11 @@ export const readCatalog = async (
   const usedByOf = usedByConnection({
     installed: input.installed,
     connections: usageTargets,
-    workflowResourceBindings: state.workflowResourceBindings,
-    cliBindings: state.bindings,
+    workflowResourceBindings: scopedWorkflowResourceBindings,
+    cliBindings: scopedCliBindings,
     defaults: state.defaults,
-    knownRepositories: usage.knownRepositories,
-    repositoryAccounts: usage.repositoryAccounts,
+    knownRepositories: scopedKnownRepositories,
+    repositoryAccounts: scopedRepositoryAccounts,
     hasRepositoryAccounts: usage.hasRepositoryAccounts,
     maybeSourceRepository,
   });

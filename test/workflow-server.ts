@@ -12,7 +12,7 @@ import {
 } from "@jive-sh/workflow-platform";
 import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
 import { convexTest } from "convex-test";
-import { ConvexError } from "convex/values";
+import { ConvexError, type PropertyValidators } from "convex/values";
 import { Array, Option, Record, Schema } from "effect";
 import type { InstalledConnector } from "../app/connectors/inventory";
 import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
@@ -75,10 +75,14 @@ const bound = (resource: keyof typeof RESOURCES, connection: string, instance: s
   const { provider, type } = Option.getOrThrow(Record.get(RESOURCES, resource));
   return { workflow: "review", resource, provider, type, connection, instance };
 };
+/** The immutable id GitHub knows the bound repository by, which the deploy read. */
+export const CODE_ID = "1515672628";
+/** The code binding as it was stored before a deploy read its immutable id. */
+export const CODE_WITHOUT_ID = bound("code", "github:g1", "acme/app");
 export const BOUND = {
   machines: bound("machines", "compute:c1", "pool"),
   data: bound("data", "compute:c1", "pool/data"),
-  code: bound("code", "github:g1", "acme/app"),
+  code: { ...CODE_WITHOUT_ID, immutableId: CODE_ID },
   opus: bound("opus", "models:a1", "one"),
   spare: bound("spare", "models:a1", "two"),
   judge: bound("judge", "models:a1", "jev"),
@@ -126,6 +130,8 @@ export interface Server {
   readonly gives: (asked: Readonly<Record<string, unknown>>) => object;
   /** Workflows whose `workflows.register` mutation throws a refusal, by workflow name. */
   readonly registerRefuses: Readonly<Record<string, { readonly tag: string; readonly message: string }>>;
+  /** Optional Convex argument validator applied to connector resource actions (for mixed-version refusal tests). */
+  readonly maybeConnectorArgs: Option.Option<PropertyValidators>;
 }
 export const SERVER: Server = {
   resources: RESOURCES,
@@ -157,6 +163,7 @@ export const SERVER: Server = {
   recorded: {},
   gives: (asked) => asked,
   registerRefuses: {},
+  maybeConnectorArgs: Option.none(),
 };
 
 export interface Call {
@@ -172,6 +179,16 @@ const connector = (mount: string, system: string): InstalledConnector => ({
   modelGroups: mount === "models",
 });
 const Steps = Schema.Array(Schema.Record(Schema.String, Schema.Unknown));
+const Registered = Schema.Struct({ graph: Schema.Unknown, budgets: Schema.Unknown, package: Schema.optionalKey(Schema.Unknown) });
+const Listed = Schema.Struct({ version: Schema.Unknown, package: Schema.optionalKey(Schema.Unknown) });
+const summaryOf = (registered: unknown) => {
+  const maybeRegistered = Schema.decodeUnknownOption(Registered)(registered);
+  if (Option.isNone(maybeRegistered)) return NULL;
+  const { budgets, ...rest } = maybeRegistered.value;
+  return { graphHash: "fixture-hash", budgets, paused: false, ...rest };
+};
+const overviewOf = (registered: unknown, counts: unknown) =>
+  Option.match(Schema.decodeUnknownOption(Listed)(registered), { onNone: () => NULL, onSome: (listed) => ({ ...listed, counts }) });
 const nothing = () => Promise.resolve({});
 const answering = (answer: (args: Arguments) => unknown) => (_ctx: unknown, args: Arguments) => answer(args);
 
@@ -234,15 +251,22 @@ export const start = async (server: Server) => {
           teamFunctions({
             organization: ORGANIZATION,
             policy: createTeamPolicy(ORGANIZATION, []),
-            connectors: [],
-            components: {},
           }),
         ),
     },
   );
   /** The platform's component of one workflow. */
-  const register = (name: string, registered: () => unknown) =>
-    app.registerComponent(name, defineSchema({}), {
+  const register = (name: string, registered: () => unknown) => {
+    const countsOf = () => ({
+      lines: (name === "review" ? graph : tally.graph).lines.map(({ id }, index) => ({
+        line: id,
+        tasks: index === 0 && Record.has(server.waiting, name) ? 1 : 0,
+      })),
+      steps: [{ step: name === "review" ? "write" : "count", tasks: 0 }],
+      ends: [],
+      budgets: [],
+    });
+    return app.registerComponent(name, defineSchema({}), {
       [`./${name}/_generated/api.ts`]: nothing,
       [`./${name}/worker.ts`]: () =>
         Promise.resolve({
@@ -273,6 +297,8 @@ export const start = async (server: Server) => {
       [`./${name}/workflows.ts`]: () =>
         Promise.resolve({
           get: queryGeneric(answering(registered)),
+          registrationSummary: queryGeneric(answering(() => summaryOf(registered()))),
+          overview: queryGeneric(answering(() => overviewOf(registered(), countsOf()))),
           register: mutationGeneric(
             recording("register", () => {
               const maybeRefusal = Record.get(server.registerRefuses, name);
@@ -282,17 +308,7 @@ export const start = async (server: Server) => {
           ),
           remove: mutationGeneric(recording("remove", () => NULL)),
           setBudgets: mutationGeneric(recording("setBudgets", () => NULL)),
-          counts: queryGeneric(
-            answering(() => ({
-              lines: (name === "review" ? graph : tally.graph).lines.map(({ id }, index) => ({
-                line: id,
-                tasks: index === 0 && Record.has(server.waiting, name) ? 1 : 0,
-              })),
-              steps: [{ step: name === "review" ? "write" : "count", tasks: 0 }],
-              ends: [],
-              budgets: {},
-            })),
-          ),
+          counts: queryGeneric(answering(countsOf)),
         }),
       [`./${name}/steps.ts`]: () =>
         Promise.resolve({ recentRuns: queryGeneric(answering((args) => (args["step"] === "write" ? server.recent.slice(0, Number(args["limit"])) : []))) }),
@@ -316,6 +332,7 @@ export const start = async (server: Server) => {
         }),
       [`./${name}/retention.ts`]: () => Promise.resolve({ pruneNow: actionGeneric(recording("pruneNow", () => ({ runs: 1 }))) }),
     });
+  };
   register("review", () =>
     server.registered({ graph, version: "v", budgets: { agents: 1, cpu: 1 }, package: { name: "review-workflow", version: "1.0.0" } }, graph),
   );
@@ -341,7 +358,12 @@ export const start = async (server: Server) => {
       }),
   });
   /** A resource function of a connector, which answers what the test says. */
-  const operation = (name: string) => actionGeneric(recording(name, () => Option.getOrElse(Record.get(server.answers, name), () => ({ status: "found" }))));
+  const operation = (name: string) =>
+    Option.match(server.maybeConnectorArgs, {
+      onNone: () => actionGeneric(recording(name, () => Option.getOrElse(Record.get(server.answers, name), () => ({ status: "found" })))),
+      onSome: (args) =>
+        actionGeneric({ args, handler: recording(name, () => Option.getOrElse(Record.get(server.answers, name), () => ({ status: "found" }))) }),
+    });
   app.registerComponent("compute", defineSchema({}), {
     ...accounts(
       "compute",
@@ -359,7 +381,12 @@ export const start = async (server: Server) => {
   app.registerComponent("github", defineSchema({}), {
     ...accounts("github", [{ provider: "git-host", type: "repository" }], "g1", "g2"),
     "./github/repositories.ts": () =>
-      Promise.resolve({ get: operation("repositories.get"), remove: operation("repositories.remove"), list: operation("repositories.list") }),
+      Promise.resolve({
+        get: operation("repositories.get"),
+        remove: operation("repositories.remove"),
+        list: operation("repositories.list"),
+        ...(Record.has(server.answers, "repositories.resolve") ? { resolve: operation("repositories.resolve") } : {}),
+      }),
     "./github/organizations.ts": () => Promise.resolve({ get: operation("organizations.get") }),
   });
   const capacity = answering(({ id }) => server.capacity(String(id)));
@@ -370,7 +397,7 @@ export const start = async (server: Server) => {
   });
 
   await app.run(async ({ db }) => {
-    for (const row of server.bindings) await db.insert("resourceBindings", { ...BOUND.code, ...row });
+    for (const row of server.bindings) await db.insert("resourceBindings", { ...CODE_WITHOUT_ID, ...row });
     for (const row of server.preparation) await db.insert("computePreparation", { organization: ORGANIZATION, mount: "compute", active: true, ...row });
     for (const row of server.claims)
       await db.insert("modelRunClaims", { workflow: "review", run: "r1", resource: "opus", connection: "models:a1", instance: "one", binding: OPUS, ...row });

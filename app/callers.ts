@@ -1,6 +1,7 @@
-import { verifiedPipelineIdentity } from "./ci-gate/http";
 import { Option } from "effect";
-import { jobHolder, pipelineJobOf, type GateExpectation, type PipelineJob } from "./ci-gate/claims";
+import { jobHolder, pipelineJobOf, type GateExpectation, type PipelineIdentity, type PipelineJob } from "./ci-gate/claims";
+import { verifiedPipelineIdentity } from "./ci-gate/http";
+import { isCiSessionToken, verifyCiSessionToken } from "./session-sync/ci-session";
 import { DEFAULT_SESSION_SYNC_MODULE, resolveSyncedSession, type SessionSyncAuthCtx, type SyncedSession } from "./session-sync/index";
 
 export type Caller =
@@ -72,19 +73,53 @@ export const resolvePersonCaller = async (
   };
 };
 
+/**
+ * Credential presented to organization APIs: a human synced session (`jive_org_...`), a stateless CI session
+ * (`jive_org_ci....`) minted by `POST /ci/session`, or — strictly inside the `@deprecated` `/ci/connectors/*`
+ * `installCiHttp` cutover shim — `{ ci: true }` verified via `pipelineContext`'s private Symbol.
+ */
 export type CallerCredential = { readonly sessionToken: string } | { readonly ci: true };
+
+export type ResolveCallerExpected = Pick<GateExpectation, "maybeGithubOwnerId" | "now"> &
+  (
+    | {
+        readonly organization: string;
+        readonly credential: CallerCredential;
+      }
+    | {
+        readonly organization: string;
+        readonly credential: CallerCredential;
+        readonly pipelineIdentities: ReadonlyArray<PipelineIdentity>;
+      }
+  );
 
 export const resolveCaller = async (
   ctx: SessionSyncAuthCtx,
-  expected: GateExpectation & {
-    readonly organization: string;
-    readonly credential: CallerCredential;
-  },
+  expected: ResolveCallerExpected,
   sessionSyncModule: string = DEFAULT_SESSION_SYNC_MODULE,
 ): Promise<CallerAnswer> => {
-  const { credential, organization } = expected;
-  if ("sessionToken" in credential) {
-    return resolvePersonCaller(ctx, { organization, sessionToken: credential.sessionToken }, { sessionSyncModule, maybeNow: Option.some(expected.now) });
+  const { credential, organization, maybeGithubOwnerId, now } = expected;
+  if ("ci" in credential) {
+    return callerOf("runQuery" in ctx ? verifiedPipelineIdentity(ctx) : Option.none(), {
+      organization,
+      maybeGithubOwnerId,
+      now,
+      pipelineIdentities: "pipelineIdentities" in expected ? expected.pipelineIdentities : [],
+    });
   }
-  return callerOf("runQuery" in ctx ? verifiedPipelineIdentity(ctx) : Option.none(), expected);
+  if (isCiSessionToken(credential.sessionToken)) {
+    const verified = await verifyCiSessionToken({
+      organization,
+      token: credential.sessionToken,
+      maybeGithubOwnerId,
+      now,
+      maybeSecret: Option.none(),
+    });
+    if (verified.status !== "allowed") return verified;
+    if (verified.kind !== "job") {
+      return { status: "refused", reason: "Only a deploy job or organization member may call this action." };
+    }
+    return { status: "allowed", caller: { kind: "job", holder: verified.holder, job: verified.job } };
+  }
+  return resolvePersonCaller(ctx, { organization, sessionToken: credential.sessionToken }, { sessionSyncModule, maybeNow: Option.some(now) });
 };
