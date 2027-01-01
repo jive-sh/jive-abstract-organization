@@ -1,19 +1,31 @@
+import { computeDevice } from "@jive-sh/workflow-platform";
 import { Option, Result } from "effect";
 import type { CallerCredential } from "../callers";
 import { resolveCaller, resolvePersonCaller, type Caller } from "../callers";
 import { ciJobHolder, githubOwnerIdOfServer, pipelineCiJobOf, type PipelineCiJob, type PipelineIdentity } from "../ci-gate/claims";
 import { verifiedPipelineIdentity } from "../ci-gate/http";
 import { isCiSessionToken, verifyCiSessionToken } from "../session-sync/ci-session";
+import { COMPUTE_SESSION_PREFIX } from "../session-sync/crypto";
 import { DEFAULT_SESSION_SYNC_MODULE, type SessionSyncAuthCtx } from "../session-sync/index";
+import { findWorkerSession } from "../session-sync/worker";
 import { authorizePersonCapability, type TeamAuthCtx, type TeamAuthSettings } from "../teams/index";
+
+/** A verified live cloud machine launched for one workflow; `holder` is unique per machine (`compute:<worker>`), never per workflow. */
+export interface WorkerCaller {
+  readonly kind: "worker";
+  readonly holder: string;
+  readonly worker: string;
+  readonly workflow: string;
+}
 
 /**
  * Who calls the session-only connector APIs (and `@deprecated` `/ci/connectors/*` cutover shim): a human with a synced
- * session (`person`), a verified deploy CI job (`job`), or — when `allowNarrowCiJob` is enabled — a non-deploy
- * shared-pipeline CI job (`ci-job`).
+ * session (`person`), a live cloud machine (`worker`), a verified deploy CI job (`job`), or — when `allowNarrowCiJob`
+ * is enabled — a non-deploy shared-pipeline CI job (`ci-job`).
  */
 export type CliCaller =
   | Caller
+  | WorkerCaller
   | {
       readonly kind: "ci-job";
       readonly holder: string;
@@ -58,10 +70,31 @@ export const cliCallerOf = async (ctx: SessionSyncAuthCtx, input: CliCallerInput
     if (narrow.status !== "allowed") return narrow;
     return { status: "allowed", caller: { kind: "ci-job", holder: ciJobHolder(narrow.job), job: narrow.job } };
   }
-  if (isCiSessionToken(credential.sessionToken)) {
+  const sessionToken = credential.sessionToken;
+  if (sessionToken.startsWith(COMPUTE_SESSION_PREFIX)) {
+    if (!("runQuery" in ctx)) {
+      return { status: "refused", reason: "That session token is not valid for this organization." };
+    }
+    const maybeLaunch = await findWorkerSession(ctx, organization, sessionToken, DEFAULT_SESSION_SYNC_MODULE);
+    if (Option.isNone(maybeLaunch)) {
+      return { status: "refused", reason: "Invalid compute session." };
+    }
+    const { worker, workflow } = maybeLaunch.value;
+    return {
+      status: "allowed",
+      caller: {
+        kind: "worker",
+        holder: computeDevice(worker),
+        worker,
+        workflow,
+      },
+    };
+  }
+  const isCiToken: boolean = isCiSessionToken(sessionToken);
+  if (isCiToken) {
     const verified = await verifyCiSessionToken({
       organization,
-      token: credential.sessionToken,
+      token: sessionToken,
       maybeGithubOwnerId,
       now,
       maybeSecret: Option.none(),

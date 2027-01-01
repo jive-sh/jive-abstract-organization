@@ -73,6 +73,7 @@ const AttachedAccount = Schema.Struct({
 const Strings = Schema.mutable(Schema.Array(Schema.String));
 const SerializedFields = Schema.Record(Schema.String, Schema.Struct({ fieldType: Schema.Unknown, optional: Schema.Boolean }));
 const AuthorizeAt = Schema.optionalKey(Schema.Literal("createdIn"));
+const OperationExecution = Schema.optionalKey(Schema.Literals(["action", "mutation", "query"]));
 /** What a connector's `connection.schema` answers, as `providerSchemaValidator` names it. */
 const ProviderSchemas = Schema.mutable(
   Schema.Array(
@@ -94,7 +95,7 @@ const ProviderSchemas = Schema.mutable(
               update: Schema.String,
               remove: Schema.String,
             }),
-            spec: Schema.Unknown,
+            spec: Schema.Record(Schema.String, Schema.Unknown),
             resource: Schema.Unknown,
             changes: Schema.Unknown,
             parent: Schema.Unknown,
@@ -123,6 +124,8 @@ const ProviderSchemas = Schema.mutable(
                   name: Schema.String,
                   requires: Schema.String,
                   authorizeAt: AuthorizeAt,
+                  execution: OperationExecution,
+                  watchable: Schema.optionalKey(Schema.Boolean),
                   idArguments: Schema.mutable(
                     Schema.Array(
                       Schema.Struct({

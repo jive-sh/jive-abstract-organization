@@ -212,6 +212,35 @@ const start = async (isLocal: boolean) => {
       "./provider/connection.ts": () =>
         Promise.resolve({
           types: queryGeneric({ args: {}, handler: () => [generator, classifier] }),
+          schema: queryGeneric({
+            args: {},
+            handler: () => [
+              {
+                provider: "agentic",
+                resourceTypes: [
+                  {
+                    name: "generative-inference",
+                    module: "inference",
+                    requires: { create: "generate", get: "generate", list: "generate", update: "generate", remove: "generate" },
+                    spec: { type: "object", value: {} },
+                    operations: [{ name: "generate", requires: "generate", args: {}, idArguments: [] }],
+                  },
+                ],
+              },
+              {
+                provider: "classifier",
+                resourceTypes: [
+                  {
+                    name: "classifier",
+                    module: "classifiers",
+                    requires: { create: "classify", get: "classify", list: "classify", update: "classify", remove: "classify" },
+                    spec: { type: "object", value: {} },
+                    operations: [{ name: "classify", requires: "classify", args: {}, idArguments: [] }],
+                  },
+                ],
+              },
+            ],
+          }),
           forOrganization: queryGeneric({
             args: { organization: v.string() },
             handler: (_ctx, input) => (input.organization === organization ? ["one", "two", "three"].map((connection) => ({ connection })) : []),

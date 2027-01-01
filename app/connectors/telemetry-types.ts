@@ -24,7 +24,7 @@ export interface ConnectorInvocationTelemetryEvent {
   readonly provider: string;
   readonly resource: string;
   readonly action: string;
-  readonly callerKind: "person" | "job" | "ci-job" | "unknown";
+  readonly callerKind: "person" | "job" | "ci-job" | "worker" | "unknown";
   readonly callerHolder: string;
   readonly source: "explicit" | "binding" | "default" | "none";
   readonly outcome: ConnectorInvocationOutcome;

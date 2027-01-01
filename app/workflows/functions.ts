@@ -17,6 +17,7 @@ import { v } from "convex/values";
 import { Option, Predicate, Record, Result, Schema } from "effect";
 import {
   ORGANIZATION_AUTHZ_DEFAULTS,
+  callerOwnerTargetOf,
   effectiveAuthzPolicy,
   evaluateWorkflowGrantChecks,
   extractPermissionChecks,
@@ -207,18 +208,22 @@ export const workflowFunctions = (
         maybeModel,
       });
 
+      const maybeSchema = await resolveConnectorSchemaAction(ctx, components, {
+        connectorMount: connector.mount,
+        module: asked.module,
+      });
+      if (Option.isNone(maybeSchema)) {
+        return { status: "refused" as const, reason: "The requested operation is outside this resource binding." };
+      }
+      if (callerOwnerTargetOf(maybeSchema.value, asked.function) !== "none") {
+        return { status: "refused" as const, reason: "Operations that take an owner must be called directly by a signed-in person or cloud machine." };
+      }
+
       let outgoingArgs: Readonly<Record<string, unknown>>;
       if (Option.isSome(maybeOwn)) {
         outgoingArgs = maybeOwn.value;
       } else if (Option.isSome(maybeAuthzPolicy)) {
         // Fallback to declarative `workflowGrants` (e.g. wildcard `dependencyUpdates` repository/pullRequest grants).
-        const maybeSchema = await resolveConnectorSchemaAction(ctx, components, {
-          connectorMount: connector.mount,
-          module: asked.module,
-        });
-        if (Option.isNone(maybeSchema)) {
-          return { status: "refused" as const, reason: "The requested operation is outside this resource binding." };
-        }
         const parsedChecks = extractPermissionChecks(maybeSchema.value, asked.function, target.args);
         if (Result.isFailure(parsedChecks)) {
           return { status: "refused" as const, reason: "The requested operation is outside this resource binding." };

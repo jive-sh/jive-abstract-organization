@@ -338,11 +338,12 @@ export const start = async (server: Server) => {
   );
   register("tally", () => ({ graph: tally.graph, version: "v", budgets: { agents: 0, cpu: 1 } }));
 
-  const accounts = (mount: string, types: ReadonlyArray<object>, ...connections: ReadonlyArray<string>) => ({
+  const accounts = (mount: string, types: ReadonlyArray<object>, schema: ReadonlyArray<object>, ...connections: ReadonlyArray<string>) => ({
     [`./${mount}/_generated/api.ts`]: nothing,
     [`./${mount}/connection.ts`]: () =>
       Promise.resolve({
         types: queryGeneric({ args: {}, handler: () => [...types] }),
+        schema: queryGeneric({ args: {}, handler: () => [...schema] }),
         forOrganization: queryGeneric(
           answering(({ organization }) =>
             organization === ORGANIZATION
@@ -372,6 +373,39 @@ export const start = async (server: Server) => {
         { provider: "compute", type: "filesystem", permissions: ["mount", "administer"] },
         { provider: "object-store", type: "bucket", permissions: ["read"] },
       ],
+      [
+        {
+          provider: "compute",
+          resourceTypes: [
+            {
+              name: "worker",
+              module: "workers",
+              requires: { create: "run", get: "run", list: "run", update: "run", remove: "run" },
+              spec: { type: "object", value: {} },
+              operations: [],
+            },
+            {
+              name: "filesystem",
+              module: "filesystems",
+              requires: { create: "administer", get: "mount", list: "administer", update: "administer", remove: "administer" },
+              spec: { type: "object", value: {} },
+              operations: [],
+            },
+          ],
+        },
+        {
+          provider: "object-store",
+          resourceTypes: [
+            {
+              name: "bucket",
+              module: "buckets",
+              requires: { create: "administer", get: "read", list: "read", update: "administer", remove: "administer" },
+              spec: { type: "object", value: {} },
+              operations: [{ name: "getObject", requires: "read", args: {}, idArguments: [] }],
+            },
+          ],
+        },
+      ],
       "c1",
       "c2",
     ),
@@ -379,7 +413,26 @@ export const start = async (server: Server) => {
     "./compute/buckets.ts": () => Promise.resolve({ getObject: operation("buckets.getObject") }),
   });
   app.registerComponent("github", defineSchema({}), {
-    ...accounts("github", [{ provider: "git-host", type: "repository" }], "g1", "g2"),
+    ...accounts(
+      "github",
+      [{ provider: "git-host", type: "repository" }],
+      [
+        {
+          provider: "git-host",
+          resourceTypes: [
+            {
+              name: "repository",
+              module: "repositories",
+              requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+              spec: { type: "object", value: {} },
+              operations: [],
+            },
+          ],
+        },
+      ],
+      "g1",
+      "g2",
+    ),
     "./github/repositories.ts": () =>
       Promise.resolve({
         get: operation("repositories.get"),
@@ -391,7 +444,38 @@ export const start = async (server: Server) => {
   });
   const capacity = answering(({ id }) => server.capacity(String(id)));
   app.registerComponent("models", defineSchema({}), {
-    ...accounts("models", server.provides, "a1", "a2"),
+    ...accounts(
+      "models",
+      server.provides,
+      [
+        {
+          provider: "agentic",
+          resourceTypes: [
+            {
+              name: "generative-inference",
+              module: "inference",
+              requires: { create: "generate", get: "generate", list: "generate", update: "generate", remove: "generate" },
+              spec: { type: "object", value: {} },
+              operations: [{ name: "generate", requires: "generate", args: {}, idArguments: [] }],
+            },
+          ],
+        },
+        {
+          provider: "classifier",
+          resourceTypes: [
+            {
+              name: "classifier",
+              module: "classifiers",
+              requires: { create: "classify", get: "classify", list: "classify", update: "classify", remove: "classify" },
+              spec: { type: "object", value: {} },
+              operations: [{ name: "classify", requires: "classify", args: {}, idArguments: [] }],
+            },
+          ],
+        },
+      ],
+      "a1",
+      "a2",
+    ),
     "./models/inference.ts": () => Promise.resolve({ capacity: queryGeneric(capacity), generate: operation("inference.generate") }),
     "./models/classifiers.ts": () => Promise.resolve({ capacity: queryGeneric(capacity), classify: operation("classifiers.classify") }),
   });

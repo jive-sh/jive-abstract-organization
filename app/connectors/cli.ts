@@ -14,7 +14,7 @@ import {
   type ActiveConnection,
   type CatalogUsageContext,
 } from "./catalog";
-import { cliCallerOf, type CliCaller } from "./cli-caller";
+import { cliCallerOf, type CliCaller, type WorkerCaller } from "./cli-caller";
 import { CliState, findNamed, readCliState, readStoredCliState, type CliModel } from "./cli-state";
 import { CI_DISCOVER_PATH, CI_ON_PATH } from "./cli-tables";
 import { connectFunctions } from "./connect";
@@ -109,7 +109,7 @@ export const cliFunctions = (
 
   const discoverFor = async (
     ctx: InventoryReader & TeamAuthCtx,
-    caller: CliCaller,
+    caller: Exclude<CliCaller, WorkerCaller>,
     state: CliState,
     usage: CatalogUsageContext,
     maybeFindMountAccount: Option.Option<FindMountAccount>,
@@ -219,6 +219,7 @@ export const cliFunctions = (
             credential: { sessionToken: args.sessionToken },
           });
           if (who.status !== "allowed") return who;
+          if (who.caller.kind === "worker") return { status: "refused", reason: "Cloud machines may not discover organization connectors." };
           const { maybeRepositoryAccounts } = input;
           if (who.caller.kind === "person") {
             const knownRepositories = Option.isSome(maybeRepositoryAccounts) ? await maybeRepositoryAccounts.value.knownRepositories(ctx).catch(() => []) : [];
@@ -331,6 +332,7 @@ export const cliFunctions = (
         credential: { ci: true },
       });
       if (who.status !== "allowed") return who;
+      if (who.caller.kind === "worker") return { status: "refused", reason: "Cloud machines may not discover organization connectors." };
       if (who.caller.kind === "person") {
         return await discoverFor(ctx, who.caller, await readCliState(ctx, module), { ...CATALOG_USAGE_DEFAULTS, workflows: input.workflows }, Option.none());
       }
