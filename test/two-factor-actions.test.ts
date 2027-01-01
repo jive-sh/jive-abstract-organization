@@ -983,6 +983,7 @@ describe("declarative require2FA IaC, validation, policy evaluation, and seriali
       workflowNames: [],
       workflowPackages: [],
       workflowReviews: {},
+      maybeWorkflowsModule: Option.none(),
       snapshot,
       maybeWorkers: Option.none(),
       maybeCompute: Option.none(),

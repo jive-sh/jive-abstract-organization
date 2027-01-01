@@ -53,6 +53,34 @@ export default organizationDefinition;
 - Organizations with custom Convex modules can pass `maybeExtensions: Option.some({ ...ORGANIZATION_EXTENSIONS_DEFAULTS, directory: "src/extensions", ... })`
   in `createOrganization(...)` without owning any of the generated core platform files.
 
+### Workflows changed in code (`src/workflows.ts`)
+
+By default the build keeps only each workflow's name, package and `maybeReview` from `src/index.ts`, and the generated
+`installedWorkflows` module imports the same workflows again from each package's `<package>/workflows` entry. A change
+made to a definition in code (an event mapper, another graph) does not survive that. An organization that makes one
+keeps its finished list in `src/workflows.ts` instead:
+
+```ts
+// src/workflows.ts
+import { withEventMapper } from "@jive-sh/workflow-platform";
+import { computeCheck } from "jive-agentic-workflow-compute-check/workflows";
+import { mapPullRequestEvent } from "jive-agentic-workflow-dependency-updates";
+import { dependencyUpdates } from "jive-agentic-workflow-dependency-updates/workflows";
+
+export const workflows = [computeCheck, withEventMapper(dependencyUpdates, "task", mapPullRequestEvent)];
+
+// src/index.ts
+import { workflows } from "./workflows";
+export const organizationDefinition = createOrganization({ ...ORGANIZATION_DEFAULTS, name: "my-org", workflows /* , … */ });
+```
+
+- The generated `dist/convex/installedWorkflows.ts` then imports `workflows` from `../../src/workflows`, so Convex runs
+  the definitions exactly as the file builds them. Without the file, it is generated as before.
+- The build fails, saying what to change, when the file exports no `workflows`, when its names or their order differ
+  from the workflows `src/index.ts` declares, or when it pulls Node-only code into the Convex bundle: it bundles the
+  file for the browser, as Convex bundles its default runtime, and names each file importing a Node or Bun built-in.
+  Import each workflow from its package's `/workflows` entry, which Convex can bundle.
+
 ### Declarative 2FA on resource provider actions (`require2FA`, 0.90.0+)
 
 Organizations can guard sensitive resource provider actions with 2FA approval directly in `src/index.ts` using

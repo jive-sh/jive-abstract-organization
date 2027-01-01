@@ -28,6 +28,7 @@ import {
   type BuildWorkflowPackageSpec,
   type BuildWorkflowReview,
 } from "./generate-convex";
+import { checkOrganizationWorkflows, hasOrganizationWorkflowsModule, ORGANIZATION_WORKFLOWS_IMPORT } from "./organization-workflows";
 
 /** Standard Alchemy-style entrypoint of an organization package. */
 export const ORGANIZATION_ENTRYPOINT_PATH = "src/index.ts";
@@ -600,7 +601,18 @@ export const buildOrganization = (input: {
       });
     }
 
-    const installedWorkflowsOverridden = extracted.extensions.present && extracted.extensions.overrideModules.includes("installedWorkflows");
+    const maybeWorkflowsModule = hasOrganizationWorkflowsModule(input.root) ? Option.some(ORGANIZATION_WORKFLOWS_IMPORT) : Option.none<string>();
+    if (Option.isSome(maybeWorkflowsModule)) {
+      yield* checkOrganizationWorkflows({
+        spawner: input.spawner,
+        root: input.root,
+        env: input.env,
+        declaredNames: extracted.workflowEntries.map((entry) => entry.name),
+      });
+    }
+    // Either list imports the definitions themselves, so none needs package metadata to be found again by name.
+    const definitionsImportedDirectly =
+      Option.isSome(maybeWorkflowsModule) || (extracted.extensions.present && extracted.extensions.overrideModules.includes("installedWorkflows"));
     const byWorkflowPkg = new Map<string, Array<string>>();
     const workflowReviews: Record<string, BuildWorkflowReview> = {};
     for (const entry of extracted.workflowEntries) {
@@ -614,7 +626,7 @@ export const buildOrganization = (input: {
         };
       }
       if (entry.packageName.trim().length === 0) {
-        if (installedWorkflowsOverridden) continue;
+        if (definitionsImportedDirectly) continue;
         return yield* Effect.fail(
           new Error(
             `Workflow ${JSON.stringify(entry.name)} in ${ORGANIZATION_ENTRYPOINT_PATH} has no package metadata; import workflows from an installed \`jive-agentic-workflow-*\` package.`,
@@ -721,6 +733,7 @@ export const buildOrganization = (input: {
       workflowNames: extracted.workflowNames,
       workflowPackages,
       workflowReviews,
+      maybeWorkflowsModule,
       snapshot,
       maybeWorkers,
       maybeCompute,
