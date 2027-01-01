@@ -322,6 +322,7 @@ const renderSchema = (spec: BuildOrganizationSpec): string => {
 
 const renderConnectors = (spec: BuildOrganizationSpec): string => {
   const hasRepoAccounts = Option.isSome(spec.maybeRepositoryAccounts);
+  const hasObservability = spec.snapshot.observability !== undefined;
   const exportsList = [
     "connections",
     "serverEnvironment",
@@ -381,6 +382,7 @@ const renderConnectors = (spec: BuildOrganizationSpec): string => {
     ...(hasRepoAccounts ? ['import { Option } from "effect";'] : []),
     'import { CONNECTOR_DEFAULTS, connectorFunctions, organizationAuthz, teamAuth, twoFactorAuth } from "jive-abstract-organization/app/index.js";',
     'import { requiredRepositoryFunctions } from "jive-abstract-organization/app/connectors/required-repositories.js";',
+    ...(hasObservability ? ['import { observabilityReconciler } from "jive-abstract-organization/app/connectors/observability-reconciler.js";'] : []),
     'import { connectors, organization } from "./installed";',
     'import { organizationDefinition } from "./organizationDefinition";',
     ...(hasRepoAccounts ? ['import { repositoryAccounts } from "./repositoryAccounts";'] : []),
@@ -399,6 +401,17 @@ const renderConnectors = (spec: BuildOrganizationSpec): string => {
     "  components: componentsGeneric(),",
     "});",
     "",
+    ...(hasObservability
+      ? [
+          "export const reconcileObservability = observabilityReconciler({",
+          "  organization,",
+          "  installed: connectors,",
+          "  components: componentsGeneric(),",
+          "  maybeObservability: organizationDefinition.maybeObservability,",
+          "});",
+          "",
+        ]
+      : []),
     "export const { repositoryChoices, verifyRepositoryChoice } = requiredRepositoryFunctions(",
     "  {",
     "    organization,",
@@ -889,6 +902,7 @@ const renderCiDeploy = (spec: BuildOrganizationSpec): string => {
     "  hasKeys: true,",
     "  hasTeams: true,",
     "  hasWorkflows: true,",
+    ...(spec.snapshot.observability === undefined ? [] : ["  hasObservability: true,"]),
     `  maybeComputeLauncher: ${maybeLauncherExpr},`,
     "});",
     "",

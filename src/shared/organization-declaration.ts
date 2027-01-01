@@ -1,4 +1,5 @@
 import { Option, Predicate, Record } from "effect";
+import { declaredObservability, type OrganizationObservabilityConfig } from "./observability-declaration";
 import { isOrganizationDefinitionShape, REPOSITORY_ID_PATTERN, TEAM_NAME_PATTERN, validateOrganizationDefinition } from "./organization-definition";
 import type { ConnectionMoveSource, InstalledConnector } from "./connector-types";
 import type { OrganizationWorkflow } from "@jive-sh/workflow-platform";
@@ -1003,6 +1004,7 @@ export interface CreateOrganizationInput<
   readonly workflowNames: ReadonlyArray<string>;
   readonly workflows: Workflows;
   readonly resources: ReadonlyArray<OrganizationResource | OrganizationResourceGroup>;
+  readonly maybeObservability?: Option.Option<OrganizationObservabilityConfig>;
   readonly teams: ReadonlyArray<TeamDefinition>;
   readonly repositoryGrants: ReadonlyArray<RepositoryGrantRule>;
   readonly workflowGrants: ReadonlyArray<WorkflowGrantRule>;
@@ -1022,6 +1024,7 @@ export const ORGANIZATION_DEFAULTS: Omit<CreateOrganizationInput, "name"> = {
   workflowNames: [],
   workflows: [],
   resources: [],
+  maybeObservability: Option.none(),
   teams: [],
   repositoryGrants: [],
   workflowGrants: [],
@@ -1041,6 +1044,7 @@ export interface OrganizationDefinition<
 > {
   readonly _tag: "OrganizationDefinition";
   readonly name: string;
+  readonly maybeObservability: Option.Option<OrganizationObservabilityConfig>;
   readonly connectors: Connectors;
   readonly workflowNames: ReadonlyArray<string>;
   readonly workflows: Workflows;
@@ -1173,6 +1177,7 @@ export const createOrganization = <
   return Object.freeze({
     _tag: "OrganizationDefinition" as const,
     name: input.name,
+    maybeObservability: declaredObservability(input.maybeObservability === undefined ? Option.none() : input.maybeObservability),
     connectors: input.connectors,
     workflowNames: Object.freeze([...workflowNames]),
     workflows: input.workflows,
@@ -1267,6 +1272,7 @@ export interface SerializedWorkflowGrantRule {
 
 export interface SerializedOrganizationSnapshot {
   readonly name: string;
+  readonly observability?: OrganizationObservabilityConfig;
   readonly workflowNames: ReadonlyArray<string>;
   readonly resources: ReadonlyArray<SerializedDeclaredResource>;
   readonly teams: ReadonlyArray<SerializedTeamDefinition>;
@@ -1365,6 +1371,7 @@ export const hydrateOrganizationDefinition = (input: {
   return createOrganization({
     ...ORGANIZATION_DEFAULTS,
     name: input.snapshot.name,
+    maybeObservability: Option.fromUndefinedOr(input.snapshot.observability),
     connectors: input.connectors,
     workflowNames: input.snapshot.workflowNames,
     workflows: input.workflows,

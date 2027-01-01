@@ -197,6 +197,7 @@ export interface CiDeployFunctionsInput {
   readonly hasKeys: boolean;
   readonly hasTeams: boolean;
   readonly hasWorkflows: boolean;
+  readonly hasObservability?: boolean;
   readonly maybeComputeLauncher: Option.Option<ExpectedComputeLauncher>;
 }
 
@@ -461,6 +462,11 @@ export const ciDeployFunctions = (input: CiDeployFunctionsInput, options: CiDepl
             }
           } catch {
             warnings.push("Could not confirm signed commit requirements. Check the organization deployment and redeploy.");
+          }
+
+          if (input.hasObservability === true) {
+            const reconcile = makeFunctionReference<"action", DefaultFunctionArgs, unknown>("connectors:reconcileObservability");
+            if ((await ctx.runAction(reconcile, {})) !== true) throw new Error("The organization did not confirm observability reconciliation.");
           }
 
           let finalBindings: ReadonlyArray<BoundResource> = pinnedFromSetup.success;

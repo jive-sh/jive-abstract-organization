@@ -383,6 +383,7 @@ export const cicd = {
               connectors: built.connectors,
               workflows: built.workflows,
               maybeComputeLauncher: built.maybeComputeLauncher,
+              ...(built.hasObservability === true ? { hasObservability: true } : {}),
             },
             { allowLegacyFallback: !keylessOnly, maybeExplicitCredentials },
           ),

@@ -424,6 +424,7 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
     functionSpec: exportsOf("internal", "keys.js:initialize", "connectors.js:configurePasskeySigners", "connectors.js:runDeploySetup"),
     setupReply: JSON.stringify({ status: "ready", results: [] }),
     reconciliationReply: JSON.stringify({ applied: 0, alreadyEnabled: 0, skipped: 0, warnings: [] }),
+    observabilityReply: "true",
   };
   const runDeployer = async (input: typeof DEPLOY) => {
     const calls: Array<{ readonly args: ReadonlyArray<string> }> = [];
@@ -456,6 +457,7 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
                 answer = input.setupReply;
               }
               if (second === "connectors:reconcileDeclaredResources") answer = input.reconciliationReply;
+              if (second === "connectors:reconcileObservability") answer = input.observabilityReply;
               return yield* realSpawner.spawn(ChildProcess.make(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(answer)})`]));
             }),
           );
@@ -503,6 +505,24 @@ describe("ConvexCliDeployer deploy-time setup integration", () => {
   const WITH_SETUP = { ...DEPLOY, setup: { ...DEPLOY.setup, setupResources: Schema.decodeSync(Schema.Array(DeploySetupResource))(sent) } };
 
   const reconcile = "connectors.js:reconcileDeclaredResources";
+  const observability = "connectors.js:reconcileObservability";
+  test("only invokes the internal observability action for declared resources, with no arguments, before registration", async () => {
+    const functionSpec = exportsOf("internal", observability);
+    const absent = await runDeployer({ ...DEPLOY, functionSpec });
+    expect(ranNames(absent.calls)).not.toContain("connectors:reconcileObservability");
+    const setup = { ...DEPLOY.setup, hasObservability: true };
+    const configured = await runDeployer({ ...DEPLOY, setup, functionSpec });
+    expect(Exit.isSuccess(configured.exit)).toBe(true);
+    expect(ranNames(configured.calls)).toEqual(["connectors:serverEnvironment", "connectors:reconcileObservability", "workflows:register"]);
+    expect(configured.calls).toContainEqual({ args: ["run", "connectors:reconcileObservability", "{}"] });
+    const invalid = await runDeployer({ ...DEPLOY, setup, functionSpec, observabilityReply: "null" });
+    expect(Exit.isFailure(invalid.exit)).toBe(true);
+    expect(ranNames(invalid.calls)).not.toContain("workflows:register");
+    const exposed = await runDeployer({ ...DEPLOY, setup, functionSpec: exportsOf("public", observability) });
+    expect(Exit.isFailure(exposed.exit)).toBe(true);
+    expect(ranNames(exposed.calls)).not.toContain("connectors:reconcileObservability");
+  });
+
   test("reconciles through the root internal action after setup, logs the counts and continues after warnings", async () => {
     const { calls, exit, warnings, info } = await runDeployer({
       ...WITH_SETUP,

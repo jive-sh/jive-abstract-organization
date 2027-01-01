@@ -22,6 +22,7 @@ import type {
   SerializedWorkflowGrantRule,
 } from "../shared/organization-declaration";
 import { validateOrganizationDefinition } from "../shared/organization-definition";
+import { OrganizationObservability } from "../shared/observability-declaration";
 import { isOrgCapability, type OrgCapability } from "../shared/organization-permissions";
 import {
   generateConvexApp,
@@ -315,6 +316,7 @@ process.stdout.write(
       repositoryGrants,
       workflowGrants,
       twoFactorRules,
+      observability: optVal(def.maybeObservability).value,
       workers: serializeWorkers(def.maybeWorkers),
       compute: serializeCompute(def.maybeCompute),
       repositoryAccounts: serializeRepoAccounts(def.maybeRepositoryAccounts),
@@ -508,6 +510,7 @@ const ExtractOutputSchema = Schema.Union([
       repositoryGrants: Schema.Array(ExtractedRepositoryGrantSchema),
       workflowGrants: Schema.Array(ExtractedWorkflowGrantSchema),
       twoFactorRules: Schema.Array(ExtractedTwoFactorRuleSchema),
+      observability: Schema.optionalKey(OrganizationObservability),
       workers: WorkersOptSchema,
       compute: ComputeOptSchema,
       repositoryAccounts: RepoAccountsOptSchema,
@@ -595,6 +598,7 @@ export interface InstalledComputeLauncherSpec {
 
 export interface BuiltOrganization {
   readonly generated: boolean;
+  readonly hasObservability?: true;
   readonly outputDirectory: string;
   readonly fileCount: number;
   /** The connectors `src/index.ts` installs, by mount and the system each connects to: none for a legacy organization. */
@@ -756,6 +760,7 @@ export const buildOrganization = (input: {
 
     const snapshot: SerializedOrganizationSnapshot = {
       name: extracted.name,
+      ...(extracted.observability === undefined ? {} : { observability: extracted.observability }),
       workflowNames: extracted.workflowNames,
       resources,
       teams,
@@ -896,5 +901,13 @@ export const buildOrganization = (input: {
           })
         : Option.none(),
     );
-    return { generated: true, outputDirectory: distDir, fileCount: writtenPaths.size, connectors: installed, workflows, maybeComputeLauncher };
+    return {
+      generated: true,
+      outputDirectory: distDir,
+      fileCount: writtenPaths.size,
+      connectors: installed,
+      workflows,
+      maybeComputeLauncher,
+      ...(snapshot.observability === undefined ? {} : { hasObservability: true as const }),
+    };
   });
