@@ -40,8 +40,10 @@ export {
 export {
   TWO_FACTOR_WEBAUTHN_CHALLENGE_PREFIX,
   canonicalJson,
+  canonicalTwoFactorJson,
   computeBoundWebAuthnChallenge,
   hashActionArgs,
+  hashTwoFactorActionArgs,
   humanizeActionLabel,
   humanizeResourceTypeLabel,
   humanizeTargetLabel,

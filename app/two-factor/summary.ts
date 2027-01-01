@@ -1,7 +1,10 @@
 import { Option, Predicate, Record } from "effect";
 import type { TwoFactorActor } from "../../src/shared/organization-declaration";
+import { canonicalTwoFactorJson, hashTwoFactorActionArgs } from "../../src/shared/two-factor-required";
 import { sha256Hex } from "../session-sync/crypto";
 import { toBase64Url } from "./webauthn";
+
+export { canonicalTwoFactorJson, hashTwoFactorActionArgs };
 
 /** Domain separation prefix for bound WebAuthn 2FA challenges. */
 export const TWO_FACTOR_WEBAUTHN_CHALLENGE_PREFIX = "jive-2fa-v1:";
@@ -31,26 +34,7 @@ const SENSITIVE_KEY_FRAGMENTS: ReadonlyArray<string> = [
 const textEncoder = new TextEncoder();
 
 /** Deterministic canonical JSON serialization with recursively sorted object keys. */
-export const canonicalJson = (value: unknown): string => {
-  if (Predicate.isString(value)) return JSON.stringify(value);
-  if (Predicate.isBoolean(value)) return value ? "true" : "false";
-  if (Predicate.isNumber(value)) return Number.isFinite(value) ? JSON.stringify(value) : "null";
-  if (typeof value === "bigint") return JSON.stringify(value.toString());
-  if (value instanceof Uint8Array) return JSON.stringify({ $bytes: toBase64Url(value) });
-  if (value instanceof ArrayBuffer) return JSON.stringify({ $bytes: toBase64Url(new Uint8Array(value)) });
-  if (Array.isArray(value)) {
-    const items = value.map((item) => (Option.isNone(Option.fromUndefinedOr(item)) ? "null" : canonicalJson(item)));
-    return `[${items.join(",")}]`;
-  }
-  if (Predicate.isObject(value)) {
-    const entries = Object.entries(value)
-      .filter(([, entryValue]) => Option.isSome(Option.fromUndefinedOr(entryValue)))
-      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-      .map(([key, entryValue]) => `${JSON.stringify(key)}:${canonicalJson(entryValue)}`);
-    return `{${entries.join(",")}}`;
-  }
-  return "null";
-};
+export const canonicalJson = canonicalTwoFactorJson;
 
 const stripTransportArgs = (args: unknown): unknown => {
   const maybeArgs = Option.fromNullishOr(args);
@@ -89,13 +73,14 @@ export interface BoundWebAuthnChallengeInput {
   readonly functionName: string;
   readonly maybeStep: Option.Option<string>;
   readonly argsHash: string;
+  readonly maybeSubmittedArgsHash: Option.Option<string>;
   readonly expiresAt: number;
 }
 
 /**
  * Derives the cryptographic WebAuthn challenge (`base64url(SHA-256("jive-2fa-v1:" + canonicalJson(...)))`) binding
  * organization, challenge identity and nonce, caller, approving account, action, resolved connection, target resource,
- * step, exact args digest, and expiry.
+ * step, exact resolved and submitted args digests, and expiry.
  */
 export const computeBoundWebAuthnChallenge = async (input: BoundWebAuthnChallengeInput): Promise<string> => {
   const payload = canonicalJson({
@@ -108,7 +93,7 @@ export const computeBoundWebAuthnChallenge = async (input: BoundWebAuthnChalleng
     provider: input.provider,
     resourceType: input.resourceType,
     connectorMount: input.connectorMount,
-    ...Record.getSomes({ connectionId: input.maybeConnectionId }),
+    ...Record.getSomes({ connectionId: input.maybeConnectionId, submittedArgsHash: input.maybeSubmittedArgsHash }),
     instance: input.instance,
     permission: input.permission,
     functionName: input.functionName,

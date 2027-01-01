@@ -261,6 +261,7 @@ export const workflowFunctions = (
           functionName: asked.function,
           instance: bound.instance,
           actionArgs: outgoingArgs,
+          maybeSubmittedActionArgs: Option.none(),
           maybeProvider: Option.some(bound.provider),
           maybeResourceType: Option.some(bound.type),
           maybeDeviceId: Option.none(),

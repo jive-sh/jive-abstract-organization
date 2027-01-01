@@ -120,6 +120,7 @@ export interface TwoFactorFingerprintInput {
   readonly maybeStep: Option.Option<string>;
   readonly maybeRun: Option.Option<string>;
   readonly argsHash: string;
+  readonly maybeSubmittedArgsHash: Option.Option<string>;
 }
 
 /** Deterministic fingerprint binding a 2FA challenge/approval to one caller, action, connection, target, step, args, and run. */
@@ -142,4 +143,8 @@ export const twoFactorFingerprint = (input: TwoFactorFingerprintInput): string =
     Option.getOrElse(input.maybeStep, () => ""),
     Option.getOrElse(input.maybeRun, () => ""),
     input.argsHash,
+    ...Option.match(input.maybeSubmittedArgsHash, {
+      onNone: (): ReadonlyArray<readonly [string, string]> => [],
+      onSome: (submittedArgsHash): ReadonlyArray<readonly [string, string]> => [["submittedArgsHash", submittedArgsHash]],
+    }),
   ]);

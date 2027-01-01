@@ -49,8 +49,10 @@ export const twoFactorTables = {
     challengeNonce: v.optional(v.string()),
     /** Deterministic action fingerprint preventing replay across actors, runs, steps, targets, functions, or args. */
     fingerprint: v.string(),
-    /** Canonical SHA-256 hex digest of the action's arguments (excluding auth/approval transport fields). */
+    /** Canonical SHA-256 hex digest of the action's resolved execution arguments. */
     argsHash: v.optional(v.string()),
+    /** Canonical SHA-256 hex digest of the caller's pre-resolution submitted arguments. */
+    submittedArgsHash: v.optional(v.string()),
     actor: twoFactorActorValidator,
     /** `"account:<id>"` for human callers, `"workflow:<name>"` for agent callers. */
     requestedBy: v.string(),
@@ -118,6 +120,7 @@ export const twoFactorChallengeSummaryValidator = v.object({
   challengeNonce: v.string(),
   webAuthnChallenge: v.string(),
   argsHash: v.string(),
+  submittedArgsHash: v.optional(v.string()),
   actor: twoFactorActorValidator,
   requestedBy: v.string(),
   provider: v.string(),

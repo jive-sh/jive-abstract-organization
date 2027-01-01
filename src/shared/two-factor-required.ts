@@ -1,5 +1,48 @@
 import { v, type Infer } from "convex/values";
-import { Schema } from "effect";
+import { Option, Predicate, Schema } from "effect";
+
+const textEncoder = new TextEncoder();
+
+const toHex = (bytes: Uint8Array): string => [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+
+const encodeBase64Url = (bytes: Uint8Array): string => {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  const base64 = btoa(binary);
+  return base64.replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+};
+
+/** Deterministic canonical JSON serialization with recursively sorted object keys. */
+export const canonicalTwoFactorJson = (value: unknown): string => {
+  if (Predicate.isString(value)) return JSON.stringify(value);
+  if (Predicate.isBoolean(value)) return value ? "true" : "false";
+  if (Predicate.isNumber(value)) return Number.isFinite(value) ? JSON.stringify(value) : "null";
+  if (typeof value === "bigint") return JSON.stringify(value.toString());
+  if (value instanceof Uint8Array) return JSON.stringify({ $bytes: encodeBase64Url(value) });
+  if (value instanceof ArrayBuffer) return JSON.stringify({ $bytes: encodeBase64Url(new Uint8Array(value)) });
+  if (Array.isArray(value)) {
+    const items = value.map((item) => (Option.isNone(Option.fromUndefinedOr(item)) ? "null" : canonicalTwoFactorJson(item)));
+    return `[${items.join(",")}]`;
+  }
+  if (Predicate.isObject(value)) {
+    const entries = Object.entries(value)
+      .filter(([, entryValue]) => Option.isSome(Option.fromUndefinedOr(entryValue)))
+      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+      .map(([key, entryValue]) => `${JSON.stringify(key)}:${canonicalTwoFactorJson(entryValue)}`);
+    return `{${entries.join(",")}}`;
+  }
+  return "null";
+};
+
+/**
+ * Deterministic lowercase 64-character hex SHA-256 digest of a 2FA action's arguments.
+ * Treats absent/nullish arguments as `{}` and hashes every defined key verbatim without stripping transport-like keys.
+ */
+export const hashTwoFactorActionArgs = async (args: unknown): Promise<string> => {
+  const normalized = Option.getOrElse(Option.fromNullishOr(args), () => ({}));
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", textEncoder.encode(canonicalTwoFactorJson(normalized))));
+  return toHex(digest);
+};
 
 export const twoFactorActorValidator = v.union(v.literal("human"), v.literal("agent"));
 
@@ -9,6 +52,7 @@ export const twoFactorRequiredFields = {
   challengeNonce: v.string(),
   webAuthnChallenge: v.optional(v.string()),
   argsHash: v.string(),
+  submittedArgsHash: v.optional(v.string()),
   reason: v.string(),
   actor: twoFactorActorValidator,
   provider: v.string(),
@@ -39,6 +83,7 @@ export const TwoFactorRequiredSchema = Schema.Struct({
   challengeNonce: Schema.String,
   webAuthnChallenge: Schema.OptionFromOptionalKey(Schema.String),
   argsHash: Schema.String,
+  submittedArgsHash: Schema.OptionFromOptionalKey(Schema.String),
   reason: Schema.String,
   actor: TwoFactorActorSchema,
   provider: Schema.String,
