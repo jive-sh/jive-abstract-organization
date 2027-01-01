@@ -282,16 +282,22 @@ const ModuleDiffSchema = Schema.Struct({
   removed: Schema.OptionFromOptionalKey(Schema.Array(Schema.Unknown)),
 });
 
+const ComponentDiffSchema = Schema.Struct({
+  added: Schema.OptionFromOptionalKey(Schema.Array(Schema.Unknown)),
+  removed: Schema.OptionFromOptionalKey(Schema.Array(Schema.Unknown)),
+  moduleDiff: Schema.OptionFromOptionalKey(ModuleDiffSchema),
+});
+
 /** Convex `/api/deploy2/finish_push` response diff schema. */
 export const FinishPushDiffSchema = Schema.Struct({
   added: Schema.OptionFromOptionalKey(Schema.Array(Schema.Unknown)),
   removed: Schema.OptionFromOptionalKey(Schema.Array(Schema.Unknown)),
-  componentDiffs: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, ModuleDiffSchema)),
+  componentDiffs: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, ComponentDiffSchema)),
   diff: Schema.OptionFromOptionalKey(
     Schema.Struct({
       added: Schema.OptionFromOptionalKey(Schema.Array(Schema.Unknown)),
       removed: Schema.OptionFromOptionalKey(Schema.Array(Schema.Unknown)),
-      componentDiffs: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, ModuleDiffSchema)),
+      componentDiffs: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, ComponentDiffSchema)),
     }),
   ),
 });

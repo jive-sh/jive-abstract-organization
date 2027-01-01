@@ -25,6 +25,23 @@ export {
   type ExpectedConnector,
   type ExpectedWorkflow,
 } from "./deploy/convex-deployer";
+export {
+  OFFLINE_PUSH_PLACEHOLDER_ADMIN_KEY,
+  OFFLINE_PUSH_PLACEHOLDER_URL,
+  ORG_SERVER_DEPLOYER_DEFAULTS,
+  ORG_SERVER_DEPLOY_REQUEST_DEFAULTS,
+  OrgServerDeployFailed,
+  OrgServerDeployer,
+  OrgServerDeployerService,
+  bundleOfflinePushRequest,
+  sanitizeOrgDeployError,
+  type IOrgServerDeployer,
+  type OrgServerDeployRequest,
+  type OrgServerDeployResult,
+  type OrgServerDeployerOptions,
+  type OrgServerFinalizeSummary,
+  type OrgServerPushSummary,
+} from "./deploy/org-server-deployer";
 export { OrganizationSchema, PackageJsonSchema, type OrganizationConfig, type PackageJson } from "./deploy/manifest";
 export {
   CONNECTORS_ON_ACTION,

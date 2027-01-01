@@ -287,6 +287,43 @@ describe("executeDeploy2Push", () => {
     expect(Object.hasOwn(finishPayload, "message")).toBe(false);
   });
 
+  test("counts added and removed modules from nested componentDiffs.*.moduleDiff returned by Convex deploy2", async () => {
+    const fetchFn = mockFetchOf(async (url) => {
+      if (url.endsWith("/api/deploy2/start_push")) return Response.json({ schemaChange: { schemaIds: {} } });
+      if (url.endsWith("/api/deploy2/wait_for_schema")) return Response.json({ type: "complete" });
+      return Response.json({
+        authDiff: { added: [], removed: [] },
+        definitionDiffs: {},
+        componentDiffs: {
+          "": {
+            diffType: { type: "modify" },
+            moduleDiff: { added: ["version.js", "http.js"], removed: ["legacy.js"] },
+          },
+        },
+      });
+    });
+
+    const result = await executeDeploy2Push({
+      ...EXECUTE_DEPLOY2_PUSH_DEFAULTS,
+      cloudOrigin: TEST_CLOUD_ORIGIN,
+      deployKey: TEST_DEPLOY_KEY,
+      rawBundleJson: JSON.stringify({ appDefinition: {} }),
+      dryRun: false,
+      maybeMessage: Option.none(),
+      fetchFn,
+      sleepFn: () => Promise.resolve(true),
+      nowFn: () => 0,
+      schemaTimeoutMs: 5_000,
+    });
+    expect(result).toEqual({
+      status: "pushed",
+      dryRun: false,
+      changedComponents: 1,
+      addedModules: 2,
+      removedModules: 1,
+    });
+  });
+
   test("skips finish_push when dryRun is true", async () => {
     const calledUrls: Array<string> = [];
     const fetchFn = mockFetchOf(async (url) => {
