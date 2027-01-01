@@ -84,7 +84,8 @@ export class DirectOrganizationDirectory implements IOrganizationDirectory {
       return resolved.success.value;
     }
     if (Option.isSome(this.input.maybeFallback)) {
-      return yield* Effect.gen(() => this.input.maybeFallback.value.convexServerUrl(organization));
+      const fallback = this.input.maybeFallback.value;
+      return yield* Effect.gen(() => fallback.convexServerUrl(organization));
     }
     return yield* Effect.fail(
       new NoConvexServer({
