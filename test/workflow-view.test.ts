@@ -83,6 +83,10 @@ const ANSWERS: Readonly<Record<string, unknown>> = {
   "steps.stepRuns": { page: [RUN, CODE_RUN], isDone: true, continueCursor: "" },
   "places.tasksAt": { page: [], isDone: true, continueCursor: "" },
   "tasks.get": { id: "t1", stepRuns: [RUN] },
+  "tasks.list": { page: [{ id: "t1", fields: { name: "one" }, at: { step: "work" } }], isDone: true, continueCursor: "" },
+  "tasks.notesPage": { page: [{ workflow: "review", step: "work", note: "started", at: 1 }], isDone: true, continueCursor: "" },
+  "tasks.moveTo": { status: "moved", step: "work" },
+  "own.createTask": "t-new",
 };
 
 interface Call {
@@ -123,8 +127,8 @@ const start = (changed: Readonly<Record<string, unknown>> = {}, workflows = [rev
           }),
         ),
       "./convex/workflows.ts": () =>
-        Promise.resolve(
-          Object.fromEntries(
+        Promise.resolve({
+          ...Object.fromEntries(
             ["counts", "modelGroups"].map((name) => [
               name,
               queryGeneric((_ctx, args) => {
@@ -133,7 +137,11 @@ const start = (changed: Readonly<Record<string, unknown>> = {}, workflows = [rev
               }),
             ]),
           ),
-        ),
+          createTask: mutationGeneric((_ctx, args) => {
+            calls.push({ workflow: "the organization", name: "createTask", args });
+            return Option.getOrElse(Record.get(answers, "own.createTask"), () => NULL);
+          }),
+        }),
     },
   );
   for (const { name: workflow } of workflows) {
@@ -150,7 +158,7 @@ const start = (changed: Readonly<Record<string, unknown>> = {}, workflows = [rev
         Promise.resolve({ ...reads("workflows", "get", "counts", "overview"), ...writes("workflows", "setPaused", "setRunLimit", "setBudgets") }),
       [`./${workflow}/steps.ts`]: () => Promise.resolve(reads("steps", "activityRuntime", "stepStats", "stepRuns")),
       [`./${workflow}/places.ts`]: () => Promise.resolve(reads("places", "tasksAt")),
-      [`./${workflow}/tasks.ts`]: () => Promise.resolve(reads("tasks", "get")),
+      [`./${workflow}/tasks.ts`]: () => Promise.resolve({ ...reads("tasks", "get", "list", "notesPage"), ...writes("tasks", "moveTo") }),
     });
   }
   const as = (maybeIdentity: Option.Option<object>, internal = false) => {
@@ -191,6 +199,8 @@ describe("a member", () => {
     { name: "counts", args: { workflow: "review" }, asks: "workflows.counts" },
     { name: "activityRuntime", args: { workflow: "review", asOf: 1_798_000_000_000 }, asks: "steps.activityRuntime" },
     { name: "tasksAt", args: { workflow: "review", place: { inFrontOf: "work" }, ...page }, asks: "places.tasksAt" },
+    { name: "tasks", args: { workflow: "review", ...page }, asks: "tasks.list" },
+    { name: "taskNotes", args: { workflow: "review", task: "t1", ...page }, asks: "tasks.notesPage" },
     { name: "stepStats", args: { workflow: "review", step: "work", since: 1, until: 2 }, asks: "steps.stepStats" },
   ])("reads $name of a workflow from its component, as the dashboard asks", async ({ name, args, asks }) => {
     const { member: person, calls } = start();
@@ -253,14 +263,18 @@ describe("a member", () => {
     expect(unregistered.calls).toHaveLength(1);
   });
 
-  test.each([{ name: "workflow" }, { name: "counts" }, { name: "activityRuntime", args: { asOf: 1 } }, { name: "task", args: { task: "t1" } }])(
-    "reads no $name of a workflow the organization doesn't install",
-    async ({ name, args = {} }) => {
-      const { member: person, calls } = start();
-      await expect(person.read(name, { workflow: "other", ...args })).rejects.toMatchObject(refused("WorkflowNotRegistered"));
-      expect(calls).toEqual([]);
-    },
-  );
+  test.each([
+    { name: "workflow" },
+    { name: "counts" },
+    { name: "activityRuntime", args: { asOf: 1 } },
+    { name: "task", args: { task: "t1" } },
+    { name: "tasks", args: { ...page } },
+    { name: "taskNotes", args: { task: "t1", ...page } },
+  ])("reads no $name of a workflow the organization doesn't install", async ({ name, args = {} }) => {
+    const { member: person, calls } = start();
+    await expect(person.read(name, { workflow: "other", ...args })).rejects.toMatchObject(refused("WorkflowNotRegistered"));
+    expect(calls).toEqual([]);
+  });
 });
 
 test.each([...STRANGERS, ...JOBS])("$name reads nothing", async ({ maybeIdentity }) => {
@@ -275,6 +289,8 @@ test.each([...STRANGERS, ...JOBS])("$name reads nothing", async ({ maybeIdentity
     ["stepStats", { workflow: "review", step: "work", since: 0 }],
     ["stepRuns", { workflow: "review", step: "work", ...page }],
     ["task", { workflow: "review", task: "t1" }],
+    ["tasks", { workflow: "review", ...page }],
+    ["taskNotes", { workflow: "review", task: "t1", ...page }],
     ["workflowPause", {}],
     ["spendingLimit", {}],
     ["proposals:list", { workflow: "review" }],
@@ -342,7 +358,19 @@ describe("an owner", () => {
     const { owner: person, calls } = start();
     await expect(person.set("setRunLimit", { workflow: "other", limit: 1 })).rejects.toMatchObject(refused("WorkflowNotRegistered"));
     await expect(person.set("setBudgets", { workflow: "other", budgets: { agents: 1, cpu: 1 } })).rejects.toMatchObject(refused("WorkflowNotRegistered"));
+    await expect(person.set("createTask", { workflow: "other", fields: { name: "x" } })).rejects.toMatchObject(refused("WorkflowNotRegistered"));
+    await expect(person.set("moveTaskTo", { workflow: "other", task: "t1", step: "work" })).rejects.toMatchObject(refused("WorkflowNotRegistered"));
     expect(calls).toEqual([]);
+  });
+
+  test("creates a task through the workflow's own createTask and moves a task through its component", async () => {
+    const { owner: person, calls } = start();
+    expect(await person.set("createTask", { workflow: "review", fields: { name: "alpha" } })).toEqual({ task: "t-new" });
+    expect(await person.set("moveTaskTo", { workflow: "review", task: "t-new", step: "work" })).toEqual({ status: "moved", step: "work" });
+    expect(calls).toEqual([
+      { workflow: "the organization", name: "createTask", args: { workflow: "review", event: "arrive", fields: { name: "alpha" } } },
+      { workflow: "review", name: "tasks.moveTo", args: { workflow: "review", task: "t-new", step: "work" } },
+    ]);
   });
 });
 
@@ -354,6 +382,8 @@ test.each([...NOT_OWNERS])("$name sets nothing", async ({ maybeIdentity }) => {
     ["setRunLimit", { workflow: "review", limit: 1 }],
     ["setBudgets", { workflow: "review", budgets: { agents: 1, cpu: 1 } }],
     ["setSpendingLimit", { limit: 1 }],
+    ["createTask", { workflow: "review", fields: { name: "blocked" } }],
+    ["moveTaskTo", { workflow: "review", task: "t1", step: "work" }],
   ] as const)
     await expect(caller.set(name, args)).rejects.toMatchObject(refused("WorkflowAccessRefused"));
   expect(calls).toEqual([]);

@@ -1050,7 +1050,7 @@ describe("calling a connector through the CI gate", () => {
   test("exposes no legacy Pages routes, package-registry provision routes, or site-publishing exports", async () => {
     const server = startServer({ connectorsList: installedWithNpm, signInOf: {} });
     expect(Object.keys(server.connectors.ci).sort()).toEqual(["/ci/connectors/call", "/ci/connectors/discover", "/ci/connectors/issue", "/ci/connectors/on"]);
-    expect(Object.keys(appIndex).filter((name) => /pages|pipeline(?:site|archive|publication)|largest_archive|provision/i.test(name))).toEqual([]);
+    expect(Object.keys(appIndex).filter((name) => /pages(?!chema)|pipeline(?:site|archive|publication)|largest_archive|provision/i.test(name))).toEqual([]);
     const bearer = await signJobToken();
     const response = await server.app.fetch(["/ci", "package-registry", "provision"].join("/"), {
       method: "POST",

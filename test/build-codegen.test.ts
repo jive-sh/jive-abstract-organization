@@ -140,6 +140,12 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/workflows.ts")).not.toContain("provisionResource");
     expect(contentOf(files, "convex/workflows.ts")).toContain("organizationAuthz(organizationDefinition.authzPolicy)");
     expect(contentOf(files, "convex/workflows.ts")).toContain("twoFactorAuth(organizationDefinition.twoFactorPolicy)");
+    expect(contentOf(files, "convex/workflowView.ts")).toContain("  counts,\n");
+    expect(contentOf(files, "convex/workflowView.ts")).toContain("  task,\n");
+    expect(contentOf(files, "convex/workflowView.ts")).toContain("  tasks,\n");
+    expect(contentOf(files, "convex/workflowView.ts")).toContain("  taskNotes,\n");
+    expect(contentOf(files, "convex/workflowView.ts")).toContain("  createTask,\n");
+    expect(contentOf(files, "convex/workflowView.ts")).toContain("  moveTaskTo,\n");
     expect(contentOf(files, "convex/http.ts")).toContain("ciDeployHttpOperations,");
     expect(contentOf(files, "convex/http.ts")).toContain("  operations: { ...functions.ci, ...ciDeployHttpOperations() },");
     expect(contentOf(files, "convex/http.ts")).toContain("installConnectorEventsHttp(http,");
