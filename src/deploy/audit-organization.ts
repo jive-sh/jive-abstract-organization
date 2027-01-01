@@ -7,7 +7,9 @@ import { findConvexScanProblems, formatConvexScanFindings } from "jive-abstract-
 import { AuditPhaseTrigger, loadPackageJsonIn, TEST_FILE, type AuditLintExtension, type AuditPhase } from "jive-abstract-library";
 import { GENERATED_DIST_DIRECTORY, hasDeclarativeEntrypoint, ORGANIZATION_ENTRYPOINT_PATH } from "../build/build-organization";
 import { validateOrganizationDefinition } from "../shared/organization-definition";
+import { embeddedScript } from "../shared/embedded-script";
 import { runCommand } from "./command";
+import * as inspectDefinition from "./inspect-definition" with { type: "text" };
 import { findDuplicateAbstracts, formatDuplicateAbstractFindings } from "./duplicate-abstracts";
 import { DEFAULT_LOCAL_DEPLOY_TEST_DEPS, LOCAL_DEPLOY_TEST_PATH, runLocalDeployTest } from "./local-deploy-test";
 import { PackageJsonSchema } from "./manifest";
@@ -35,46 +37,8 @@ const baseCommandEnv = (): Readonly<Record<string, string>> => ({
   HOME: Option.getOrElse(Option.fromUndefinedOr(process.env["HOME"]), () => ""),
 });
 
-const INSPECT_SCRIPT = `
-const url = process.argv[1];
-const mod = await import(url);
-const hasDefault = Object.hasOwn(mod, "default");
-const hasNamed = Object.hasOwn(mod, "organizationDefinition");
-if (!hasDefault && !hasNamed) {
-  process.stdout.write(JSON.stringify({ missing: true }));
-} else {
-  const def = hasDefault ? mod.default : mod.organizationDefinition;
-  const serialized = def && typeof def === "object" ? {
-    _tag: def._tag,
-    name: def.name,
-    connectors: Array.isArray(def.connectors) ? def.connectors.map((c) => ({ mount: c?.mount })) : [],
-    teams: Array.isArray(def.teams) ? def.teams.map((t) => ({
-      name: t?.name,
-      capabilities: Array.isArray(t?.capabilities) ? [...t.capabilities] : [],
-      resourceGrants: Array.isArray(t?.resourceGrants) ? t.resourceGrants.map((g) => ({ connectorMount: g?.connectorMount })) : [],
-    })) : [],
-    teamNames: Array.isArray(def.teamNames) ? [...def.teamNames] : [],
-    repositoryGrants: Array.isArray(def.repositoryGrants)
-      ? def.repositoryGrants.map((r) => ({
-          repositoryId: r?.repositoryId,
-          scope: r?.scope,
-          hasEnvironment: Boolean(r?.maybeEnvironment && r.maybeEnvironment._tag === "Some"),
-          resourceGrants: Array.isArray(r?.resourceGrants) ? r.resourceGrants.map((g) => ({ connectorMount: g?.connectorMount })) : [],
-        }))
-      : [],
-    workflowGrants: Array.isArray(def.workflowGrants)
-      ? def.workflowGrants.map((w) => ({
-          workflow: w?.workflow,
-          resourceGrants: Array.isArray(w?.resourceGrants) ? w.resourceGrants.map((g) => ({ connectorMount: g?.connectorMount })) : [],
-        }))
-      : [],
-    twoFactorRules: Array.isArray(def.twoFactorRules)
-      ? def.twoFactorRules.map((r) => ({ connectorMount: r?.connectorMount, human: Boolean(r?.human), agent: Boolean(r?.agent) }))
-      : [],
-  } : def;
-  process.stdout.write(JSON.stringify({ missing: false, definition: serialized }));
-}
-`;
+/** inspect-definition.ts, which writes the parts of the organization definition the audit validates. */
+const INSPECT_SCRIPT = embeddedScript(inspectDefinition);
 
 const InspectOutput = Schema.Union([
   Schema.Struct({ missing: Schema.Literal(true) }),
