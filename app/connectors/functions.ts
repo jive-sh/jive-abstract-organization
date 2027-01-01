@@ -43,6 +43,7 @@ import { gitAuthorFunctions } from "./git-author";
 import { handoffFunctions } from "./handoff";
 import { connectionValidator, ConnectorInventory, type ConnectionAddress, type InstalledConnector, type InventoryReader } from "./inventory";
 import type { InstallConnector } from "./missing-connector";
+import { oauthClientFunctions } from "./oauth-client";
 import { passkeyConnectorFunctions } from "./passkey";
 import type { RepositoryAccounts } from "./repository-accounts";
 import { repositorySubmodulesFunctions } from "./repository-submodules";
@@ -104,6 +105,8 @@ export interface ConnectorSettings extends OrganizationAuthzSettings, TwoFactorS
   readonly declaredResources: ReadonlyArray<OrganizationResource>;
   /** Workflows installed in the organization (`organizationDefinition.workflows`), used to derive `neededFor`. */
   readonly workflows: ReadonlyArray<OrganizationWorkflow>;
+  /** Optional explicit organization HTTP origin override for authoritative OAuth callback URL derivation. */
+  readonly maybeOrganizationHttpUrl: Option.Option<string>;
 }
 export const CONNECTOR_DEFAULTS: ConnectorSettings = {
   maybeRepositoryAccounts: Option.none(),
@@ -117,6 +120,7 @@ export const CONNECTOR_DEFAULTS: ConnectorSettings = {
   maybeUninstallConnector: Option.none(),
   declaredResources: [],
   workflows: [],
+  maybeOrganizationHttpUrl: Option.none(),
   ...ORGANIZATION_AUTHZ_DEFAULTS,
   ...TWO_FACTOR_DEFAULTS,
 };
@@ -331,6 +335,7 @@ export const connectorFunctions = (
     ...cli.functions,
     ...gitAuthorFunctions(input),
     ...repositorySubmodulesFunctions(input, emitTelemetry),
+    ...oauthClientFunctions(input),
     ...disconnectFunctions({ ...input, records: cli.records }),
     /**
      * Every connection of the organization's installed connectors, with the provider and type pairs its connector
