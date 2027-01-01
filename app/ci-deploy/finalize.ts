@@ -38,14 +38,12 @@ import {
   ciDeployFinalizeResultValidator,
   resolveLoopbackCloudOrigin,
   sanitizeDeployError,
-  type CiDeployFinalizeResult,
 } from "./protocol";
 
 const internalAction: ActionBuilder<GenericDataModel, "internal"> = internalActionGeneric;
 
 const REPOSITORY_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
 
-const decodeString = Schema.decodeUnknownOption(Schema.String);
 const decodeServerEnvironment = Schema.decodeUnknownOption(Schema.Array(Schema.Struct({ name: Schema.NonEmptyString, value: Schema.NonEmptyString })));
 const decodeConnected = Schema.decodeUnknownOption(
   Schema.Union([
@@ -157,21 +155,25 @@ export const updateLoopbackEnvironmentVariables = async (input: UpdateLoopbackEn
   }
   if (changes.length === 0) return [];
   const maybeKey = Option.some(deployKey);
-  let response: Response;
-  try {
-    response = await fetchFn(`${cloudOrigin}/api/update_environment_variables`, {
-      method: "POST",
-      headers: {
-        "Authorization": `Convex ${deployKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ changes: changes.map(({ name, value }) => ({ name, value })) }),
-      redirect: "error",
-    });
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`Updating deployment environment variables failed: ${sanitizeDeployError(detail, maybeKey)}`);
+  const responseOutcome = await fetchFn(`${cloudOrigin}/api/update_environment_variables`, {
+    method: "POST",
+    headers: {
+      "Authorization": `Convex ${deployKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ changes: changes.map(({ name, value }) => ({ name, value })) }),
+    redirect: "error",
+  }).then(
+    (res) => Result.succeed(res),
+    (error: unknown) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      return Result.fail(`Updating deployment environment variables failed: ${sanitizeDeployError(detail, maybeKey)}`);
+    },
+  );
+  if (Result.isFailure(responseOutcome)) {
+    throw new Error(responseOutcome.failure);
   }
+  const response = responseOutcome.success;
   if (!response.ok) {
     const bodyText = await response.text().catch(() => "");
     const suffix = bodyText.trim().length > 0 ? `: ${bodyText.trim().slice(0, 1024)}` : "";
@@ -185,7 +187,7 @@ const generateConnectionKeyV8 = (): string => {
   return `1:${btoa(String.fromCharCode(...bytes))}`;
 };
 
-const readEnvString = (name: string): Option.Option<string> => decodeString(process.env[name]);
+const readEnvString = (name: string): Option.Option<string> => Option.fromUndefinedOr(process.env[name]);
 const readNonEmptyEnv = (name: string): Option.Option<string> => Option.filter(readEnvString(name), (value) => value.trim().length > 0);
 
 export interface CiDeployFunctionsInput {
@@ -240,13 +242,13 @@ export const ciDeployFunctions = (input: CiDeployFunctionsInput, options: CiDepl
     finalize: internalAction({
       args: ciDeployFinalizeArgsFields,
       returns: ciDeployFinalizeResultValidator,
-      handler: async (ctx, rawArgs): Promise<CiDeployFinalizeResult> => {
+      handler: async (ctx, rawArgs) => {
         const maybeDeployKey = Option.map(readNonEmptyEnv(ORGANIZATION_DEPLOY_KEY_VARIABLE), (value) => value.trim());
         if (Option.isNone(maybeDeployKey)) {
           throw new Error(`${ORGANIZATION_DEPLOY_KEY_VARIABLE} is not configured on this server.`);
         }
         const deployKey = maybeDeployKey.value;
-        try {
+        const runFinalize = async () => {
           const cloudOriginResult = resolveLoopbackCloudOrigin(process.env);
           if (Result.isFailure(cloudOriginResult)) {
             throw new Error(cloudOriginResult.failure);
@@ -600,7 +602,7 @@ export const ciDeployFunctions = (input: CiDeployFunctionsInput, options: CiDepl
           }
 
           return {
-            status: "finalized",
+            status: "finalized" as const,
             warnings,
             readback: {
               connectors: verifiedConnectors,
@@ -608,10 +610,18 @@ export const ciDeployFunctions = (input: CiDeployFunctionsInput, options: CiDepl
               computeLauncher: verifiedComputeLauncher,
             },
           };
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          throw new Error(sanitizeDeployError(message, Option.some(deployKey)));
+        };
+        const outcome = await runFinalize().then(
+          (res) => Result.succeed(res),
+          (error: unknown) => {
+            const message = error instanceof Error ? error.message : String(error);
+            return Result.fail(sanitizeDeployError(message, Option.some(deployKey)));
+          },
+        );
+        if (Result.isFailure(outcome)) {
+          throw new Error(outcome.failure);
         }
+        return outcome.success;
       },
     }),
   };

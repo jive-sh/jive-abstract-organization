@@ -85,9 +85,7 @@ export const ciDeployHttpOperations = (options: CiDeployHttpOptions = CI_DEPLOY_
       ) => {
         const maybeDecoded = decodeFinalizeHttpArgs(rawArgs);
         if (Option.isNone(maybeDecoded)) return;
-        const maybeVerifiedRepo = Option.flatMap(verifiedPipelineIdentity(ctx), (identity) =>
-          verifiedRepositoryFromIdentity(identity, options.installed),
-        );
+        const maybeVerifiedRepo = Option.flatMap(verifiedPipelineIdentity(ctx), (identity) => verifiedRepositoryFromIdentity(identity, options.installed));
         if (Option.isNone(maybeVerifiedRepo)) {
           throw new Error("Verified pipeline identity does not include a repository claim.");
         }

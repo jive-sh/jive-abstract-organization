@@ -11,7 +11,7 @@ import {
 } from "convex/server";
 import { v } from "convex/values";
 import { convexTest } from "convex-test";
-import { Option, Result, Schema, Struct } from "effect";
+import { Array, Option, Result, Schema, Struct } from "effect";
 import {
   CI_DEPLOY_FINALIZE_PATH,
   CI_DEPLOY_PUSH_PATH,
@@ -169,7 +169,10 @@ describe("executeDeploy2Push", () => {
     let waitCalls = 0;
 
     const fetchFn = mockFetchOf(async (url, init) => {
-      const headers = new Headers(init.headers);
+      const headers = Option.match(Option.fromUndefinedOr(init.headers), {
+        onNone: () => new Headers(),
+        onSome: (value) => new Headers(value),
+      });
       const encoding = Option.getOrElse(Option.fromNullOr(headers.get("Content-Encoding")), () => "");
       const body = Option.getOrThrow(Option.fromNullishOr(init.body));
       const rawJson = encoding === "br" ? brotliDecompressSync(toBytes(body)).toString("utf8") : new TextDecoder().decode(toBytes(body));
@@ -234,22 +237,24 @@ describe("executeDeploy2Push", () => {
       expect(req.authorization).toBe(`Convex ${TEST_DEPLOY_KEY}`);
       expect(req.redirect).toBe("error");
     }
-    const [startReq, waitReq, , finishReq] = requests;
-    expect(Option.getOrThrow(Option.fromUndefinedOr(startReq)).contentEncoding).toBe("br");
-    expect(Option.getOrThrow(Option.fromUndefinedOr(startReq)).payload).toEqual({
+    const startReq = Option.getOrThrow(Array.get(requests, 0));
+    const waitReq = Option.getOrThrow(Array.get(requests, 1));
+    const finishReq = Option.getOrThrow(Array.get(requests, 3));
+    expect(startReq.contentEncoding).toBe("br");
+    expect(startReq.payload).toEqual({
       adminKey: TEST_DEPLOY_KEY,
       forCodegen: false,
       dryRun: false,
       appDefinition: { modules: [] },
     });
-    expect(Option.getOrThrow(Option.fromUndefinedOr(waitReq)).contentEncoding).toBe("");
-    expect(Option.getOrThrow(Option.fromUndefinedOr(waitReq)).payload).toEqual({
+    expect(waitReq.contentEncoding).toBe("");
+    expect(waitReq.payload).toEqual({
       adminKey: TEST_DEPLOY_KEY,
       schemaChange: { allocatedComponentIds: {}, schemaIds: { app: "s1" } },
       timeoutMs: 10_000,
     });
-    expect(Option.getOrThrow(Option.fromUndefinedOr(finishReq)).contentEncoding).toBe("br");
-    expect(Option.getOrThrow(Option.fromUndefinedOr(finishReq)).payload).toEqual({
+    expect(finishReq.contentEncoding).toBe("br");
+    expect(finishReq.payload).toEqual({
       adminKey: TEST_DEPLOY_KEY,
       startPush: { schemaChange: { allocatedComponentIds: {}, schemaIds: { app: "s1" } }, token: "push-1" },
       dryRun: false,
@@ -488,12 +493,15 @@ describe("updateLoopbackEnvironmentVariables", () => {
   test("posts non-protected changes with Authorization, redirect: error, and sanitizes errors", async () => {
     const seen: Array<{ readonly url: string; readonly redirect: string; readonly auth: string; readonly body: string }> = [];
     const okFetch = mockFetchOf(async (url, init) => {
-      const headers = new Headers(init.headers);
+      const headers = Option.match(Option.fromUndefinedOr(init.headers), {
+        onNone: () => new Headers(),
+        onSome: (value) => new Headers(value),
+      });
       seen.push({
         url,
         redirect: Option.getOrElse(Option.fromUndefinedOr(init.redirect), () => ""),
         auth: Option.getOrElse(Option.fromNullOr(headers.get("Authorization")), () => ""),
-        body: typeof init.body === "string" ? init.body : "",
+        body: Option.getOrElse(Option.filter(Option.fromNullishOr(init.body), (value): value is string => typeof value === "string"), () => ""),
       });
       return Response.json({});
     });
@@ -724,8 +732,9 @@ describe("ciDeployFunctions finalize orchestration", () => {
     const envUpdates: Array<ReadonlyArray<{ readonly name: string; readonly value: string }>> = [];
     const callLog: Array<{ readonly fn: string; readonly args: unknown }> = [];
     const fetchFn = mockFetchOf(async (url, init) => {
-      if (url === `${TEST_CLOUD_ORIGIN}/api/update_environment_variables` && typeof init.body === "string") {
-        envUpdates.push(decodeEnvChangeRequest(init.body).changes);
+      const maybeBody = Option.filter(Option.fromNullishOr(init.body), (value): value is string => typeof value === "string");
+      if (url === `${TEST_CLOUD_ORIGIN}/api/update_environment_variables` && Option.isSome(maybeBody)) {
+        envUpdates.push(decodeEnvChangeRequest(maybeBody.value).changes);
         return Response.json({});
       }
       return new Response("unexpected url", { status: 404 });
@@ -947,17 +956,17 @@ describe("ciDeployFunctions finalize orchestration", () => {
     expect(envUpdates).toHaveLength(1);
     const changes = Option.getOrThrow(Option.fromUndefinedOr(envUpdates[0]));
     const byName = new Map(changes.map(({ name, value }) => [name, value]));
-    expect(byName.get("WORKER_REPORT_URL")).toBe("https://acme-org.convex.site/report");
-    expect(byName.get(SESSION_SYNC_SECRET_VARIABLE)).toBe("sync-secret-1");
-    expect(byName.get(GITHUB_OWNER_LOGIN_VARIABLE)).toBe("Jive-SH");
-    expect(byName.get(SOURCE_REPOSITORY_VARIABLE)).toBe("jive-sh/infra-org");
+    expect(Option.fromUndefinedOr(byName.get("WORKER_REPORT_URL"))).toEqual(Option.some("https://acme-org.convex.site/report"));
+    expect(Option.fromUndefinedOr(byName.get(SESSION_SYNC_SECRET_VARIABLE))).toEqual(Option.some("sync-secret-1"));
+    expect(Option.fromUndefinedOr(byName.get(GITHUB_OWNER_LOGIN_VARIABLE))).toEqual(Option.some("Jive-SH"));
+    expect(Option.fromUndefinedOr(byName.get(SOURCE_REPOSITORY_VARIABLE))).toEqual(Option.some("jive-sh/infra-org"));
     const generatedConnectionKey = Option.getOrThrow(Option.fromUndefinedOr(byName.get(CONNECTION_KEY_VARIABLE)));
     expect(generatedConnectionKey.startsWith("1:")).toBe(true);
     expect(Buffer.from(generatedConnectionKey.slice(2), "base64").byteLength).toBe(32);
 
-    const selfConnectCall = callLog.find(({ fn }) => fn === "connectors:connectConvexSelf");
-    expect(Option.isSome(Option.fromUndefinedOr(selfConnectCall))).toBe(true);
-    expect(Option.getOrThrow(Option.fromUndefinedOr(selfConnectCall)).args).toEqual({
+    const maybeSelfConnectCall = Array.findFirst(callLog, ({ fn }) => fn === "connectors:connectConvexSelf");
+    expect(Option.isSome(maybeSelfConnectCall)).toBe(true);
+    expect(Option.getOrThrow(maybeSelfConnectCall).args).toEqual({
       method: DEPLOYMENT_KEY_METHOD,
       reach: [ORGANIZATION],
       requested: [{ provider: "backend-host", resourceType: "server" }],
@@ -965,8 +974,8 @@ describe("ciDeployFunctions finalize orchestration", () => {
     });
 
     // Pin from setupResources propagated to bindingImmutableIds and bindResources.
-    const bindCall = callLog.find(({ fn }) => fn === "workflows:bindResources");
-    expect(Option.getOrThrow(Option.fromUndefinedOr(bindCall)).args).toEqual({
+    const maybeBindCall = Array.findFirst(callLog, ({ fn }) => fn === "workflows:bindResources");
+    expect(Option.getOrThrow(maybeBindCall).args).toEqual({
       workflow: "deployFlow",
       bindings: [
         {

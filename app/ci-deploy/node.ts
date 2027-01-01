@@ -20,7 +20,6 @@ const WAIT_FOR_SCHEMA_POLL_DELAY_MS = 500;
 const DEFAULT_SCHEMA_TIMEOUT_MS = 120_000;
 
 const decodeRecord = Schema.decodeUnknownOption(Schema.Record(Schema.String, Schema.Unknown));
-const decodeString = Schema.decodeUnknownOption(Schema.String);
 const decodeWaitStatus = Schema.decodeUnknownOption(WaitForSchemaStatusSchema);
 const decodeFinishPushDiff = Schema.decodeUnknownOption(FinishPushDiffSchema);
 
@@ -129,18 +128,22 @@ const postDeploy2 = async (input: {
     "Content-Type": "application/json",
     ...(compressed ? { "Content-Encoding": "br" } : {}),
   };
-  let response: Response;
-  try {
-    response = await fetchFn(url, {
-      method: "POST",
-      headers,
-      body,
-      redirect: "error",
-    });
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`Convex deploy2 ${step} request failed: ${sanitizeDeployError(detail, maybeKey)}`);
+  const responseOutcome = await fetchFn(url, {
+    method: "POST",
+    headers,
+    body,
+    redirect: "error",
+  }).then(
+    (res) => Result.succeed(res),
+    (error: unknown) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      return Result.fail(`Convex deploy2 ${step} request failed: ${sanitizeDeployError(detail, maybeKey)}`);
+    },
+  );
+  if (Result.isFailure(responseOutcome)) {
+    throw new Error(responseOutcome.failure);
   }
+  const response = responseOutcome.success;
   const text = await response.text().catch(() => "");
   if (!response.ok) {
     const suffix = text.trim().length > 0 ? `: ${text.trim().slice(0, 1024)}` : "";
@@ -161,7 +164,7 @@ const postDeploy2 = async (input: {
 export const executeDeploy2Push = async (input: ExecuteDeploy2PushInput): Promise<CiDeployPushResult> => {
   const { cloudOrigin, deployKey, rawBundleJson, dryRun, maybeMessage, fetchFn, compressFn, sleepFn, nowFn, schemaTimeoutMs } = input;
   const maybeKey = Option.some(deployKey);
-  try {
+  const runPush = async (): Promise<CiDeployPushResult> => {
     const bundle = parseJsonRecord(rawBundleJson, "Deploy bundle");
     const startPushPayload = {
       ...bundle,
@@ -261,10 +264,18 @@ export const executeDeploy2Push = async (input: ExecuteDeploy2PushInput): Promis
       dryRun: false,
       ...counts,
     };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(sanitizeDeployError(message, maybeKey));
+  };
+  const outcome = await runPush().then(
+    (res) => Result.succeed(res),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      return Result.fail(sanitizeDeployError(message, maybeKey));
+    },
+  );
+  if (Result.isFailure(outcome)) {
+    throw new Error(outcome.failure);
   }
+  return outcome.success;
 };
 
 /**
@@ -282,7 +293,7 @@ export const ciDeployPushFunctions = (options: ExecuteDeploy2PushDependencies = 
     handler: async (ctx, args): Promise<CiDeployPushResult> => {
       try {
         const maybeDeployKey = Option.filter(
-          Option.map(decodeString(process.env[ORGANIZATION_DEPLOY_KEY_VARIABLE]), (value) => value.trim()),
+          Option.map(Option.fromUndefinedOr(process.env[ORGANIZATION_DEPLOY_KEY_VARIABLE]), (value) => value.trim()),
           (value) => value.length > 0,
         );
         if (Option.isNone(maybeDeployKey)) {
