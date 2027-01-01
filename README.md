@@ -254,6 +254,7 @@ identity or a missing argument cannot authorize a request. Keep GitHub Actions j
     package an owner adds to the organization's own repository (below).
   - `workflowCommentFunctions({ organization, workflows, maybeAnsweredBy, linkOf }, teams?)`: delegates to
     `@jive-sh/workflow-platform`'s `workflowCommentFunctions` with this organization's person/team authorization (Workflow comments, below).
+  - `jiveAppCommentLink`: the `linkOf` that opens a comment on the organization's Workflows tab in the Jive app.
   - `keyFunctions({ organization }, teams?)`: the organization's passkey (P-256) and SSH
     (Ed25519) key storage and signing APIs, plus `signOrganizationPasskey` and `signOrganizationSsh` for this server's
     own actions (Organization keys, below). The app exports them from its `keys`
@@ -835,31 +836,41 @@ workflow answers them. The organization's server keeps the comments, and each ne
 workflow the organization names to answer comments, so nobody has to watch for them. That workflow's steps read the
 conversation and reply, react and edit as named agents.
 
-The app exports the member functions from a `workflowComments` module and the worker functions from its `workers` module, where the platform's compute worker calls them beside `take` and `complete`. The schema spreads the tables:
+An organization turns them on with `comments: true` in `createOrganization`, and `jive-organization cicd build`
+(0.111.0) generates the rest:
+
+- `comments.ts` calls `workflowCommentFunctions` with the organization's team policy (`teamAuth(organizationDefinition.policy)`),
+  `jiveAppCommentLink`, which opens a comment on the organization's Workflows tab in the Jive app, and `maybeAnsweredBy`.
+  `maybeAnsweredBy` names the installed workflow that has a step whose access lists the `WorkflowComments` service,
+  since only that workflow's runs may use the comments. If no installed workflow has such a step, it is `Option.none()`.
+  If more than one does, the build fails and names them.
+- `workflowComments.ts` exports the member functions, which the app calls.
+- The generated `workers` module also exports the worker functions, which the platform's compute worker calls beside
+  `take` and `complete`.
+- The schema spreads `commentTables`.
 
 ```ts
-// src/convex/comments.ts
-import { Option } from "effect"
-import { workflowCommentFunctions } from "jive-abstract-organization/app/index.js"
-import { internal } from "./_generated/api"
+// dist/convex/comments.ts, generated
+export const comments = workflowCommentFunctions(
+  {
+    organization,
+    workflows: { createTask: makeFunctionReference<"mutation">("workflows:createTask"), workflow: makeFunctionReference<"query">("workflows:workflow") },
+    maybeAnsweredBy: Option.some("commentAnswering"),
+    linkOf: jiveAppCommentLink,
+  },
+  teamAuth(organizationDefinition.policy),
+)
 
-const encode = encodeURIComponent
-export const comments = workflowCommentFunctions({
-  organization: "acme",
-  workflows: { createTask: internal.workflows.createTask, workflow: internal.workflows.workflow },
-  maybeAnsweredBy: Option.some("commentAnswering"),
-  linkOf: ({ organization, workflow, version, element, comment }) =>
-    `https://jive.sh/organizations?name=${encode(organization)}&tab=workflows&workflow=${encode(workflow)}&version=${encode(version.kind === "current" ? "current" : version.ref)}&element=${encode(element)}&comment=${encode(comment)}`,
-})
-
-// src/convex/workflowComments.ts
+// dist/convex/workflowComments.ts, generated
 export const { list, add, react, edit } = comments
-// src/convex/workers.ts, beside take, complete and the rest
+// dist/convex/workers.ts, generated, beside take, complete and the rest
 export const { commentGet, commentReact, commentReply, commentEdit } = comments
-
-// src/convex/schema.ts
-export default defineSchema({ ...resourceTables, ...workerTables, ...commentTables })
 ```
+
+An organization that overrides `workers` (`maybeExtensions.overrideModules`) re-exports the four worker functions
+from its own `workers.ts` with `import { comments } from "./comments"`, which resolves to the generated module. A
+`comments.ts` or `workflowComments.ts` in the extensions directory replaces the generated one. Without
+`comments: true`, none of these modules, exports or tables is generated.
 
 ### What it stores
 

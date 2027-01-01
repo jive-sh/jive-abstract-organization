@@ -23,6 +23,7 @@ import { validateOrganizationDefinition } from "../shared/organization-definitio
 import { isOrgCapability, type OrgCapability } from "../shared/organization-permissions";
 import {
   generateConvexApp,
+  type BuildComments,
   type BuildConnectorSpec,
   type BuildOrganizationSpec,
   type BuildWorkflowPackageSpec,
@@ -38,6 +39,7 @@ export const GENERATED_DIST_DIRECTORY = "dist";
 
 const EXTRACT_SCRIPT = `
 import { Option } from "effect";
+import { WORKFLOW_COMMENTS_SERVICE } from "@jive-sh/workflow-platform";
 
 const url = process.argv[1];
 const mod = await import(url);
@@ -74,6 +76,13 @@ const workflowEntries = Array.isArray(def.workflows)
         name: w.name,
         packageName: pkg.present && pkg.value && typeof pkg.value.name === "string" ? pkg.value.name : "",
         packageVersion: pkg.present && pkg.value && typeof pkg.value.version === "string" ? pkg.value.version : "",
+        // The platform lets only a run of the workflow that answers comments call them, and only from a step whose access lists the service.
+        answersComments:
+          Boolean(w.graph) &&
+          Array.isArray(w.graph.steps) &&
+          w.graph.steps.some(
+            (step) => Boolean(step && step.access) && Array.isArray(step.access.services) && step.access.services.includes(WORKFLOW_COMMENTS_SERVICE),
+          ),
         review:
           rev.present && rev.value && typeof rev.value.step === "string"
             ? {
@@ -434,7 +443,13 @@ const ExtractOutputSchema = Schema.Union([
       connectors: Schema.Array(ExtractedConnectorSchema),
       workflowNames: Schema.Array(Schema.String),
       workflowEntries: Schema.Array(
-        Schema.Struct({ name: Schema.String, packageName: Schema.String, packageVersion: Schema.String, review: WorkflowReviewOptSchema }),
+        Schema.Struct({
+          name: Schema.String,
+          packageName: Schema.String,
+          packageVersion: Schema.String,
+          answersComments: Schema.Boolean,
+          review: WorkflowReviewOptSchema,
+        }),
       ),
       resources: Schema.Array(ExtractedResourceSchema),
       teams: Schema.Array(ExtractedTeamSchema),
@@ -740,6 +755,18 @@ export const buildOrganization = (input: {
         })
       : Option.none();
 
+    const commentAnswerers = extracted.workflowEntries.filter((entry) => entry.answersComments).map((entry) => entry.name);
+    if (extracted.comments && commentAnswerers.length > 1) {
+      return yield* Effect.fail(
+        new Error(
+          `\`comments: true\` in ${ORGANIZATION_ENTRYPOINT_PATH} needs at most one workflow to answer comments, but ${commentAnswerers.map((name) => JSON.stringify(name)).join(", ")} each have a step whose access lists the WorkflowComments service. Remove the service from every workflow but the one that answers comments.`,
+        ),
+      );
+    }
+    const maybeComments: Option.Option<BuildComments> = extracted.comments
+      ? Option.some({ maybeAnsweredBy: Option.fromUndefinedOr(commentAnswerers[0]) })
+      : Option.none();
+
     const spec: BuildOrganizationSpec = {
       name: extracted.name,
       connectors,
@@ -752,7 +779,7 @@ export const buildOrganization = (input: {
       maybeCompute,
       maybeRepositoryAccounts,
       maybeDependencies,
-      comments: extracted.comments,
+      maybeComments,
       proposals: extracted.proposals,
       maybeExtensions,
     };

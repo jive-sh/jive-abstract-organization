@@ -61,6 +61,7 @@ export {
 } from "./session-sync/index";
 export {
   commentTables,
+  jiveAppCommentLink,
   workflowCommentFunctions,
   WORKFLOW_COMMENTS_DEFAULTS,
   WORKFLOW_COMMENTS_SERVICE,

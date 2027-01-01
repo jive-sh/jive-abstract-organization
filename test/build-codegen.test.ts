@@ -80,7 +80,7 @@ const baseSpec = (): BuildOrganizationSpec => ({
   maybeCompute: Option.none(),
   maybeRepositoryAccounts: Option.none(),
   maybeDependencies: Option.none(),
-  comments: false,
+  maybeComments: Option.none(),
   proposals: false,
   maybeExtensions: Option.none(),
 });
@@ -183,7 +183,7 @@ describe("generateConvexApp", () => {
       }),
       maybeRepositoryAccounts: Option.some({ additionalAccountMounts: ["github"] }),
       proposals: true,
-      comments: true,
+      maybeComments: Option.some({ maybeAnsweredBy: Option.none() }),
       maybeExtensions: Option.some({
         ...ORGANIZATION_EXTENSIONS_DEFAULTS,
         directory: "src/extensions",
@@ -271,6 +271,72 @@ describe("generateConvexApp", () => {
     expect(contentOf(enabledFiles, "convex/dependencies.ts")).toContain("checkWriteAccess: true,");
     expect(contentOf(enabledFiles, "convex/dependencies.ts")).toContain("trackedLockAdd: true,");
     expect(contentOf(enabledFiles, "convex/dependencies.ts")).toContain('maybeInstallBlocked: Option.some("Lockfile preparation is disabled."),');
+  });
+
+  const workersSpec = (): BuildOrganizationSpec => ({
+    ...baseSpec(),
+    maybeWorkers: Option.some({ ...ORGANIZATION_WORKERS_DEFAULTS, workWorkflows: ["commentAnswering"], intakeWorkflows: [] }),
+  });
+
+  test("emits comments, workflowComments and the workers' comment calls when comments are declared", () => {
+    const files = fileMap({ ...workersSpec(), maybeComments: Option.some({ maybeAnsweredBy: Option.some("commentAnswering") }) });
+    // The members' and the answering runs' calls are made over the comment tables every stored comment is in.
+    expect(contentOf(files, "convex/schema.ts")).toContain("...commentTables,");
+    const comments = contentOf(files, "convex/comments.ts");
+    // Who may read, write, react to and edit comments is the organization's team policy, as every other member call's is.
+    expect(comments).toContain("export const comments = workflowCommentFunctions(");
+    expect(comments).toContain("  teamAuth(organizationDefinition.policy),\n);");
+    expect(comments).toContain('    maybeAnsweredBy: Option.some("commentAnswering"),');
+    expect(comments).toContain("    linkOf: jiveAppCommentLink,");
+    expect(comments).toContain(
+      '    workflows: { createTask: makeFunctionReference<"mutation">("workflows:createTask"), workflow: makeFunctionReference<"query">("workflows:workflow") },',
+    );
+    // The app calls `workflowComments:list`, `add`, `react` and `edit`; a worker calls `workers:commentGet` and the rest.
+    expect(contentOf(files, "convex/workflowComments.ts")).toContain('import { comments } from "./comments";');
+    expect(contentOf(files, "convex/workflowComments.ts")).toContain("export const { list, add, react, edit } = comments;");
+    expect(contentOf(files, "convex/workers.ts")).toContain('import { comments } from "./comments";');
+    expect(contentOf(files, "convex/workers.ts")).toContain("export const { commentGet, commentReact, commentReply, commentEdit } = comments;");
+  });
+
+  test("makes no comment task when no installed workflow answers comments", () => {
+    const files = fileMap({ ...workersSpec(), maybeComments: Option.some({ maybeAnsweredBy: Option.none() }) });
+    expect(contentOf(files, "convex/comments.ts")).toContain("    maybeAnsweredBy: Option.none(),");
+  });
+
+  test("emits no comment module, comment call or comment table when comments aren't declared", () => {
+    const files = fileMap(workersSpec());
+    expect(files.has("convex/comments.ts")).toBe(false);
+    expect(files.has("convex/workflowComments.ts")).toBe(false);
+    expect(contentOf(files, "convex/workers.ts")).not.toContain("import { comments }");
+    expect(contentOf(files, "convex/workers.ts")).not.toContain("commentGet");
+    expect(contentOf(files, "convex/schema.ts")).not.toContain("commentTables");
+  });
+
+  test("leaves workers, comments and workflowComments to an organization that overrides them, and keeps the comment tables", () => {
+    const files = fileMap({
+      ...workersSpec(),
+      maybeComments: Option.some({ maybeAnsweredBy: Option.some("commentAnswering") }),
+      maybeExtensions: Option.some({
+        ...ORGANIZATION_EXTENSIONS_DEFAULTS,
+        directory: "src/extensions",
+        overrideModules: ["workers", "comments", "workflowComments"],
+      }),
+    });
+    expect(files.has("convex/workers.ts")).toBe(false);
+    expect(files.has("convex/comments.ts")).toBe(false);
+    expect(files.has("convex/workflowComments.ts")).toBe(false);
+    expect(contentOf(files, "convex/schema.ts")).toContain("...commentTables,");
+  });
+
+  test("writes the workers' comment calls only into a generated workers module", () => {
+    const files = fileMap({
+      ...workersSpec(),
+      maybeComments: Option.some({ maybeAnsweredBy: Option.some("commentAnswering") }),
+      maybeExtensions: Option.some({ ...ORGANIZATION_EXTENSIONS_DEFAULTS, directory: "src/extensions", overrideModules: ["workers"] }),
+    });
+    expect(files.has("convex/workers.ts")).toBe(false);
+    expect(files.has("convex/comments.ts")).toBe(true);
+    expect(files.has("convex/workflowComments.ts")).toBe(true);
   });
 });
 
@@ -424,6 +490,62 @@ describe("buildOrganization", () => {
     expect(built.connectors.map(({ system }) => system)).toContain("github");
     expect(built.workflows).toEqual([]);
     expect(built.maybeComputeLauncher).toEqual(Option.none());
+    // The template declares no comments.
+    expect(await Bun.file(join(appDir, "dist/convex/comments.ts")).exists()).toBe(false);
+  });
+
+  /**
+   * The template's organization declaring comments and installing `workflows` from the comment tests' definitions. Those
+   * come from no package, so it overrides `installedWorkflows`, whose module is empty.
+   */
+  const commentsApp = async (workflows: string): Promise<string> => {
+    const appDir = await templateApp();
+    const definitions = join(resolve(import.meta.dir, ".."), "test/comments/definitions.ts");
+    const entrypoint = [
+      'import { Option } from "effect";',
+      'import { CONNECTOR_SPEC_DEFAULTS, ORGANIZATION_DEFAULTS, ORGANIZATION_EXTENSIONS_DEFAULTS, connector, createOrganization } from "jive-abstract-organization";',
+      'import { convexIdentity } from "jive-connector-convex";',
+      `import { commentAnswering, reviewing } from ${JSON.stringify(definitions)};`,
+      "",
+      'const backendHostConvex = connector({ ...CONNECTOR_SPEC_DEFAULTS, mount: "backendHostConvex", identity: convexIdentity });',
+      "",
+      "export default createOrganization({",
+      "  ...ORGANIZATION_DEFAULTS,",
+      '  name: "example-jive-organization",',
+      "  connectors: [backendHostConvex],",
+      `  workflows: [${workflows}],`,
+      "  comments: true,",
+      '  maybeExtensions: Option.some({ ...ORGANIZATION_EXTENSIONS_DEFAULTS, directory: "src/extensions", overrideModules: ["installedWorkflows"] }),',
+      "});",
+      "",
+    ].join("\n");
+    await Bun.write(join(appDir, "src/index.ts"), entrypoint);
+    await Bun.write(join(appDir, "src/extensions/installedWorkflows.ts"), "export const workflows = [];\n");
+    return appDir;
+  };
+
+  test("answers comments with the installed workflow whose step lists WorkflowComments", async () => {
+    const appDir = await commentsApp("commentAnswering");
+    await Effect.runPromise(build(appDir, Option.some("example-jive-organization")));
+    const comments = await Bun.file(join(appDir, "dist/convex/comments.ts")).text();
+    expect(comments).toContain('    maybeAnsweredBy: Option.some("commentAnswering"),');
+    expect(await Bun.file(join(appDir, "dist/convex/workflowComments.ts")).text()).toContain("export const { list, add, react, edit } = comments;");
+  });
+
+  test("keeps an organization's own comments.ts over the generated one", async () => {
+    const appDir = await commentsApp("commentAnswering");
+    const own = "// The organization's own comments.\nexport const comments = {};\n";
+    await Bun.write(join(appDir, "src/extensions/comments.ts"), own);
+    await Effect.runPromise(build(appDir, Option.some("example-jive-organization")));
+    expect(await Bun.file(join(appDir, "dist/convex/comments.ts")).text()).toBe(own);
+    expect(await Bun.file(join(appDir, "dist/convex/workflowComments.ts")).exists()).toBe(true);
+  });
+
+  test("refuses comments that two installed workflows would answer, naming both", async () => {
+    const appDir = await commentsApp("commentAnswering, reviewing");
+    const failure = await Effect.runPromise(Effect.flip(build(appDir, Option.some("example-jive-organization"))));
+    expect(failure.message).toContain('"commentAnswering", "reviewing" each have a step whose access lists the WorkflowComments service');
+    expect(failure.message).toContain("Remove the service from every workflow but the one that answers comments.");
   });
 
   test("threads verifyPublicSourceHead from src/index.ts into dist/convex/dependencies.ts", async () => {
