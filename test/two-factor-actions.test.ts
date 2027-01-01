@@ -43,6 +43,7 @@ import {
   TEAM_DEFAULTS,
   TWO_FACTOR_FUNCTIONS_DEFAULTS,
   androidOriginOfFingerprint,
+  computeBoundWebAuthnChallenge,
   connector,
   connectorCliTables,
   connectorFunctions,
@@ -74,6 +75,7 @@ import {
   teamTables,
   toBase64Url,
   twoFactorAuth,
+  twoFactorFingerprint,
   twoFactorFunctions,
   twoFactorTables,
   validateOrganizationDefinition,
@@ -217,6 +219,7 @@ const TwoFactorRequiredSchema = Schema.Struct({
   provider: Schema.String,
   resourceType: Schema.String,
   connectorMount: Schema.String,
+  connectionId: Schema.OptionFromOptionalKey(Schema.String),
   instance: Schema.String,
   permission: Schema.String,
   functionName: Schema.String,
@@ -2328,6 +2331,7 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
         resourceType: "repository",
         module: "repositories",
         connectorMount: "github",
+        ...Record.getSomes({ connectionId: Option.fromUndefinedOr(base.connectionId) }),
         instance: "acme/api",
         permission: "write-source",
         functionName: "commitSource",
@@ -2976,5 +2980,451 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
     );
     expect(fallback).toBe('force=true, target="prod" (1 redacted)');
     expect(fallback).not.toContain("tok_secret_value");
+  });
+
+  test("binds resolved connectionId into fingerprints, WebAuthn challenges, and approval consumption across connection switches", async () => {
+    // 1. Pure fingerprint and WebAuthn challenge binding: distinct connectionIds never collide, and Some never collides with None.
+    const baseFingerprintInput = {
+      actor: "human" as const,
+      requestedBy: "account:acct-alice",
+      provider: "git-host",
+      resourceType: "repository",
+      module: "repositories",
+      connectorMount: "github",
+      instance: "acme/api",
+      permission: "write-source",
+      functionName: "commitSource",
+      maybeWorkflow: Option.none(),
+      maybeStep: Option.none(),
+      maybeRun: Option.none(),
+      argsHash: "hash-1",
+    };
+    const fpA = twoFactorFingerprint({ ...baseFingerprintInput, maybeConnectionId: Option.some("github:acct-A") });
+    const fpB = twoFactorFingerprint({ ...baseFingerprintInput, maybeConnectionId: Option.some("github:acct-B") });
+    const fpEmpty = twoFactorFingerprint({ ...baseFingerprintInput, maybeConnectionId: Option.some("") });
+    const fpNone = twoFactorFingerprint({ ...baseFingerprintInput, maybeConnectionId: Option.none() });
+    expect(fpA).not.toBe(fpB);
+    expect(fpA).not.toBe(fpNone);
+    expect(fpEmpty).not.toBe(fpNone);
+
+    const baseWebAuthnInput = {
+      organization: ORGANIZATION,
+      challengeId: "tfa_conn_bind",
+      challengeNonce: "nonce_conn_bind",
+      actor: "human" as const,
+      requestedBy: "account:acct-alice",
+      approverAccountId: "acct-alice",
+      provider: "git-host",
+      resourceType: "repository",
+      connectorMount: "github",
+      instance: "acme/api",
+      permission: "write-source",
+      functionName: "commitSource",
+      maybeStep: Option.none(),
+      argsHash: "hash-1",
+      expiresAt: 1_900_000_000_000,
+    };
+    const waA = await computeBoundWebAuthnChallenge({ ...baseWebAuthnInput, maybeConnectionId: Option.some("github:acct-A") });
+    const waB = await computeBoundWebAuthnChallenge({ ...baseWebAuthnInput, maybeConnectionId: Option.some("github:acct-B") });
+    const waEmpty = await computeBoundWebAuthnChallenge({ ...baseWebAuthnInput, maybeConnectionId: Option.some("") });
+    const waNone = await computeBoundWebAuthnChallenge({ ...baseWebAuthnInput, maybeConnectionId: Option.none() });
+    expect(waA).not.toBe(waB);
+    expect(waA).not.toBe(waNone);
+    expect(waEmpty).not.toBe(waNone);
+
+    // 2. Runtime setup with two GitHub connections (connA and connB) on the same mount.
+    const { t, fns, executedCalls, connectionId, ownerToken, aliceToken, ownerPasskey, alicePasskey } = await makeRuntimeServer(
+      require2FA({
+        ...REQUIRE_2FA_DEFAULTS,
+        human: [git.permissions.repository["write-source"](apiRepo)],
+        agent: [git.permissions.repository["write-source"](apiRepo)],
+      }),
+    );
+    const connA = connectionId;
+
+    const connB = Schema.decodeUnknownSync(Schema.String)(
+      await t.run(
+        async (ctx) =>
+          await ctx.runMutation(componentFunction<"mutation">(componentsGeneric(), { mount: "github", module: "connection", name: "seed" }), {
+            organization: ORGANIZATION,
+            accountId: "gh-2",
+            accountName: "acme-secondary-bot",
+          }),
+      ),
+    );
+    const fullConnA = `github:${connA}`;
+    const fullConnB = `github:${connB}`;
+
+    await t.run(async ({ db }) => {
+      await db.insert("connectorConnectionAliases", {
+        organization: ORGANIZATION,
+        connector: "github",
+        mount: "github",
+        alias: "primary",
+        connectionId: fullConnA,
+        createdAt: 0,
+      });
+      await db.insert("connectorConnectionAliases", {
+        organization: ORGANIZATION,
+        connector: "github",
+        mount: "github",
+        alias: "secondary",
+        connectionId: fullConnB,
+        createdAt: 0,
+      });
+      await db.insert("connectorProviderDefaults", {
+        organization: ORGANIZATION,
+        provider: "git-host",
+        connectionId: fullConnA,
+        updatedAt: 1,
+      });
+    });
+
+    const approveAsAlice = async (challengeId: string) => {
+      const fetched = await t.query(fns.twoFactor.getChallenge, { challengeId, sessionToken: aliceToken });
+      if (fetched.status !== "found") throw new Error("Expected challenge to be found");
+      const assertion = await signTestWebAuthnAssertion({
+        ...SIGN_ASSERTION_DEFAULTS,
+        passkey: alicePasskey,
+        challenge: fetched.challenge.webAuthnChallenge,
+      });
+      await t.action(fns.twoFactor.approve, {
+        challengeId,
+        verification: { method: "passkey", assertion },
+        sessionToken: aliceToken,
+      });
+      return fetched.challenge;
+    };
+
+    // 3. Default-connection switch TOCTOU via connectors:on.
+    const defaultCommitArgs = { id: "acme/api", ...COMMIT_ARGS, title: "Default TOCTOU commit" };
+    const challengeDefaultA = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        args: defaultCommitArgs,
+        sessionToken: aliceToken,
+      }),
+    );
+    expect(challengeDefaultA.connectionId).toEqual(Option.some(fullConnA));
+    const approvedDefaultA = await approveAsAlice(challengeDefaultA.challengeId);
+    expect(Option.fromUndefinedOr(approvedDefaultA.connectionId)).toEqual(Option.some(fullConnA));
+
+    // Switch default provider connection to connB before retry.
+    await t.run(async ({ db }) => {
+      const rows = await db
+        .query("connectorProviderDefaults")
+        .withIndex("by_org_provider", (q) => q.eq("organization", ORGANIZATION).eq("provider", "git-host"))
+        .take(16);
+      for (const row of rows) {
+        await db.patch(row._id, { connectionId: fullConnB, updatedAt: 2 });
+      }
+    });
+
+    // Retry with explicit twoFactorApprovalId -> refused, NOT executed on connB.
+    const toctouExplicit = await t.action(fns.connectors.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      args: defaultCommitArgs,
+      twoFactorApprovalId: challengeDefaultA.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(toctouExplicit).reason).toContain("does not match this resource action");
+    expect(executedCalls).toHaveLength(0);
+
+    // Retry without twoFactorApprovalId (matching-prior-approval path) -> opens a fresh challenge for connB, does NOT consume connA's approval.
+    const toctouImplicit = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        args: defaultCommitArgs,
+        sessionToken: aliceToken,
+      }),
+    );
+    expect(toctouImplicit.challengeId).not.toBe(challengeDefaultA.challengeId);
+    expect(toctouImplicit.connectionId).toEqual(Option.some(fullConnB));
+    expect(executedCalls).toHaveLength(0);
+
+    // Positive check: connA's approval is still intact and executes once cleanly when targeting connA.
+    const allowedDefaultA = await t.action(fns.connectors.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      connector: "github.primary",
+      args: defaultCommitArgs,
+      twoFactorApprovalId: challengeDefaultA.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(allowedDefaultA.status).toBe("answered");
+    expect(executedCalls).toHaveLength(1);
+    expect(Option.map(Array.head(executedCalls), (call) => call.args["connection"])).toEqual(Option.some(connA));
+
+    // 4. Explicit connection swap via connectors:on and connectors:call.
+    const explicitCommitArgs = { id: "acme/api", ...COMMIT_ARGS, title: "Explicit swap commit" };
+    const challengeExplicitA = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        connector: "github.primary",
+        args: explicitCommitArgs,
+        sessionToken: aliceToken,
+      }),
+    );
+    expect(challengeExplicitA.connectionId).toEqual(Option.some(fullConnA));
+    await approveAsAlice(challengeExplicitA.challengeId);
+
+    const swapOnRefused = await t.action(fns.connectors.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      connector: "github.secondary",
+      args: explicitCommitArgs,
+      twoFactorApprovalId: challengeExplicitA.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(swapOnRefused).reason).toContain("does not match this resource action");
+    expect(executedCalls).toHaveLength(1);
+
+    const swapCallRefused = await t.action(fns.connectors.call, {
+      connection: fullConnB,
+      module: "repositories",
+      function: "commitSource",
+      args: explicitCommitArgs,
+      twoFactorApprovalId: challengeExplicitA.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(swapCallRefused).reason).toContain("does not match this resource action");
+    expect(executedCalls).toHaveLength(1);
+
+    const swapCallImplicit = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.call, {
+        connection: fullConnB,
+        module: "repositories",
+        function: "commitSource",
+        args: explicitCommitArgs,
+        sessionToken: aliceToken,
+      }),
+    );
+    expect(swapCallImplicit.challengeId).not.toBe(challengeExplicitA.challengeId);
+    expect(swapCallImplicit.connectionId).toEqual(Option.some(fullConnB));
+    expect(executedCalls).toHaveLength(1);
+
+    // Retrying connectors:call on the SAME resolved connection (fullConnA) consumes the approval and executes once.
+    const allowedCallA = await t.action(fns.connectors.call, {
+      connection: fullConnA,
+      module: "repositories",
+      function: "commitSource",
+      args: explicitCommitArgs,
+      twoFactorApprovalId: challengeExplicitA.challengeId,
+      sessionToken: aliceToken,
+    });
+    expect(allowedCallA).toEqual({ status: "committed", id: "acme/api" });
+    expect(executedCalls).toHaveLength(2);
+    expect(Option.map(Array.last(executedCalls), (call) => call.args["connection"])).toEqual(Option.some(connA));
+
+    // 5. Legacy / missing connectionId fail-closed check (both legacy fingerprint and matching fingerprint lacking connectionId).
+    const legacyCommitArgs = { id: "acme/api", ...COMMIT_ARGS, title: "Legacy missing connectionId commit" };
+    const legacyArgsHash = await hashActionArgs(legacyCommitArgs);
+    const matchingFpWithConnA = twoFactorFingerprint({
+      actor: "human",
+      requestedBy: "account:acct-alice",
+      provider: "git-host",
+      resourceType: "repository",
+      module: "repositories",
+      connectorMount: "github",
+      maybeConnectionId: Option.some(fullConnA),
+      instance: "acme/api",
+      permission: "write-source",
+      functionName: "commitSource",
+      maybeWorkflow: Option.none(),
+      maybeStep: Option.none(),
+      maybeRun: Option.none(),
+      argsHash: legacyArgsHash,
+    });
+    const futureExpiry = Date.now() + 600_000;
+    await t.run(async ({ db }) => {
+      await db.insert("twoFactorChallenges", {
+        organization: ORGANIZATION,
+        challengeId: "tfa_legacy_no_conn_fp",
+        challengeNonce: "legacy-nonce-1",
+        fingerprint: JSON.stringify([
+          "human",
+          "account:acct-alice",
+          "git-host",
+          "repository",
+          "repositories",
+          "github",
+          "acme/api",
+          "write-source",
+          "commitSource",
+          "",
+          "",
+          "",
+          legacyArgsHash,
+        ]),
+        argsHash: legacyArgsHash,
+        actor: "human",
+        requestedBy: "account:acct-alice",
+        provider: "git-host",
+        resourceType: "repository",
+        module: "repositories",
+        connectorMount: "github",
+        instance: "acme/api",
+        permission: "write-source",
+        functionName: "commitSource",
+        status: "approved",
+        createdAt: Date.now(),
+        expiresAt: futureExpiry,
+      });
+      await db.insert("twoFactorChallenges", {
+        organization: ORGANIZATION,
+        challengeId: "tfa_legacy_no_conn_same_fp",
+        challengeNonce: "legacy-nonce-2",
+        fingerprint: matchingFpWithConnA,
+        argsHash: legacyArgsHash,
+        actor: "human",
+        requestedBy: "account:acct-alice",
+        provider: "git-host",
+        resourceType: "repository",
+        module: "repositories",
+        connectorMount: "github",
+        instance: "acme/api",
+        permission: "write-source",
+        functionName: "commitSource",
+        status: "approved",
+        createdAt: Date.now(),
+        expiresAt: futureExpiry,
+      });
+    });
+
+    const legacyExplicitRefused = await t.action(fns.connectors.on, {
+      provider: "git-host",
+      resource: "repository",
+      action: "commitSource",
+      connector: "github.primary",
+      args: legacyCommitArgs,
+      twoFactorApprovalId: "tfa_legacy_no_conn_same_fp",
+      sessionToken: aliceToken,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(legacyExplicitRefused).reason).toContain("does not match this resource action");
+    expect(executedCalls).toHaveLength(2);
+
+    const legacyImplicitBlocked = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.connectors.on, {
+        provider: "git-host",
+        resource: "repository",
+        action: "commitSource",
+        connector: "github.primary",
+        args: legacyCommitArgs,
+        sessionToken: aliceToken,
+      }),
+    );
+    expect(legacyImplicitBlocked.challengeId).not.toBe("tfa_legacy_no_conn_same_fp");
+    expect(legacyImplicitBlocked.challengeId).not.toBe("tfa_legacy_no_conn_fp");
+    expect(legacyImplicitBlocked.connectionId).toEqual(Option.some(fullConnA));
+    expect(executedCalls).toHaveLength(2);
+
+    // 6. Mid-flight connectionId tamper on pending row fails _commitApprove via webAuthnChallenge binding.
+    const tamperFetched = await t.query(fns.twoFactor.getChallenge, {
+      challengeId: legacyImplicitBlocked.challengeId,
+      sessionToken: aliceToken,
+    });
+    if (tamperFetched.status !== "found") throw new Error("Expected tamper challenge to be found");
+    await t.run(async ({ db }) => {
+      const maybeRow = Option.fromNullOr(
+        await db
+          .query("twoFactorChallenges")
+          .withIndex("by_org_challenge", (q) => q.eq("organization", ORGANIZATION).eq("challengeId", legacyImplicitBlocked.challengeId))
+          .first(),
+      );
+      if (Option.isSome(maybeRow)) {
+        await db.patch(maybeRow.value._id, { connectionId: fullConnB });
+      }
+    });
+    await expect(
+      t.mutation(fns.twoFactor._commitApprove, {
+        challengeId: legacyImplicitBlocked.challengeId,
+        sessionToken: aliceToken,
+        expectedChallengeNonce: tamperFetched.challenge.challengeNonce,
+        expectedArgsHash: tamperFetched.challenge.argsHash,
+        expectedWebAuthnChallenge: tamperFetched.challenge.webAuthnChallenge,
+        verificationMethod: "passkey",
+        verificationCredentialId: alicePasskey.credentialId,
+        verificationProof: "{}",
+      }),
+    ).rejects.toThrow(/TwoFactorVerificationFailed/);
+
+    // 7. Workflow (workflows:callResource) binds resolved connectionId and rejects consuming approval after binding changes.
+    const workflowCommitArgs = { ...COMMIT_ARGS, title: "Workflow connection binding commit" };
+    const workflowChallengeA = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.workflows.callResource, {
+        workflow: "review",
+        step: "write",
+        run: "r1",
+        resource: "code",
+        module: "repositories",
+        function: "commitSource",
+        args: workflowCommitArgs,
+      }),
+    );
+    expect(workflowChallengeA.connectionId).toEqual(Option.some(fullConnA));
+    const workflowFetchedA = await t.query(fns.twoFactor.getChallenge, {
+      challengeId: workflowChallengeA.challengeId,
+      sessionToken: ownerToken,
+    });
+    if (workflowFetchedA.status !== "found") throw new Error("Expected workflow challenge to be found");
+    expect(Option.fromUndefinedOr(workflowFetchedA.challenge.connectionId)).toEqual(Option.some(fullConnA));
+    const ownerWorkflowAssertion = await signTestWebAuthnAssertion({
+      ...SIGN_ASSERTION_DEFAULTS,
+      passkey: ownerPasskey,
+      challenge: workflowFetchedA.challenge.webAuthnChallenge,
+    });
+    await t.action(fns.twoFactor.approve, {
+      challengeId: workflowChallengeA.challengeId,
+      verification: { method: "passkey", assertion: ownerWorkflowAssertion },
+      sessionToken: ownerToken,
+    });
+
+    // Rebind workflow resource from connA to connB.
+    await t.run(async ({ db }) => {
+      const bindings = await db.query("resourceBindings").withIndex("by_creation_time").take(32);
+      for (const row of bindings) {
+        if (row.workflow === "review" && row.resource === "code") {
+          await db.patch(row._id, { connection: fullConnB });
+        }
+      }
+    });
+
+    const workflowSwapExplicit = await t.action(fns.workflows.callResource, {
+      workflow: "review",
+      step: "write",
+      run: "r1",
+      resource: "code",
+      module: "repositories",
+      function: "commitSource",
+      args: workflowCommitArgs,
+      twoFactorApprovalId: workflowChallengeA.challengeId,
+    });
+    expect(Schema.decodeUnknownSync(RefusedSchema)(workflowSwapExplicit).reason).toContain("does not match this resource action");
+    expect(executedCalls).toHaveLength(2);
+
+    const workflowSwapImplicit = Schema.decodeUnknownSync(TwoFactorRequiredSchema)(
+      await t.action(fns.workflows.callResource, {
+        workflow: "review",
+        step: "write",
+        run: "r1",
+        resource: "code",
+        module: "repositories",
+        function: "commitSource",
+        args: workflowCommitArgs,
+      }),
+    );
+    expect(workflowSwapImplicit.challengeId).not.toBe(workflowChallengeA.challengeId);
+    expect(workflowSwapImplicit.connectionId).toEqual(Option.some(fullConnB));
+    expect(executedCalls).toHaveLength(2);
   });
 });

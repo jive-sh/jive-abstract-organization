@@ -104,14 +104,15 @@ export const hasAgentTwoFactorRuleForModule = (policy: TwoFactorPolicy, module: 
     return Option.isNone(rule.maybeFunctions) || rule.maybeFunctions.value.includes(functionName);
   });
 
-/** Deterministic fingerprint binding a 2FA challenge/approval to one caller, action, target, step, args, and run. */
-export const twoFactorFingerprint = (input: {
+/** Input for deterministic 2FA challenge/approval fingerprinting. */
+export interface TwoFactorFingerprintInput {
   readonly actor: TwoFactorActor;
   readonly requestedBy: string;
   readonly provider: string;
   readonly resourceType: string;
   readonly module: string;
   readonly connectorMount: string;
+  readonly maybeConnectionId: Option.Option<string>;
   readonly instance: string;
   readonly permission: string;
   readonly functionName: string;
@@ -119,7 +120,10 @@ export const twoFactorFingerprint = (input: {
   readonly maybeStep: Option.Option<string>;
   readonly maybeRun: Option.Option<string>;
   readonly argsHash: string;
-}): string =>
+}
+
+/** Deterministic fingerprint binding a 2FA challenge/approval to one caller, action, connection, target, step, args, and run. */
+export const twoFactorFingerprint = (input: TwoFactorFingerprintInput): string =>
   JSON.stringify([
     input.actor,
     input.requestedBy,
@@ -127,6 +131,10 @@ export const twoFactorFingerprint = (input: {
     input.resourceType,
     input.module,
     input.connectorMount,
+    Option.match(input.maybeConnectionId, {
+      onNone: () => ["none"],
+      onSome: (connectionId) => ["some", connectionId],
+    }),
     input.instance.toLowerCase(),
     input.permission,
     input.functionName,

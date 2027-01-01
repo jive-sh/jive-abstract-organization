@@ -296,6 +296,7 @@ export const onFunction = (
           resourceType: resource,
           module,
           connectorMount: connector.mount,
+          maybeConnectionId: Option.some(connectionId),
           instance: authzDecision.resolvedInstance,
           maybePermission: permissionForSchemaAction(maybeType.value, name),
           functionName: name,

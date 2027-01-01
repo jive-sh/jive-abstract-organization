@@ -174,6 +174,12 @@ const summarizeRule = (rule: ResourceTwoFactorRule): TwoFactorRuleSummary => ({
   ...Record.getSomes({ description: rule.maybeDescription }),
 });
 
+const connectionIdsMatch = (maybeStoredConnectionId: Option.Option<string>, maybeRequestedConnectionId: Option.Option<string>): boolean =>
+  Option.match(maybeRequestedConnectionId, {
+    onNone: () => Option.isNone(maybeStoredConnectionId),
+    onSome: (requested) => Option.contains(maybeStoredConnectionId, requested),
+  });
+
 const computeBoundChallengeForRow = async (row: TwoFactorChallengeRow, challengeNonce: string, approverAccountId: string): Promise<string> =>
   await computeBoundWebAuthnChallenge({
     organization: row.organization,
@@ -185,6 +191,7 @@ const computeBoundChallengeForRow = async (row: TwoFactorChallengeRow, challenge
     provider: row.provider,
     resourceType: row.resourceType,
     connectorMount: row.connectorMount,
+    maybeConnectionId: Option.fromUndefinedOr(row.connectionId),
     instance: row.instance,
     permission: row.permission,
     functionName: row.functionName,
@@ -237,6 +244,7 @@ const summarizeChallenge = async (
     resourceTypeLabel,
     targetLabel,
     ...Record.getSomes({
+      connectionId: Option.fromUndefinedOr(row.connectionId),
       deviceId: Option.fromUndefinedOr(row.deviceId),
       deviceName: Option.fromUndefinedOr(row.deviceName),
       workflow: Option.fromUndefinedOr(row.workflow),
@@ -722,6 +730,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
         resourceType: v.string(),
         module: v.string(),
         connectorMount: v.string(),
+        connectionId: v.optional(v.string()),
         instance: v.string(),
         permission: v.string(),
         functionName: v.string(),
@@ -755,6 +764,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
       ),
       handler: async (ctx, args) => {
         const now = Date.now();
+        const maybeConnectionId = Option.fromUndefinedOr(args.connectionId);
         const maybeDeviceId = Option.fromUndefinedOr(args.deviceId);
         const maybeTrimmedDeviceName = Option.map(Option.fromUndefinedOr(args.deviceName), (s) => s.trim());
         const maybeDeviceName = Option.filter(maybeTrimmedDeviceName, (s) => s.length > 0);
@@ -776,6 +786,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
         const computeSelfWebAuthnChallenge = async (pending: {
           readonly challengeId: string;
           readonly challengeNonce: string;
+          readonly maybeConnectionId: Option.Option<string>;
           readonly maybeStep: Option.Option<string>;
           readonly argsHash: string;
           readonly expiresAt: number;
@@ -793,6 +804,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
             provider: args.provider,
             resourceType: args.resourceType,
             connectorMount: args.connectorMount,
+            maybeConnectionId: pending.maybeConnectionId,
             instance: args.instance,
             permission: args.permission,
             functionName: args.functionName,
@@ -809,6 +821,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
           resourceType: args.resourceType,
           module: args.module,
           connectorMount: args.connectorMount,
+          maybeConnectionId,
           instance: args.instance,
           permission: args.permission,
           functionName: args.functionName,
@@ -829,7 +842,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
             return { status: "invalid_approval" as const, reason: `2FA approval ${maybeApprovalId.value} was not found.` };
           }
           const explicit = maybeExplicit.value;
-          if (explicit.fingerprint !== fingerprint) {
+          if (explicit.fingerprint !== fingerprint || !connectionIdsMatch(Option.fromUndefinedOr(explicit.connectionId), maybeConnectionId)) {
             return { status: "invalid_approval" as const, reason: `2FA approval ${explicit.challengeId} does not match this resource action.` };
           }
           if (explicit.status === "denied") {
@@ -850,6 +863,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
             const maybeWebAuthnChallenge = await computeSelfWebAuthnChallenge({
               challengeId: explicit.challengeId,
               challengeNonce,
+              maybeConnectionId: Option.fromUndefinedOr(explicit.connectionId),
               maybeStep: Option.fromUndefinedOr(explicit.step),
               argsHash: Option.getOrElse(Option.fromUndefinedOr(explicit.argsHash), () => args.argsHash),
               expiresAt: explicit.expiresAt,
@@ -876,7 +890,10 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
             await ctx.db.patch(row._id, { status: "expired" });
           }
         }
-        const maybeApproved = Array.findFirst(approvedRows, (row) => row.expiresAt > now);
+        const maybeApproved = Array.findFirst(
+          approvedRows,
+          (row) => row.expiresAt > now && connectionIdsMatch(Option.fromUndefinedOr(row.connectionId), maybeConnectionId),
+        );
         if (Option.isSome(maybeApproved)) {
           await ctx.db.patch(maybeApproved.value._id, { status: "consumed", consumedAt: now });
           return { status: "approved" as const, challengeId: maybeApproved.value.challengeId };
@@ -892,13 +909,17 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
             await ctx.db.patch(row._id, { status: "expired" });
           }
         }
-        const maybePending = Array.findFirst(pendingRows, (row) => row.expiresAt > now);
+        const maybePending = Array.findFirst(
+          pendingRows,
+          (row) => row.expiresAt > now && connectionIdsMatch(Option.fromUndefinedOr(row.connectionId), maybeConnectionId),
+        );
         if (Option.isSome(maybePending)) {
           const pending = maybePending.value;
           const challengeNonce = await ensurePendingNonce(pending);
           const maybeWebAuthnChallenge = await computeSelfWebAuthnChallenge({
             challengeId: pending.challengeId,
             challengeNonce,
+            maybeConnectionId: Option.fromUndefinedOr(pending.connectionId),
             maybeStep: Option.fromUndefinedOr(pending.step),
             argsHash: Option.getOrElse(Option.fromUndefinedOr(pending.argsHash), () => args.argsHash),
             expiresAt: pending.expiresAt,
@@ -920,6 +941,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
           .order("desc")
           .take(MAX_FINGERPRINT_MATCHES);
         const maybeRecentDenied = Array.findFirst(deniedRows, (row) => {
+          if (!connectionIdsMatch(Option.fromUndefinedOr(row.connectionId), maybeConnectionId)) return false;
           const decidedAt = Option.getOrElse(Option.fromUndefinedOr(row.decidedAt), () => row.createdAt);
           return decidedAt + denialCooldownMs > now || row.expiresAt > now;
         });
@@ -949,6 +971,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
           resourceTypeLabel: args.resourceTypeLabel,
           targetLabel: args.targetLabel,
           ...Record.getSomes({
+            connectionId: maybeConnectionId,
             deviceId: maybeDeviceId,
             deviceName: maybeDeviceName,
             workflow: maybeWorkflow,
@@ -963,6 +986,7 @@ export const twoFactorFunctions = (input: TwoFactorFunctionsInput) => {
         const maybeWebAuthnChallenge = await computeSelfWebAuthnChallenge({
           challengeId,
           challengeNonce: freshNonce,
+          maybeConnectionId,
           maybeStep,
           argsHash: args.argsHash,
           expiresAt,

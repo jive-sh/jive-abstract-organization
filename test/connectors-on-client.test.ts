@@ -469,6 +469,7 @@ describe("typed connectors:on client contract and codecs", () => {
       provider: "git-host",
       resourceType: "repository",
       connectorMount: "github",
+      connectionId: Option.none(),
       instance: "acme/api",
       permission: "write-source",
       functionName: "commitSource",
@@ -481,6 +482,33 @@ describe("typed connectors:on client contract and codecs", () => {
       expiresAt: 1_900_000_000_000,
       description: Option.none(),
       connection,
+    });
+    expect(
+      Schema.decodeUnknownSync(OnResultSchema)({
+        status: "two_factor_required",
+        challengeId: "tfa_2",
+        challengeNonce: "nonce-2",
+        argsHash: "hash-2",
+        reason: "2FA required",
+        actor: "human",
+        provider: "git-host",
+        resourceType: "repository",
+        connectorMount: "github",
+        connectionId: "github:gh-1",
+        instance: "acme/api",
+        permission: "write-source",
+        functionName: "commitSource",
+        changeSummary: "Commit source",
+        actionLabel: "Commit source",
+        resourceTypeLabel: "Repository",
+        targetLabel: "acme/api",
+        expiresAt: 1_900_000_000_000,
+        connection,
+      }),
+    ).toMatchObject({
+      status: "two_factor_required",
+      challengeId: "tfa_2",
+      connectionId: Option.some("github:gh-1"),
     });
 
     expect(() => Schema.decodeUnknownSync(OnResultSchema)({ status: "unknown" })).toThrow();
@@ -734,6 +762,7 @@ describe("typed connectors:on client against a convex-test organization", () => 
     expect(gated.provider).toBe("git-host");
     expect(gated.resourceType).toBe("repository");
     expect(gated.connectorMount).toBe("github");
+    expect(gated.connectionId).toEqual(Option.some("github:gh-1"));
     expect(gated.instance).toBe("acme/api");
     expect(gated.permission).toBe("write-source");
     expect(gated.functionName).toBe("commitSource");

@@ -1,4 +1,4 @@
-import { Option, Predicate } from "effect";
+import { Option, Predicate, Record } from "effect";
 import type { TwoFactorActor } from "../../src/shared/organization-declaration";
 import { sha256Hex } from "../session-sync/crypto";
 import { toBase64Url } from "./webauthn";
@@ -83,6 +83,7 @@ export interface BoundWebAuthnChallengeInput {
   readonly provider: string;
   readonly resourceType: string;
   readonly connectorMount: string;
+  readonly maybeConnectionId: Option.Option<string>;
   readonly instance: string;
   readonly permission: string;
   readonly functionName: string;
@@ -93,8 +94,8 @@ export interface BoundWebAuthnChallengeInput {
 
 /**
  * Derives the cryptographic WebAuthn challenge (`base64url(SHA-256("jive-2fa-v1:" + canonicalJson(...)))`) binding
- * organization, challenge identity and nonce, caller, approving account, action, target resource, step, exact args
- * digest, and expiry.
+ * organization, challenge identity and nonce, caller, approving account, action, resolved connection, target resource,
+ * step, exact args digest, and expiry.
  */
 export const computeBoundWebAuthnChallenge = async (input: BoundWebAuthnChallengeInput): Promise<string> => {
   const payload = canonicalJson({
@@ -107,6 +108,7 @@ export const computeBoundWebAuthnChallenge = async (input: BoundWebAuthnChalleng
     provider: input.provider,
     resourceType: input.resourceType,
     connectorMount: input.connectorMount,
+    ...Record.getSomes({ connectionId: input.maybeConnectionId }),
     instance: input.instance,
     permission: input.permission,
     functionName: input.functionName,
