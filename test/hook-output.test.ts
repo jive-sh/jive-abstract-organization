@@ -14,6 +14,7 @@ import { PackageJsonSchema } from "../src/deploy/manifest";
  */
 const scratch = resolve(import.meta.dir, "../.home/hook-output-test");
 const withPlanManifest = resolve(scratch, "with-plan-manifest");
+const withUrlManifest = resolve(scratch, "with-url-manifest");
 const withLegacyManifest = resolve(scratch, "with-legacy-manifest");
 const withLegacyNoPrManifest = resolve(scratch, "with-legacy-no-pr-manifest");
 const withConnector = resolve(scratch, "with-connector");
@@ -86,7 +87,15 @@ const decodeUnifiedDeployPlan = Schema.decodeUnknownSync(Schema.fromJsonString(U
 
 beforeAll(() => {
   rmSync(scratch, { recursive: true, force: true });
-  for (const directory of [withPlanManifest, withLegacyManifest, withLegacyNoPrManifest, withConnector, withoutOrganization, withoutManifest]) {
+  for (const directory of [
+    withPlanManifest,
+    withUrlManifest,
+    withLegacyManifest,
+    withLegacyNoPrManifest,
+    withConnector,
+    withoutOrganization,
+    withoutManifest,
+  ]) {
     mkdirSync(directory, { recursive: true });
   }
   writeFileSync(
@@ -95,6 +104,14 @@ beforeAll(() => {
       ...basePackageFields,
       scripts: PLAN_SCRIPTS,
       jive: { organization: { name: "acme" } },
+    }),
+  );
+  writeFileSync(
+    resolve(withUrlManifest, "package.json"),
+    JSON.stringify({
+      ...basePackageFields,
+      scripts: PLAN_SCRIPTS,
+      jive: { organization: { name: "acme", url: "https://manifest-acme.convex.cloud" } },
     }),
   );
   writeFileSync(
@@ -290,6 +307,63 @@ test("get-config fails cleanly on migrated manifests without jive.cicd and on in
   expect(invalid.exitCode).not.toBe(0);
   expect(invalid.stdout).toBe("");
   expect(invalid.stderr).toContain("organization");
+});
+
+test("unified deploy-plan resolves JIVE_ORGANIZATION_URL and jive.organization.url directly without OIDC or Jive's server", async () => {
+  const fromEnv = await runHook({
+    hook: "deploy-plan",
+    cwd: withPlanManifest,
+    env: {
+      JIVE_PIPELINE_CONTEXT: JSON.stringify(MAIN_COMMIT_CONTEXT),
+      JIVE_ORGANIZATION_URL: "https://direct-acme.convex.cloud/",
+    },
+  });
+  expect(fromEnv.exitCode).toBe(0);
+  expect(decodeUnifiedDeployPlan(fromEnv.stdout)).toEqual({
+    tasks: [{ name: "Deploy to Production", environment: "Production", url: "https://direct-acme.convex.cloud", runsOn: "ubuntu-latest", requiredSecrets: [] }],
+    ordering: "sequential",
+  });
+
+  const fromManifest = await runHook({
+    hook: "deploy-plan",
+    cwd: withUrlManifest,
+    env: { JIVE_PIPELINE_CONTEXT: JSON.stringify(MAIN_COMMIT_CONTEXT) },
+  });
+  expect(fromManifest.exitCode).toBe(0);
+  expect(decodeUnifiedDeployPlan(fromManifest.stdout)).toEqual({
+    tasks: [
+      { name: "Deploy to Production", environment: "Production", url: "https://manifest-acme.convex.cloud", runsOn: "ubuntu-latest", requiredSecrets: [] },
+    ],
+    ordering: "sequential",
+  });
+});
+
+test("deploy fails fast on conflicting explicit keys or explicit keys in JIVE_KEYLESS_DEPLOY_ONLY mode", async () => {
+  const conflicting = await runHook({
+    hook: "deploy",
+    cwd: withPlanManifest,
+    env: {
+      ...DEPLOY_JOB,
+      CONVEX_DEPLOY_KEY: "prod:acme|key",
+      CONVEX_SELF_HOSTED_ADMIN_KEY: "admin-key",
+    },
+  });
+  expect(conflicting.exitCode).not.toBe(0);
+  expect(conflicting.stdout).toBe("");
+  expect(conflicting.stderr).toContain("Both CONVEX_DEPLOY_KEY and CONVEX_SELF_HOSTED_ADMIN_KEY are set");
+
+  const forbidden = await runHook({
+    hook: "deploy",
+    cwd: withPlanManifest,
+    env: {
+      ...DEPLOY_JOB,
+      JIVE_KEYLESS_DEPLOY_ONLY: "true",
+      CONVEX_DEPLOY_KEY: "prod:acme|key",
+    },
+  });
+  expect(forbidden.exitCode).not.toBe(0);
+  expect(forbidden.stdout).toBe("");
+  expect(forbidden.stderr).toContain("JIVE_KEYLESS_DEPLOY_ONLY forbids CONVEX_DEPLOY_KEY");
 });
 
 test("deploy's failure outside GitHub Actions is on stderr", async () => {

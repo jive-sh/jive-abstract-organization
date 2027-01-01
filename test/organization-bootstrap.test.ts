@@ -197,12 +197,45 @@ else process.exit(5)
         { ...initial, app: "existing" },
         { ...initial, table: "existingTable" },
         { ...initial, variables: ["ORGANIZATION_GITHUB_OWNER_LOGIN"] },
+        { ...initial, variables: ["ORGANIZATION_DEPLOY_KEY"] },
       ]) {
         yield* writeState(occupied);
         const before = yield* readState();
         expect(String(yield* Effect.flip(bootstrap()))).toMatch(/different Convex deployment|already contains/);
         expect(yield* readState()).toEqual(before);
       }
+
+      yield* writeState(initial);
+      expect(
+        String(
+          yield* Effect.flip(
+            bootstrapOrganization({
+              abstractDirectory: fixture,
+              organization,
+              target: { hosting: "selfHosted", url: backend.url.origin, adminKey: Redacted.make(adminKey) },
+              base: { PATH: `${fixture}:${Option.getOrThrow(Option.fromUndefinedOr(process.env["PATH"]))}`, HOME: fixture },
+              maybeOrganizationDeployKey: Option.some(Redacted.make(key)),
+              maybeSourceRepositoryId: Option.some("not-a-number"),
+              maybeGithubOwnerId: Option.some("1001"),
+            }),
+          ),
+        ),
+      ).toContain("ORGANIZATION_SOURCE_REPOSITORY_ID");
+      expect(
+        String(
+          yield* Effect.flip(
+            bootstrapOrganization({
+              abstractDirectory: fixture,
+              organization,
+              target: { hosting: "selfHosted", url: backend.url.origin, adminKey: Redacted.make(adminKey) },
+              base: { PATH: `${fixture}:${Option.getOrThrow(Option.fromUndefinedOr(process.env["PATH"]))}`, HOME: fixture },
+              maybeOrganizationDeployKey: Option.some(Redacted.make(key)),
+              maybeSourceRepositoryId: Option.some("42"),
+              maybeGithubOwnerId: Option.some("bad-owner"),
+            }),
+          ),
+        ),
+      ).toContain("ORGANIZATION_GITHUB_OWNER_ID");
 
       yield* writeState({ ...initial, failPush: true });
       const failed = yield* Effect.flip(bootstrap());
@@ -213,10 +246,24 @@ else process.exit(5)
       expect(afterFailure.pushes).toBe(0);
 
       yield* writeState({ ...initial, variables: afterFailure.variables });
-      expect(yield* bootstrap()).toBe("bootstrapped");
+      expect(
+        yield* bootstrapOrganization({
+          abstractDirectory: fixture,
+          organization,
+          target: { hosting: "selfHosted", url: backend.url.origin, adminKey: Redacted.make(adminKey) },
+          base: { PATH: `${fixture}:${Option.getOrThrow(Option.fromUndefinedOr(process.env["PATH"]))}`, HOME: fixture },
+          maybeOrganizationDeployKey: Option.some(Redacted.make(key)),
+          maybeSourceRepositoryId: Option.some("42"),
+          maybeGithubOwnerId: Option.some("1001"),
+        }),
+      ).toBe("bootstrapped");
       expect(yield* bootstrap()).toBe("already-bootstrapped");
       expect(String(yield* Effect.flip(bootstrap("different-org")))).toMatch(/already contains/);
-      expect(yield* readState()).toMatchObject({ app: organization, variables: afterFailure.variables, pushes: 1 });
+      expect(yield* readState()).toMatchObject({
+        app: organization,
+        variables: ["CONNECTION_KEY", "ORGANIZATION_DEPLOY_KEY", "ORGANIZATION_GITHUB_OWNER_ID", "ORGANIZATION_SOURCE_REPOSITORY_ID"],
+        pushes: 1,
+      });
     }).pipe(Effect.scoped, Effect.provide(BunServices.layer)),
   );
 }, 20_000);

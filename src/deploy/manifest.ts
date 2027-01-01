@@ -28,12 +28,14 @@ const listOf = <Item extends Schema.Constraint>(item: Item) => Schema.Array(item
 
 /**
  * The `jive.organization` block of an organization package's `package.json`: `name`, the Jive organization whose
- * Convex server the package deploys, plus optional named resources, workflow bindings, and pipeline-variable connector
- * wiring. Whether that server is managed by Jive or self-hosted is the organization's choice, recorded on
- * `@jive-sh/server` when the organization was created, never in the manifest.
+ * Convex server the package deploys, optional `url` (the Convex server's origin, also configurable via
+ * `JIVE_ORGANIZATION_URL` or `CONVEX_SELF_HOSTED_URL` so CI reaches the organization server directly without
+ * contacting `@jive-sh/server`), plus optional named resources, workflow bindings, and pipeline-variable connector
+ * wiring.
  */
 export const OrganizationSchema = Schema.Struct({
   name: Schema.NonEmptyString,
+  url: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
   namedResources: listOf(NamedResource),
   resources: listOf(ManifestBinding),
   connect: listOf(ConnectFromVariable),

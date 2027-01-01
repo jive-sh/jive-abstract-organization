@@ -2,7 +2,12 @@ import { afterAll, expect, test } from "bun:test";
 import { Effect, Option, Result, Schema, pipe } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { GitHubActionsIdTokenRequester } from "../src/deploy/github-actions-id-token";
-import { JiveServerOrganizationDirectory } from "../src/deploy/organization-directory";
+import {
+  DirectOrganizationDirectory,
+  type IOrganizationDirectory,
+  JiveServerOrganizationDirectory,
+  resolveDirectOrganizationUrl,
+} from "../src/deploy/organization-directory";
 
 const decodeRequest = Schema.decodeUnknownSync(Schema.Struct({ path: Schema.String, args: Schema.Unknown, format: Schema.String }));
 const requests: Array<ReturnType<typeof decodeRequest> & { readonly maybeAuthorization: Option.Option<string> }> = [];
@@ -85,4 +90,113 @@ test("the job's ID token is asked for the audience the caller names", async () =
   );
   expect(audiences.slice(-1)).toEqual(["jive-organization:acme"]);
   expect(String(token)).not.toContain("job-secret");
+});
+
+test("DirectOrganizationDirectory resolves JIVE_ORGANIZATION_URL > jive.organization.url > CONVEX_SELF_HOSTED_URL without calling fallback", async () => {
+  let fallbackCalls = 0;
+  const fallback: IOrganizationDirectory = {
+    *convexServerUrl() {
+      fallbackCalls += 1;
+      return "https://fallback.convex.cloud";
+    },
+  };
+
+  const fromEnv = await Effect.runPromise(
+    Effect.gen(() =>
+      new DirectOrganizationDirectory({
+        maybeEnvUrl: Option.some("https://from-env.convex.cloud/"),
+        maybeManifestUrl: Option.some("https://from-manifest.convex.cloud"),
+        maybeSelfHostedUrl: Option.some("https://from-self-hosted.example"),
+        maybeFallback: Option.some(fallback),
+      }).convexServerUrl("acme"),
+    ),
+  );
+  expect(fromEnv).toBe("https://from-env.convex.cloud");
+
+  const fromManifest = await Effect.runPromise(
+    Effect.gen(() =>
+      new DirectOrganizationDirectory({
+        maybeEnvUrl: Option.some("   "),
+        maybeManifestUrl: Option.some("https://from-manifest.convex.cloud"),
+        maybeSelfHostedUrl: Option.some("https://from-self-hosted.example"),
+        maybeFallback: Option.some(fallback),
+      }).convexServerUrl("acme"),
+    ),
+  );
+  expect(fromManifest).toBe("https://from-manifest.convex.cloud");
+
+  const fromSelfHosted = await Effect.runPromise(
+    Effect.gen(() =>
+      new DirectOrganizationDirectory({
+        maybeEnvUrl: Option.none(),
+        maybeManifestUrl: Option.none(),
+        maybeSelfHostedUrl: Option.some("http://127.0.0.1:3210"),
+        maybeFallback: Option.some(fallback),
+      }).convexServerUrl("acme"),
+    ),
+  );
+  expect(fromSelfHosted).toBe("http://127.0.0.1:3210");
+  expect(fallbackCalls).toBe(0);
+
+  const viaFallback = await Effect.runPromise(
+    Effect.gen(() =>
+      new DirectOrganizationDirectory({
+        maybeEnvUrl: Option.none(),
+        maybeManifestUrl: Option.none(),
+        maybeSelfHostedUrl: Option.none(),
+        maybeFallback: Option.some(fallback),
+      }).convexServerUrl("acme"),
+    ),
+  );
+  expect(viaFallback).toBe("https://fallback.convex.cloud");
+  expect(fallbackCalls).toBe(1);
+});
+
+test("DirectOrganizationDirectory fails closed on malformed direct URLs without invoking fallback, and guides when unconfigured", async () => {
+  let fallbackCalls = 0;
+  const fallback: IOrganizationDirectory = {
+    *convexServerUrl() {
+      fallbackCalls += 1;
+      return "https://fallback.convex.cloud";
+    },
+  };
+  for (const badUrl of [
+    "http://remote.example",
+    "https://user:pass@acme.convex.cloud",
+    "https://acme.convex.cloud/extra",
+    "https://acme.convex.cloud?a=1",
+    "not-a-url",
+  ]) {
+    const direct = resolveDirectOrganizationUrl({ maybeEnvUrl: Option.some(badUrl), maybeManifestUrl: Option.none(), maybeSelfHostedUrl: Option.none() });
+    expect(Result.isFailure(direct)).toBe(true);
+    const outcome = await Effect.runPromise(
+      Effect.result(
+        Effect.gen(() =>
+          new DirectOrganizationDirectory({
+            maybeEnvUrl: Option.some(badUrl),
+            maybeManifestUrl: Option.none(),
+            maybeSelfHostedUrl: Option.none(),
+            maybeFallback: Option.some(fallback),
+          }).convexServerUrl("acme"),
+        ),
+      ),
+    );
+    expect(Result.isFailure(outcome)).toBe(true);
+  }
+  expect(fallbackCalls).toBe(0);
+
+  const unconfigured = await Effect.runPromise(
+    Effect.result(
+      Effect.gen(() =>
+        new DirectOrganizationDirectory({
+          maybeEnvUrl: Option.none(),
+          maybeManifestUrl: Option.none(),
+          maybeSelfHostedUrl: Option.none(),
+          maybeFallback: Option.none(),
+        }).convexServerUrl("acme"),
+      ),
+    ),
+  );
+  expect(Result.isFailure(unconfigured)).toBe(true);
+  expect(Result.isFailure(unconfigured) ? unconfigured.failure.message : "").toContain("JIVE_ORGANIZATION_URL");
 });
