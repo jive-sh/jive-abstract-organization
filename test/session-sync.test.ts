@@ -461,6 +461,7 @@ describe("Phase 1 dual-accept push-synced sessions and local authorization", () 
       task: makeFunctionReference<"query">("fakeWorkflows:task"),
       maybeCallResource: Option.none(),
       maybeWithdrawTask: Option.none(),
+      maybeTaskStatus: Option.none(),
       maybeWaiting: Option.none(),
       maybeReportModels: Option.none(),
     };

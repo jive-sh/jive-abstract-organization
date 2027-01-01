@@ -547,6 +547,7 @@ const renderWorkflows = (spec: BuildOrganizationSpec): string => {
     "  requeueTask,",
     "  setTaskFields,",
     "  task,",
+    "  taskStatus,",
     "  counts,",
     "  modelGroups,",
     "  installedWorkflows,",
@@ -707,6 +708,7 @@ const renderWorkers = ({ workers, maybeComments }: WorkersModuleInput): string =
     '    task: makeFunctionReference<"query">("workflows:task"),',
     '    maybeCallResource: Option.some(makeFunctionReference<"action">("workflows:callResource")),',
     `    maybeWithdrawTask: ${hasRetraction ? 'Option.some(makeFunctionReference<"mutation">("workers:withdrawTask"))' : "Option.none()"},`,
+    '    maybeTaskStatus: Option.some(makeFunctionReference<"query">("workflows:taskStatus")),',
     '    maybeWaiting: Option.some(makeFunctionReference<"query">("workflows:waiting")),',
     '    maybeReportModels: Option.some(makeFunctionReference<"mutation">("workflows:reportModels")),',
     "  },",
@@ -728,6 +730,7 @@ const renderWorkers = ({ workers, maybeComments }: WorkersModuleInput): string =
     "  recordFile,",
     "  recordFeedback,",
     "  retractFeedback,",
+    "  feedbackStatus,",
     "  forgetFile,",
     "  references,",
     "} = workerFunctions(access);",
@@ -970,6 +973,7 @@ const renderHttp = (spec: BuildOrganizationSpec): string => {
       'http.route({ path: "/worker/files", method: "GET", handler: workerRoutes.readFile });',
       'http.route({ path: "/worker/feedback", method: "POST", handler: workerRoutes.addFeedback });',
       'http.route({ path: "/worker/feedback/retract", method: "POST", handler: workerRoutes.retractFeedback });',
+      'http.route({ path: "/worker/feedback", method: "GET", handler: workerRoutes.feedbackStatus });',
     );
   }
   if (Option.isSome(maybeExtraHttp)) {

@@ -189,6 +189,7 @@ export {
   type DeliverResourceEventResult,
   type FeedbackRetraction,
   type FeedbackSettings,
+  type FeedbackStatus,
   type InstalledWorkflow,
   type MatchingResourceStartEvent,
   type OrganizationWorkflow,
