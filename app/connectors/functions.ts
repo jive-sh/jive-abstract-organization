@@ -245,6 +245,7 @@ export const connectorFunctions = (
         maybePermission: permissionForSchemaAction(maybeSchema.value, args.function),
         functionName: args.function,
         actionArgs: authzDecision.resolvedArgs,
+        maybeSubmittedActionArgs: Option.some(target.args),
         maybeResourceTypeLabel: Option.none(),
         maybeDeviceId: who.caller.maybeDeviceId,
         maybeDeviceName: who.caller.maybeDeviceName,

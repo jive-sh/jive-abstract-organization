@@ -34,6 +34,7 @@ import {
   createOrganization,
   defineTeam,
   encodeOnActionArgs,
+  hashTwoFactorActionArgs,
   invokeConnectorAction,
   onActionArgsFields,
   onActionArgsValidator,
@@ -347,6 +348,8 @@ describe("typed connectors:on client contract and codecs", () => {
     expect(rootIndex.resolvedConnectionValidator).toBe(onServer.resolvedConnectionValidator);
     expect(rootIndex.OnActionArgsSchema).toBe(onClient.OnActionArgsSchema);
     expect(rootIndex.OnResultSchema).toBe(onClient.OnResultSchema);
+    expect(rootIndex.hashTwoFactorActionArgs).toBe(onClient.hashTwoFactorActionArgs);
+    expect(appIndex.hashTwoFactorActionArgs).toBe(onClient.hashTwoFactorActionArgs);
     expect(rootIndex.createConnectorsOnClient).toBe(onClient.createConnectorsOnClient);
     expect(rootIndex.invokeConnectorAction).toBe(onClient.invokeConnectorAction);
 
@@ -464,6 +467,7 @@ describe("typed connectors:on client contract and codecs", () => {
       challengeNonce: "nonce-1",
       webAuthnChallenge: Option.none(),
       argsHash: "hash-1",
+      submittedArgsHash: Option.none(),
       reason: "2FA required",
       actor: "human",
       provider: "git-host",
@@ -489,6 +493,7 @@ describe("typed connectors:on client contract and codecs", () => {
         challengeId: "tfa_2",
         challengeNonce: "nonce-2",
         argsHash: "hash-2",
+        submittedArgsHash: "submitted-hash-2",
         reason: "2FA required",
         actor: "human",
         provider: "git-host",
@@ -508,6 +513,7 @@ describe("typed connectors:on client contract and codecs", () => {
     ).toMatchObject({
       status: "two_factor_required",
       challengeId: "tfa_2",
+      submittedArgsHash: Option.some("submitted-hash-2"),
       connectionId: Option.some("github:gh-1"),
     });
 
@@ -763,6 +769,7 @@ describe("typed connectors:on client against a convex-test organization", () => 
     expect(gated.resourceType).toBe("repository");
     expect(gated.connectorMount).toBe("github");
     expect(gated.connectionId).toEqual(Option.some("github:gh-1"));
+    expect(gated.submittedArgsHash).toEqual(Option.some(await hashTwoFactorActionArgs({ id: "acme/api", title: "Publish release" })));
     expect(gated.instance).toBe("acme/api");
     expect(gated.permission).toBe("write-source");
     expect(gated.functionName).toBe("commitSource");

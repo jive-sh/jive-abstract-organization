@@ -4,7 +4,7 @@ import type { ResourceTwoFactorRule, TwoFactorActor, TwoFactorPolicy } from "../
 import { findComponentFunction } from "../connectors/component-function";
 import { ORGANIZATION_PROVIDERS } from "../workflows/resource-call";
 import { matchingTwoFactorRules, matchingTwoFactorRulesByModule, type TwoFactorSettings } from "./policy";
-import { hashActionArgs, humanizeActionLabel, humanizeResourceTypeLabel, humanizeTargetLabel, summarizeResourceAction } from "./summary";
+import { hashTwoFactorActionArgs, humanizeActionLabel, humanizeResourceTypeLabel, humanizeTargetLabel, summarizeResourceAction } from "./summary";
 import type { TwoFactorRequiredResponse } from "./tables";
 import { generateWebAuthnChallengeNonce } from "./webauthn";
 
@@ -240,6 +240,7 @@ const checkAndRecordChallenge = async (
     readonly permission: string;
     readonly functionName: string;
     readonly actionArgs: unknown;
+    readonly maybeSubmittedActionArgs: Option.Option<unknown>;
     readonly maybeResourceTypeLabel: Option.Option<string>;
     readonly maybeResourceName: Option.Option<string>;
     readonly maybeDeviceId: Option.Option<string>;
@@ -251,7 +252,10 @@ const checkAndRecordChallenge = async (
     readonly maybeApprovalId: Option.Option<string>;
   },
 ): Promise<TwoFactorEnforcementOutcome> => {
-  const argsHash = await hashActionArgs(input.actionArgs);
+  const argsHash = await hashTwoFactorActionArgs(input.actionArgs);
+  const maybeSubmittedArgsHash: Option.Option<string> = Option.isSome(input.maybeSubmittedActionArgs)
+    ? Option.some(await hashTwoFactorActionArgs(input.maybeSubmittedActionArgs.value))
+    : Option.none();
   const actionLabel = humanizeActionLabel(input.functionName, input.permission);
   const resourceTypeLabel = humanizeResourceTypeLabel(input.resourceType, input.maybeResourceTypeLabel);
   const targetLabel = humanizeTargetLabel({
@@ -285,6 +289,7 @@ const checkAndRecordChallenge = async (
     resourceTypeLabel,
     targetLabel,
     ...Record.getSomes({
+      submittedArgsHash: maybeSubmittedArgsHash,
       connectionId: input.maybeConnectionId,
       deviceId: input.maybeDeviceId,
       deviceName: input.maybeDeviceName,
@@ -347,6 +352,7 @@ const checkAndRecordChallenge = async (
       targetLabel,
       expiresAt: answer.expiresAt,
       ...Record.getSomes({
+        submittedArgsHash: maybeSubmittedArgsHash,
         connectionId: input.maybeConnectionId,
         webAuthnChallenge: answer.webAuthnChallenge,
         deviceId: input.maybeDeviceId,
@@ -379,6 +385,7 @@ export const enforceKnownActionTwoFactor = async (
     readonly maybePermission: Option.Option<string>;
     readonly functionName: string;
     readonly actionArgs: unknown;
+    readonly maybeSubmittedActionArgs: Option.Option<unknown>;
     readonly maybeResourceTypeLabel: Option.Option<string>;
     readonly maybeDeviceId: Option.Option<string>;
     readonly maybeDeviceName: Option.Option<string>;
@@ -429,6 +436,7 @@ export const enforceKnownActionTwoFactor = async (
     permission,
     functionName: input.functionName,
     actionArgs: input.actionArgs,
+    maybeSubmittedActionArgs: input.maybeSubmittedActionArgs,
     maybeResourceTypeLabel: input.maybeResourceTypeLabel,
     maybeResourceName: firstRuleResourceName(matched),
     maybeDeviceId: input.maybeDeviceId,
@@ -459,6 +467,7 @@ export const enforceResolvedActionTwoFactor = async (
     readonly functionName: string;
     readonly instance: string;
     readonly actionArgs: unknown;
+    readonly maybeSubmittedActionArgs: Option.Option<unknown>;
     readonly maybeProvider: Option.Option<string>;
     readonly maybeResourceType: Option.Option<string>;
     readonly maybeDeviceId: Option.Option<string>;
@@ -503,6 +512,7 @@ export const enforceResolvedActionTwoFactor = async (
       maybePermission: Option.some(maybeDescriptor.value.permission),
       functionName: input.functionName,
       actionArgs: input.actionArgs,
+      maybeSubmittedActionArgs: input.maybeSubmittedActionArgs,
       maybeResourceTypeLabel: maybeDescriptor.value.maybeResourceTypeLabel,
       maybeDeviceId: input.maybeDeviceId,
       maybeDeviceName: input.maybeDeviceName,
@@ -537,6 +547,7 @@ export const enforceResolvedActionTwoFactor = async (
     permission: Option.getOrElse(Array.head(first.permissions), () => "*"),
     functionName: input.functionName,
     actionArgs: input.actionArgs,
+    maybeSubmittedActionArgs: input.maybeSubmittedActionArgs,
     maybeResourceTypeLabel: Option.none(),
     maybeResourceName: firstRuleResourceName(matched),
     maybeDeviceId: input.maybeDeviceId,

@@ -317,6 +317,7 @@ export const onFunction = (
           maybePermission: permissionForSchemaAction(maybeType.value, name),
           functionName: name,
           actionArgs: authzDecision.resolvedArgs,
+          maybeSubmittedActionArgs: Option.some(target.args),
           maybeResourceTypeLabel: Option.filter(Option.some(maybeType.value.label), (value) => value.trim().length > 0),
           maybeDeviceId: who.caller.maybeDeviceId,
           maybeDeviceName: who.caller.maybeDeviceName,

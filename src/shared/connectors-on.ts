@@ -4,6 +4,8 @@ import { Option, Schema } from "effect";
 import {
   TwoFactorActorSchema,
   TwoFactorRequiredSchema,
+  canonicalTwoFactorJson,
+  hashTwoFactorActionArgs,
   twoFactorActorValidator,
   twoFactorRequiredFields,
   twoFactorRequiredValidator,
@@ -14,6 +16,8 @@ import {
 export {
   TwoFactorActorSchema,
   TwoFactorRequiredSchema,
+  canonicalTwoFactorJson,
+  hashTwoFactorActionArgs,
   twoFactorActorValidator,
   twoFactorRequiredFields,
   twoFactorRequiredValidator,
