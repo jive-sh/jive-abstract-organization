@@ -70,6 +70,8 @@ export const deploySetupItemResultValidator = v.union(
     status: v.literal("ready"),
     connection: deploySetupConnectionValidator,
     resource: v.optional(v.any()),
+    /** The `immutableId` of the answered `resource`, where it has one: what a binding to it is pinned to. */
+    immutableId: v.optional(v.string()),
   }),
   v.object({
     ...itemIdentityFields,
@@ -156,6 +158,8 @@ type ProviderSchemas = typeof ProviderSchemas.Type;
 /** What a connector's `setup` answers, beside its `status`. */
 const Answer = Schema.Struct({ status: Schema.String });
 const Ready = Schema.Struct({ resource: Schema.OptionFromOptionalKey(Schema.Unknown) });
+/** The fields of a resource a connector answered, of which setup reads only `immutableId`. */
+const ResourceFields = Schema.Record(Schema.String, Schema.Unknown);
 const InProgress = Schema.Struct({ retryAfterSeconds: Schema.Finite });
 const PersonNeeded = Schema.Struct({ reason: Schema.String, url: Schema.String });
 const PasskeyApproval = Schema.Struct({
@@ -339,6 +343,11 @@ interface SetupCall {
   readonly module: string;
   readonly setup: ComponentFunction<"action">;
   readonly permission: string;
+  /**
+   * Whether the contract's `id` names the place its resource is created in (`authorizeAt: "createdIn"`): the resource may
+   * not exist yet, so nothing resolves it by name first, and its `ready` answer names what it made by immutable id.
+   */
+  readonly namesCreationPlace: boolean;
   readonly args: Readonly<Record<string, unknown>>;
   readonly resources: Readonly<Record<string, PlannedResourceRef>>;
   readonly lookups: ReadonlyArray<LinkedResourceLookup>;
@@ -514,12 +523,30 @@ const planSetupCall = (input: {
     for (const [name, { optional }] of Object.entries(contract.args)) {
       if (!optional && !Object.hasOwn(given.args, name)) return yield* Result.fail(`Missing required setup argument "${name}" for ${wanted}.`);
     }
-    return { module, setup, permission: contract.requires, args: given.args, resources: Object.fromEntries(references), lookups };
+    return {
+      module,
+      setup,
+      permission: contract.requires,
+      namesCreationPlace: Option.isSome(contract.authorizeAt),
+      args: given.args,
+      resources: Object.fromEntries(references),
+      lookups,
+    };
   });
 
-/** A resource's result from what its connector's `setup` answered. An answer it can't read is a refusal. */
-const readAnswer = (answer: unknown, answered: SetupEntry["identity"] & { readonly connection: DeploySetupConnection }): DeploySetupItemResult => {
+/**
+ * A resource's result from what its connector's `setup` answered. An answer it can't read is a refusal, and so is a
+ * `ready` resource whose `immutableId` isn't plain text, or, for a setup whose `id` names where its resource is created,
+ * one with none: a binding to what it made could then only hold its name, which another resource can take later.
+ */
+const readAnswer = (input: {
+  readonly answer: unknown;
+  readonly answered: SetupEntry["identity"] & { readonly connection: DeploySetupConnection };
+  readonly namesCreationPlace: boolean;
+}): DeploySetupItemResult => {
+  const { answer, answered } = input;
   const system = answered.connection.connector;
+  const what = `${answered.provider}.${answered.resourceType} "${answered.id}"`;
   const refuse = (reason: string): DeploySetupItemResult => ({ ...answered, status: "refused", reason });
   const maybeStatus = Option.map(Schema.decodeUnknownOption(Answer)(answer), ({ status }) => status);
   if (Option.isNone(maybeStatus)) return refuse(`Connector ${system} returned an unreadable setup result for ${answered.provider}.${answered.resourceType}.`);
@@ -529,7 +556,21 @@ const readAnswer = (answer: unknown, answered: SetupEntry["identity"] & { readon
     case "ready":
       return Option.match(Schema.decodeUnknownOption(Ready)(answer), {
         onNone: invalid,
-        onSome: (ready) => ({ ...answered, status, ...Record.getSomes(ready) }),
+        onSome: (ready): DeploySetupItemResult => {
+          const maybeImmutableIdField = pipe(
+            ready.resource,
+            Option.flatMap(Schema.decodeUnknownOption(ResourceFields)),
+            Option.flatMap((fields) => Record.get(fields, "immutableId")),
+          );
+          const maybeImmutableId = Option.filter(Option.filter(maybeImmutableIdField, Predicate.isString), isSafeResourceId);
+          if (Option.isSome(maybeImmutableIdField) && Option.isNone(maybeImmutableId)) {
+            return refuse(`Connector ${system} returned an invalid immutableId for ${what}.`);
+          }
+          if (input.namesCreationPlace && Option.isNone(maybeImmutableId)) {
+            return refuse(`Connector ${system} set up ${what} without answering its immutable id, so nothing could be bound to exactly that resource.`);
+          }
+          return { ...answered, status, ...Record.getSomes({ resource: ready.resource }), ...Record.getSomes({ immutableId: maybeImmutableId }) };
+        },
       });
     case "inProgress":
       return Option.match(Schema.decodeUnknownOption(InProgress)(answer), { onNone: invalid, onSome: (progress) => ({ ...answered, status, ...progress }) });
@@ -651,50 +692,51 @@ export const deploySetupFunctions = (input: {
     answered: SetupEntry["identity"] & { readonly connection: DeploySetupConnection },
   ): Promise<DeploySetupItemResult> => {
     const { id } = answered;
-    const dynamicTarget = await resolveConnectorImmutableId(ctx, components, {
-      mount: connection.connector.mount,
-      module: call.module,
-      connection: connection.componentConnection,
-      organization,
-      name: id,
-    });
     let targetId = id;
-    switch (dynamicTarget.status) {
-      case "resolved":
-        targetId = dynamicTarget.immutableId;
-        break;
-      case "unsupported":
-        break;
-      case "not_found":
-        return {
-          ...answered,
-          status: "refused",
-          reason: `${answered.provider}.${answered.resourceType} "${id}" was not found on ${answered.connection.connector}.`,
-        };
-      case "refused":
-        return {
-          ...answered,
-          status: "refused",
-          reason:
-            dynamicTarget.reason.trim().length > 0
-              ? dynamicTarget.reason
-              : `Connector ${answered.connection.connector} refused resolving ${answered.provider}.${answered.resourceType} "${id}".`,
-        };
+    // Where `id` names the place a resource is created in, the resource may not exist yet: its connector finds or makes it there.
+    if (!call.namesCreationPlace) {
+      const dynamicTarget = await resolveConnectorImmutableId(ctx, components, {
+        mount: connection.connector.mount,
+        module: call.module,
+        connection: connection.componentConnection,
+        organization,
+        name: id,
+      });
+      switch (dynamicTarget.status) {
+        case "resolved":
+          targetId = dynamicTarget.immutableId;
+          break;
+        case "unsupported":
+          break;
+        case "not_found":
+          return {
+            ...answered,
+            status: "refused",
+            reason: `${answered.provider}.${answered.resourceType} "${id}" was not found on ${answered.connection.connector}.`,
+          };
+        case "refused":
+          return {
+            ...answered,
+            status: "refused",
+            reason:
+              dynamicTarget.reason.trim().length > 0
+                ? dynamicTarget.reason
+                : `Connector ${answered.connection.connector} refused resolving ${answered.provider}.${answered.resourceType} "${id}".`,
+          };
+      }
     }
     const resolvedResources = Object.fromEntries(
       Object.entries(call.resources).map(([name, reference]) => [name, encodeResourceRef(reference, Option.fromUndefinedOr(immutableIds.get(name)))]),
     );
     try {
-      return readAnswer(
-        await ctx.runAction(call.setup, {
-          ...call.args,
-          ...resolvedResources,
-          connection: connection.componentConnection,
-          organization,
-          id: targetId,
-        }),
-        answered,
-      );
+      const answer = await ctx.runAction(call.setup, {
+        ...call.args,
+        ...resolvedResources,
+        connection: connection.componentConnection,
+        organization,
+        id: targetId,
+      });
+      return readAnswer({ answer, answered, namesCreationPlace: call.namesCreationPlace });
     } catch {
       return { ...answered, status: "refused", reason: `Running ${call.module}:setup on ${answered.connection.connector} failed.` };
     }

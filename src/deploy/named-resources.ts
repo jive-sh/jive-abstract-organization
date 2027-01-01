@@ -356,6 +356,9 @@ export function consistentResources({ namedResources, resources }: ManifestResou
       if (Option.isNone(maybeEntry.value.connector)) {
         return `${what} references named resource "${bindingEntry.name}", which names no connector: a resource a workflow binds names "<connector>.<connection id>".`;
       }
+      if (Option.isSome(bindingEntry.immutableId) && Option.isSome(maybeEntry.value.setup)) {
+        return `${what} pins named resource "${bindingEntry.name}" to the existing immutable id ${bindingEntry.immutableId.value}, and "${bindingEntry.name}" declares setup, which may create it: drop the immutableId to bind what the deploy sets up, or drop setup to bind the existing resource.`;
+      }
     }
     bound.add(key);
   }
@@ -437,6 +440,28 @@ export function resolveBindings(
   }
   return Result.succeed(bound);
 }
+
+/** A workflow's resource the manifest binds by name to a named resource that declares `setup`. */
+export interface SetupBinding {
+  readonly workflow: string;
+  readonly resource: string;
+  /** The named resource, whose `connectors:runDeploySetup` result is reported under this name. */
+  readonly name: string;
+}
+
+/**
+ * The manifest's bindings by name to a named resource that declares `setup`, in manifest order. The deploy pins each to
+ * the immutable id its resource's setup answers, so a binding holds the resource the deploy made, never one that later
+ * takes its name.
+ */
+export const setupBindingsOf = ({ namedResources, resources }: ManifestResources): ReadonlyArray<SetupBinding> => {
+  const withSetup = new Set(namedResources.flatMap((entry) => (Option.isSome(entry.setup) ? [entry.name] : [])));
+  return resources.flatMap((bindingEntry) =>
+    !isResourceBinding(bindingEntry) && withSetup.has(bindingEntry.name)
+      ? [{ workflow: bindingEntry.workflow, resource: bindingEntry.resource, name: bindingEntry.name }]
+      : [],
+  );
+};
 
 /**
  * Produces the topologically ordered deploy-time `setup` plan for all generic named resources that declare `setup`.

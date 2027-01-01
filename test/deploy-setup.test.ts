@@ -1,10 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import { BunServices } from "@effect/platform-bun";
-import { Cause, Effect, Exit, Layer, Logger, pipe, Redacted, Result, Schema } from "effect";
+import { Cause, Effect, Exit, Layer, Logger, Option, pipe, Redacted, Result, Schema } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { ConvexCliDeployer, DEPLOY_SETUP_DEFAULTS, type DeploySetup } from "../src/deploy/convex-deployer";
 import { decodeOrganizationManifest, resolveDeploySetupPlan } from "../src/deploy/manifest";
-import { BoundResource, DeploySetupResource, type ManifestResources, resolveBindings } from "../src/deploy/named-resources";
+import {
+  BoundResource,
+  consistentResources,
+  DeploySetupResource,
+  type ManifestResources,
+  resolveBindings,
+  setupBindingsOf,
+} from "../src/deploy/named-resources";
 import { SIGNATURE_WARNINGS } from "../src/shared/repository-signatures";
 import { ranNames } from "./cli-calls";
 
@@ -362,6 +369,50 @@ describe("generic organization manifest resource wiring and static validation", 
       const exit = await Effect.runPromiseExit(decodeManifest({ namedResources }));
       expect(Exit.isFailure(exit), `expected failure for: ${label}`).toBe(true);
     }
+  });
+});
+
+describe("a shared volume the manifest declares", () => {
+  const connector = "digitalocean.jd77bzafvry012w90k8majqqed8ke9j3";
+  const volume = { name: "mirrors", provider: "compute", resourceType: "filesystem", id: "builders/mirrors", connector };
+  const made = { ...volume, setup: { args: { sizeGib: 100, region: "nyc3" } } };
+  const bindsIt = { workflow: "build", resource: "data", name: "mirrors" };
+
+  test("is set up on deploy, with the size and region it declares, and its bindings are pinned to what the setup makes", async () => {
+    const manifest = await Effect.runPromise(decodeManifest({ namedResources: [made], resources: [bindsIt] }));
+    expect(sentPlan(manifest.jive.organization)).toEqual([{ ...volume, dependsOn: [], setup: { resources: {}, args: { sizeGib: 100, region: "nyc3" } } }]);
+    expect(setupBindingsOf(manifest.jive.organization)).toEqual([bindsIt]);
+  });
+
+  test("makes nothing and pins nothing where it declares no setup, and binds as before", async () => {
+    const manifest = await Effect.runPromise(decodeManifest({ namedResources: [volume], resources: [bindsIt] }));
+    expect(resolveDeploySetupPlan(manifest.jive.organization)).toEqual([]);
+    expect(setupBindingsOf(manifest.jive.organization)).toEqual([]);
+    expect(sentBindings(manifest.jive.organization)).toEqual(
+      Result.succeed([
+        {
+          workflow: "build",
+          resource: "data",
+          provider: "compute",
+          type: "filesystem",
+          connection: "computeDigitalOcean:jd77bzafvry012w90k8majqqed8ke9j3",
+          instance: "builders/mirrors",
+        },
+      ]),
+    );
+  });
+
+  test("can't be both bound by the immutable id of an existing volume and asked to be set up", async () => {
+    const shareId = "40000000-0000-4000-8000-000000001000";
+    const pinned = { ...bindsIt, immutableId: shareId };
+    expect(Exit.isFailure(await Effect.runPromiseExit(decodeManifest({ namedResources: [made], resources: [pinned] })))).toBe(true);
+    const { namedResources, resources } = (await Effect.runPromise(decodeManifest({ namedResources: [made], resources: [bindsIt] }))).jive.organization;
+    expect(consistentResources({ namedResources, resources: resources.map((binding) => ({ ...binding, immutableId: Option.some(shareId) })) })).toBe(
+      `Workflow binding build.data pins named resource "mirrors" to the existing immutable id ${shareId}, and "mirrors" declares setup, which may create it: drop the immutableId to bind what the deploy sets up, or drop setup to bind the existing resource.`,
+    );
+    // Pinned to an existing volume that it doesn't ask to set up, it binds as before.
+    const existing = await Effect.runPromise(decodeManifest({ namedResources: [volume], resources: [pinned] }));
+    expect(setupBindingsOf(existing.jive.organization)).toEqual([]);
   });
 });
 

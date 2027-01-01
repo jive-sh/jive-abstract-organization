@@ -1,4 +1,11 @@
-import { bindingsByWorkflow, encodeDeploySetup, encodeWorkflowBindings, type BoundResource, type DeploySetupResource } from "./named-resources";
+import {
+  bindingsByWorkflow,
+  encodeDeploySetup,
+  encodeWorkflowBindings,
+  type BoundResource,
+  type DeploySetupResource,
+  type SetupBinding,
+} from "./named-resources";
 import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE, sourceRepositoryOf } from "../shared/source-repository";
 import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
@@ -45,6 +52,8 @@ export interface DeploySetup {
   readonly setupResources: ReadonlyArray<DeploySetupResource>;
   /** The workflow resources the manifest binds, applied after the push. */
   readonly bindings: ReadonlyArray<BoundResource>;
+  /** Those of `bindings` made by name to one of `setupResources`, each pinned to the immutable id its setup answers. */
+  readonly setupBindings: ReadonlyArray<SetupBinding>;
   /** The connectors connected from the job's pipeline variables, each with the variable's value, after the push. */
   readonly connect: ReadonlyArray<{ readonly mount: string; readonly reach: ReadonlyArray<string>; readonly value: Redacted.Redacted<string> }>;
   /** The connector mounts the organization installs, read back after registration. */
@@ -60,6 +69,7 @@ export const DEPLOY_SETUP_DEFAULTS: Omit<DeploySetup, "organization" | "githubOw
   maybeSource: Option.none(),
   setupResources: [],
   bindings: [],
+  setupBindings: [],
   connect: [],
   connectors: [],
   workflows: [],
@@ -156,6 +166,8 @@ const DeploySetupItemResultSchema = Schema.Union([
     resourceType: Schema.String,
     id: Schema.String,
     status: Schema.Literal("ready"),
+    /** The immutable id of the resource the setup acted on, where it named one. */
+    immutableId: Schema.OptionFromOptionalKey(Schema.String),
   }),
   Schema.Struct({
     name: Schema.String,
@@ -209,6 +221,63 @@ const DeploySetupReportSchema = Schema.fromJsonString(
     results: Schema.Array(DeploySetupItemResultSchema),
   }),
 );
+type DeploySetupItemResult = typeof DeploySetupItemResultSchema.Type;
+
+/**
+ * The manifest's bindings, each one made by name to a resource the deploy set up pinned to the immutable id its setup
+ * answered, so the binding holds the resource the deploy made and never one that later takes its name. A setup that
+ * answered `ready` without an immutable id leaves its bindings as the manifest gives them. Fails, naming each binding,
+ * where such a resource's setup hasn't finished: it has no immutable id yet to pin a binding to.
+ */
+const pinToSetUpResources = (input: {
+  readonly bindings: ReadonlyArray<BoundResource>;
+  readonly setupBindings: ReadonlyArray<SetupBinding>;
+  readonly results: ReadonlyArray<DeploySetupItemResult>;
+}): Result.Result<ReadonlyArray<BoundResource>, string> => {
+  const keyOf = ({ workflow, resource }: { readonly workflow: string; readonly resource: string }): string => JSON.stringify([workflow, resource]);
+  const resultsByName = new Map(input.results.map((result) => [result.name, result]));
+  const immutableIds = new Map<string, string>();
+  const unfinished: Array<string> = [];
+  for (const setupBinding of input.setupBindings) {
+    const { name } = setupBinding;
+    const what = `${setupBinding.workflow}.${setupBinding.resource}: ${name}`;
+    const maybeResult = Option.fromUndefinedOr(resultsByName.get(name));
+    if (Option.isNone(maybeResult)) {
+      unfinished.push(`${what} was not set up`);
+      continue;
+    }
+    const result = maybeResult.value;
+    switch (result.status) {
+      case "ready":
+        if (Option.isSome(result.immutableId)) immutableIds.set(keyOf(setupBinding), result.immutableId.value);
+        break;
+      case "inProgress":
+        unfinished.push(`${what} is still being set up; deploy again after ${result.retryAfterSeconds}s`);
+        break;
+      case "personNeeded":
+      case "passkeyApproval":
+        unfinished.push(`${what} waits for a person: ${result.reason} (${result.url})`);
+        break;
+      case "refused":
+      case "skipped":
+        unfinished.push(`${what} was not set up: ${result.reason}`);
+        break;
+    }
+  }
+  if (unfinished.length > 0) {
+    return Result.fail(
+      `The deploy binds and registers nothing, since these bindings name resources whose setup hasn't finished, which have no immutable id yet to pin them to: ${unfinished.join("; ")}`,
+    );
+  }
+  return Result.succeed(
+    input.bindings.map((binding) =>
+      Option.match(Option.fromUndefinedOr(immutableIds.get(keyOf(binding))), {
+        onNone: () => binding,
+        onSome: (immutableId) => ({ ...binding, immutableId: Option.some(immutableId) }),
+      }),
+    ),
+  );
+};
 
 /** What `workflows:bindingImmutableIds` takes, as JSON: a binding that states no immutable id leaves it out. */
 const encodeBindingsToPin = Schema.encodeEffect(
@@ -575,6 +644,7 @@ export class ConvexCliDeployer implements IConvexDeployer {
       if (Option.isSome(maybeCreatorAccountId) && exportsInternal({ identifier: "teams.js:bootstrapAdmin", functionType: "Mutation" })) {
         yield* convex(["run", "teams:bootstrapAdmin", JSON.stringify({ account: maybeCreatorAccountId.value.trim() })]);
       }
+      let setUpResults: ReadonlyArray<DeploySetupItemResult> = [];
       if (setup.setupResources.length > 0) {
         if (!exportsInternal({ identifier: "connectors.js:runDeploySetup", functionType: "Action" })) {
           return yield* Effect.fail(new Error("Export connectors:runDeploySetup as an internal Action before declaring manifest resource setup."));
@@ -606,7 +676,10 @@ export class ConvexCliDeployer implements IConvexDeployer {
             .join("; ");
           return yield* Effect.fail(new Error(`Deploy resource setup refused: ${refusedDetails}`));
         }
+        setUpResults = report.results;
       }
+      const givenBindings = pinToSetUpResources({ bindings: setup.bindings, setupBindings: setup.setupBindings, results: setUpResults });
+      if (Result.isFailure(givenBindings)) return yield* Effect.fail(new Error(givenBindings.failure));
       if (exportsInternal({ identifier: "connectors.js:reconcileDeclaredResources", functionType: "Action" })) {
         const result = yield* Effect.result(
           pipe(
@@ -626,8 +699,8 @@ export class ConvexCliDeployer implements IConvexDeployer {
         identifier: `${WORKFLOW_FUNCTIONS_MODULE}.js:bindingImmutableIds`,
         functionType: "Action",
       })
-        ? yield* pinBindings(setup.bindings)
-        : setup.bindings.map((binding) => ({ binding, maybeProvider: Option.none() }));
+        ? yield* pinBindings(givenBindings.success)
+        : givenBindings.success.map((binding) => ({ binding, maybeProvider: Option.none() }));
       // An organization that doesn't say which provider a binding is of pins only compute filesystems.
       const isCompute = ({ binding, maybeProvider }: PinnedBinding): boolean =>
         Option.contains(binding.provider, "compute") ||

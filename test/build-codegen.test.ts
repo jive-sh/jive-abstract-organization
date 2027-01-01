@@ -2,7 +2,7 @@ import { BunServices } from "@effect/platform-bun";
 import { afterAll, describe, expect, test } from "bun:test";
 import { Effect, Option, pipe } from "effect";
 import { ChildProcessSpawner } from "effect/process";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildOrganization } from "../src/build/build-organization";
@@ -625,6 +625,32 @@ describe("buildOrganization", () => {
       'import { DEPENDENCY_DEFAULTS, dependencyFunctions, findPublicSourceHead, teamAuth } from "jive-abstract-organization/app/index.js";',
     );
     expect(dependenciesFile).toContain("maybeSourceHead: Option.some(findPublicSourceHead),");
+  });
+
+  test("a shared volume the manifest declares with setup changes no generated Convex file, which src/index.ts alone decides", async () => {
+    const plain = await templateApp();
+    const declaring = await templateApp();
+    const volume = {
+      name: "mirrors",
+      provider: "compute",
+      resourceType: "filesystem",
+      id: "builders/mirrors",
+      connector: "digitalocean.c1",
+      setup: { args: { sizeGib: 100, region: "nyc3" } },
+    };
+    const named = '"name": "example-jive-organization"';
+    const template = await Bun.file(join(declaring, "package.json")).text();
+    expect(template).toContain(named);
+    await Bun.write(join(declaring, "package.json"), template.replace(named, `${named}, "namedResources": ${JSON.stringify([volume])}`));
+    for (const appDir of [plain, declaring]) expect((await Effect.runPromise(build(appDir, Option.some("example-jive-organization")))).generated).toBe(true);
+    const generated = (appDir: string): ReadonlyMap<string, string> =>
+      new Map(
+        readdirSync(join(appDir, "dist/convex"), { recursive: true, encoding: "utf8" })
+          .filter((file) => statSync(join(appDir, "dist/convex", file)).isFile())
+          .map((file) => [file, readFileSync(join(appDir, "dist/convex", file), "utf8")]),
+      );
+    expect(generated(plain).size).toBeGreaterThanOrEqual(15);
+    expect(generated(declaring)).toEqual(generated(plain));
   });
 
   test("imports the workflows an organization keeps in src/workflows.ts", async () => {

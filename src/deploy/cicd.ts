@@ -28,7 +28,7 @@ import { DeploymentProvisioner, JiveCliDeploymentProvisioner } from "./deploymen
 import { GitHubActionsIdTokenRequester, GitHubActionsIdTokens } from "./github-actions-id-token";
 import { deploy, deployPlan, unifiedDeployPlan } from "./hooks";
 import { decodeOrganizationManifest, PackageJsonSchema } from "./manifest";
-import { findRemovedComputeForm, resolveBindings, resolveDeploySetupPlan } from "./named-resources";
+import { findRemovedComputeForm, resolveBindings, resolveDeploySetupPlan, setupBindingsOf } from "./named-resources";
 import { JiveServerOrganizationDirectory, OrganizationDirectory } from "./organization-directory";
 import { ConvexOrganizationServer, OrganizationServer } from "./organization-server";
 import { JiveServerPendingConnectorHandoff } from "./pending-handoff";
@@ -332,6 +332,7 @@ export const cicd = {
             githubOwner: maybeGithubOwner.value,
             bindings: bindings.success,
             setupResources: resolveDeploySetupPlan(config),
+            setupBindings: setupBindingsOf(config),
             connect: fromVariables,
             connectors: built.connectors,
             workflows: built.workflows,
