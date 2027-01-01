@@ -102,7 +102,56 @@ export {
   type PipelineJob,
 } from "./ci-gate/claims";
 export { CI_CALLER_PATH, CI_SESSION_PATH, namedHttpBase, organizationHttpBase } from "./ci-gate/http";
-export { CI_HTTP_DEFAULTS, ciOrganizationDeployOperation, ciPipelineOperation, installCiHttp, type CiHttpInput } from "./ci-gate/http";
+export {
+  CI_HTTP_DEFAULTS,
+  ciOrganizationDeployOperation,
+  ciPipelineOperation,
+  installCiHttp,
+  type CiHttpInput,
+  type CiOrganizationDeployOperation,
+} from "./ci-gate/http";
+export {
+  CI_DEPLOY_FINALIZE_PATH,
+  CI_DEPLOY_FUNCTIONS_DEFAULTS,
+  CI_DEPLOY_HTTP_DEFAULTS,
+  CI_DEPLOY_PUSH_PATH,
+  CI_DEPLOY_UPLOAD_URL_PATH,
+  CONNECTION_KEY_VARIABLE,
+  CiDeployConnectEntrySchema,
+  CiDeployFinalizeArgsSchema,
+  CiDeployFinalizeHttpArgsSchema,
+  CiDeployFinalizeResultSchema,
+  CiDeployPendingGitHostHandoffSchema,
+  CiDeployPushArgsSchema,
+  CiDeployPushResultSchema,
+  FinishPushDiffSchema,
+  ORGANIZATION_DEPLOY_KEY_VARIABLE,
+  PROTECTED_DEPLOY_ENV_VARS,
+  WaitForSchemaStatusSchema,
+  ciDeployFinalizeArgsFields,
+  ciDeployFinalizeResultValidator,
+  ciDeployFunctions,
+  ciDeployHttpOperations,
+  ciDeployPushResultValidator,
+  expectedWorkflowsOf,
+  resolveLoopbackCloudOrigin,
+  sanitizeDeployError,
+  updateLoopbackEnvironmentVariables,
+  type CiDeployConnectEntry,
+  type CiDeployFinalizeArgs,
+  type CiDeployFinalizeHttpArgs,
+  type CiDeployFinalizeResult,
+  type CiDeployFunctionsInput,
+  type CiDeployFunctionsOptions,
+  type CiDeployHttpOptions,
+  type CiDeployPendingGitHostHandoff,
+  type CiDeployPushArgs,
+  type CiDeployPushResult,
+  type EnvironmentVariableChange,
+  type FinishPushDiff,
+  type UpdateLoopbackEnvironmentVariablesInput,
+  type WaitForSchemaStatus,
+} from "./ci-deploy/index";
 export { computeFunctions } from "./compute/functions";
 export { computeLauncherFunctions } from "./compute/integration";
 export { computeLauncherReadback, computeLauncherReadbackValidator, type ComputeLauncherReadback, type ComputeLauncherReadbackInput } from "./compute/readback";
