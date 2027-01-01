@@ -74,6 +74,23 @@ const start = async () => {
     "./github/connection.ts": () =>
       Promise.resolve({
         types: queryGeneric(() => [{ provider: "git-host", type: "repository" }]),
+        schema: queryGeneric({
+          args: {},
+          handler: () => [
+            {
+              provider: "git-host",
+              resourceTypes: [
+                {
+                  name: "repository",
+                  module: "repositories",
+                  requires: { create: "write-source", get: "read", list: "read", update: "write-source", remove: "write-source" },
+                  spec: { type: "object", value: {} },
+                  operations: [{ name: "commitSource", requires: "write-source", args: {}, idArguments: [] }],
+                },
+              ],
+            },
+          ],
+        }),
         forOrganization: queryGeneric((_ctx, { organization }: { organization: string }) =>
           organization === ORGANIZATION ? [{ connection: "g1", account: { id: "team", name: "Team" } }] : [],
         ),

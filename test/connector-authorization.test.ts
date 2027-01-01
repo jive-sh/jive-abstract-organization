@@ -56,7 +56,7 @@ const REPO_SCHEMA: ConnectorActionSchema = {
       requires: "write",
       maybeAuthorizeAt: Option.none(),
       maybeExecution: Option.none(),
-      takesOwner: false,
+      ownerTarget: "none",
       idArguments: [{ argument: "fork", resourceType: "repository", permission: "read" }],
     },
     {
@@ -64,7 +64,7 @@ const REPO_SCHEMA: ConnectorActionSchema = {
       requires: "deploy",
       maybeAuthorizeAt: Option.some("createdIn"),
       maybeExecution: Option.none(),
-      takesOwner: false,
+      ownerTarget: "none",
       idArguments: [],
     },
   ],
@@ -78,7 +78,14 @@ const METRIC_SCHEMA: ConnectorActionSchema = {
   createTakesOwner: false,
   maybeIdParts: Option.none(),
   operations: [
-    { name: "ingestBatch", requires: "ingest", maybeAuthorizeAt: Option.some("createdIn"), maybeExecution: Option.none(), takesOwner: false, idArguments: [] },
+    {
+      name: "ingestBatch",
+      requires: "ingest",
+      maybeAuthorizeAt: Option.some("createdIn"),
+      maybeExecution: Option.none(),
+      ownerTarget: "none",
+      idArguments: [],
+    },
   ],
 };
 
@@ -802,9 +809,9 @@ describe("authorizeConnectorAction, authorizeConnectorIssue, and evaluateWorkflo
       createTakesOwner: false,
       maybeIdParts: Option.none(),
       operations: [
-        { name: "createBound", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), takesOwner: true, idArguments: [] },
-        { name: "getBound", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), takesOwner: true, idArguments: [] },
-        { name: "removeBound", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), takesOwner: true, idArguments: [] },
+        { name: "createBound", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), ownerTarget: "arg", idArguments: [] },
+        { name: "getBound", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), ownerTarget: "arg", idArguments: [] },
+        { name: "removeBound", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), ownerTarget: "arg", idArguments: [] },
       ],
     };
     const wildcardPolicy = createOrganizationAuthzPolicy({

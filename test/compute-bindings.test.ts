@@ -353,6 +353,23 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
       "./connector/_generated/api.ts": async () => ({}),
       "./connector/connection.ts": async () => ({
         types: queryGeneric({ args: {}, handler: () => [model] }),
+        schema: queryGeneric({
+          args: {},
+          handler: () => [
+            {
+              provider: "agentic",
+              resourceTypes: [
+                {
+                  name: "generative-inference",
+                  module: "inference",
+                  requires: { create: "generate", get: "generate", list: "generate", update: "generate", remove: "generate" },
+                  spec: { type: "object", value: {} },
+                  operations: [{ name: "generate", requires: "generate", args: {}, idArguments: [] }],
+                },
+              ],
+            },
+          ],
+        }),
         forOrganization: queryGeneric({
           args: { organization: v.string() },
           handler: (_, args) => (args.organization === organization ? [{ connection: "team" }] : []),
@@ -404,6 +421,30 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
             type,
             permissions: type === "worker" ? permissions.worker : permissions.filesystem,
           })),
+      }),
+      schema: queryGeneric({
+        args: {},
+        handler: () => [
+          {
+            provider: "compute",
+            resourceTypes: [
+              {
+                name: "worker",
+                module: "workers",
+                requires: { create: "run", get: "run", list: "run", update: "run", remove: "run" },
+                spec: { type: "object", value: {} },
+                operations: [],
+              },
+              {
+                name: "filesystem",
+                module: "filesystems",
+                requires: { create: "administer", get: "mount", list: "administer", update: "administer", remove: "administer" },
+                spec: { type: "object", value: {} },
+                operations: [],
+              },
+            ],
+          },
+        ],
       }),
       forOrganization: queryGeneric({
         args: { organization: v.string() },

@@ -174,7 +174,7 @@ export interface ConnectorActionSchema {
     readonly requires: string;
     readonly maybeAuthorizeAt: Option.Option<"createdIn">;
     readonly maybeExecution: Option.Option<ConnectorOperationExecution>;
-    readonly takesOwner: boolean;
+    readonly ownerTarget: CallerOwnerTarget;
     readonly idArguments: ReadonlyArray<{
       readonly argument: string;
       readonly resourceType: string;
@@ -237,37 +237,72 @@ const SerializedObjectFieldSchema = Schema.Struct({
   fieldType: Schema.Unknown,
   optional: Schema.Boolean,
 });
-
-const SerializedStringFieldSchema = Schema.Struct({
-  fieldType: Schema.Struct({ type: Schema.Literal("string") }),
-  optional: Schema.Boolean,
-});
-const isSerializedStringField = Schema.is(SerializedStringFieldSchema);
+const isSerializedObjectField = Schema.is(SerializedObjectFieldSchema);
 
 const SerializedObjectValidatorSchema = Schema.Struct({
   type: Schema.Literal("object"),
   value: Schema.Record(Schema.String, SerializedObjectFieldSchema),
 });
 
-const hasOwnStringField = (fields: Readonly<Record<string, unknown>>, key: string): boolean =>
-  Object.hasOwn(fields, key) && Option.exists(Record.get(fields, key), isSerializedStringField);
+const SerializedUnionValidatorSchema = Schema.Struct({
+  type: Schema.Literal("union"),
+  value: Schema.Array(Schema.Unknown),
+});
 
-/** Whether a resource type's `spec` declares a caller-ownership `owner` string field (excluding resources whose own ID has an `owner` part). */
-export const specTakesOwner = (spec: unknown, maybeIdParts: Option.Option<ReadonlyArray<string>>): boolean => {
-  if (Option.exists(maybeIdParts, (parts) => parts.includes("owner"))) return false;
-  const maybeObject = Schema.decodeUnknownOption(SerializedObjectValidatorSchema)(spec);
-  return Option.exists(maybeObject, (obj) => hasOwnStringField(obj.value, "owner"));
+const hasOwnSerializedField = (fields: Readonly<Record<string, unknown>>, key: string): boolean =>
+  Object.hasOwn(fields, key) && Option.exists(Record.get(fields, key), isSerializedObjectField);
+
+const validatorHasOwnField = (validator: unknown, key: string): boolean => {
+  const maybeObject = Schema.decodeUnknownOption(SerializedObjectValidatorSchema)(validator);
+  if (Option.isSome(maybeObject)) {
+    return hasOwnSerializedField(maybeObject.value.value, key);
+  }
+  const maybeUnion = Schema.decodeUnknownOption(SerializedUnionValidatorSchema)(validator);
+  if (Option.isSome(maybeUnion)) {
+    return maybeUnion.value.value.some((branch) => validatorHasOwnField(branch, key));
+  }
+  return false;
 };
 
-/** Whether a custom connector operation declares a caller-ownership `owner` string argument (excluding `idArguments`). */
-export const operationTakesOwner = (args: Readonly<Record<string, unknown>>, idArguments: ReadonlyArray<{ readonly argument: string }>): boolean =>
-  !idArguments.some((one) => one.argument === "owner") && hasOwnStringField(args, "owner");
+/** Whether a resource type's `spec` declares a caller-ownership `owner` field (excluding resources whose own ID has an `owner` part). */
+export const specTakesOwner = (spec: unknown, maybeIdParts: Option.Option<ReadonlyArray<string>>): boolean => {
+  if (Option.exists(maybeIdParts, (parts) => parts.includes("owner"))) return false;
+  return validatorHasOwnField(spec, "owner");
+};
+
+/**
+ * Where a custom connector operation declares a caller-ownership `owner` field (`"arg"` for top-level `args.owner`,
+ * `"spec"` for nested `args.spec.owner`, or `"none"`).
+ */
+export const operationOwnerTarget = (
+  args: Readonly<Record<string, unknown>>,
+  idArguments: ReadonlyArray<{ readonly argument: string }>,
+  maybeIdParts: Option.Option<ReadonlyArray<string>> = Option.none(),
+): CallerOwnerTarget => {
+  if (!idArguments.some((one) => one.argument === "owner") && hasOwnSerializedField(args, "owner")) {
+    return "arg";
+  }
+  if (!Option.exists(maybeIdParts, (parts) => parts.includes("owner")) && Object.hasOwn(args, "spec")) {
+    const maybeSpecField = Option.flatMap(Record.get(args, "spec"), Schema.decodeUnknownOption(SerializedObjectFieldSchema));
+    if (Option.exists(maybeSpecField, (field) => validatorHasOwnField(field.fieldType, "owner"))) {
+      return "spec";
+    }
+  }
+  return "none";
+};
+
+/** Whether a custom connector operation declares a caller-ownership `owner` argument or `spec.owner` field (excluding `idArguments` / `idParts`). */
+export const operationTakesOwner = (
+  args: Readonly<Record<string, unknown>>,
+  idArguments: ReadonlyArray<{ readonly argument: string }>,
+  maybeIdParts: Option.Option<ReadonlyArray<string>> = Option.none(),
+): boolean => operationOwnerTarget(args, idArguments, maybeIdParts) !== "none";
 
 /** Where the organization must supply a verified caller `owner` for `action` on `schema`, derived strictly from the operation's contract. */
 export const callerOwnerTargetOf = (schema: ConnectorActionSchema, action: string): CallerOwnerTarget => {
   if (action === "create") return schema.createTakesOwner ? "spec" : "none";
   const maybeOp = Array.findFirst(schema.operations, (one) => one.name === action);
-  return Option.exists(maybeOp, (op) => op.takesOwner) ? "arg" : "none";
+  return Option.isSome(maybeOp) ? maybeOp.value.ownerTarget : "none";
 };
 
 /** Returns the Convex execution mode declared for `action` in `schema`, defaulting to `"action"`. */
@@ -350,7 +385,7 @@ const ConnectorSchemaPayload = Schema.Array(
           update: Schema.String,
           remove: Schema.String,
         }),
-        spec: Schema.OptionFromOptionalKey(Schema.Unknown),
+        spec: Schema.Record(Schema.String, Schema.Unknown),
         idParts: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
         operations: Schema.Array(
           Schema.Struct({
@@ -358,7 +393,7 @@ const ConnectorSchemaPayload = Schema.Array(
             requires: Schema.String,
             authorizeAt: Schema.OptionFromOptionalKey(Schema.Literal("createdIn")),
             execution: Schema.OptionFromOptionalKey(Schema.Literals(["action", "mutation", "query"])),
-            args: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, SerializedObjectFieldSchema)),
+            args: Schema.Record(Schema.String, SerializedObjectFieldSchema),
             idArguments: Schema.Array(
               Schema.Struct({
                 argument: Schema.String,
@@ -1157,13 +1192,13 @@ export const resolveConnectorSchemaAction = async (
           name: rt.name,
           module: rt.module,
           requires: rt.requires,
-          createTakesOwner: Option.exists(rt.spec, (spec) => specTakesOwner(spec, rt.idParts)),
+          createTakesOwner: specTakesOwner(rt.spec, rt.idParts),
           operations: rt.operations.map((op) => ({
             name: op.name,
             requires: op.requires,
             maybeAuthorizeAt: op.authorizeAt,
             maybeExecution: op.execution,
-            takesOwner: Option.exists(op.args, (args) => operationTakesOwner(args, op.idArguments)),
+            ownerTarget: operationOwnerTarget(op.args, op.idArguments, rt.idParts),
             idArguments: op.idArguments,
           })),
           maybeIdParts: rt.idParts,

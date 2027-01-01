@@ -95,7 +95,7 @@ const ProviderSchemas = Schema.mutable(
               update: Schema.String,
               remove: Schema.String,
             }),
-            spec: Schema.Unknown,
+            spec: Schema.Record(Schema.String, Schema.Unknown),
             resource: Schema.Unknown,
             changes: Schema.Unknown,
             parent: Schema.Unknown,

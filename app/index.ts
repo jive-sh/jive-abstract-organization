@@ -236,6 +236,7 @@ export {
   extractPermissionChecks,
   isBuiltInCiTelemetryIngest,
   operationExecutionOf,
+  operationOwnerTarget,
   operationTakesOwner,
   organizationAuthz,
   readConnectionEnabledResources,
