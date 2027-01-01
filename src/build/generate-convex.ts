@@ -43,6 +43,11 @@ export interface BuildOrganizationSpec {
   readonly workflowNames: ReadonlyArray<string>;
   readonly workflowPackages: ReadonlyArray<BuildWorkflowPackageSpec>;
   readonly workflowReviews: Readonly<Record<string, BuildWorkflowReview>>;
+  /**
+   * How `installedWorkflows` imports the organization's own `src/workflows.ts`, when it keeps its finished definitions
+   * there; none to rebuild the list from `workflowPackages` and `workflowReviews`.
+   */
+  readonly maybeWorkflowsModule: Option.Option<string>;
   readonly snapshot: SerializedOrganizationSnapshot;
   readonly maybeWorkers: Option.Option<OrganizationWorkersConfig>;
   readonly maybeCompute: Option.Option<OrganizationComputeConfig>;
@@ -141,6 +146,16 @@ const renderInstalled = (spec: BuildOrganizationSpec): string => {
 };
 
 const renderInstalledWorkflows = (spec: BuildOrganizationSpec): string => {
+  if (Option.isSome(spec.maybeWorkflowsModule)) {
+    return [
+      HEADER,
+      'import type { OrganizationWorkflow } from "jive-abstract-organization/app/index.js";',
+      `import { workflows as organizationWorkflows } from ${JSON.stringify(spec.maybeWorkflowsModule.value)};`,
+      "",
+      "export const workflows: ReadonlyArray<OrganizationWorkflow> = organizationWorkflows;",
+      "",
+    ].join("\n");
+  }
   if (spec.workflowPackages.length === 0) {
     return [
       HEADER,
