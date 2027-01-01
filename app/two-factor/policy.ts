@@ -50,8 +50,13 @@ export interface TwoFactorCheckInput {
 
 const matchesActor = (rule: ResourceTwoFactorRule, actor: TwoFactorActor): boolean => (actor === "human" ? rule.human : rule.agent);
 
-const matchesInstance = (rule: ResourceTwoFactorRule, instance: string): boolean =>
-  rule.instance === "*" || (instance !== "" && rule.instance.toLowerCase() === instance.toLowerCase());
+const matchesInstance = (rule: ResourceTwoFactorRule, instance: string): boolean => {
+  if (rule.instance === "*") return true;
+  if (instance === "") return false;
+  const target = instance.toLowerCase();
+  if (rule.instance.toLowerCase() === target) return true;
+  return Option.exists(rule.maybeImmutableId, (immutableId) => immutableId.toLowerCase() === target);
+};
 
 /** Returns every declarative 2FA rule in `policy` matching `input`. */
 export const matchingTwoFactorRules = (policy: TwoFactorPolicy, input: TwoFactorCheckInput): ReadonlyArray<ResourceTwoFactorRule> =>

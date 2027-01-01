@@ -45,6 +45,7 @@ import { connectionValidator, ConnectorInventory, type ConnectionAddress, type I
 import type { InstallConnector } from "./missing-connector";
 import { passkeyConnectorFunctions } from "./passkey";
 import type { RepositoryAccounts } from "./repository-accounts";
+import { repositorySubmodulesFunctions } from "./repository-submodules";
 import { invokeResourceFunction, resourceFunctionOf } from "./resource-function";
 import { deploySetupFunctions } from "./setup";
 import { signInFunctions } from "./sign-in";
@@ -329,6 +330,7 @@ export const connectorFunctions = (
     reconcileDeclaredResources: reconcileDeclaredResources(input, emitTelemetry),
     ...cli.functions,
     ...gitAuthorFunctions(input),
+    ...repositorySubmodulesFunctions(input, emitTelemetry),
     ...disconnectFunctions({ ...input, records: cli.records }),
     /**
      * Every connection of the organization's installed connectors, with the provider and type pairs its connector
