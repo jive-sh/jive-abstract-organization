@@ -90,6 +90,7 @@ export { CI_CALLER_PATH, namedHttpBase, organizationHttpBase } from "./ci-gate/h
 export { CI_HTTP_DEFAULTS, ciPipelineOperation, installCiHttp, type CiHttpInput } from "./ci-gate/http";
 export { computeFunctions } from "./compute/functions";
 export { computeLauncherFunctions } from "./compute/integration";
+export { computeLauncherReadback, computeLauncherReadbackValidator, type ComputeLauncherReadback, type ComputeLauncherReadbackInput } from "./compute/readback";
 export {
   COMPUTE_PROVIDER,
   ORG_SESSION_TOKEN_HEADER,

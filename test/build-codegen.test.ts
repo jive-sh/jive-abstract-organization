@@ -213,14 +213,23 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/http.ts")).not.toContain("compute.ci");
   });
 
-  test("emits a launcher that also exports renew and waiting, which a warm machine calls with its own session", () => {
+  test("emits a launcher that also exports renew, waiting, and readback", () => {
     const files = fileMap({
       ...baseSpec(),
       maybeCompute: Option.some({ ...ORGANIZATION_COMPUTE_DEFAULTS, mount: "computeDigitalOcean", system: "digitalocean", launcher: true }),
     });
     expect(contentOf(files, "convex/computeLauncher.ts")).toContain(
-      "export const { prepare, wake, launch, worker, claim, settle, launched, renew, waiting } = computeLauncherFunctions({",
+      "export const { prepare, wake, launch, worker, claim, settle, launched, renew, waiting, readback } = computeLauncherFunctions({",
     );
+  });
+
+  test("omits computeLauncher when compute does not enable a launcher", () => {
+    const files = fileMap({
+      ...baseSpec(),
+      maybeCompute: Option.some({ ...ORGANIZATION_COMPUTE_DEFAULTS, mount: "computeDigitalOcean", system: "digitalocean", launcher: false }),
+    });
+    expect(files.has("convex/compute.ts")).toBe(true);
+    expect(files.has("convex/computeLauncher.ts")).toBe(false);
   });
 
   test("wires findPublicSourceHead into convex/dependencies.ts only when verifyPublicSourceHead is enabled", () => {
@@ -398,7 +407,7 @@ describe("buildOrganization", () => {
   test("returns generated=false for legacy organizations without src/index.ts", async () => {
     const legacy = mkdtempSync(join(scratch, "legacy-"));
     const result = await Effect.runPromise(build(legacy, Option.some("legacy-org")));
-    expect(result).toEqual({ generated: false, outputDirectory: legacy, fileCount: 0, connectors: [], workflows: [] });
+    expect(result).toEqual({ generated: false, outputDirectory: legacy, fileCount: 0, connectors: [], workflows: [], maybeComputeLauncher: Option.none() });
   });
 
   test("builds the published template's src/index.ts into dist/convex/", async () => {
@@ -414,6 +423,7 @@ describe("buildOrganization", () => {
     // The deploy resolves a named resource's <connector>.<connection id> against these.
     expect(built.connectors.map(({ system }) => system)).toContain("github");
     expect(built.workflows).toEqual([]);
+    expect(built.maybeComputeLauncher).toEqual(Option.none());
   });
 
   test("threads verifyPublicSourceHead from src/index.ts into dist/convex/dependencies.ts", async () => {

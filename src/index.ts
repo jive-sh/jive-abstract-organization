@@ -21,6 +21,7 @@ export {
   DEPLOY_SETUP_DEFAULTS,
   type DeploymentTarget,
   type DeploySetup,
+  type ExpectedComputeLauncher,
   type ExpectedConnector,
   type ExpectedWorkflow,
 } from "./deploy/convex-deployer";

@@ -1139,4 +1139,84 @@ describe("post-deploy readback", () => {
     expect(Exit.isFailure(unregistered.exit)).toBe(true);
     expect(String(Exit.isFailure(unregistered.exit) ? Cause.squash(unregistered.exit.cause) : "")).toContain("workflow review: not registered");
   });
+
+  test("reads back compute launcher readiness after activation when the organization declares a launcher", async () => {
+    const COMPUTE_READBACK_EXPORT = { identifier: "computeLauncher.js:readback", functionType: "Query", visibility: { kind: "internal" } };
+    const expectedLauncher = {
+      organization: "acme",
+      mount: "computeDigitalOcean",
+      module: "computeLauncher",
+      maybeWorkerScopedPool: Option.some("jive-compute-test"),
+    };
+    const healthyComputeReadback = JSON.stringify({
+      expected: { organization: "acme", mount: "computeDigitalOcean", module: "computeLauncher", workerScopedPool: "jive-compute-test" },
+      preparation: { status: "present", organization: "acme", mount: "computeDigitalOcean", active: true, workerScopedPool: "jive-compute-test" },
+      wake: { status: "scheduled", nameMatches: true, generationMatches: true, state: "pending" },
+    });
+    const ok = await cliRun({
+      ...computeRun,
+      functionSpec: specOf([...LAUNCHER, COMPUTE_READBACK_EXPORT, BIND_EXPORT, CONNECTOR_READBACK_EXPORT, WORKFLOW_QUERY_EXPORT]),
+      setup: { ...computeRun.setup, connectors: expectedConnectors, workflows: expectedWorkflows, maybeComputeLauncher: Option.some(expectedLauncher) },
+      runAnswer: answeringAll({ "run computeLauncher:readback {}": healthyComputeReadback }),
+    });
+    expect(Exit.isSuccess(ok.exit)).toBe(true);
+    expect(ranNames(ok.calls)).toEqual([
+      "connectors:serverEnvironment",
+      "computeLauncher:prepare",
+      "workflows:bindResources",
+      "workflows:register",
+      "computeLauncher:prepare",
+      "connectors:readback",
+      "workflows:workflow",
+      "workflows:workflow",
+      "computeLauncher:readback",
+    ]);
+
+    const inactive = await cliRun({
+      ...computeRun,
+      functionSpec: specOf([...LAUNCHER, COMPUTE_READBACK_EXPORT, BIND_EXPORT, CONNECTOR_READBACK_EXPORT, WORKFLOW_QUERY_EXPORT]),
+      setup: { ...computeRun.setup, connectors: expectedConnectors, workflows: expectedWorkflows, maybeComputeLauncher: Option.some(expectedLauncher) },
+      runAnswer: answeringAll({
+        "run computeLauncher:readback {}": JSON.stringify({
+          expected: { organization: "acme", mount: "computeDigitalOcean", module: "computeLauncher", workerScopedPool: "jive-compute-test" },
+          preparation: { status: "present", organization: "acme", mount: "computeDigitalOcean", active: false, workerScopedPool: "jive-compute-test" },
+          wake: { status: "scheduled", nameMatches: true, generationMatches: true, state: "pending" },
+        }),
+      }),
+    });
+    expect(Exit.isFailure(inactive.exit)).toBe(true);
+    expect(String(Exit.isFailure(inactive.exit) ? Cause.squash(inactive.exit.cause) : "")).toContain("computePreparation is inactive");
+
+    const deadWake = await cliRun({
+      ...computeRun,
+      functionSpec: specOf([...LAUNCHER, COMPUTE_READBACK_EXPORT, BIND_EXPORT, CONNECTOR_READBACK_EXPORT, WORKFLOW_QUERY_EXPORT]),
+      setup: { ...computeRun.setup, connectors: expectedConnectors, workflows: expectedWorkflows, maybeComputeLauncher: Option.some(expectedLauncher) },
+      runAnswer: answeringAll({
+        "run computeLauncher:readback {}": JSON.stringify({
+          expected: { organization: "acme", mount: "computeDigitalOcean", module: "computeLauncher", workerScopedPool: "jive-compute-test" },
+          preparation: { status: "present", organization: "acme", mount: "computeDigitalOcean", active: true, workerScopedPool: "jive-compute-test" },
+          wake: { status: "scheduled", nameMatches: true, generationMatches: true, state: "canceled" },
+        }),
+      }),
+    });
+    expect(Exit.isFailure(deadWake.exit)).toBe(true);
+    expect(String(Exit.isFailure(deadWake.exit) ? Cause.squash(deadWake.exit.cause) : "")).toContain("recurring wake");
+
+    const missingOrPublic = await cliRun({
+      ...computeRun,
+      functionSpec: specOf([
+        ...LAUNCHER,
+        { ...COMPUTE_READBACK_EXPORT, visibility: { kind: "public" } },
+        BIND_EXPORT,
+        CONNECTOR_READBACK_EXPORT,
+        WORKFLOW_QUERY_EXPORT,
+      ]),
+      setup: { ...computeRun.setup, connectors: expectedConnectors, workflows: expectedWorkflows, maybeComputeLauncher: Option.some(expectedLauncher) },
+      runAnswer: answeringAll(),
+    });
+    expect(Exit.isFailure(missingOrPublic.exit)).toBe(true);
+    expect(String(Exit.isFailure(missingOrPublic.exit) ? Cause.squash(missingOrPublic.exit.cause) : "")).toContain(
+      "Export computeLauncher:readback as an internal Query before reading back compute launcher readiness.",
+    );
+  });
 });

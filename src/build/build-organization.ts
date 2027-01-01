@@ -516,6 +516,14 @@ export interface InstalledWorkflowSpec {
   readonly maybePackage: Option.Option<{ readonly name: string; readonly version: string }>;
 }
 
+/** The compute launcher an organization installs when `maybeCompute.launcher` is true, read back after deploy activation. */
+export interface InstalledComputeLauncherSpec {
+  readonly organization: string;
+  readonly mount: string;
+  readonly module: string;
+  readonly maybeWorkerScopedPool: Option.Option<string>;
+}
+
 export interface BuiltOrganization {
   readonly generated: boolean;
   readonly outputDirectory: string;
@@ -524,6 +532,8 @@ export interface BuiltOrganization {
   readonly connectors: ReadonlyArray<InstalledConnectorName>;
   /** The workflows `src/index.ts` installs, with each definition's pinned package provenance: none for a legacy organization. */
   readonly workflows: ReadonlyArray<InstalledWorkflowSpec>;
+  /** The compute launcher `src/index.ts` installs when `maybeCompute.launcher` is true; none when absent or legacy. */
+  readonly maybeComputeLauncher: Option.Option<InstalledComputeLauncherSpec>;
 }
 
 /** The system a connector's identity names, which a named resource's `<connector>.<connection id>` names it by. */
@@ -558,7 +568,7 @@ export const buildOrganization = (input: {
     const entrypoint = resolve(input.root, ORGANIZATION_ENTRYPOINT_PATH);
     const distDir = resolve(input.root, GENERATED_DIST_DIRECTORY);
     if (!existsSync(entrypoint)) {
-      return { generated: false, outputDirectory: input.root, fileCount: 0, connectors: [], workflows: [] };
+      return { generated: false, outputDirectory: input.root, fileCount: 0, connectors: [], workflows: [], maybeComputeLauncher: Option.none() };
     }
     const url = pathToFileURL(entrypoint).href;
     const result = yield* runCommand({
@@ -785,5 +795,15 @@ export const buildOrganization = (input: {
           ? Option.some({ name: entry.packageName, version: entry.packageVersion })
           : Option.none(),
     }));
-    return { generated: true, outputDirectory: distDir, fileCount: writtenPaths.size, connectors: installed, workflows };
+    const maybeComputeLauncher: Option.Option<InstalledComputeLauncherSpec> = Option.flatMap(maybeCompute, (compute) =>
+      compute.launcher
+        ? Option.some({
+            organization: extracted.name,
+            mount: compute.mount,
+            module: "computeLauncher",
+            maybeWorkerScopedPool: compute.maybeWorkerScopedPool,
+          })
+        : Option.none(),
+    );
+    return { generated: true, outputDirectory: distDir, fileCount: writtenPaths.size, connectors: installed, workflows, maybeComputeLauncher };
   });
