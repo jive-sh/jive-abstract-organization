@@ -150,6 +150,12 @@ export const effectiveAuthzPolicy = (organization: string, settings: Organizatio
     Option.map(settings.maybeTeams, (teamPolicy) => createOrganizationAuthzPolicy({ ...ORGANIZATION_AUTHZ_POLICY_DEFAULTS, organization, teamPolicy })),
   );
 
+/** Convex execution mode declared on a connector resource operation (`connection:schema`). */
+export type ConnectorOperationExecution = "action" | "mutation" | "query";
+
+/** Where a connector action takes a server-supplied caller `owner` string according to its serialized contract. */
+export type CallerOwnerTarget = "none" | "arg" | "spec";
+
 /** Minimal serialized view of one connector resource type schema used by in-code org authorization. */
 export interface ConnectorActionSchema {
   readonly provider: string;
@@ -162,10 +168,13 @@ export interface ConnectorActionSchema {
     readonly update: string;
     readonly remove: string;
   };
+  readonly createTakesOwner: boolean;
   readonly operations: ReadonlyArray<{
     readonly name: string;
     readonly requires: string;
     readonly maybeAuthorizeAt: Option.Option<"createdIn">;
+    readonly maybeExecution: Option.Option<ConnectorOperationExecution>;
+    readonly takesOwner: boolean;
     readonly idArguments: ReadonlyArray<{
       readonly argument: string;
       readonly resourceType: string;
@@ -224,6 +233,109 @@ export type ConnectorIssueAuthzDecision =
     }
   | { readonly status: "refused"; readonly reason: string };
 
+const SerializedObjectFieldSchema = Schema.Struct({
+  fieldType: Schema.Unknown,
+  optional: Schema.Boolean,
+});
+
+const SerializedStringFieldSchema = Schema.Struct({
+  fieldType: Schema.Struct({ type: Schema.Literal("string") }),
+  optional: Schema.Boolean,
+});
+const isSerializedStringField = Schema.is(SerializedStringFieldSchema);
+
+const SerializedObjectValidatorSchema = Schema.Struct({
+  type: Schema.Literal("object"),
+  value: Schema.Record(Schema.String, SerializedObjectFieldSchema),
+});
+
+const hasOwnStringField = (fields: Readonly<Record<string, unknown>>, key: string): boolean =>
+  Object.hasOwn(fields, key) && Option.exists(Record.get(fields, key), isSerializedStringField);
+
+/** Whether a resource type's `spec` declares a caller-ownership `owner` string field (excluding resources whose own ID has an `owner` part). */
+export const specTakesOwner = (spec: unknown, maybeIdParts: Option.Option<ReadonlyArray<string>>): boolean => {
+  if (Option.exists(maybeIdParts, (parts) => parts.includes("owner"))) return false;
+  const maybeObject = Schema.decodeUnknownOption(SerializedObjectValidatorSchema)(spec);
+  return Option.exists(maybeObject, (obj) => hasOwnStringField(obj.value, "owner"));
+};
+
+/** Whether a custom connector operation declares a caller-ownership `owner` string argument (excluding `idArguments`). */
+export const operationTakesOwner = (args: Readonly<Record<string, unknown>>, idArguments: ReadonlyArray<{ readonly argument: string }>): boolean =>
+  !idArguments.some((one) => one.argument === "owner") && hasOwnStringField(args, "owner");
+
+/** Where the organization must supply a verified caller `owner` for `action` on `schema`, derived strictly from the operation's contract. */
+export const callerOwnerTargetOf = (schema: ConnectorActionSchema, action: string): CallerOwnerTarget => {
+  if (action === "create") return schema.createTakesOwner ? "spec" : "none";
+  const maybeOp = Array.findFirst(schema.operations, (one) => one.name === action);
+  return Option.exists(maybeOp, (op) => op.takesOwner) ? "arg" : "none";
+};
+
+/** Returns the Convex execution mode declared for `action` in `schema`, defaulting to `"action"`. */
+export const operationExecutionOf = (schema: ConnectorActionSchema, action: string): ConnectorOperationExecution =>
+  Option.getOrElse(
+    Option.flatMap(
+      Array.findFirst(schema.operations, (one) => one.name === action),
+      (op) => op.maybeExecution,
+    ),
+    () => "action",
+  );
+
+/**
+ * Derives the server-verified `owner` value for a caller on an `owner`-taking operation:
+ * - Signed-in person (`person`): `account:<id>` (`caller.holder`).
+ * - Live cloud machine (`worker`): `compute:<worker>` (`caller.holder`), unique per machine and never per workflow.
+ * - Any other caller kind (`job`, `ci-job`): refused (fail closed).
+ */
+export const verifiedCallerOwnerOf = (caller: CliCaller): Result.Result<string, string> => {
+  if (caller.kind === "person" || caller.kind === "worker") {
+    return caller.holder.trim().length > 0 ? Result.succeed(caller.holder) : Result.fail("The caller has no verified owner identity for this operation.");
+  }
+  return Result.fail("Only a signed-in person or cloud machine may call an operation that takes an owner.");
+};
+
+/**
+ * Refuses any caller-supplied `owner` (or `spec.owner` on `create`) for operations whose contract takes `owner`,
+ * and injects the verified caller's own `owner` server-side.
+ */
+export const applyCallerOwner = (input: {
+  readonly schema: ConnectorActionSchema;
+  readonly action: string;
+  readonly caller: CliCaller;
+  readonly args: Readonly<Record<string, unknown>>;
+}): Result.Result<Readonly<Record<string, unknown>>, string> => {
+  const target = callerOwnerTargetOf(input.schema, input.action);
+  if (target === "none") return Result.succeed(input.args);
+
+  if (target === "arg") {
+    if (Object.hasOwn(input.args, "owner")) {
+      return Result.fail("Callers may not supply owner; the organization fills it from the verified caller.");
+    }
+    return Result.map(verifiedCallerOwnerOf(input.caller), (owner) => ({
+      ...input.args,
+      owner,
+    }));
+  }
+
+  if (Object.hasOwn(input.args, "owner")) {
+    return Result.fail("Callers may not supply owner; the organization fills it from the verified caller.");
+  }
+  const maybeRawSpec = Option.filter(Option.filter(Record.get(input.args, "spec"), Predicate.isObject), (value) => !Array.isArray(value));
+  if (Option.isNone(maybeRawSpec)) {
+    return Result.fail(`${input.schema.provider}.${input.schema.name} ${input.action} requires a spec object.`);
+  }
+  const rawSpec = maybeRawSpec.value;
+  if (Object.hasOwn(rawSpec, "owner")) {
+    return Result.fail("Callers may not supply spec.owner; the organization fills it from the verified caller.");
+  }
+  return Result.map(verifiedCallerOwnerOf(input.caller), (owner) => ({
+    ...input.args,
+    spec: {
+      ...rawSpec,
+      owner,
+    },
+  }));
+};
+
 const ConnectorSchemaPayload = Schema.Array(
   Schema.Struct({
     provider: Schema.String,
@@ -238,12 +350,15 @@ const ConnectorSchemaPayload = Schema.Array(
           update: Schema.String,
           remove: Schema.String,
         }),
+        spec: Schema.OptionFromOptionalKey(Schema.Unknown),
         idParts: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
         operations: Schema.Array(
           Schema.Struct({
             name: Schema.String,
             requires: Schema.String,
             authorizeAt: Schema.OptionFromOptionalKey(Schema.Literal("createdIn")),
+            execution: Schema.OptionFromOptionalKey(Schema.Literals(["action", "mutation", "query"])),
+            args: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, SerializedObjectFieldSchema)),
             idArguments: Schema.Array(
               Schema.Struct({
                 argument: Schema.String,
@@ -679,6 +794,16 @@ const collectCallerGrants = async (
     return grants;
   }
 
+  if (caller.kind === "worker") {
+    for (const rule of policy.workflowGrants) {
+      if (rule.workflow !== caller.workflow) continue;
+      for (const grant of rule.resourceGrants) {
+        grants.push({ source: `workflow:${rule.workflow}`, grant });
+      }
+    }
+    return grants;
+  }
+
   if (caller.kind === "job") {
     for (const rule of policy.repositoryGrants) {
       if (rule.scope !== "deploy") continue;
@@ -728,14 +853,23 @@ export const authorizeConnectorAction = async (
     return { status: "refused", reason: `Action ${action} is reserved for the compute launcher and cannot be called directly.` };
   }
 
-  if (caller.kind !== "person" && isBuiltInCiTelemetryIngest({ caller, provider: schema.provider, resourceType: schema.name, action, source, args })) {
+  const ownerResolved = applyCallerOwner({ schema, action, caller, args });
+  if (Result.isFailure(ownerResolved)) {
+    return { status: "refused", reason: ownerResolved.failure };
+  }
+  const argsWithOwner = ownerResolved.success;
+
+  if (
+    (caller.kind === "job" || caller.kind === "ci-job") &&
+    isBuiltInCiTelemetryIngest({ caller, provider: schema.provider, resourceType: schema.name, action, source, args: argsWithOwner })
+  ) {
     if (!isResourceEnabled(maybeEnabledResources, schema.provider, schema.name)) {
       return { status: "refused", reason: `${schema.name} is not enabled on this connection.` };
     }
     return {
       status: "allowed",
       matchedBy: `ci-telemetry:${caller.job.repository.id}`,
-      resolvedArgs: { ...args },
+      resolvedArgs: { ...argsWithOwner },
       resolvedInstance: CICD_TELEMETRY_NAMESPACE,
     };
   }
@@ -766,7 +900,7 @@ export const authorizeConnectorAction = async (
     grants,
     connectorMount,
     checks,
-    args,
+    args: argsWithOwner,
     maybeEnabledResources,
   });
   if (decision.status === "allowed") return decision;
@@ -774,7 +908,7 @@ export const authorizeConnectorAction = async (
   // Optional org-specific extension authorizer (e.g., DB-enrolled private targets) when static grants did not match.
   const maybeFirstCheck = Array.head(checks);
   if (Option.isSome(settings.maybeAuthorizeGrant) && Option.isSome(maybeFirstCheck) && checks.every((check) => check.matchMode !== "wildcard-only")) {
-    const resolvedArgs: Record<string, unknown> = { ...args };
+    const resolvedArgs: Record<string, unknown> = { ...argsWithOwner };
     let matchedBy = caller.holder;
     let resolvedInstance = maybeFirstCheck.value.instance;
     let allAllowed = true;
@@ -1023,10 +1157,13 @@ export const resolveConnectorSchemaAction = async (
           name: rt.name,
           module: rt.module,
           requires: rt.requires,
+          createTakesOwner: Option.exists(rt.spec, (spec) => specTakesOwner(spec, rt.idParts)),
           operations: rt.operations.map((op) => ({
             name: op.name,
             requires: op.requires,
             maybeAuthorizeAt: op.authorizeAt,
+            maybeExecution: op.execution,
+            takesOwner: Option.exists(op.args, (args) => operationTakesOwner(args, op.idArguments)),
             idArguments: op.idArguments,
           })),
           maybeIdParts: rt.idParts,

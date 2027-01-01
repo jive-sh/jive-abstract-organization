@@ -36,6 +36,8 @@ export const serializedOperationValidator = v.object({
   name: v.string(),
   requires: v.string(),
   authorizeAt: v.optional(v.literal("createdIn")),
+  execution: v.optional(v.union(v.literal("action"), v.literal("mutation"), v.literal("query"))),
+  watchable: v.optional(v.boolean()),
   idArguments: v.array(serializedIdArgumentValidator),
   args: v.record(v.string(), serializedObjectFieldValidator),
   returns: v.any(),

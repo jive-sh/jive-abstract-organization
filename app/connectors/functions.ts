@@ -22,6 +22,7 @@ import {
   ORGANIZATION_AUTHZ_DEFAULTS,
   authorizeConnectorAction,
   authorizeConnectorIssue,
+  operationExecutionOf,
   readConnectionEnabledResources,
   resolveAuthorizedActionImmutableIds,
   resolveConnectorImmutableId,
@@ -31,6 +32,7 @@ import {
 } from "./authorization";
 import { callerOfCall } from "./caller";
 import { cliFunctions } from "./cli";
+import { cliCallerOf } from "./cli-caller";
 import { DEFAULT_CONNECTORS_MODULE, DEFAULT_DEPENDENCIES_MODULE } from "./cli-tables";
 import { componentFunction, findComponentFunction } from "./component-function";
 import { ProvidedTypes } from "./connection-answers";
@@ -41,7 +43,7 @@ import { connectionValidator, ConnectorInventory, type ConnectionAddress, type I
 import type { InstallConnector } from "./missing-connector";
 import { passkeyConnectorFunctions } from "./passkey";
 import type { RepositoryAccounts } from "./repository-accounts";
-import { resourceFunctionOf } from "./resource-function";
+import { invokeResourceFunction, resourceFunctionOf } from "./resource-function";
 import { deploySetupFunctions } from "./setup";
 import { signInFunctions } from "./sign-in";
 import { createConnectorTelemetryEmitter } from "./telemetry";
@@ -176,9 +178,10 @@ export const connectorFunctions = (
       readonly maybeTwoFactorApprovalId: Option.Option<string>;
     },
   ): Promise<unknown> => {
-    const who = await callerOfCall(ctx, {
+    const who = await cliCallerOf(ctx, {
       organization,
       pipelineIdentities,
+      allowNarrowCiJob: false,
       credential: args.credential,
     });
     if (who.status !== "allowed") return refused(who.reason);
@@ -253,10 +256,16 @@ export const connectorFunctions = (
       if (gate.status === "two_factor_required") return gate.response;
       if (gate.status === "refused") return refused(gate.reason);
     }
-    return await ctx.runAction(target.reference, {
-      ...authzDecision.resolvedArgs,
-      connection: componentConnection,
-      organization,
+    return await invokeResourceFunction(ctx, components, {
+      mount: connector.mount,
+      module: args.module,
+      function: args.function,
+      execution: operationExecutionOf(maybeSchema.value, args.function),
+      args: {
+        ...authzDecision.resolvedArgs,
+        connection: componentConnection,
+        organization,
+      },
     });
   };
 

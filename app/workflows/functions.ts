@@ -17,6 +17,7 @@ import { v } from "convex/values";
 import { Option, Predicate, Record, Result, Schema } from "effect";
 import {
   ORGANIZATION_AUTHZ_DEFAULTS,
+  callerOwnerTargetOf,
   effectiveAuthzPolicy,
   evaluateWorkflowGrantChecks,
   extractPermissionChecks,
@@ -218,6 +219,9 @@ export const workflowFunctions = (
         });
         if (Option.isNone(maybeSchema)) {
           return { status: "refused" as const, reason: "The requested operation is outside this resource binding." };
+        }
+        if (callerOwnerTargetOf(maybeSchema.value, asked.function) !== "none") {
+          return { status: "refused" as const, reason: "Operations that take an owner must be called directly by a signed-in person or cloud machine." };
         }
         const parsedChecks = extractPermissionChecks(maybeSchema.value, asked.function, target.args);
         if (Result.isFailure(parsedChecks)) {

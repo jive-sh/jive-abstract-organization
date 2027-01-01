@@ -11,7 +11,16 @@ import {
 } from "../../src/shared/connectors-on";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { enforceKnownActionTwoFactor, permissionForSchemaAction, type TwoFactorSettings } from "../two-factor/index";
-import { authorizeConnectorAction, LAUNCHER_ONLY_ACTIONS, resolveAuthorizedActionImmutableIds, type OrganizationAuthzSettings } from "./authorization";
+import {
+  authorizeConnectorAction,
+  LAUNCHER_ONLY_ACTIONS,
+  operationExecutionOf,
+  operationTakesOwner,
+  resolveAuthorizedActionImmutableIds,
+  specTakesOwner,
+  type ConnectorActionSchema,
+  type OrganizationAuthzSettings,
+} from "./authorization";
 import { readCatalog, type ActiveConnection, type Catalog } from "./catalog";
 import { cliCallerOf, type CliCaller } from "./cli-caller";
 import { findNamed, readCliState, type CliState } from "./cli-state";
@@ -27,7 +36,7 @@ import {
 } from "./connection-selection";
 import type { InstalledConnector } from "./inventory";
 import { findSoleAccount, type RepositoryAccounts } from "./repository-accounts";
-import { resourceFunctionOf } from "./resource-function";
+import { invokeResourceFunction, resourceFunctionOf } from "./resource-function";
 import { NOOP_CONNECTOR_TELEMETRY_EMITTER, type ConnectorInvocationOutcome, type ConnectorTelemetryEmitter } from "./telemetry";
 
 const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric;
@@ -147,7 +156,9 @@ export const onFunction = (
     const maybeBound =
       caller.kind === "person"
         ? Option.flatMap(request.maybeWorkflow, (workflow) => findWorkflowConnection(request, state, catalog, workflow))
-        : await findRepositoryConnection(ctx, request, state, catalog, caller.job.repository);
+        : caller.kind === "worker"
+          ? findWorkflowConnection(request, state, catalog, caller.workflow)
+          : await findRepositoryConnection(ctx, request, state, catalog, caller.job.repository);
     if (Option.isSome(maybeBound)) return Result.map(maybeBound.value, (connection) => ({ connection, source: "binding" }));
     const providing = catalog.active.filter((one) => connectionProvides(one, request));
     return pipe(
@@ -173,7 +184,8 @@ export const onFunction = (
       return refused("Expected valid provider, resource, and action names.");
     if (LAUNCHER_ONLY_ACTIONS.has(request.action))
       return refused(`Action ${request.action} is reserved for the compute launcher and cannot be called through connectors:on.`);
-    if (Option.isSome(maybeWorkflow) && who.caller.kind !== "person") return refused("CI jobs may not specify a workflow scope.");
+    if (Option.isSome(maybeWorkflow) && who.caller.kind !== "person")
+      return refused(who.caller.kind === "worker" ? "Cloud machines may not specify a workflow scope." : "CI jobs may not specify a workflow scope.");
     if (Option.exists(maybeWorkflow, ({ length }) => length === 0 || length > 200)) return refused("Expected a valid workflow name.");
 
     const startedAt = Date.now();
@@ -239,18 +251,22 @@ export const onFunction = (
         args: request.args,
       });
       if (target.status === "refused") return await finishRefusedOn(target.reason);
-      const actionSchema = {
+      const maybeIdParts = Option.fromUndefinedOr(maybeType.value.idParts);
+      const actionSchema: ConnectorActionSchema = {
         provider,
         name: maybeType.value.name,
         module,
         requires: maybeType.value.requires,
+        createTakesOwner: specTakesOwner(maybeType.value.spec, maybeIdParts),
         operations: operations.map((op) => ({
           name: op.name,
           requires: op.requires,
           maybeAuthorizeAt: Option.fromUndefinedOr(op.authorizeAt),
+          maybeExecution: Option.fromUndefinedOr(op.execution),
+          takesOwner: operationTakesOwner(op.args, op.idArguments),
           idArguments: op.idArguments,
         })),
-        maybeIdParts: Option.fromUndefinedOr(maybeType.value.idParts),
+        maybeIdParts,
       };
       const rawAuthzDecision = await authorizeConnectorAction(ctx, {
         organization,
@@ -312,10 +328,16 @@ export const onFunction = (
         if (gate.status === "two_factor_required") return await finish({ ...gate.response, connection }, "two_factor_required", Option.none());
         if (gate.status === "refused") return await finishRefusedOn(gate.reason);
       }
-      const result: unknown = await ctx.runAction(target.reference, {
-        ...authzDecision.resolvedArgs,
-        connection: componentConnection,
-        organization,
+      const result: unknown = await invokeResourceFunction(ctx, components, {
+        mount: connector.mount,
+        module,
+        function: name,
+        execution: operationExecutionOf(actionSchema, name),
+        args: {
+          ...authzDecision.resolvedArgs,
+          connection: componentConnection,
+          organization,
+        },
       });
       const maybeRefused = Schema.decodeUnknownOption(Refused)(result);
       if (Option.isSome(maybeRefused)) return await finishRefusedOn(maybeRefused.value.reason);

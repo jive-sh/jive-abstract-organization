@@ -1,5 +1,6 @@
+import type { GenericActionCtx, GenericDataModel } from "convex/server";
 import { Option, Predicate } from "effect";
-import { findComponentFunction, type ComponentFunction } from "./component-function";
+import { componentFunction, findComponentFunction, type ComponentFunction } from "./component-function";
 import type { ConnectionAddress } from "./inventory";
 
 /**
@@ -54,4 +55,27 @@ export const resourceFunctionOf = async (input: {
   const maybeReference = findComponentFunction<"action">(input.components, { mount: address.connector.mount, module: input.module, name: input.function });
   if (Option.isNone(maybeReference)) return refused(`${named} is not a resource function a caller may call`);
   return { status: "callable", address, reference: maybeReference.value, args: own };
+};
+
+/** Invokes a connector resource function using the Convex execution mode declared in its schema (`action`, `mutation`, or `query`). */
+export const invokeResourceFunction = async (
+  ctx: Pick<GenericActionCtx<GenericDataModel>, "runAction" | "runMutation" | "runQuery">,
+  components: Readonly<Record<string, object>>,
+  input: {
+    readonly mount: string;
+    readonly module: string;
+    readonly function: string;
+    readonly execution: "action" | "mutation" | "query";
+    readonly args: Readonly<Record<string, unknown>>;
+  },
+): Promise<unknown> => {
+  const at = { mount: input.mount, module: input.module, name: input.function };
+  switch (input.execution) {
+    case "query":
+      return await ctx.runQuery(componentFunction<"query">(components, at), { ...input.args });
+    case "mutation":
+      return await ctx.runMutation(componentFunction<"mutation">(components, at), { ...input.args });
+    case "action":
+      return await ctx.runAction(componentFunction<"action">(components, at), { ...input.args });
+  }
 };

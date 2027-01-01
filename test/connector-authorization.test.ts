@@ -48,18 +48,23 @@ const REPO_SCHEMA: ConnectorActionSchema = {
   name: "repository",
   module: "repositories",
   requires: { create: "write", get: "read", list: "read", update: "administer", remove: "administer" },
+  createTakesOwner: false,
   maybeIdParts: Option.some(["organization", "name"]),
   operations: [
     {
       name: "mergePullRequest",
       requires: "write",
       maybeAuthorizeAt: Option.none(),
+      maybeExecution: Option.none(),
+      takesOwner: false,
       idArguments: [{ argument: "fork", resourceType: "repository", permission: "read" }],
     },
     {
       name: "createDeployment",
       requires: "deploy",
       maybeAuthorizeAt: Option.some("createdIn"),
+      maybeExecution: Option.none(),
+      takesOwner: false,
       idArguments: [],
     },
   ],
@@ -70,8 +75,11 @@ const METRIC_SCHEMA: ConnectorActionSchema = {
   name: "metric",
   module: "metrics",
   requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+  createTakesOwner: false,
   maybeIdParts: Option.none(),
-  operations: [{ name: "ingestBatch", requires: "ingest", maybeAuthorizeAt: Option.some("createdIn"), idArguments: [] }],
+  operations: [
+    { name: "ingestBatch", requires: "ingest", maybeAuthorizeAt: Option.some("createdIn"), maybeExecution: Option.none(), takesOwner: false, idArguments: [] },
+  ],
 };
 
 const deployJob: PipelineJob = {
@@ -249,6 +257,7 @@ describe("extractPermissionChecks", () => {
       name: "worker",
       module: "workers",
       requires: { create: "run", get: "run", list: "administer", update: "administer", remove: "run" },
+      createTakesOwner: false,
       operations: [],
       maybeIdParts: Option.some(["pool", "name"]),
     };
@@ -790,11 +799,12 @@ describe("authorizeConnectorAction, authorizeConnectorIssue, and evaluateWorkflo
       name: "worker",
       module: "workers",
       requires: { create: "run", get: "run", list: "run", update: "run", remove: "run" },
+      createTakesOwner: false,
       maybeIdParts: Option.none(),
       operations: [
-        { name: "createBound", requires: "run", maybeAuthorizeAt: Option.none(), idArguments: [] },
-        { name: "getBound", requires: "run", maybeAuthorizeAt: Option.none(), idArguments: [] },
-        { name: "removeBound", requires: "run", maybeAuthorizeAt: Option.none(), idArguments: [] },
+        { name: "createBound", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), takesOwner: true, idArguments: [] },
+        { name: "getBound", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), takesOwner: true, idArguments: [] },
+        { name: "removeBound", requires: "run", maybeAuthorizeAt: Option.none(), maybeExecution: Option.none(), takesOwner: true, idArguments: [] },
       ],
     };
     const wildcardPolicy = createOrganizationAuthzPolicy({
