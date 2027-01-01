@@ -2,7 +2,6 @@ import { actionGeneric, type ActionBuilder, type GenericActionCtx, type GenericD
 import { v, type Infer } from "convex/values";
 import { Array, Option, Record, Result, Schema } from "effect";
 import { DEFAULT_CONNECTION_OPTION_ID } from "jive-abstract-connector";
-import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import type { TeamAuthSettings } from "../teams/index";
 import { requestedResourceValidator } from "./catalog";
 import { ownerOf } from "./cli-caller";
@@ -108,7 +107,7 @@ export const connectFunctions = (
   },
 ) => {
   const { organization, components, module, records, dependenciesModule, maybeRepositoryAccounts, maybeInstallConnector, maybeTeams, teamsModule } = input;
-  const caller = { organization, pipelineIdentities: pipelineIdentitiesOf(input.installed), maybeTeams, teamsModule };
+  const caller = { organization, maybeTeams, teamsModule };
 
   const read = (mount: string, name: "types" | "forOrganization") => componentFunction<"query">(components, { mount, module: "connection", name });
   const reconcile = async (ctx: Context, mount: string, starting: boolean) => {

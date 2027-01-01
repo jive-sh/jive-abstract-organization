@@ -1,7 +1,6 @@
 import type { CallerCredential } from "../callers";
-import { OBSERVABILITY_INGEST_BATCH_ACTION, OBSERVABILITY_METRIC_RESOURCE, OBSERVABILITY_PROVIDER } from "@jive-sh/workflow-platform";
 import { actionGeneric, type ActionBuilder, type GenericActionCtx, type GenericDataModel } from "convex/server";
-import { Array, Option, Order, pipe, Record, Result, Schema } from "effect";
+import { Array, Option, pipe, Record, Result, Schema } from "effect";
 import {
   onActionArgsValidator,
   onResultValidator,
@@ -11,47 +10,29 @@ import {
   type ResolvedConnection,
 } from "../../src/shared/connectors-on";
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
-import { isMissingGrantRefusal, teamHoldersForConnector, type TeamAuthSettings } from "../teams/index";
-import { enforceKnownActionTwoFactor, extractInstanceFromArgs, permissionForSchemaAction, type TwoFactorSettings } from "../two-factor/index";
+import { enforceKnownActionTwoFactor, permissionForSchemaAction, type TwoFactorSettings } from "../two-factor/index";
+import { authorizeConnectorAction, LAUNCHER_ONLY_ACTIONS, resolveAuthorizedActionImmutableIds, type OrganizationAuthzSettings } from "./authorization";
 import { readCatalog, type ActiveConnection, type Catalog } from "./catalog";
 import { cliCallerOf, type CliCaller } from "./cli-caller";
 import { findNamed, readCliState, type CliState } from "./cli-state";
 import { isValidActionName, isValidProviderName, isValidResourceName } from "./cli-tables";
 import { Refused } from "./connection-answers";
+import {
+  connectionProvides,
+  findExplicitScopeBinding,
+  repositoryFullName,
+  selectUniqueRepositoryAccount,
+  usableBoundConnection,
+  type BoundConnection,
+} from "./connection-selection";
 import type { InstalledConnector } from "./inventory";
 import { findSoleAccount, type RepositoryAccounts } from "./repository-accounts";
 import { resourceFunctionOf } from "./resource-function";
-import { withSingleGrant } from "./single-grant";
 import { NOOP_CONNECTOR_TELEMETRY_EMITTER, type ConnectorInvocationOutcome, type ConnectorTelemetryEmitter } from "./telemetry";
 
 const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric;
 
 const STANDARD_CRUD_ACTIONS: ReadonlySet<string> = new Set(["create", "get", "list", "update", "remove"]);
-const CICD_TELEMETRY_NAMESPACE = "cicd";
-const CICD_TELEMETRY_PERMISSION = "ingest";
-const CI_TELEMETRY_HOLDER_PREFIX = "ci-telemetry";
-const CicdNamespaceArgs = Schema.Struct({ id: Schema.Literal(CICD_TELEMETRY_NAMESPACE) });
-
-/**
- * Whether a `connectors:on` call is a verified CI job of this organization emitting low-cardinality CI/CD metrics
- * (`observability.metric` `ingestBatch` with `id: "cicd"`) to a connection resolved via repository binding or org
- * default (never an explicit connector override). Such calls run under a single-call grant scoped strictly to
- * `metric` `"cicd"` `ingest`, matching workflow step telemetry (`app/workflows/telemetry.ts`).
- */
-const isCiTelemetryIngest = (input: {
-  readonly caller: CliCaller;
-  readonly provider: string;
-  readonly resource: string;
-  readonly action: string;
-  readonly source: ResolvedConnection["source"];
-  readonly args: Readonly<Record<string, unknown>>;
-}): boolean =>
-  (input.caller.kind === "job" || input.caller.kind === "ci-job") &&
-  (input.source === "binding" || input.source === "default") &&
-  input.provider === OBSERVABILITY_PROVIDER &&
-  input.resource === OBSERVABILITY_METRIC_RESOURCE &&
-  input.action === OBSERVABILITY_INGEST_BATCH_ACTION &&
-  Option.contains(Record.get(input.args, "id"), CICD_TELEMETRY_NAMESPACE);
 
 export { onActionArgsValidator, onResultValidator, resolvedConnectionValidator, type OnActionArgs, type OnResult, type ResolvedConnection };
 
@@ -76,18 +57,17 @@ interface Chosen {
   readonly connection: ActiveConnection;
   readonly source: ResolvedConnection["source"];
 }
-/** A connection the organization bound the caller to, or why that one can't be used. None where it bound the caller to none. */
-type Bound = Option.Option<Result.Result<ActiveConnection, string>>;
 
 const refused = (reason: string) => ({ status: "refused" as const, reason });
 
 /**
- * `on <provider>.<resource> <action>`: runs one action of a connector for its caller. The connection is the one the call
- * names, else the one the organization bound the caller's repository or workflow to, else the provider's default. The
- * connector is told who calls (`account:<account>`, `repository:<id>` or `ci-job:<id>`) and checks that holder's grants.
+ * `on <provider>.<resource> <action>`: authenticates the caller, checks permissions in organization code against the
+ * compiled organization policy (touching Convex DB only for dynamic human team memberships, bindings, and defaults),
+ * resolves the target connection and immutable resource ID, enforces declarative 2FA for humans, and invokes the
+ * connector directly with `{ connection, organization, ...resolvedArgs }` (zero connector-side grants or `caller`).
  */
 export const onFunction = (
-  input: TeamAuthSettings &
+  input: OrganizationAuthzSettings &
     TwoFactorSettings & {
       readonly organization: string;
       readonly installed: ReadonlyArray<InstalledConnector>;
@@ -101,46 +81,6 @@ export const onFunction = (
   const { organization, components } = input;
   const pipelineIdentities = pipelineIdentitiesOf(input.installed);
 
-  /** The connection a repository or a workflow is bound to. A binding whose connection can't be used refuses, and nothing else is tried. */
-  const findBound = (
-    { provider, resource }: OnRequest,
-    { bindings }: CliState,
-    { active }: Catalog,
-    scope: { readonly kind: "repository" | "workflow"; readonly id: string; readonly name: string },
-  ): Bound => {
-    const isExact = ({ maybeResource }: CliState["bindings"][number]) => Option.contains(maybeResource, resource);
-    const matches = bindings.filter(
-      (row) =>
-        row.scopeKind === scope.kind &&
-        row.provider === provider &&
-        (Option.isNone(row.maybeResource) || isExact(row)) &&
-        (row.scopeId === scope.id || (scope.kind === "repository" && row.scopeId.toLowerCase() === scope.name.toLowerCase())),
-    );
-    // A binding by the repository's id comes before one by its name, which can be reused; then one for this very resource.
-    const rank = (row: CliState["bindings"][number]): number => (row.scopeId === scope.id ? 0 : 2) + (isExact(row) ? 0 : 1);
-    return Option.map(Array.head(Array.sortWith(matches, rank, Order.Number)), ({ connectionId }) =>
-      usable(active, connectionId, scope, { provider, resource }),
-    );
-  };
-
-  const provides = ({ types }: ActiveConnection, { provider, resource }: Pick<OnRequest, "provider" | "resource">): boolean =>
-    types.some((one) => one.provider === provider && one.type === resource);
-
-  const usable = (
-    active: ReadonlyArray<ActiveConnection>,
-    connectionId: string,
-    scope: { readonly kind: string; readonly name: string },
-    asked: Pick<OnRequest, "provider" | "resource">,
-  ): Result.Result<ActiveConnection, string> =>
-    pipe(
-      Array.findFirst(active, (one) => one.connectionId === connectionId),
-      Result.fromOption(() => `The bound connection ${connectionId} for ${scope.kind} ${scope.name} is no longer connected.`),
-      Result.filterOrFail(
-        (bound) => provides(bound, asked),
-        () => `The bound connection ${connectionId} does not provide ${asked.provider}.${asked.resource}.`,
-      ),
-    );
-
   /** The connection a job's repository is bound to, or the only one an owner chose for that repository. */
   const findRepositoryConnection = async (
     ctx: GenericActionCtx<GenericDataModel>,
@@ -148,33 +88,34 @@ export const onFunction = (
     state: CliState,
     catalog: Catalog,
     repository: { readonly id: string; readonly owner: string; readonly name: string },
-  ): Promise<Bound> => {
+  ): Promise<BoundConnection> => {
     const { id } = repository;
-    const name = `${repository.owner}/${repository.name}`;
-    const maybeBound = findBound(request, state, catalog, { kind: "repository", id, name });
+    const name = repositoryFullName(repository);
+    const maybeBound = findExplicitScopeBinding(request, state, catalog.active, { kind: "repository", id, name });
     if (Option.isSome(maybeBound) || Option.isNone(input.maybeRepositoryAccounts)) return maybeBound;
     const accounts = input.maybeRepositoryAccounts.value;
-    const providing = catalog.active.filter((one) => provides(one, request));
+    const providing = catalog.active.filter((one) => connectionProvides(one, request));
     const mounts = Array.dedupe(providing.map(({ connector }) => connector.mount));
     // A connector whose repositories can't keep different accounts uses its sole one, which the catalog already lists:
     // the repository is only remembered, and its accounts aren't read again.
     if (mounts.some((mount) => !accounts.supportsMultipleAccounts(mount))) await accounts.observeJob(ctx, { repository });
-    const pinned: Array<ActiveConnection> = [];
+    const mountPins = new Map<string, Option.Option<string>>();
     for (const mount of mounts) {
       const maybePin = accounts.supportsMultipleAccounts(mount)
         ? await accounts.findAccount(ctx, mount, { id, name })
         : findSoleAccount(catalog.active.filter((one) => one.connector.mount === mount).map(({ componentConnection }) => componentConnection));
-      pinned.push(
-        ...Array.fromOption(Array.findFirst(providing, (one) => one.connector.mount === mount && Option.contains(maybePin, one.componentConnection))),
-      );
+      mountPins.set(mount, maybePin);
     }
-    return pinned.length === 1 ? Option.map(Array.head(pinned), Result.succeed) : Option.none();
+    return Option.map(
+      selectUniqueRepositoryAccount(catalog.active, request, (mount) => Option.flatten(Option.fromUndefinedOr(mountPins.get(mount)))),
+      Result.succeed,
+    );
   };
 
   /** The connection a workflow is bound to for the command line, or the only one its declared resources of this type are bound to. */
-  const findWorkflowConnection = (request: OnRequest, state: CliState, catalog: Catalog, workflow: string): Bound => {
+  const findWorkflowConnection = (request: OnRequest, state: CliState, catalog: Catalog, workflow: string): BoundConnection => {
     const scope = { kind: "workflow" as const, id: workflow, name: workflow };
-    const maybeBound = findBound(request, state, catalog, scope);
+    const maybeBound = findExplicitScopeBinding(request, state, catalog.active, scope);
     if (Option.isSome(maybeBound)) return maybeBound;
     const connections = Array.dedupe(
       state.workflowResourceBindings
@@ -185,7 +126,7 @@ export const onFunction = (
       return Option.some(
         Result.fail(`Workflow ${workflow} binds multiple connections for ${request.provider}.${request.resource}; pass a connector override.`),
       );
-    return Option.map(Array.head(connections), (connectionId) => usable(catalog.active, connectionId, scope, request));
+    return Option.map(Array.head(connections), (connectionId) => usableBoundConnection(catalog.active, connectionId, scope, request));
   };
 
   const choose = async (ctx: GenericActionCtx<GenericDataModel>, request: OnRequest, caller: CliCaller): Promise<Result.Result<Chosen, string>> => {
@@ -197,7 +138,7 @@ export const onFunction = (
         findNamed(catalog.active, maybeConnector.value),
         Result.fromOption(() => `Connection ${maybeConnector.value} is not an active connection of this organization.`),
         Result.filterOrFail(
-          (named) => provides(named, request),
+          (named) => connectionProvides(named, request),
           () => `Connection ${maybeConnector.value} does not provide ${provider}.${resource}.`,
         ),
         Result.map((connection) => ({ connection, source: "explicit" })),
@@ -208,7 +149,7 @@ export const onFunction = (
         ? Option.flatMap(request.maybeWorkflow, (workflow) => findWorkflowConnection(request, state, catalog, workflow))
         : await findRepositoryConnection(ctx, request, state, catalog, caller.job.repository);
     if (Option.isSome(maybeBound)) return Result.map(maybeBound.value, (connection) => ({ connection, source: "binding" }));
-    const providing = catalog.active.filter((one) => provides(one, request));
+    const providing = catalog.active.filter((one) => connectionProvides(one, request));
     return pipe(
       Option.flatMap(Record.get(catalog.defaults, provider), (chosen) =>
         Array.findFirst(providing, ({ connectionId }) => connectionId === chosen.connectionId),
@@ -230,20 +171,10 @@ export const onFunction = (
     const { provider, resource, maybeWorkflow } = request;
     if (!isValidProviderName(provider) || !isValidResourceName(resource) || !isValidActionName(request.action))
       return refused("Expected valid provider, resource, and action names.");
+    if (LAUNCHER_ONLY_ACTIONS.has(request.action))
+      return refused(`Action ${request.action} is reserved for the compute launcher and cannot be called through connectors:on.`);
     if (Option.isSome(maybeWorkflow) && who.caller.kind !== "person") return refused("CI jobs may not specify a workflow scope.");
     if (Option.exists(maybeWorkflow, ({ length }) => length === 0 || length > 200)) return refused("Expected a valid workflow name.");
-
-    // Temporarily pause CI metric ingestion until connectors stop managing authorization in Convex (Refs #59).
-    if (
-      (who.caller.kind === "job" || who.caller.kind === "ci-job") &&
-      Option.isNone(request.maybeConnector) &&
-      provider === OBSERVABILITY_PROVIDER &&
-      resource === OBSERVABILITY_METRIC_RESOURCE &&
-      request.action === OBSERVABILITY_INGEST_BATCH_ACTION &&
-      Option.isSome(Schema.decodeUnknownOption(CicdNamespaceArgs)(request.args))
-    ) {
-      return refused("CI metric telemetry is temporarily paused.");
-    }
 
     const startedAt = Date.now();
     let connectorSystem = "";
@@ -277,7 +208,7 @@ export const onFunction = (
       const chosen = await choose(ctx, request, who.caller);
       if (Result.isFailure(chosen)) return await finish(refused(chosen.failure), "refused", Option.some(chosen.failure));
       const {
-        connection: { connector, componentConnection, connectionId, id, ref, maybeProviders },
+        connection: { connector, componentConnection, connectionId, id, ref, maybeProviders, maybeEnabledResources },
         source: chosenSource,
       } = chosen.success;
       const { system } = connector.identity;
@@ -308,6 +239,53 @@ export const onFunction = (
         args: request.args,
       });
       if (target.status === "refused") return await finishRefusedOn(target.reason);
+      const actionSchema = {
+        provider,
+        name: maybeType.value.name,
+        module,
+        requires: maybeType.value.requires,
+        operations: operations.map((op) => ({
+          name: op.name,
+          requires: op.requires,
+          maybeAuthorizeAt: Option.fromUndefinedOr(op.authorizeAt),
+          idArguments: op.idArguments,
+        })),
+        maybeIdParts: Option.fromUndefinedOr(maybeType.value.idParts),
+      };
+      const rawAuthzDecision = await authorizeConnectorAction(ctx, {
+        organization,
+        settings: input,
+        caller: who.caller,
+        connectorMount: connector.mount,
+        schema: actionSchema,
+        action: name,
+        source: chosenSource,
+        args: target.args,
+        maybeEnabledResources,
+      });
+      if (rawAuthzDecision.status === "refused") return await finishRefusedOn(rawAuthzDecision.reason);
+      const authzDecision = await resolveAuthorizedActionImmutableIds(ctx, components, {
+        organization,
+        settings: input,
+        connectorMount: connector.mount,
+        componentConnection,
+        schema: actionSchema,
+        action: name,
+        originalArgs: target.args,
+        decision: rawAuthzDecision,
+        maybeResolveModule: Option.some((targetProvider, targetResourceType) =>
+          Option.flatMap(
+            Array.findFirst(maybeProviders.value, (one) => one.provider === targetProvider),
+            ({ resourceTypes }) =>
+              Option.map(
+                Array.findFirst(resourceTypes, ({ name: typeName }) => typeName === targetResourceType),
+                ({ module: resourceModule }) => resourceModule,
+              ),
+          ),
+        ),
+      });
+      if (authzDecision.status === "refused") return await finishRefusedOn(authzDecision.reason);
+      callerHolder = authzDecision.matchedBy;
       // TODO(ci-2fa): CI action 2FA config will likely integrate with GitHub Actions human approvals / environments.
       if (who.caller.kind === "person" && Option.isSome(input.maybeTwoFactor)) {
         const gate = await enforceKnownActionTwoFactor(ctx, {
@@ -318,10 +296,10 @@ export const onFunction = (
           resourceType: resource,
           module,
           connectorMount: connector.mount,
-          instance: extractInstanceFromArgs(target.args),
+          instance: authzDecision.resolvedInstance,
           maybePermission: permissionForSchemaAction(maybeType.value, name),
           functionName: name,
-          actionArgs: target.args,
+          actionArgs: authzDecision.resolvedArgs,
           maybeResourceTypeLabel: Option.filter(Option.some(maybeType.value.label), (value) => value.trim().length > 0),
           maybeDeviceId: who.caller.maybeDeviceId,
           maybeDeviceName: who.caller.maybeDeviceName,
@@ -333,62 +311,11 @@ export const onFunction = (
         if (gate.status === "two_factor_required") return await finish({ ...gate.response, connection }, "two_factor_required", Option.none());
         if (gate.status === "refused") return await finishRefusedOn(gate.reason);
       }
-      const runTarget = async (holder: string): Promise<unknown> =>
-        await ctx.runAction(target.reference, {
-          ...target.args,
-          connection: componentConnection,
-          caller: { holder, organization },
-        });
-      let result: unknown = Option.none();
-      let answered = false;
-      if (
-        isCiTelemetryIngest({
-          caller: who.caller,
-          provider,
-          resource,
-          action: name,
-          source: chosenSource,
-          args: target.args,
-        })
-      ) {
-        result = await withSingleGrant(
-          ctx,
-          {
-            organization,
-            components,
-            connection: { connector, componentConnection },
-            holderPrefix: CI_TELEMETRY_HOLDER_PREFIX,
-            grant: {
-              resourceType: OBSERVABILITY_METRIC_RESOURCE,
-              instance: CICD_TELEMETRY_NAMESPACE,
-              permission: CICD_TELEMETRY_PERMISSION,
-            },
-          },
-          ({ holder }) => {
-            callerHolder = holder;
-            return runTarget(holder);
-          },
-        );
-        answered = true;
-      } else if (who.caller.kind === "person" && Option.isSome(input.maybeTeams)) {
-        const teamHolders = await teamHoldersForConnector(ctx, {
-          organization,
-          person: who.caller,
-          teams: input,
-          connectorMount: connector.mount,
-          maybeModule: Option.some(module),
-        });
-        for (const holder of teamHolders) {
-          const candidate = await runTarget(holder);
-          if (!isMissingGrantRefusal(candidate, holder)) {
-            callerHolder = holder;
-            result = candidate;
-            answered = true;
-            break;
-          }
-        }
-      }
-      if (!answered) result = await runTarget(who.caller.holder);
+      const result: unknown = await ctx.runAction(target.reference, {
+        ...authzDecision.resolvedArgs,
+        connection: componentConnection,
+        organization,
+      });
       const maybeRefused = Schema.decodeUnknownOption(Refused)(result);
       if (Option.isSome(maybeRefused)) return await finishRefusedOn(maybeRefused.value.reason);
       return await finish({ status: "answered" as const, connection, result }, "answered", Option.none());

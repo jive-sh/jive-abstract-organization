@@ -28,9 +28,11 @@ import { githubIdentity } from "jive-connector-github";
 import {
   ADMIN_TEAM,
   CONNECTOR_DEFAULTS,
+  ORG_CAPABILITIES,
   ORGANIZATION_DEFAULTS,
   RESOURCE_METADATA_DEFAULTS,
   TEAM_DEFAULTS,
+  TWO_FACTOR_DEFAULTS,
   commentTables,
   computeFunctions,
   connector,
@@ -38,9 +40,11 @@ import {
   connectorFunctions,
   createOrganization,
   defineTeam,
+  isOrgCapability,
   keyFunctions,
   keyTables,
   orgPermissions,
+  organizationAuthz,
   proposalFunctions,
   proposalTables,
   resourceGroup,
@@ -51,7 +55,6 @@ import {
   sessionSyncTables,
   teamAuth,
   teamFunctions,
-  teamHolder,
   teamTables,
   validateOrganizationDefinition,
   workflowAdmissionTables,
@@ -164,25 +167,19 @@ const fakeQuery: QueryBuilder<FakeConnectorModel, "public"> = queryGeneric;
 const fakeMutation: MutationBuilder<FakeConnectorModel, "public"> = mutationGeneric;
 const fakeAction: ActionBuilder<FakeConnectorModel, "public"> = actionGeneric;
 
-const readGrantsRef = makeFunctionReference<
-  "query",
-  { connection: string; holder: string },
-  ReadonlyArray<{ resourceType: string; instance: string; permission: string }>
->("connection:readGrants");
-
 const encodeNullExpiresAt = Schema.encodeSync(Schema.Struct({ expiresAt: Schema.OptionFromNullOr(Schema.Number) }));
 
 const teamsApi = teamFunctions({
   organization: orgDef,
-  components: componentsGeneric(),
 });
 const sessionSyncApi = sessionSyncFunctions({ organization: ORGANIZATION });
 const keysApi = keyFunctions({ organization: ORGANIZATION }, teamAuth(orgDef.policy));
 const connectorsApi = connectorFunctions({
   ...CONNECTOR_DEFAULTS,
-  ...teamAuth(orgDef.policy),
+  ...organizationAuthz(orgDef.authzPolicy),
   organization: ORGANIZATION,
   installed: [github],
+  declaredResources: orgDef.resources,
   components: componentsGeneric(),
 });
 const workflowsApi = workflowFunctions(
@@ -195,6 +192,8 @@ const workflowsApi = workflowFunctions(
     otherUses: [],
   },
   teamAuth(orgDef.policy),
+  TWO_FACTOR_DEFAULTS,
+  organizationAuthz(orgDef.authzPolicy),
 );
 const workflowViewApi = workflowViewFunctions({ organization: ORGANIZATION, workflows: [], components: componentsGeneric() }, teamAuth(orgDef.policy));
 const proposalsApi = proposalFunctions({ organization: ORGANIZATION }, teamAuth(orgDef.policy));
@@ -207,16 +206,11 @@ const commentsApi = workflowCommentFunctions(
   },
   teamAuth(orgDef.policy),
 );
-const computeApi = computeFunctions(
-  {
-    organization: ORGANIZATION,
-    installed: [github, doCompute],
-    mount: "computeDigitalOcean",
-    system: "digitalocean",
-    components: componentsGeneric(),
-  },
-  teamAuth(orgDef.policy),
-);
+const computeApi = computeFunctions({
+  mount: "computeDigitalOcean",
+  system: "digitalocean",
+  components: componentsGeneric(),
+});
 
 const fns = {
   teams: {
@@ -225,7 +219,6 @@ const fns = {
     myTeams: queryOf("teams:myTeams", teamsApi.myTeams),
     setMemberTeams: mutationOf("teams:setMemberTeams", teamsApi.setMemberTeams),
     removeMember: mutationOf("teams:removeMember", teamsApi.removeMember),
-    syncResourceGrants: actionOf("teams:syncResourceGrants", teamsApi.syncResourceGrants),
   },
   keys: {
     initialize: actionOf("keys:initialize", keysApi.initialize),
@@ -253,9 +246,6 @@ const fns = {
   },
   comments: {
     list: queryOf("workflowComments:list", commentsApi.list),
-  },
-  compute: {
-    allow: actionOf("compute:allow", computeApi.allow),
   },
 };
 
@@ -425,28 +415,13 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
         get: fakeAction({
           args: {
             connection: v.string(),
-            caller: v.object({ holder: v.string(), organization: v.string() }),
+            organization: v.string(),
             id: v.string(),
           },
-          handler: async (ctx, args) => {
-            const grants = await ctx.runQuery(readGrantsRef, {
-              connection: args.connection,
-              holder: args.caller.holder,
-            });
-            const ok = grants.some(
-              (g) => g.resourceType === "repository" && g.permission === "read" && (g.instance === "*" || g.instance === args.id.toLowerCase()),
-            );
-            if (!ok) {
-              return {
-                status: "refused",
-                reason: `${args.caller.holder} has no grant of "read" on the repository "${args.id}"`,
-              };
-            }
-            return {
-              status: "found",
-              resource: { id: args.id.toLowerCase(), holderUsed: args.caller.holder },
-            };
-          },
+          handler: async (_ctx, args) => ({
+            status: "found",
+            resource: { id: args.id.toLowerCase(), organization: args.organization },
+          }),
         }),
       }),
     };
@@ -602,7 +577,7 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
       }),
     ).rejects.toThrow(/KeyAccessRefused/);
 
-    // Seed a GitHub connection and sync IaC team resource grants into it!
+    // Seed a GitHub connection (zero connector grant syncing needed: authorization runs purely in org code!).
     const connectionId = Schema.decodeUnknownSync(Schema.String)(
       await t.run(
         async (ctx) =>
@@ -613,10 +588,9 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
           }),
       ),
     );
-    const synced = await t.action(fns.teams.syncResourceGrants, {});
-    expect(synced.synced).toEqual([{ team: "engineering", mount: "github", connection: connectionId, grants: 2 }]);
+    expect("syncResourceGrants" in teamsApi).toBe(false);
 
-    // Alice (in engineering) calls connectors:call on acme/api -> succeeds via holder `team:engineering`!
+    // Alice (in engineering) calls connectors:call on acme/api -> authorized in org code via team:engineering!
     const allowedRepo = await t.action(fns.connectors.call, {
       connection: `github:${connectionId}`,
       module: "repositories",
@@ -626,10 +600,10 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
     });
     expect(allowedRepo).toEqual({
       status: "found",
-      resource: { id: "acme/api", holderUsed: teamHolder("engineering") },
+      resource: { id: "acme/api", organization: ORGANIZATION },
     });
 
-    // Alice calls connectors:on on acme/api -> also succeeds via holder `team:engineering`!
+    // Alice calls connectors:on on acme/api -> also succeeds in org code with { connection, organization }!
     const onAllowed = await t.action(fns.connectors.on, {
       provider: "git-host",
       resource: "repository",
@@ -641,7 +615,7 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
     if (onAllowed.status === "answered") {
       expect(onAllowed.result).toEqual({
         status: "found",
-        resource: { id: "acme/api", holderUsed: teamHolder("engineering") },
+        resource: { id: "acme/api", organization: ORGANIZATION },
       });
     }
 
@@ -676,7 +650,11 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
     await expect(t.query(fns.keys.listPasskeys, { sessionToken: aliceToken })).rejects.toThrow(/KeyAccessRefused/);
   });
 
-  test("enforces team permissions across workflowFunctions, workflowViewFunctions, proposalFunctions, workflowCommentFunctions, and computeFunctions", async () => {
+  test("enforces team permissions across workflow functions with compute:allow, provisionResource, and compute:grant removed", async () => {
+    expect("allow" in computeApi).toBe(false);
+    expect("provisionResource" in workflowsApi).toBe(false);
+    expect(ORG_CAPABILITIES).not.toContain("compute:grant");
+    expect(isOrgCapability("compute:grant")).toBe(false);
     const t = makeTestServer();
     const ownerToken = await seedSyncedSession(t.run, {
       ...SEED_SYNCED_SESSION_DEFAULTS,
@@ -689,16 +667,8 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
       organization: ORGANIZATION,
       accountId: "acct-alice",
     });
-    await t.run(
-      async (ctx) =>
-        await ctx.runMutation(componentFunction<"mutation">(componentsGeneric(), { mount: "computeDigitalOcean", module: "connection", name: "seed" }), {
-          organization: ORGANIZATION,
-          accountId: "do-1",
-          accountName: "acme-do",
-        }),
-    );
 
-    // Before assignment, Alice has no teams and is refused on workflows, views, proposals, comments, and compute grants.
+    // Before assignment, Alice has no teams and is refused on workflows, views, proposals, and comments.
     await expect(t.query(fns.workflows.list, { sessionToken: aliceToken })).rejects.toThrow(/WorkflowAccessRefused/);
     await expect(t.query(fns.workflowView.list, { sessionToken: aliceToken })).rejects.toThrow(/WorkflowAccessRefused/);
     await expect(
@@ -714,18 +684,8 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
         version: { kind: "current" },
       }),
     ).rejects.toThrow(/CommentAccessRefused/);
-    expect(
-      await t.action(fns.compute.allow, {
-        sessionToken: aliceToken,
-        holder: { account: "self" },
-        grants: [],
-      }),
-    ).toEqual({
-      status: "refused",
-      reason: "Only an owner of this organization may grant compute.",
-    });
 
-    // Assigning Alice to `engineering` grants workflows:read and workflows:comment, but NOT workflows:manage or compute:grant.
+    // Assigning Alice to `engineering` grants workflows:read and workflows:comment, but NOT workflows:manage.
     await t.mutation(fns.teams.setMemberTeams, {
       sessionToken: ownerToken,
       account: "acct-alice",
@@ -759,31 +719,11 @@ describe("org Convex team memberships and end-to-end permission enforcement", ()
         paused: true,
       }),
     ).rejects.toThrow(/WorkflowAccessRefused/);
-    expect(
-      await t.action(fns.compute.allow, {
-        sessionToken: aliceToken,
-        holder: { account: "self" },
-        grants: [],
-      }),
-    ).toEqual({
-      status: "refused",
-      reason: "Only an owner of this organization may grant compute.",
-    });
 
-    // Owner (in admin team) can pause workflows and grant compute.
+    // Owner (in admin team) can pause workflows.
     await t.mutation(fns.workflowView.setWorkflowPause, {
       sessionToken: ownerToken,
       paused: true,
-    });
-    expect(
-      await t.action(fns.compute.allow, {
-        sessionToken: ownerToken,
-        holder: { account: "self" },
-        grants: [],
-      }),
-    ).toEqual({
-      status: "allowed",
-      holder: "account:acct-owner",
     });
   });
 });

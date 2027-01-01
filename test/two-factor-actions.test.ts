@@ -59,6 +59,7 @@ import {
   humanizeTargetLabel,
   hydrateOrganizationDefinition,
   orgPermissions,
+  organizationAuthz,
   rawP256SignatureToDer,
   require2FA,
   requiresTwoFactor,
@@ -331,7 +332,6 @@ const makeRuntimeServer = async (
 
   const teamsApi = teamFunctions({
     organization: orgDef,
-    components: componentsGeneric(),
   });
   const sessionSyncApi = sessionSyncFunctions({ organization: ORGANIZATION });
   const twoFactorApi = twoFactorFunctions({
@@ -344,7 +344,7 @@ const makeRuntimeServer = async (
   });
   const connectorsApi = connectorFunctions({
     ...CONNECTOR_DEFAULTS,
-    ...teamAuth(orgDef.policy),
+    ...organizationAuthz(orgDef.authzPolicy),
     ...twoFactorAuth(orgDef.twoFactorPolicy),
     organization: ORGANIZATION,
     installed: [github],
@@ -363,6 +363,7 @@ const makeRuntimeServer = async (
     },
     teamAuth(orgDef.policy),
     twoFactorAuth(orgDef.twoFactorPolicy),
+    organizationAuthz(orgDef.authzPolicy),
   );
 
   const schema = defineSchema({
@@ -526,6 +527,7 @@ const makeRuntimeServer = async (
       type: "repository",
       connection: `github:${connectionId}`,
       instance: "acme/api",
+      immutableId: "11",
     });
   });
 
@@ -536,7 +538,6 @@ const makeRuntimeServer = async (
     teams: {
       bootstrapAdmin: mutationOf("teams:bootstrapAdmin", teamsApi.bootstrapAdmin),
       setMemberTeams: mutationOf("teams:setMemberTeams", teamsApi.setMemberTeams),
-      syncResourceGrants: actionOf("teams:syncResourceGrants", teamsApi.syncResourceGrants),
     },
     twoFactor: {
       listRules: queryOf("twoFactor:listRules", twoFactorApi.listRules),
@@ -604,7 +605,6 @@ const makeRuntimeServer = async (
     teams: ["engineering"],
     sessionToken: ownerToken,
   });
-  await t.action(fns.teams.syncResourceGrants, {});
 
   return { t, fns, executedCalls, connectionId, ownerToken, aliceToken, bobToken, ownerPasskey, alicePasskey, bobPasskey, orgDef };
 };
@@ -925,6 +925,8 @@ describe("declarative require2FA IaC, validation, policy evaluation, and seriali
           resourceGrants: [],
         },
       ],
+      repositoryGrants: [],
+      workflowGrants: [],
       twoFactorRules: [
         {
           provider: "git-host",
@@ -1201,7 +1203,7 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
       function: "commitSource",
       args: COMMIT_ARGS,
     });
-    expect(agentRes).toEqual({ status: "committed", id: "acme/api" });
+    expect(agentRes).toEqual({ status: "committed", id: "11" });
     expect(executedCalls).toHaveLength(5);
   });
 
@@ -1233,7 +1235,7 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
       module: "repositories",
       function: "get",
     });
-    expect(agentRead).toEqual({ status: "found", resource: { id: "acme/api" } });
+    expect(agentRead).toEqual({ status: "found", resource: { id: "11" } });
     expect(executedCalls).toHaveLength(2);
 
     // Agent write-source action is blocked with two_factor_required.
@@ -1307,7 +1309,7 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
       function: "commitSource",
       args: COMMIT_ARGS,
     });
-    expect(allowedAgent).toEqual({ status: "committed", id: "acme/api" });
+    expect(allowedAgent).toEqual({ status: "committed", id: "11" });
     expect(executedCalls).toHaveLength(3);
 
     // A subsequent agent call requires a fresh approval with a distinct challengeNonce (single-use consumption).
@@ -1434,7 +1436,7 @@ describe("runtime 2FA enforcement across human (connectors:on / connectors:call)
       function: "commitSource",
       args: COMMIT_ARGS,
     });
-    expect(agentRes).toEqual({ status: "committed", id: "acme/api" });
+    expect(agentRes).toEqual({ status: "committed", id: "11" });
     expect(executedCalls).toHaveLength(3);
   });
 
@@ -2237,7 +2239,7 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
       function: "commitSource",
       args: COMMIT_ARGS,
     });
-    expect(Schema.decodeUnknownSync(RefusedSchema)(missingRun).reason).toContain("bound workflow run resource");
+    expect(Schema.decodeUnknownSync(RefusedSchema)(missingRun).reason).toContain("running step");
     expect(executedCalls).toHaveLength(0);
 
     const unboundResource = await t.action(fns.workflows.callResource, {
@@ -2249,7 +2251,7 @@ describe("cryptographic WebAuthn/passkey assertion verification", () => {
       function: "commitSource",
       args: COMMIT_ARGS,
     });
-    expect(Schema.decodeUnknownSync(RefusedSchema)(unboundResource).reason).toContain("bound workflow run resource");
+    expect(Schema.decodeUnknownSync(RefusedSchema)(unboundResource).status).toBe("refused");
     expect(executedCalls).toHaveLength(0);
   });
 

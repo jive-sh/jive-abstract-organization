@@ -7,7 +7,6 @@ import { PLAIN } from "./github-pipeline";
 
 /** What the organization reads of its connectors, over connectors whose answers are made here and whose calls are recorded. */
 const ORGANIZATION = "acme";
-const HOLDER = "workflow:editing";
 const identity = { system: "digitalocean", name: "DigitalOcean", reach: "account" as const, passkeySites: [], signIn: { _tag: "NotOffered" as const } };
 const COMPUTE: InstalledConnector = { ...PLAIN, mount: "compute", identity };
 const MODELS: InstalledConnector = { ...PLAIN, mount: "models", identity: { ...identity, system: "anthropic", name: "Claude" }, modelGroups: true };
@@ -25,7 +24,7 @@ const componentOf = (mount: string) => {
   const functionsOf = (module: string, ...names: ReadonlyArray<string>) =>
     Object.fromEntries(names.map((name) => [name, makeFunctionReference(`${mount}/${module}:${name}`)]));
   return {
-    connection: functionsOf("connection", "types", "forOrganization", "allow"),
+    connection: functionsOf("connection", "types", "forOrganization"),
     inference: functionsOf("inference", "capacity"),
     classifiers: functionsOf("classifiers", "capacity"),
   };
@@ -47,8 +46,16 @@ const inventoryOf = (installed: ReadonlyArray<InstalledConnector>, answers: Answ
   return { inventory, ctx, calls };
 };
 
+describe("connector inventory surface", () => {
+  test("exposes no allow method (connector grants are removed in 7.0.0)", () => {
+    const { inventory } = inventoryOf([MODELS], ANSWERS);
+    expect("allow" in inventory).toBe(false);
+    expect("allow" in ConnectorInventory.prototype).toBe(false);
+  });
+});
+
 describe("a model's capacity", () => {
-  const generator = { provider: "agentic", type: "generative-inference", connection: "models:c1", instance: "account" };
+  const generator = { provider: "agentic", type: "generative-inference", connection: "models:c1", id: "account" };
 
   test("is what the connector says, with nothing in it that isn't public", async () => {
     const { inventory, ctx, calls } = inventoryOf([MODELS], {
@@ -68,7 +75,7 @@ describe("a model's capacity", () => {
         ],
       },
     });
-    expect<unknown>(await inventory.findModelCapacity(ctx, generator, HOLDER, "opus")).toEqual(
+    expect<unknown>(await inventory.findModelCapacity(ctx, generator, "opus")).toEqual(
       Option.some({
         icon: "anthropic",
         connector: "Claude",
@@ -86,16 +93,23 @@ describe("a model's capacity", () => {
         ]),
       }),
     );
+    expect(calls).toEqual([{ name: "models/inference:capacity", args: { connection: "c1", organization: ORGANIZATION, id: "account", model: "opus" } }]);
+  });
+
+  test("passes target.id (immutable id or instance) with organization and zero caller for both model queries", async () => {
+    const { inventory, ctx, calls } = inventoryOf([MODELS], ANSWERS);
+    const pinned = { ...generator, id: "imm-account-1" };
+    await inventory.findModelCapacity(ctx, pinned, "opus");
+    expect(await inventory.inferenceAvailable(ctx, pinned)).toBe(true);
     expect(calls).toEqual([
-      { name: "models/inference:capacity", args: { connection: "c1", caller: { organization: ORGANIZATION, holder: HOLDER }, id: "account", model: "opus" } },
+      { name: "models/inference:capacity", args: { connection: "c1", organization: ORGANIZATION, id: "imm-account-1", model: "opus" } },
+      { name: "models/inference:capacity", args: { connection: "c1", organization: ORGANIZATION, id: "imm-account-1" } },
     ]);
   });
 
   test("of a classifier is asked of the connector's classifiers", async () => {
     const { inventory, ctx, calls } = inventoryOf([MODELS], ANSWERS);
-    expect<unknown>(
-      await inventory.findModelCapacity(ctx, { ...generator, provider: "classifier", type: "classifier", instance: "jev" }, HOLDER, "jev"),
-    ).toEqual(
+    expect<unknown>(await inventory.findModelCapacity(ctx, { ...generator, provider: "classifier", type: "classifier", id: "jev" }, "jev")).toEqual(
       Option.some({
         icon: "anthropic",
         connector: "Claude",
@@ -109,14 +123,14 @@ describe("a model's capacity", () => {
   });
 
   test.each([
-    { name: "a connector that checks no models", installed: [{ ...MODELS, modelGroups: false }], binding: generator },
-    { name: "a connector mounted twice", installed: [MODELS, MODELS], binding: generator },
-    { name: "a connector that isn't installed", installed: [COMPUTE], binding: generator },
-    { name: "every instance at once", installed: [MODELS], binding: { ...generator, instance: "*" } },
-    { name: "no instance", installed: [MODELS], binding: { ...generator, instance: "" } },
-  ])("is asked of nothing for $name", async ({ installed, binding }) => {
+    { name: "a connector that checks no models", installed: [{ ...MODELS, modelGroups: false }], target: generator },
+    { name: "a connector mounted twice", installed: [MODELS, MODELS], target: generator },
+    { name: "a connector that isn't installed", installed: [COMPUTE], target: generator },
+    { name: "every instance at once", installed: [MODELS], target: { ...generator, id: "*" } },
+    { name: "no instance", installed: [MODELS], target: { ...generator, id: "" } },
+  ])("is asked of nothing for $name", async ({ installed, target }) => {
     const { inventory, ctx, calls } = inventoryOf(installed, ANSWERS);
-    expect(await inventory.findModelCapacity(ctx, binding, HOLDER, "opus")).toEqual(Option.none());
+    expect(await inventory.findModelCapacity(ctx, target, "opus")).toEqual(Option.none());
     expect(calls).toEqual([]);
   });
 
@@ -129,8 +143,8 @@ describe("a model's capacity", () => {
     { capacity: { status: "refused", reason: "Different model", available: true, plan: "private", windows: [{ window: "Weekly", remainingPercent: 15 }] } },
   ])("is none when the connector answers $capacity", async ({ capacity }) => {
     const { inventory, ctx } = inventoryOf([MODELS], { ...ANSWERS, capacity });
-    expect(await inventory.findModelCapacity(ctx, generator, HOLDER, "opus")).toEqual(Option.none());
-    expect(await inventory.inferenceAvailable(ctx, generator, HOLDER)).toBe(false);
+    expect(await inventory.findModelCapacity(ctx, generator, "opus")).toEqual(Option.none());
+    expect(await inventory.inferenceAvailable(ctx, generator)).toBe(false);
   });
 });
 

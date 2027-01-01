@@ -6,7 +6,7 @@ import { ConnectorInventory } from "../app/connectors/inventory";
 import { workflowFunctions } from "../app/workflows/functions";
 import { ORGANIZATION_BOUND_CALL_PROVIDERS } from "../app/workflows/resource-call";
 import { JOBS, member, NULL, ORGANIZATION, owner, STRANGERS } from "./callers";
-import { BOUND, functionsOf, graphOf, refused, RESOURCES, review, SERVER, start, tally, type Server } from "./workflow-server";
+import { BOUND, CODE_ID, functionsOf, graphOf, refused, RESOURCES, review, SERVER, start, tally, type Server } from "./workflow-server";
 
 /** Who may call an organization's workflow functions, and what each does to its tasks. What a take gives a worker is in workflow-take.test.ts. */
 const UNBOUND: Server = { ...SERVER, bindings: [] };
@@ -67,15 +67,15 @@ describe("the functions people call", () => {
     expect(await rows()).toEqual([BOUND.opus]);
     expect(await asOwner.change("unbind", model)).toEqual(NULL);
     expect(await rows()).toEqual([]);
-    expect(grantsOn("a1")).toEqual(Option.some(expect.objectContaining({ grants: [] })));
+    expect(grantsOn("a1")).toEqual(Option.none());
   });
 
-  test("refuse an owner's binding of a repository's source writes it isn't bound to yet, naming the deploy", async () => {
+  test("refuse an owner's binding of a repository it isn't bound to yet, naming the deploy", async () => {
     const { owner: asOwner, rows } = await start(UNBOUND);
     await expect(asOwner.change("bind", { ...CODE, connection: "github:g1", instance: "acme/app" })).rejects.toMatchObject(
       refused(
         "ResourcePinRequired",
-        "resource code of review grants write-source only pinned to its immutable id, which the deploy reads from its connector: bind it in the organization's manifest and deploy",
+        "resource code of review is reached by its immutable id, which the deploy reads from its connector: bind it in the organization's manifest and deploy",
       ),
     );
     expect(await rows()).toEqual([]);
@@ -99,10 +99,12 @@ describe("the functions people call", () => {
     expect(await checkNeeds()).toEqual([{ name: "new", resources: [] }]);
   });
 
-  test("are the only ones a browser may call", () => {
+  test("are the only ones a browser may call, and provisionResource is removed", () => {
     const isPublic = (fn: unknown): boolean => Predicate.hasProperty(fn, "isPublic") && fn.isPublic === true;
+    const fns = functionsOf(SERVER);
+    expect("provisionResource" in fns).toBe(false);
     expect(
-      Object.entries(functionsOf(SERVER))
+      Object.entries(fns)
         .filter(([, fn]) => isPublic(fn))
         .map(([name]) => name)
         .toSorted(),
@@ -282,7 +284,7 @@ describe("a task", () => {
     await expect(change("createTask", { workflow: "review", fields: {} })).rejects.toMatchObject(
       without("resource code of review is unbound (its connection github:g9 is no longer one of the organization's)"),
     );
-    await change("bindResource", { ...CODE, connection: "github:g2", instance: "acme/app" });
+    await change("bindResource", { ...CODE, connection: "github:g2", instance: "acme/app", immutableId: CODE_ID });
     expect(await change("createTask", { workflow: "review", fields: {} })).toBe("made");
   });
 
@@ -522,7 +524,7 @@ describe("a timer's turn", () => {
 describe("the organization's own code", () => {
   test("binds a resource by its declaration, where it says which one it means", async () => {
     const { change, rows } = await start(UNBOUND);
-    const args = { ...CODE, connection: "github:g1", instance: "acme/app" };
+    const args = { ...CODE, connection: "github:g1", instance: "acme/app", immutableId: CODE_ID };
     for (const wrong of [
       { provider: "compute", type: "repository" },
       { provider: "git-host", type: "file" },

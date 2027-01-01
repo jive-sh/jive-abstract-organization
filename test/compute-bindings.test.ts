@@ -52,8 +52,6 @@ const grant = v.object({ resourceType: v.string(), instance: v.string(), permiss
 const connection = mount + ":owned";
 const target = { name: "inputs", provider: "compute", type: "filesystem" };
 const share = { ...target, connection, instance: "jive-compute-test/data", create: { sizeGib: 100, region: "nyc3" } };
-const poolGrant = { resourceType: "worker", instance: "jive-compute-test", permission: "run" };
-const mountGrant = { resourceType: "filesystem", instance: share.instance, permission: "mount" };
 const shareA = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const shareB = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
 const project = { workflow: "build", resource: "data" };
@@ -258,6 +256,7 @@ const workflow = Workflow.make({
 });
 const components: Record<string, object> = componentsGeneric();
 const workers = {
+  createBound: componentFunction<"action">(components, { mount, module: "workers", name: "createBound" }),
   getBound: componentFunction<"action">(components, { mount, module: "workers", name: "getBound" }),
   removeBound: componentFunction<"action">(components, { mount, module: "workers", name: "removeBound" }),
 };
@@ -284,7 +283,6 @@ const installation = {
 function fixture(connectorMount = mount, withModel = false, system = "digitalocean") {
   const definition = { ...workflow, graph: structuredClone(workflow.graph) };
   const capacity = { available: true };
-  const caller = v.object({ holder: v.string(), organization: v.string() });
   const model = { provider: "agentic", type: "generative-inference", permissions: ["generate"] };
   if (withModel) {
     definition.graph = {
@@ -363,14 +361,9 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
       }),
       "./connector/inference.ts": async () => ({
         capacity: queryGeneric({
-          args: { connection: v.string(), caller, id: v.string() },
+          args: { connection: v.string(), organization: v.string(), id: v.string() },
           handler: (_, args) => ({
-            available:
-              capacity.available &&
-              args.id === "primary" &&
-              args.connection === "team" &&
-              args.caller.organization === organization &&
-              args.caller.holder === "workflow:build",
+            available: capacity.available && args.id === "primary" && args.connection === "team" && args.organization === organization,
           }),
         }),
       }),
@@ -389,28 +382,16 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
   const refusals: string[] = [];
   const creators = new Map<string, string>();
   const workerSessions = new Map<string, string>();
-  const requireBound = (args: { connection: string; caller: { holder: string; organization: string }; id: string }, worker: string, create = false) => {
-    const maybeCurrent = Array.findLast(grants, (one) => one.connection === args.connection && one.holder === args.caller.holder);
-    const isGranted = Option.exists(
-      maybeCurrent,
-      (current) =>
-        current.organization === organization &&
-        current.grants.some((one) => one.resourceType === "worker" && one.permission === "run" && one.instance === args.id),
-    );
-    if (
-      args.caller.organization !== organization ||
-      !isGranted ||
-      args.caller.holder !== "workflow:build" ||
-      args.id !== direct.instance ||
-      !worker.startsWith(args.id + "/")
-    ) {
+  const createdSpecs: Array<Readonly<Record<string, unknown>>> = [];
+  const requireBound = (args: { connection: string; organization: string; id: string; owner: string }, worker: string, create = false) => {
+    if (args.organization !== organization || args.owner !== "workflow:build" || args.id !== direct.instance || !worker.startsWith(args.id + "/")) {
       return false;
     }
-    const owner = JSON.stringify([args.connection, args.caller.organization, args.caller.holder]);
-    if (create && !creators.has(worker)) creators.set(worker, owner);
-    return Option.contains(Option.fromUndefinedOr(creators.get(worker)), owner);
+    const ownerKey = JSON.stringify([args.connection, args.organization, args.owner]);
+    if (create && !creators.has(worker)) creators.set(worker, ownerKey);
+    return Option.contains(Option.fromUndefinedOr(creators.get(worker)), ownerKey);
   };
-  const lookup = { connection: v.string(), caller, id: v.string() };
+  const lookup = { connection: v.string(), organization: v.string(), id: v.string(), owner: v.string() };
   const resource = { id: "jive-compute-test/data", region: "nyc3", sizeGib: 100, state: "ready" };
   app.registerComponent(connectorMount, defineSchema({}), {
     "./connector/_generated/api.ts": async () => ({}),
@@ -455,7 +436,8 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
           if (!requireBound(args, id, true)) return { status: "refused", reason: "unbound" };
           const environment = Schema.decodeUnknownSync(Schema.Struct({ JIVE_ORG_SESSION_TOKEN: Schema.String }))(args.spec["environment"]);
           workerSessions.set(id, environment.JIVE_ORG_SESSION_TOKEN);
-          calls.push("create:" + args.connection + ":" + args.caller.holder);
+          createdSpecs.push(args.spec);
+          calls.push("create:" + args.connection + ":" + args.owner);
           return { status: "ready", resource: { id, pool: args.id, state: "starting" } };
         },
       }),
@@ -487,17 +469,17 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
     }),
     "./connector/filesystems.ts": async () => ({
       get: actionGeneric({
-        args: lookup,
+        args: { connection: v.string(), organization: v.string(), id: v.string() },
         handler: (_, args) => {
           calls.push("read:" + args.id);
-          return calls.includes("provision:repository:42") ? { status: "found", resource } : { status: "missing" };
+          return { status: "missing" };
         },
       }),
       create: actionGeneric({
-        args: { caller, connection: v.string(), spec: v.any() },
+        args: { connection: v.string(), organization: v.string(), spec: v.any() },
         handler: (_, args) => {
           expect(args.spec).toEqual({ pool: "jive-compute-test", name: "data", ...share.create });
-          calls.push("provision:" + args.caller.holder);
+          calls.push("create:" + args.connection);
           return { status: "ready", resource };
         },
       }),
@@ -513,10 +495,12 @@ function fixture(connectorMount = mount, withModel = false, system = "digitaloce
   return {
     app,
     component,
+    workflows,
     grantsOn,
     account,
     accounts,
     calls,
+    createdSpecs,
     grants,
     migration,
     prepare,
@@ -578,13 +562,15 @@ test("machines start only for the installation that was prepared and activated",
   await claim();
 });
 
-test("a machine's worker is given the connector's functions only while its step still declares the machines and is bound to them", async () => {
-  const { app, prepare, definition, accounts, account } = fixture();
+test("reading/removing a machine reads the launch row after rebind, while starting a new one requires current declaration and binding", async () => {
+  const { app, prepare, definition, accounts, account, component } = fixture();
   await prepare();
   accounts.push({ ...account, connection: "replacement" });
   const bind = makeFunctionReference<"mutation">("workflows:bindResource");
   await app.mutation(bind, direct);
-  await app.mutation(bind, { ...project, connection, instance: share.instance });
+  await app.mutation(bind, { ...project, connection, instance: share.instance, immutableId: shareA });
+  await app.mutation(component.workflows.register, { graph: workflow.graph });
+  await app.mutation(component.tasks.create, { workflow: "build", event: "arrive", fields: { item: "x" } });
   await prepare(true);
   const machine = {
     image: "fixture",
@@ -615,17 +601,19 @@ test("a machine's worker is given the connector's functions only while its step 
       deadline: Date.now() + 600_000,
     }),
   );
-  const may = async () =>
+  const mayReadOrRemove = async (operation: "getBound" | "removeBound") =>
     typeof (await app.mutation(makeFunctionReference<"mutation">("computeLauncher:claim"), {
       workflow: "build",
-      beforeWorkerAction: { launch, operation: "getBound" },
+      beforeWorkerAction: { launch, operation },
     })) === "string";
   const declared = structuredClone(workflow.graph);
   const compile = (change: (step: (typeof declared)["steps"][number]) => (typeof declared)["steps"][number]) => ({
     ...declared,
     steps: declared.steps.map((step) => (step.id === "compile" ? change(step) : step)),
   });
-  expect(await may()).toBe(true);
+  // Existing launches keep their cleanup handles from the launch row regardless of declaration or rebind changes (7.0.0).
+  expect(await mayReadOrRemove("getBound")).toBe(true);
+  expect(await mayReadOrRemove("removeBound")).toBe(true);
   for (const graph of [
     compile((step) => ({ ...step, access: { services: [], resources: ["data"] } })),
     compile(({ machine: _machine, ...step }) => step),
@@ -633,12 +621,15 @@ test("a machine's worker is given the connector's functions only while its step 
     { ...declared, resources: { ...resourcesIn(declared), machines: { provider: "compute", type: "worker", permissions: [] } } },
   ]) {
     definition.graph = graph;
-    expect(await may()).toBe(false);
+    expect(await mayReadOrRemove("getBound")).toBe(true);
+    expect(await mayReadOrRemove("removeBound")).toBe(true);
+    const claimed = await app.mutation(makeFunctionReference<"mutation">("computeLauncher:claim"), { workflow: "build", startsAfter: 0 });
+    expect(claimed).toMatchObject({ started: [] });
   }
   definition.graph = declared;
-  expect(await may()).toBe(true);
   await app.mutation(bind, { ...direct, connection: mount + ":replacement" });
-  expect(await may()).toBe(false);
+  expect(await mayReadOrRemove("getBound")).toBe(true);
+  expect(await mayReadOrRemove("removeBound")).toBe(true);
 });
 
 test("compute is made only for one installed connector of the organization", () => {
@@ -676,14 +667,14 @@ test("an expired access token does not revoke an attached compute binding", asyn
   account.expiresAt = 1;
   const bind = makeFunctionReference<"mutation">("workflows:bindResource");
   await app.mutation(bind, direct);
-  expect(grants).toEqual([
-    {
-      connection: "owned",
-      organization: installation.organization,
-      holder: "workflow:build",
-      grants: [{ resourceType: "worker", instance: direct.instance, permission: "run" }],
-    },
-  ]);
+  expect(grants).toEqual([]);
+  const stored = await app.run((ctx) =>
+    ctx.db
+      .query("resourceBindings")
+      .withIndex("by_workflow_resource", (q) => q.eq("workflow", direct.workflow).eq("resource", direct.resource))
+      .take(256),
+  );
+  expect(stored).toMatchObject([direct]);
   expect(calls).toEqual([]);
 });
 
@@ -693,25 +684,22 @@ test("registration rebuilds the exact workflow grants from the persisted share p
   const register = makeFunctionReference<"action">("workflows:register");
   const mount = { ...project, connection, instance: share.instance, immutableId: shareA };
   await prepare();
-  await expect(app.mutation(bind, { ...direct, immutableId: shareA })).rejects.toThrow("declared DigitalOcean filesystem mount");
-  await expect(app.mutation(bind, { ...mount, immutableId: "not-a-uuid" })).rejects.toThrow("share UUID");
+  await expect(app.mutation(bind, { ...direct, immutableId: shareA })).rejects.toThrow(
+    "has no immutable id: its type has none and its provider pins none of the permissions it declares",
+  );
+  await expect(app.mutation(bind, { ...mount, immutableId: "1/../2" })).rejects.toThrow("is pinned to an immutable id that is no plain text");
   definition.graph = {
     ...definition.graph,
     resources: { ...resourcesIn(definition.graph), administration: { provider: "compute", type: "filesystem", permissions: ["administer"] } },
   };
-  await expect(app.mutation(bind, { ...mount, resource: "administration" })).rejects.toThrow("declared DigitalOcean filesystem mount");
+  await expect(app.mutation(bind, { ...mount, resource: "administration" })).rejects.toThrow(
+    "has no immutable id: its type has none and its provider pins none of the permissions it declares",
+  );
   await app.mutation(bind, direct);
   await app.mutation(bind, mount);
   await app.mutation(bind, { ...project, connection, resource: "administration", instance: share.instance });
   await app.action(register, {});
-  const current = () => grants.slice(-1);
-  const expected = {
-    connection: "owned",
-    organization,
-    holder: "workflow:build",
-    grants: [poolGrant, { ...mountGrant, immutableId: shareA }, { ...mountGrant, permission: "administer" }],
-  };
-  expect(current()).toEqual([expected]);
+  expect(grants).toEqual([]);
   const stored = await app.run((ctx) =>
     ctx.db
       .query("resourceBindings")
@@ -720,7 +708,7 @@ test("registration rebuilds the exact workflow grants from the persisted share p
   );
   expect(stored).toMatchObject([mount]);
   await app.action(register, {});
-  expect(current()).toEqual([expected]);
+  expect(grants).toEqual([]);
   expect(calls).toEqual([]);
 });
 
@@ -734,7 +722,7 @@ test("a connector without verified DigitalOcean mount pin support refuses a pinn
       instance: share.instance,
       immutableId: shareA,
     }),
-  ).rejects.toThrow("declared DigitalOcean filesystem mount");
+  ).rejects.toThrow("The installed connector does not support the filesystem mount pin.");
   expect(grants).toEqual([]);
 });
 
@@ -752,15 +740,14 @@ test("another declaration cannot broaden the exact filesystem mount grant", asyn
   for (const pin of [{}, { immutableId: shareB }]) {
     await expect(app.mutation(bind, { ...sibling, ...pin })).rejects.toThrow("must agree on its immutable ID");
   }
-  expect(grants).toHaveLength(1);
+  expect(grants).toEqual([]);
   expect(await app.run((ctx) => ctx.db.query("resourceBindings").withIndex("by_creation_time").take(256))).toHaveLength(1);
   await app.mutation(bind, { ...sibling, immutableId: shareA });
-  expect(grantsOn("owned")).toEqual(
-    Option.some([
-      { ...mountGrant, immutableId: shareA },
-      { ...mountGrant, immutableId: shareA },
-    ]),
-  );
+  expect(grantsOn("owned")).toEqual(Option.none());
+  expect(await app.run((ctx) => ctx.db.query("resourceBindings").withIndex("by_creation_time").take(256))).toMatchObject([
+    { resource: project.resource, immutableId: shareA },
+    { resource: "sibling", immutableId: shareA },
+  ]);
 });
 
 test("a mounted share cannot act as the workflow's compute worker or read another share", async () => {
@@ -837,25 +824,9 @@ test("legacy rows retain their scope, expiry and history without a second launch
   });
 });
 
-test("deployment creates only a missing filesystem under the source repository grant and preserves an existing instance", async () => {
-  const { app, calls, grants, prepare } = fixture("otherCompute");
-  await prepare();
-  const env = { ORGANIZATION_SOURCE_REPOSITORY: "org/repo", ORGANIZATION_SOURCE_REPOSITORY_ID: "42", ORGANIZATION_GITHUB_OWNER_ID: "9" };
-  const restore = setEnvironment(env);
-  try {
-    const action = makeFunctionReference<"action">("workflows:provisionResource");
-    const args = { organization, repository: "42", connection: "otherCompute:owned", instance: share.instance, ...share.create };
-    await expect(app.action(action, { ...args, repository: "7" })).rejects.toThrow();
-    await expect(app.action(action, { ...args, connection: mount + ":foreign" })).rejects.toThrow();
-    expect(calls).toEqual([]);
-    await app.action(action, args);
-    await app.action(action, args);
-    await expect(app.action(action, { ...args, region: "elsewhere" })).rejects.toThrow();
-    expect(calls).toEqual(["read:jive-compute-test/data", "provision:repository:42", "read:jive-compute-test/data", "read:jive-compute-test/data"]);
-    expect(grants).toEqual([]);
-  } finally {
-    restore();
-  }
+test("workflows:provisionResource is removed in 7.0.0", () => {
+  const { workflows } = fixture("otherCompute");
+  expect("provisionResource" in workflows).toBe(false);
 });
 
 test("migration uses the stored account owner, preserves IDs, and keeps starts gated until registration succeeds", async () => {
@@ -865,12 +836,6 @@ test("migration uses the stored account owner, preserves IDs, and keeps starts g
   const id = await app.run((ctx) =>
     ctx.db.insert("resourceBindings", { ...project, provider: "compute", type: "volume", connection, instance: share.instance }),
   );
-  for (const request of [
-    { connection, instance: "other/data" },
-    { connection: "otherCompute:owned", instance: share.instance },
-  ]) {
-    await expect(app.mutation(makeFunctionReference<"mutation">("computeLauncher:prepare"), { organization, provision: [request] })).rejects.toThrow();
-  }
   migration.owner = "account:admin";
   migration.conflict = true;
   await expect(prepare()).rejects.toThrow();
@@ -888,7 +853,7 @@ test("migration uses the stored account owner, preserves IDs, and keeps starts g
 });
 
 test("launches without a receipt cannot authenticate and must drain before the next worker starts", async () => {
-  const { app, calls, prepare, definition, grants, grantsOn, component, workerSessions } = fixture();
+  const { app, calls, createdSpecs, prepare, definition, grants, grantsOn, component, workerSessions } = fixture();
   const environment = {
     CONVEX_SITE_URL: "https://fixture.convex.site",
     CONVEX_CLOUD_URL: "https://fixture.convex.cloud",
@@ -899,7 +864,7 @@ test("launches without a receipt cannot authenticate and must drain before the n
     await prepare();
     const bind = makeFunctionReference<"mutation">("workflows:bindResource");
     await app.mutation(bind, direct);
-    await app.mutation(bind, { ...project, connection, instance: share.instance });
+    await app.mutation(bind, { ...project, connection, instance: share.instance, immutableId: shareA });
     await app.mutation(component.workflows.register, { graph: workflow.graph });
     const enqueue = (event: string) =>
       app.mutation(component.tasks.create, {
@@ -948,7 +913,6 @@ test("launches without a receipt cannot authenticate and must drain before the n
     await expect(legacy.mutation(makeFunctionReference<"mutation">("workers:complete"), { ...run, endState: "done" })).rejects.toThrow();
     await turn();
     expect(calls).toEqual([]);
-    await expect(app.mutation(bind, { ...project, connection, instance: "jive-compute-test/rebound" })).rejects.toThrow();
     // Simulate the old installation completing its run and confirming removal before cutover.
     await app.mutation(component.worker.complete, { ...run, endState: "done" });
     await app.run(async (ctx) => {
@@ -968,15 +932,16 @@ test("launches without a receipt cannot authenticate and must drain before the n
     );
     const [launched] = Schema.decodeUnknownSync(Schema.Tuple([Schema.Struct({ worker: Schema.String, deadline: Schema.Number })]))(active);
     expect(calls).toContain("create:owned:workflow:build");
+    expect(createdSpecs).toMatchObject([{ filesystems: [{ filesystem: share.instance, path: "/data", readOnly: true, immutableId: shareA }] }]);
     expect(grants).toEqual(beforeLaunch);
-    expect(grantsOn("owned")).toEqual(Option.some([poolGrant, mountGrant]));
+    expect(grantsOn("owned")).toEqual(Option.none());
     expect(active).toMatchObject([{ step: "compile", workflow: "build", resource: "machines" }]);
     const current = identity(Option.getOrThrow(Option.fromUndefinedOr(workerSessions.get(launched.worker))));
     await enqueue("previous");
     expect(await current.mutation(take, { ...offer("prior"), worker: device })).toBeNull();
-    await app.mutation(bind, { ...project, provider: "compute", type: "filesystem", connection, instance: "jive-compute-test/rebound" });
+    await app.mutation(bind, { ...project, provider: "compute", type: "filesystem", connection, instance: "jive-compute-test/rebound", immutableId: shareB });
     expect(await current.mutation(take, offer("compile"))).toBeNull();
-    await app.mutation(bind, { ...project, connection, instance: share.instance });
+    await app.mutation(bind, { ...project, connection, instance: share.instance, immutableId: shareA });
     const changed = {
       ...workflow.graph,
       steps: workflow.graph.steps.map((step) =>
@@ -991,11 +956,11 @@ test("launches without a receipt cannot authenticate and must drain before the n
     expect(await current.mutation(take, offer("compile"))).toBeNull();
     definition.graph = workflow.graph;
     await app.action(makeFunctionReference<"action">("workflows:register"), {});
-    expect(grantsOn("owned")).toEqual(Option.some([poolGrant, mountGrant]));
+    expect(grantsOn("owned")).toEqual(Option.none());
     const acquired: unknown = await current.mutation(take, offer("compile"));
     expect(acquired).toMatchObject({ workflow: "build", step: "compile" });
     const { run: acquiredRun } = Schema.decodeUnknownSync(Schema.Struct({ run: Schema.String }))(acquired);
-    await app.mutation(bind, { ...project, connection, instance: "jive-compute-test/rebound" });
+    await app.mutation(bind, { ...project, connection, instance: "jive-compute-test/rebound", immutableId: shareB });
     await current.mutation(makeFunctionReference<"mutation">("workers:heartbeat"), { workflow: "build", run: acquiredRun, leaseMs: 60_000 });
     await current.mutation(makeFunctionReference<"mutation">("workers:complete"), { workflow: "build", run: acquiredRun, endState: "done" });
     await expect(legacy.mutation(take, offer("compile"))).rejects.toThrow();
@@ -1005,13 +970,13 @@ test("launches without a receipt cannot authenticate and must drain before the n
 });
 
 for (const source of ["direct", "named", "unbind"] as const) {
-  test(`revoking the last run grant (${source}) leaves cleanup with the original provider`, async () => {
+  test(`rebind or unbind (${source}) still cleans up existing machines on their original connection and refuses legacy caller arguments`, async () => {
     const { app, calls, prepare, account, accounts, refusals, grants, grantsOn, creators } = fixture();
     await prepare();
     accounts.push({ ...account, connection: "replacement", account: { id: "team-two", name: "Second team" } });
     const bind = makeFunctionReference<"mutation">("workflows:bindResource");
     await app.mutation(bind, direct);
-    await app.mutation(bind, { ...project, connection, instance: share.instance });
+    await app.mutation(bind, { ...project, connection, instance: share.instance, immutableId: shareA });
     const holder = "workflow:build";
     const worker = "jive-compute-test/old";
     creators.set(worker, JSON.stringify(["owned", organization, holder]));
@@ -1063,44 +1028,28 @@ for (const source of ["direct", "named", "unbind"] as const) {
       await app.mutation(makeFunctionReference<"mutation">("computeLauncher:claim"), { workflow: "build", refreshOnly: true });
       await app.finishAllScheduledFunctions(() => {});
     };
-    expect(old()).toEqual(Option.some([poolGrant, mountGrant]));
+    expect(old()).toEqual(Option.none());
     for (const op of ["getBound", "removeBound"] as const) expect(typeof (await authorize(op))).toBe("string");
     await move();
-    expect(old()).toEqual(Option.some([mountGrant]));
-    for (const op of ["getBound", "removeBound"] as const) expect(await authorize(op)).toBeNull();
+    expect(old()).toEqual(Option.none());
+    // In 7.0.0, cleanup reads the launch's own row so rebound/unbound workflows still clean up their original machines.
+    for (const op of ["getBound", "removeBound"] as const) expect(typeof (await authorize(op))).toBe("string");
     await refresh();
-    // The platform stops at the binding check. Even a direct connector call must independently refuse.
+    expect(calls).toEqual(["get:" + worker, "remove:" + worker]);
     expect(refusals).toEqual([]);
-    expect(calls).toEqual([]);
-    const access = { id: direct.instance, caller: { organization, holder }, worker };
-    for (const connection of ["owned", "replacement"]) {
-      for (const op of ["getBound", "removeBound"] as const) {
-        expect(await app.action(workers[op], { ...access, connection })).toMatchObject({ status: "refused" });
-      }
+    const access = { id: direct.instance, organization, owner: holder, worker };
+    for (const op of ["getBound", "removeBound"] as const) {
+      expect(await app.action(workers[op], { ...access, connection: "replacement" })).toMatchObject({ status: "refused" });
     }
-    expect(calls).toEqual([]);
+    // Mixed-version refusal: a 7.0.0 connector refuses legacy 6.x `{ caller }` calls at validation before running.
+    const legacyCaller = { connection: "owned", caller: { organization, holder }, id: direct.instance };
+    await expect(app.action(workers.createBound, { ...legacyCaller, spec: {} })).rejects.toThrow(/ArgumentValidationError|Validator error/);
+    await expect(app.action(workers.getBound, { ...legacyCaller, worker })).rejects.toThrow(/ArgumentValidationError|Validator error/);
+    await expect(app.action(workers.removeBound, { ...legacyCaller, worker })).rejects.toThrow(/ArgumentValidationError|Validator error/);
     const launches = () => app.run((ctx) => ctx.db.query("computeLaunches").withIndex("by_creation_time").take(256));
-    expect(await launches()).toMatchObject([
-      {
-        connection: "owned",
-        state: "running",
-        draining: true,
-        cleanupUnconfirmed: true,
-        receipt: { organization, pool: direct.instance },
-      },
-    ]);
-    await app.run((ctx) => ctx.db.patch(launch, { deadline: Date.now() - 1 }));
-    await refresh();
-    expect(await launches()).toMatchObject([{ state: "ended", cleanupUnconfirmed: true, result: "expired with connector cleanup unconfirmed" }]);
-    expect(calls).toEqual([]);
+    expect(await launches()).toMatchObject([{ connection: "owned", state: "ended", result: "succeeded" }]);
     await app.mutation(bind, { ...project, connection: next, instance: share.instance });
-    expect(old()).toEqual(Option.some([]));
-    expect(
-      grants
-        .flatMap((one) => one.grants)
-        .filter((grant) => grant.resourceType === "worker")
-        .every((one) => one.instance === direct.instance && one.permission === "run"),
-    ).toBe(true);
+    expect(grants).toEqual([]);
   });
 }
 
@@ -1142,9 +1091,16 @@ test("a worker binding never keeps a revoked filesystem grant alive on the same 
   const current = () => grantsOn("owned");
   const instance = "jive-compute-test/rebound";
   await app.mutation(bind, { ...project, connection, instance, provider: "compute", type: "filesystem" });
-  expect(current()).toEqual(Option.some([poolGrant, { resourceType: "filesystem", instance, permission: "mount" }]));
+  expect(current()).toEqual(Option.none());
+  expect(await app.run((ctx) => ctx.db.query("resourceBindings").withIndex("by_creation_time").take(256))).toMatchObject([
+    { resource: "machines", instance: direct.instance },
+    { resource: project.resource, instance },
+  ]);
   await app.mutation(makeFunctionReference<"mutation">("workflows:unbindResource"), project);
-  expect(current()).toEqual(Option.some([poolGrant]));
+  expect(current()).toEqual(Option.none());
+  expect(await app.run((ctx) => ctx.db.query("resourceBindings").withIndex("by_creation_time").take(256))).toMatchObject([
+    { resource: "machines", instance: direct.instance },
+  ]);
   await app.mutation(bind, { ...project, connection, instance: share.instance });
   definition.graph = {
     ...definition.graph,
@@ -1160,7 +1116,7 @@ test("a worker binding never keeps a revoked filesystem grant alive on the same 
     ),
   };
   await app.action(makeFunctionReference<"action">("workflows:register"), {});
-  expect(current()).toEqual(Option.some([poolGrant]));
+  expect(current()).toEqual(Option.none());
 });
 
 for (const change of ["activation", "model", "filesystem", "share pin"] as const) {
@@ -1178,7 +1134,7 @@ for (const change of ["activation", "model", "filesystem", "share pin"] as const
       await prepare();
       await app.mutation(bind, direct);
       const filesystem = { ...project, connection, instance: share.instance };
-      await app.mutation(bind, { ...filesystem, ...(change === "share pin" ? { immutableId: shareA } : {}) });
+      await app.mutation(bind, { ...filesystem, immutableId: shareA });
       await app.mutation(bind, { workflow: "build", resource: "model", connection: "generator:team", instance: "primary" });
       await app.mutation(component.workflows.register, { graph: definition.graph });
       await app.mutation(component.tasks.create, { workflow: "build", event: "arrive", fields: { item: "input" } });
@@ -1194,7 +1150,7 @@ for (const change of ["activation", "model", "filesystem", "share pin"] as const
         } = Schema.decodeUnknownSync(Schema.Struct({ started: Schema.Tuple([Schema.String]) }))(await ctx.runMutation(claim, reserve));
         if (change === "model") capacity.available = false;
         if (change === "activation") await ctx.runMutation(makeFunctionReference<"mutation">("computeLauncher:prepare"), { organization });
-        if (change === "filesystem") await ctx.runMutation(bind, { ...project, connection, instance: "jive-compute-test/new" });
+        if (change === "filesystem") await ctx.runMutation(bind, { ...project, connection, instance: "jive-compute-test/new", immutableId: shareB });
         if (change === "share pin") await ctx.runMutation(bind, { ...filesystem, immutableId: shareB });
         return only;
       });
@@ -1205,15 +1161,13 @@ for (const change of ["activation", "model", "filesystem", "share pin"] as const
         result: "not started: assignment unavailable",
       });
       expect(await app.run((ctx) => ctx.db.query("modelRunClaims").withIndex("by_creation_time").take(256))).toEqual([]);
-      expect(grantsOn("owned")).toEqual(
-        Option.some([
-          poolGrant,
-          {
-            ...mountGrant,
-            instance: change === "filesystem" ? "jive-compute-test/new" : share.instance,
-            ...(change === "share pin" ? { immutableId: shareB } : {}),
-          },
-        ]),
+      expect(grantsOn("owned")).toEqual(Option.none());
+      expect(await app.run((ctx) => ctx.db.query("resourceBindings").withIndex("by_creation_time").take(256))).toContainEqual(
+        expect.objectContaining({
+          resource: project.resource,
+          instance: change === "filesystem" ? "jive-compute-test/new" : share.instance,
+          immutableId: change === "share pin" || change === "filesystem" ? shareB : shareA,
+        }),
       );
     } finally {
       restore();
@@ -1221,12 +1175,12 @@ for (const change of ["activation", "model", "filesystem", "share pin"] as const
   });
 }
 
-test("a foreign active worker blocks replacement instead of losing its cleanup grant or gaining a local grant", async () => {
+test("a foreign active worker fences new machine starts while binding writes zero connector grants", async () => {
   const { app, grants, prepare } = fixture();
   const bind = makeFunctionReference<"mutation">("workflows:bindResource");
   await prepare();
   await app.mutation(bind, direct);
-  await app.mutation(bind, { ...project, connection, instance: share.instance });
+  await app.mutation(bind, { ...project, connection, instance: share.instance, immutableId: shareA });
   const before = [...grants];
   await app.run((ctx) =>
     ctx.db.insert("computeLaunches", {
@@ -1240,7 +1194,7 @@ test("a foreign active worker blocks replacement instead of losing its cleanup g
       deadline: Date.now() + 60_000,
     }),
   );
-  await expect(app.mutation(bind, { ...project, connection, instance: "jive-compute-test/new" })).rejects.toThrow();
+  await app.mutation(bind, { ...project, connection, instance: "jive-compute-test/new", immutableId: shareB });
   expect(grants).toEqual(before);
   const binding = await app.run((ctx) =>
     ctx.db
@@ -1248,5 +1202,5 @@ test("a foreign active worker blocks replacement instead of losing its cleanup g
       .withIndex("by_workflow_resource", (q) => q.eq("workflow", project.workflow).eq("resource", project.resource))
       .take(256),
   );
-  expect(binding).toMatchObject([{ instance: share.instance }]);
+  expect(binding).toMatchObject([{ instance: "jive-compute-test/new", immutableId: shareB }]);
 });

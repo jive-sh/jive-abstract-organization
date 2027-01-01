@@ -54,6 +54,20 @@ if (!hasDefault && !hasNamed) {
       resourceGrants: Array.isArray(t?.resourceGrants) ? t.resourceGrants.map((g) => ({ connectorMount: g?.connectorMount })) : [],
     })) : [],
     teamNames: Array.isArray(def.teamNames) ? [...def.teamNames] : [],
+    repositoryGrants: Array.isArray(def.repositoryGrants)
+      ? def.repositoryGrants.map((r) => ({
+          repositoryId: r?.repositoryId,
+          scope: r?.scope,
+          hasEnvironment: Boolean(r?.maybeEnvironment && r.maybeEnvironment._tag === "Some"),
+          resourceGrants: Array.isArray(r?.resourceGrants) ? r.resourceGrants.map((g) => ({ connectorMount: g?.connectorMount })) : [],
+        }))
+      : [],
+    workflowGrants: Array.isArray(def.workflowGrants)
+      ? def.workflowGrants.map((w) => ({
+          workflow: w?.workflow,
+          resourceGrants: Array.isArray(w?.resourceGrants) ? w.resourceGrants.map((g) => ({ connectorMount: g?.connectorMount })) : [],
+        }))
+      : [],
     twoFactorRules: Array.isArray(def.twoFactorRules)
       ? def.twoFactorRules.map((r) => ({ connectorMount: r?.connectorMount, human: Boolean(r?.human), agent: Boolean(r?.agent) }))
       : [],

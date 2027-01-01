@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { Array, Option, Record, Schema } from "effect";
 import { permittedOffers, type ModelReport } from "@jive-sh/workflow-platform";
 import { NO_WINDOWS } from "../app/connectors/inventory";
-import { member, NULL, ORGANIZATION } from "./callers";
-import { BOUND, OPUS, RESOURCES, review, SERVER, start, type Server } from "./workflow-server";
+import { member, NULL } from "./callers";
+import { BOUND, CODE_ID, CODE_WITHOUT_ID, OPUS, RESOURCES, review, SERVER, start, type Server } from "./workflow-server";
 
 /** What the organization binds its workflows' resources to, what that grants, and which model a run may take. */
 const SHARE = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
@@ -20,8 +20,6 @@ const WRITER = {
 const JUDGING = { judging: { kind: "decision" as const, choices: [{ resource: "judge", model: "jev" }] } };
 /** A server whose first step's agent takes one of the writer's models. */
 const WRITING: Server = { ...SERVER, maybeGroup: Option.some("writer"), groups: { ...WRITER, ...JUDGING }, lists: ["opus", "spare"] };
-const grant = (resourceType: string, instance: string, permission: string, more: object = {}) => ({ resourceType, instance, permission, ...more });
-const given = (...grants: ReadonlyArray<object>) => Option.some(expect.objectContaining({ organization: ORGANIZATION, holder: "workflow:review", grants }));
 const refused = (tag: string, message: string) => ({ data: { tag, message: expect.stringContaining(message) } });
 
 describe("a binding", () => {
@@ -36,10 +34,8 @@ describe("a binding", () => {
   const compute = "the compute resource is unavailable on the organization's connection";
 
   test("holds while its connection provides what the workflow declares", async () => {
-    for (const [resource, { connection, provider, type, instance }] of Object.entries(BOUND)) {
-      expect(await stateOf(SERVER, resource)).toEqual(
-        Option.some(expect.objectContaining({ status: "bound", binding: { connection, provider, type, instance } })),
-      );
+    for (const [resource, { workflow: _workflow, resource: _resource, ...binding }] of Object.entries(BOUND)) {
+      expect(await stateOf(SERVER, resource)).toEqual(Option.some(expect.objectContaining({ status: "bound", binding })));
     }
     expect(await stateOf(only({ ...BOUND.data, immutableId: SHARE }), "data")).toEqual(
       Option.some(expect.objectContaining({ status: "bound", binding: expect.objectContaining({ immutableId: SHARE }) })),
@@ -86,6 +82,12 @@ describe("a binding", () => {
       server: { ...SERVER, resources: { ...RESOURCES, data: { provider: "compute", type: "filesystem", permissions: ["own"] } } },
       resource: "data",
       reason: compute,
+    },
+    {
+      name: "its connector names it by an immutable id, and none is stored",
+      server: only(CODE_WITHOUT_ID),
+      resource: "code",
+      reason: "its connector names it by an immutable id, and none is stored: deploy the organization, which reads it",
     },
     {
       name: "it is pinned on a connector that knows no pins",
@@ -153,12 +155,10 @@ describe("a binding", () => {
 });
 
 describe("binding a resource", () => {
-  test("grants the workflow what it declares of all it is bound to on that connection, and nothing more", async () => {
-    const { change, grantsOn, rows } = await start({ ...SERVER, bindings: [BOUND.data] });
+  test("stores the workflow binding with zero connector-side grants", async () => {
+    const { change, asked, rows } = await start({ ...SERVER, bindings: [BOUND.data] });
     await change("bindResource", { workflow: "review", resource: "machines", connection: "compute:c1", instance: "pool" });
-    expect(grantsOn("c1")).toEqual(
-      given(grant("worker", "pool", "run"), grant("filesystem", "pool/data", "mount"), grant("filesystem", "pool/data", "administer")),
-    );
+    expect(asked("allow")).toEqual([]);
     expect(await rows()).toEqual([BOUND.data, BOUND.machines]);
   });
 
@@ -166,32 +166,35 @@ describe("binding a resource", () => {
     { name: "is on another connection", row: { ...BOUND.data, connection: "compute:c2" } },
     { name: "is in another pool", row: { ...BOUND.data, instance: "other/data" } },
     { name: "is no longer what the workflow declares", row: { ...BOUND.data, type: "volume" } },
-  ])("grants nothing for another of its bindings that $name", async ({ row }) => {
-    const { change, grantsOn } = await start({ ...SERVER, bindings: [row] });
+  ])("writes zero connector grants when another binding $name", async ({ row }) => {
+    const { change, asked, rows } = await start({ ...SERVER, bindings: [row] });
     await change("bindResource", { workflow: "review", resource: "machines", connection: "compute:c1", instance: "pool" });
-    expect(grantsOn("c1")).toEqual(given(grant("worker", "pool", "run")));
+    expect(asked("allow")).toEqual([]);
+    expect(await rows()).toEqual([row, BOUND.machines]);
   });
 
-  test("grants nothing for a model that was bound as something else", async () => {
-    const { change, grantsOn } = await start({ ...SERVER, bindings: [{ ...BOUND.spare, provider: "classifier", type: "classifier" }] });
+  test("binds a model with zero connector grants even when another binding is a classifier", async () => {
+    const other = { ...BOUND.spare, provider: "classifier", type: "classifier" };
+    const { change, asked, rows } = await start({ ...SERVER, bindings: [other] });
     await change("bindResource", { workflow: "review", resource: "opus", connection: "models:a1", instance: "one" });
-    expect(grantsOn("a1")).toEqual(given(grant("generative-inference", "one", "generate")));
+    expect(asked("allow")).toEqual([]);
+    expect(await rows()).toEqual([other, BOUND.opus]);
   });
 
-  test("pins a mount to its share, and only the mount", async () => {
-    const { change, grantsOn } = await start({ ...SERVER, bindings: [] });
+  test("persists the share pin on the binding with zero connector grants", async () => {
+    const { change, asked, rows } = await start({ ...SERVER, bindings: [] });
     await change("bindResource", { workflow: "review", resource: "data", connection: "compute:c1", instance: "pool/data", immutableId: SHARE });
-    expect(grantsOn("c1")).toEqual(given(grant("filesystem", "pool/data", "mount", { immutableId: SHARE }), grant("filesystem", "pool/data", "administer")));
+    expect(asked("allow")).toEqual([]);
+    expect(await rows()).toEqual([{ ...BOUND.data, immutableId: SHARE }]);
   });
 
-  test("takes the grant away from the connection it was bound to before", async () => {
-    const { change, grantsOn, rows } = await start({ ...SERVER, bindings: [BOUND.code] });
-    await change("bindResource", { workflow: "review", resource: "code", connection: "github:g2", instance: "Acme/App" });
-    expect(grantsOn("g2")).toEqual(given(grant("repository", "acme/app", "read"), grant("repository", "acme/app", "write-source")));
-    expect(grantsOn("g1")).toEqual(given());
+  test("replaces and removes the stored binding with zero connector grants", async () => {
+    const { change, asked, rows } = await start({ ...SERVER, bindings: [BOUND.code] });
+    await change("bindResource", { workflow: "review", resource: "code", connection: "github:g2", instance: "Acme/App", immutableId: CODE_ID });
+    expect(asked("allow")).toEqual([]);
     expect(await rows()).toEqual([{ ...BOUND.code, connection: "github:g2" }]);
     await change("unbindResource", { workflow: "review", resource: "code" });
-    expect(grantsOn("g2")).toEqual(given());
+    expect(asked("allow")).toEqual([]);
     expect(await rows()).toEqual([]);
   });
 
@@ -242,13 +245,13 @@ describe("binding a resource", () => {
       name: "a pin on what is no mount",
       args: { ...machines, immutableId: SHARE },
       tag: "ResourcePinInvalid",
-      message: "can pin only a declared DigitalOcean filesystem mount",
+      message: "resource machines of review has no immutable id: its type has none and its provider pins none of the permissions it declares",
     },
     {
-      name: "a pin that is no share's id",
-      args: { resource: "data", connection: "compute:c1", instance: "pool/data", immutableId: "x" },
+      name: "a pin that is no plain text",
+      args: { resource: "data", connection: "compute:c1", instance: "pool/data", immutableId: "1/../2" },
       tag: "ResourcePinInvalid",
-      message: "to a share UUID",
+      message: "resource data of review is pinned to an immutable id that is no plain text",
     },
   ])("is refused for $name, and grants nothing", async ({ args, tag, message }) => {
     const { change, calls, rows } = await start({ ...SERVER, bindings: [] });
@@ -279,44 +282,44 @@ describe("binding a resource", () => {
     await change("bindResource", { workflow: "review", resource: "twin", connection: "compute:c1", instance: "pool/data", immutableId: SHARE });
   });
 
-  test("waits for a machine that was started before machines kept receipts, and for no other", async () => {
-    const bind = async (launch: object) => (await start({ ...SERVER, launches: [launch] })).change("bindResource", { workflow: "review", ...machines });
-    for (const state of ["starting", "running"]) await expect(bind({ state })).rejects.toMatchObject(refused("ComputeDrainRequired", "Drain legacy workers"));
-    for (const other of [{ state: "ended" }, { holder: "workflow:other" }, { connection: "c2" }, { workflow: "other" }]) await bind(other);
+  test("binds the machines while one started before machines kept receipts still runs, since it writes no grant to take from it", async () => {
+    for (const state of ["starting", "running"]) {
+      const { change, rows } = await start({ ...SERVER, bindings: [], launches: [{ state }] });
+      await change("bindResource", { workflow: "review", ...machines });
+      expect(await rows()).toEqual([BOUND.machines]);
+    }
   });
 });
 
 describe("a replaced connection", () => {
-  test("takes its bindings along, with their grants, and no other connection's", async () => {
-    const { change, grantsOn, rows } = await start({ ...SERVER, bindings: [BOUND.code, BOUND.opus] });
+  test("takes its bindings along with zero connector grants, and no other connection's", async () => {
+    const { change, asked, rows } = await start({ ...SERVER, bindings: [BOUND.code, BOUND.opus] });
     expect(await change("moveBindings", { from: "github:g1", to: "github:g2" })).toBe(1);
     expect(await rows()).toEqual([{ ...BOUND.code, connection: "github:g2" }, BOUND.opus]);
-    expect(grantsOn("g2")).toEqual(given(grant("repository", "acme/app", "read"), grant("repository", "acme/app", "write-source")));
-    expect(grantsOn("g1")).toEqual(given());
-    expect(grantsOn("a1")).toEqual(Option.none());
+    expect(asked("allow")).toEqual([]);
   });
 
-  test("takes a binding along that the workflow no longer declares, granting nothing for it", async () => {
+  test("takes a binding along that the workflow no longer declares with zero connector grants", async () => {
     const left = { ...BOUND.data, resource: "gone" };
-    const { change, grantsOn, rows } = await start({ ...SERVER, bindings: [left, { ...BOUND.code, provider: "agentic" }] });
+    const { change, asked, rows } = await start({ ...SERVER, bindings: [left, { ...BOUND.code, provider: "agentic" }] });
     expect(await change("moveBindings", { from: "compute:c1", to: "compute:c2" })).toBe(1);
     expect(await change("moveBindings", { from: "github:g1", to: "github:g2" })).toBe(1);
     expect(await rows()).toEqual([
       { ...left, connection: "compute:c2" },
       { ...BOUND.code, provider: "agentic", connection: "github:g2" },
     ]);
-    expect([grantsOn("c1"), grantsOn("c2"), grantsOn("g1"), grantsOn("g2")]).toEqual([given(), Option.none(), Option.none(), Option.none()]);
+    expect(asked("allow")).toEqual([]);
   });
 
-  test("leaves the grants of a removed declaration until the workflow is registered again", async () => {
-    const { change, grantsOn } = await start({
+  test("re-registering a workflow after removing a declaration writes zero connector grants", async () => {
+    const { change, asked } = await start({
       ...SERVER,
       resources: { code: Option.getOrThrow(Record.get(RESOURCES, "code")) },
       lists: ["code"],
       bindings: [BOUND.machines],
     });
     await change("registerOne", { workflow: "review", hooks: { startSubWorkflowTasks: "a", subWorkflowTaskEnded: "b" } });
-    expect(grantsOn("c1")).toEqual(given());
+    expect(asked("allow")).toEqual([]);
   });
 });
 

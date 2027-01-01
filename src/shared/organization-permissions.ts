@@ -14,7 +14,6 @@ export const ORG_CAPABILITIES = [
   "*",
   "connectors:read",
   "connectors:manage",
-  "connectors:grant",
   "workflows:read",
   "workflows:manage",
   "workflows:comment",
@@ -26,7 +25,6 @@ export const ORG_CAPABILITIES = [
   "keys:manage",
   "keys:signPasskey",
   "keys:signSsh",
-  "compute:grant",
   "teams:read",
   "teams:manage",
 ] as const;
@@ -79,8 +77,6 @@ export const orgPermissions = {
     read: cap("connectors:read"),
     /** Connect/disconnect connectors, complete setup steps, reassign repository accounts, and pick required repos. */
     manage: cap("connectors:manage"),
-    /** Write connector resource grants directly (`connectors:allow`). */
-    grant: cap("connectors:grant"),
   },
   workflows: {
     /** Read workflow lists, graphs, runs, tasks, counts, requirements, spending limits, pause state, and proposals. */
@@ -116,10 +112,6 @@ export const orgPermissions = {
       }
       return { kind: "passkey", rpId, action };
     },
-  },
-  compute: {
-    /** Write compute connector grants (`compute:allow`). */
-    grant: cap("compute:grant"),
   },
   teams: {
     /** Read declared teams and their member assignments. */

@@ -12,24 +12,33 @@ const ask = async (server: Server, bindings: ReadonlyArray<object>) => {
 const answering = (answer: object): Server => ({ ...SERVER, answers: { "repositories.get": answer } });
 
 describe("the immutable id a binding is pinned to", () => {
-  test("is read from the repository's connector, as a holder granted only read on it for that one call", async () => {
+  test("is read from the repository's connector directly with { connection, organization, id } and zero connector grants or caller", async () => {
     const { answers, asked } = await ask(answering(found), [code]);
     expect(answers).toEqual([{ workflow: "review", resource: "code", status: "read", provider: "git-host", immutableId: "1515672628" }]);
-    const [granted, revoked] = asked("allow");
-    expect(granted).toMatchObject({
-      connection: "g1",
-      organization: ORGANIZATION,
-      grants: [{ resourceType: "repository", instance: "acme/app", permission: "read" }],
-    });
-    expect(revoked).toMatchObject({ connection: "g1", grants: [] });
-    expect(asked("repositories.get")).toEqual([
-      { connection: "g1", caller: { organization: ORGANIZATION, holder: expect.stringMatching(/^organization:binding-pin-lookup:/) }, id: "acme/app" },
-    ]);
+    expect(asked("allow")).toEqual([]);
+    expect(asked("repositories.get")).toEqual([{ connection: "g1", organization: ORGANIZATION, id: "acme/app" }]);
   });
 
-  test("is what the manifest says for a resource whose provider pins none of what it declares, or that has no immutable id", async () => {
-    const reader: Server = { ...answering(found), resources: { ...RESOURCES, code: { provider: "git-host", type: "repository", permissions: ["read"] } } };
-    expect((await ask(reader, [code])).answers).toEqual([{ workflow: "review", resource: "code", status: "given", provider: "git-host" }]);
+  test("resolves the immutable id for non-pinned requiresImmutableId bindings (e.g. read-only repository) via resolve and get fallback", async () => {
+    const readerGet: Server = { ...answering(found), resources: { ...RESOURCES, code: { provider: "git-host", type: "repository", permissions: ["read"] } } };
+    const fromGet = await ask(readerGet, [code]);
+    expect(fromGet.answers).toEqual([{ workflow: "review", resource: "code", status: "read", provider: "git-host", immutableId: "1515672628" }]);
+    expect(fromGet.asked("allow")).toEqual([]);
+    expect(fromGet.asked("repositories.get")).toEqual([{ connection: "g1", organization: ORGANIZATION, id: "acme/app" }]);
+
+    const readerResolve: Server = {
+      ...SERVER,
+      resources: { ...RESOURCES, code: { provider: "git-host", type: "repository", permissions: ["read"] } },
+      answers: { "repositories.resolve": { status: "resolved", immutableId: "1515672628" } },
+    };
+    const fromResolve = await ask(readerResolve, [code]);
+    expect(fromResolve.answers).toEqual([{ workflow: "review", resource: "code", status: "read", provider: "git-host", immutableId: "1515672628" }]);
+    expect(fromResolve.asked("allow")).toEqual([]);
+    expect(fromResolve.asked("repositories.resolve")).toEqual([{ connection: "g1", organization: ORGANIZATION, name: "acme/app" }]);
+    expect(fromResolve.asked("repositories.get")).toEqual([]);
+  });
+
+  test("is what the manifest says for a resource whose type has no immutable id to read", async () => {
     const others = [
       { workflow: "review", resource: "data", connection: "compute:c1", instance: "pool/data", immutableId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" },
       { workflow: "review", resource: "machines", connection: "compute:c1", instance: "pool" },
@@ -74,5 +83,42 @@ describe("the immutable id a binding is pinned to", () => {
     },
   ])("is refused where $name", async ({ binding, answer, reason }) => {
     expect((await ask(answering(answer), [binding])).answers).toEqual([{ workflow: "review", resource: "code", status: "refused", reason }]);
+  });
+
+  test("prefers repositories.resolve({ connection, organization, name }) when exposed and falls back to get when absent", async () => {
+    const resolvedServer: Server = {
+      ...SERVER,
+      answers: { "repositories.resolve": { status: "resolved", immutableId: "1515672628" } },
+    };
+    const { answers, asked } = await ask(resolvedServer, [code]);
+    expect(answers).toEqual([{ workflow: "review", resource: "code", status: "read", provider: "git-host", immutableId: "1515672628" }]);
+    expect(asked("repositories.resolve")).toEqual([{ connection: "g1", organization: ORGANIZATION, name: "acme/app" }]);
+    expect(asked("repositories.get")).toEqual([]);
+  });
+
+  test.each([
+    {
+      name: "resolve returns not_found",
+      resolveAnswer: { status: "not_found" },
+      binding: code,
+      reason: "github has no repository acme/app",
+    },
+    {
+      name: "resolve returns refused",
+      resolveAnswer: { status: "refused", reason: "Repository not visible." },
+      binding: code,
+      reason: "github refused to resolve acme/app: Repository not visible.",
+    },
+    {
+      name: "resolve returns an immutableId disagreeing with the manifest",
+      resolveAnswer: { status: "resolved", immutableId: "1515672628" },
+      binding: { ...code, immutableId: "12" },
+      reason: "the manifest pins it to 12, and its connector answers 1515672628",
+    },
+  ])("fails closed without calling get when $name", async ({ resolveAnswer, binding, reason }) => {
+    const resolvedServer: Server = { ...SERVER, answers: { "repositories.resolve": resolveAnswer } };
+    const { answers, asked } = await ask(resolvedServer, [binding]);
+    expect(answers).toEqual([{ workflow: "review", resource: "code", status: "refused", reason }]);
+    expect(asked("repositories.get")).toEqual([]);
   });
 });

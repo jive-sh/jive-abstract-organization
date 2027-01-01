@@ -74,6 +74,8 @@ const baseSpec = (): BuildOrganizationSpec => ({
         resourceGrants: [],
       },
     ],
+    repositoryGrants: [],
+    workflowGrants: [],
     twoFactorRules: [],
   },
   maybeWorkers: Option.none(),
@@ -110,8 +112,10 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/connectors.ts")).toContain("  startSetupStep,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  pollSetupStep,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("declaredResources: organizationDefinition.resources");
+    expect(contentOf(files, "convex/connectors.ts")).toContain("...organizationAuthz(organizationDefinition.authzPolicy)");
     expect(contentOf(files, "convex/connectors.ts")).toContain("...twoFactorAuth(organizationDefinition.twoFactorPolicy)");
     expect(contentOf(files, "convex/teams.ts")).toContain("bootstrapAdmin");
+    expect(contentOf(files, "convex/teams.ts")).not.toContain("syncResourceGrants");
     expect(contentOf(files, "convex/twoFactor.ts")).toContain("twoFactorFunctions({");
     expect(contentOf(files, "convex/twoFactor.ts")).toContain("listPending");
     expect(contentOf(files, "convex/twoFactor.ts")).toContain("_prepareApprove");
@@ -120,7 +124,9 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/schema.ts")).toContain("...twoFactorTables,");
     expect(contentOf(files, "convex/sessionSync.ts")).toContain("sessionSyncFunctions({ organization })");
     expect(contentOf(files, "convex/workflows.ts")).toContain("deliverResourceEvent,");
-    expect(contentOf(files, "convex/workflows.ts")).toContain("_platformCallResource,");
+    expect(contentOf(files, "convex/workflows.ts")).not.toContain("_platformCallResource");
+    expect(contentOf(files, "convex/workflows.ts")).not.toContain("provisionResource");
+    expect(contentOf(files, "convex/workflows.ts")).toContain("organizationAuthz(organizationDefinition.authzPolicy)");
     expect(contentOf(files, "convex/workflows.ts")).toContain("twoFactorAuth(organizationDefinition.twoFactorPolicy)");
     expect(contentOf(files, "convex/http.ts")).toContain("installConnectorEventsHttp(http,");
     expect(contentOf(files, "convex/http.ts")).toContain('"workflows:deliverResourceEvent"');
@@ -192,7 +198,8 @@ describe("generateConvexApp", () => {
         overrideModules: ["computeLauncher"],
       }),
     });
-    expect(files.has("convex/compute.ts")).toBe(true);
+    // compute:allow is removed (authorization lives in org code), so convex/compute.ts is no longer emitted.
+    expect(files.has("convex/compute.ts")).toBe(false);
     expect(files.has("convex/computeLauncher.ts")).toBe(false);
     expect(contentOf(files, "convex/workflows.ts")).toContain("otherUses: [machineLaunchUses],");
     expect(files.has("convex/repositoryAccounts.ts")).toBe(true);
@@ -206,9 +213,11 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/schema.ts")).toContain("...proposalTables,");
     expect(contentOf(files, "convex/http.ts")).toContain('import { installExtraHttp } from "./extraHttp";');
     expect(contentOf(files, "convex/http.ts")).toContain("installExtraHttp(http);");
+    expect(contentOf(files, "convex/http.ts")).toContain(
+      'const compute = computeFunctions({\n  mount: "computeDigitalOcean",\n  system: "digitalocean",\n  components,\n});',
+    );
     expect(contentOf(files, "convex/http.ts")).toContain("compute.workerReportPath");
-    // Workers and filesystems run through connectors:on: compute keeps only an owner's allow and the worker report route.
-    expect(contentOf(files, "convex/compute.ts")).toContain("export const { allow } = computeFunctions(");
+    expect(contentOf(files, "convex/http.ts")).toContain("...organizationAuthz(organizationDefinition.authzPolicy),");
     expect(contentOf(files, "convex/http.ts")).toContain("  operations: functions.ci,");
     expect(contentOf(files, "convex/http.ts")).not.toContain("compute.ci");
   });
@@ -228,8 +237,9 @@ describe("generateConvexApp", () => {
       ...baseSpec(),
       maybeCompute: Option.some({ ...ORGANIZATION_COMPUTE_DEFAULTS, mount: "computeDigitalOcean", system: "digitalocean", launcher: false }),
     });
-    expect(files.has("convex/compute.ts")).toBe(true);
+    expect(files.has("convex/compute.ts")).toBe(false);
     expect(files.has("convex/computeLauncher.ts")).toBe(false);
+    expect(contentOf(files, "convex/http.ts")).toContain("compute.workerReportPath");
   });
 
   test("wires findPublicSourceHead into convex/dependencies.ts only when verifyPublicSourceHead is enabled", () => {

@@ -7,6 +7,7 @@ import { Array, Option, Schema } from "effect";
 
 export const ADMIN_TEAM = "admin" as const;
 export const TEAM_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const REPOSITORY_ID_PATTERN = /^[0-9]{1,20}$/;
 
 export const ValidatableOrganizationDefinitionSchema = Schema.Struct({
   _tag: Schema.Literal("OrganizationDefinition"),
@@ -20,6 +21,24 @@ export const ValidatableOrganizationDefinitionSchema = Schema.Struct({
     }),
   ),
   teamNames: Schema.Array(Schema.String),
+  repositoryGrants: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        repositoryId: Schema.String,
+        scope: Schema.Literals(["deploy", "ci"]),
+        hasEnvironment: Schema.optionalKey(Schema.Boolean),
+        resourceGrants: Schema.Array(Schema.Struct({ connectorMount: Schema.String })),
+      }),
+    ),
+  ),
+  workflowGrants: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        workflow: Schema.String,
+        resourceGrants: Schema.Array(Schema.Struct({ connectorMount: Schema.String })),
+      }),
+    ),
+  ),
   twoFactorRules: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({
@@ -59,6 +78,35 @@ export const validateOrganizationDefinition = (value: unknown, maybeExpectedName
     for (const grant of team.resourceGrants) {
       if (mounts.size > 0 && !mounts.has(grant.connectorMount)) {
         problems.push(`Team ${JSON.stringify(team.name)} references uninstalled connector mount ${JSON.stringify(grant.connectorMount)}.`);
+      }
+    }
+  }
+  const repositoryGrants = Option.getOrElse(Option.fromUndefinedOr(value.repositoryGrants), () => []);
+  for (const rule of repositoryGrants) {
+    if (!REPOSITORY_ID_PATTERN.test(rule.repositoryId)) {
+      problems.push(`Repository grant rule has invalid immutable repositoryId ${JSON.stringify(rule.repositoryId)}.`);
+    }
+    if (rule.scope === "ci" && Option.contains(Option.fromUndefinedOr(rule.hasEnvironment), true)) {
+      problems.push(`Repository grant rule for ${JSON.stringify(rule.repositoryId)} with scope "ci" cannot specify an environment.`);
+    }
+    for (const grant of rule.resourceGrants) {
+      if (mounts.size > 0 && !mounts.has(grant.connectorMount)) {
+        problems.push(
+          `Repository grant rule for ${JSON.stringify(rule.repositoryId)} references uninstalled connector mount ${JSON.stringify(grant.connectorMount)}.`,
+        );
+      }
+    }
+  }
+  const workflowGrants = Option.getOrElse(Option.fromUndefinedOr(value.workflowGrants), () => []);
+  for (const rule of workflowGrants) {
+    if (rule.workflow.trim().length === 0) {
+      problems.push("A workflow grant rule must declare a non-empty workflow name.");
+    }
+    for (const grant of rule.resourceGrants) {
+      if (mounts.size > 0 && !mounts.has(grant.connectorMount)) {
+        problems.push(
+          `Workflow grant rule for ${JSON.stringify(rule.workflow)} references uninstalled connector mount ${JSON.stringify(grant.connectorMount)}.`,
+        );
       }
     }
   }

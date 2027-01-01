@@ -333,8 +333,6 @@ const renderConnectors = (spec: BuildOrganizationSpec): string => {
     "removeResource",
     "call",
     "issue",
-    "allow",
-    "caller",
     "connectFromVariable",
     "sealForImport",
     "pendingGitHostHandoffTarget",
@@ -371,7 +369,7 @@ const renderConnectors = (spec: BuildOrganizationSpec): string => {
     HEADER,
     'import { componentsGeneric } from "convex/server";',
     ...(hasRepoAccounts ? ['import { Option } from "effect";'] : []),
-    'import { CONNECTOR_DEFAULTS, connectorFunctions, teamAuth, twoFactorAuth } from "jive-abstract-organization/app/index.js";',
+    'import { CONNECTOR_DEFAULTS, connectorFunctions, organizationAuthz, teamAuth, twoFactorAuth } from "jive-abstract-organization/app/index.js";',
     'import { requiredRepositoryFunctions } from "jive-abstract-organization/app/connectors/required-repositories.js";',
     'import { connectors, organization } from "./installed";',
     'import { organizationDefinition } from "./organizationDefinition";',
@@ -381,7 +379,7 @@ const renderConnectors = (spec: BuildOrganizationSpec): string => {
     ...exportsList.map((name) => `  ${name},`),
     "} = connectorFunctions({",
     "  ...CONNECTOR_DEFAULTS,",
-    "  ...teamAuth(organizationDefinition.policy),",
+    "  ...organizationAuthz(organizationDefinition.authzPolicy),",
     "  ...twoFactorAuth(organizationDefinition.twoFactorPolicy),",
     "  organization,",
     "  installed: connectors,",
@@ -433,13 +431,11 @@ const renderKeys = (): string =>
 const renderTeams = (): string =>
   [
     HEADER,
-    'import { componentsGeneric } from "convex/server";',
     'import { teamFunctions } from "jive-abstract-organization/app/index.js";',
     'import { organizationDefinition } from "./organizationDefinition";',
     "",
-    "export const { bootstrapAdmin, listTeams, listMemberships, myTeams, setMemberTeams, removeMember, syncResourceGrants, _accountTeams } = teamFunctions({",
+    "export const { bootstrapAdmin, listTeams, listMemberships, myTeams, setMemberTeams, removeMember, _accountTeams } = teamFunctions({",
     "  organization: organizationDefinition,",
-    "  components: componentsGeneric(),",
     "});",
     "",
   ].join("\n");
@@ -525,7 +521,7 @@ const renderWorkflows = (spec: BuildOrganizationSpec): string => {
   return [
     HEADER,
     'import { componentsGeneric } from "convex/server";',
-    `import { ${hasComputeLauncher ? "machineLaunchUses, " : ""}teamAuth, twoFactorAuth, workflowFunctions } from "jive-abstract-organization/app/index.js";`,
+    `import { ${hasComputeLauncher ? "machineLaunchUses, " : ""}organizationAuthz, teamAuth, twoFactorAuth, workflowFunctions } from "jive-abstract-organization/app/index.js";`,
     `import { connectors, organization, ${hasWorkers ? "workerModelResources, " : ""}workflowNames } from "./installed";`,
     'import { workflows } from "./installedWorkflows";',
     'import { organizationDefinition } from "./organizationDefinition";',
@@ -540,7 +536,6 @@ const renderWorkflows = (spec: BuildOrganizationSpec): string => {
     "  registerOne,",
     "  remove,",
     "  setBudgets,",
-    "  provisionResource,",
     "  bindResources,",
     "  unbindResource,",
     "  unboundResources,",
@@ -576,7 +571,6 @@ const renderWorkflows = (spec: BuildOrganizationSpec): string => {
     "  sweepSubWorkflowTasks,",
     "  resourceOfRun,",
     "  callResource,",
-    "  _platformCallResource,",
     "  bindingImmutableIds,",
     "} = workflowFunctions(",
     "  {",
@@ -589,6 +583,7 @@ const renderWorkflows = (spec: BuildOrganizationSpec): string => {
     "  },",
     "  teamAuth(organizationDefinition.policy),",
     "  twoFactorAuth(organizationDefinition.twoFactorPolicy),",
+    "  organizationAuthz(organizationDefinition.authzPolicy),",
     ");",
     "",
   ].join("\n");
@@ -782,27 +777,6 @@ const renderWorkflowComments = (): string =>
     "",
   ].join("\n");
 
-const renderCompute = (compute: OrganizationComputeConfig): string =>
-  [
-    HEADER,
-    'import { componentsGeneric } from "convex/server";',
-    'import { computeFunctions, teamAuth } from "jive-abstract-organization/app/index.js";',
-    'import { connectors, organization } from "./installed";',
-    'import { organizationDefinition } from "./organizationDefinition";',
-    "",
-    "export const { allow } = computeFunctions(",
-    "  {",
-    "    organization,",
-    "    installed: connectors,",
-    `    mount: ${JSON.stringify(compute.mount)},`,
-    `    system: ${JSON.stringify(compute.system)},`,
-    "    components: componentsGeneric(),",
-    "  },",
-    "  teamAuth(organizationDefinition.policy),",
-    ");",
-    "",
-  ].join("\n");
-
 const renderComputeLauncher = (compute: OrganizationComputeConfig): string =>
   [
     HEADER,
@@ -873,6 +847,8 @@ const renderHttp = (spec: BuildOrganizationSpec): string => {
     "installConnectorEventsHttp",
     "installSessionSyncHttp",
     "lockCallback",
+    "organizationAuthz",
+    "twoFactorAuth",
   ];
   if (hasCompute) appImports.push("computeFunctions");
   if (hasWorkers) appImports.push("workerHttp");
@@ -889,6 +865,7 @@ const renderHttp = (spec: BuildOrganizationSpec): string => {
     '} from "jive-abstract-organization/app/index.js";',
     'import { connectors, organization } from "./installed";',
     'import { workflows } from "./installedWorkflows";',
+    'import { organizationDefinition } from "./organizationDefinition";',
     ...(hasRepoAccounts ? ['import { repositoryAccounts } from "./repositoryAccounts";'] : []),
     ...(hasWorkers ? ['import { access, references } from "./workers";'] : []),
     ...Option.match(maybeExtraHttp, {
@@ -903,8 +880,6 @@ const renderHttp = (spec: BuildOrganizationSpec): string => {
     const compute = spec.maybeCompute.value;
     lines.push(
       "const compute = computeFunctions({",
-      "  organization,",
-      "  installed: connectors,",
       `  mount: ${JSON.stringify(compute.mount)},`,
       `  system: ${JSON.stringify(compute.system)},`,
       "  components,",
@@ -915,10 +890,14 @@ const renderHttp = (spec: BuildOrganizationSpec): string => {
   lines.push(
     "const functions = connectorFunctions({",
     "  ...CONNECTOR_DEFAULTS,",
+    "  ...organizationAuthz(organizationDefinition.authzPolicy),",
+    "  ...twoFactorAuth(organizationDefinition.twoFactorPolicy),",
     "  organization,",
     "  installed: connectors,",
-    "  components,",
+    "  declaredResources: organizationDefinition.resources,",
+    "  workflows: organizationDefinition.workflows,",
     ...(hasRepoAccounts ? ["  maybeRepositoryAccounts: Option.some(repositoryAccounts),"] : []),
+    "  components,",
     "});",
     "installCiHttp(http, {",
     "  ...CI_HTTP_DEFAULTS,",
@@ -1000,11 +979,8 @@ export const generateConvexApp = (spec: BuildOrganizationSpec): ReadonlyArray<Ge
     emit("comments", renderComments(spec.maybeComments.value));
     emit("workflowComments", renderWorkflowComments());
   }
-  if (Option.isSome(spec.maybeCompute)) {
-    emit("compute", renderCompute(spec.maybeCompute.value));
-    if (spec.maybeCompute.value.launcher) {
-      emit("computeLauncher", renderComputeLauncher(spec.maybeCompute.value));
-    }
+  if (Option.isSome(spec.maybeCompute) && spec.maybeCompute.value.launcher) {
+    emit("computeLauncher", renderComputeLauncher(spec.maybeCompute.value));
   }
   if (Option.isSome(spec.maybeRepositoryAccounts)) {
     emit("repositoryAccounts", renderRepositoryAccounts(spec.maybeRepositoryAccounts.value));

@@ -44,4 +44,15 @@ export {
   type SyncedPasskeyPayload,
   type SyncedSessionPayload,
 } from "./functions";
+export {
+  CI_SESSION_LABEL,
+  CI_SESSION_PREFIX,
+  isCiSessionToken,
+  mintCiSessionToken,
+  verifyCiSessionToken,
+  type CiSessionPayload,
+  type MintCiSessionInput,
+  type MintedCiSession,
+  type VerifiedCiSession,
+} from "./ci-session";
 export { SESSION_SYNC_HTTP_DEFAULTS, installSessionSyncHttp, sessionSyncHttp, type SessionSyncHttpOptions } from "./http";

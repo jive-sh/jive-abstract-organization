@@ -13,7 +13,6 @@ export const {
   forget,
   store,
   sealedOf,
-  authorized,
   configurePasskeySigner,
   passkeySignerOf,
   completeSetupStep,

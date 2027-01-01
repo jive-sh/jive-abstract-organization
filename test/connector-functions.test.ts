@@ -17,15 +17,29 @@ import { Array as Arr, Option, pipe, Predicate, Record as Rec, Schema } from "ef
 import { openCredential } from "jive-abstract-connector";
 import * as appIndex from "../app/index";
 import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims";
-import { CI_HTTP_DEFAULTS, installCiHttp } from "../app/ci-gate/http";
+import { CI_HTTP_DEFAULTS, CI_SESSION_PATH, installCiHttp } from "../app/ci-gate/http";
 import { computeFunctions } from "../app/compute/functions";
 import { workerReportPath } from "@jive-sh/workflow-platform";
+import { organizationAuthz } from "../app/connectors/authorization";
 import { connectorCliTables } from "../app/connectors/cli-tables";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import { connectorAppEnv, installConnectors, type ConnectorEnvManifest } from "../app/connectors/install";
 import type { InstalledConnector } from "../app/connectors/inventory";
-import { sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
-import { createTeamPolicy, teamFunctions, teamTables } from "../app/teams/index";
+import { SESSION_SYNC_SECRET_VARIABLE, sessionSyncFunctions, sessionSyncTables } from "../app/session-sync/index";
+import {
+  ADMIN_TEAM,
+  ORGANIZATION_AUTHZ_POLICY_DEFAULTS,
+  REPOSITORY_GRANTS_DEFAULTS,
+  TEAM_DEFAULTS,
+  connectorResourceGrant,
+  createOrganizationAuthzPolicy,
+  createTeamPolicy,
+  defineRepositoryGrants,
+  defineTeam,
+  orgPermissions,
+  teamFunctions,
+  teamTables,
+} from "../app/teams/index";
 import { NULL } from "./callers";
 import { GITHUB_ACTIONS_ISSUER, GITHUB_PIPELINE, PLAIN, WITH_GITHUB } from "./github-pipeline";
 import { SYNCED_CALLER_DEFAULTS, isTestSyncedCaller, seedSyncedCallerToken, syncedCaller } from "./synced-session-fixture";
@@ -62,6 +76,7 @@ const member = syncedCaller({
   accountId: "account-member",
   organization: ORGANIZATION,
   isAdmin: false,
+  teams: ["readers"],
 });
 
 const isKeyPair = (value: unknown): value is CryptoKeyPair => Predicate.isObject(value) && "publicKey" in value && "privateKey" in value;
@@ -158,6 +173,78 @@ const registerFakeComponent = (app: ReturnType<typeof convexTest>, mount: string
             ? [{ provider: "compute", type: "worker", permissions: ["run"] }]
             : [{ provider: "package-registry", type: "package", permissions: ["publish"] }];
       }
+      if (module === "connection" && name === "schema") {
+        if (mount === "gitHostGithub") {
+          return [
+            {
+              provider: "git-host",
+              resourceTypes: [
+                {
+                  name: "repository",
+                  module: "repositories",
+                  requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+                  operations: [],
+                },
+                {
+                  name: "site",
+                  module: "sites",
+                  requires: { create: "publish", get: "read", list: "read", update: "publish", remove: "publish" },
+                  operations: [{ name: "publication", requires: "publish", idArguments: [] }],
+                },
+              ],
+            },
+          ];
+        }
+        if (mount === "computeDigitalOcean") {
+          return [
+            {
+              provider: "compute",
+              resourceTypes: [
+                {
+                  name: "worker",
+                  module: "workers",
+                  requires: { create: "run", get: "read", list: "read", update: "run", remove: "run" },
+                  operations: [],
+                },
+                {
+                  name: "filesystem",
+                  module: "filesystems",
+                  requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+                  operations: [],
+                },
+              ],
+            },
+          ];
+        }
+        if (mount === "packageRegistryNpm") {
+          return [
+            {
+              provider: "package-registry",
+              resourceTypes: [
+                {
+                  name: "package",
+                  module: "packages",
+                  requires: { create: "publish", get: "read", list: "read", update: "publish", remove: "publish" },
+                  operations: [],
+                },
+              ],
+            },
+          ];
+        }
+        return [
+          {
+            provider: "custom",
+            resourceTypes: [
+              {
+                name: "widget",
+                module: "widgets",
+                requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+                operations: [],
+              },
+            ],
+          },
+        ];
+      }
       if (module === "connection" && name === "forOrganization") {
         const organization = typeof args["organization"] === "string" ? args["organization"] : "";
         const list = pipe(
@@ -176,6 +263,7 @@ const registerFakeComponent = (app: ReturnType<typeof convexTest>, mount: string
     [`./${mount}/connection.ts`]: () =>
       Promise.resolve({
         types: queryGeneric(answer("connection", "types")),
+        schema: queryGeneric(answer("connection", "schema")),
         forOrganization: queryGeneric(answer("connection", "forOrganization")),
         connect: actionGeneric(answer("connection", "connect")),
         disconnect: actionGeneric(answer("connection", "disconnect")),
@@ -232,20 +320,103 @@ const registerFakeComponent = (app: ReturnType<typeof convexTest>, mount: string
   });
 };
 
+const defaultTestAuthzPolicy = createOrganizationAuthzPolicy({
+  ...ORGANIZATION_AUTHZ_POLICY_DEFAULTS,
+  organization: ORGANIZATION,
+  teamPolicy: createTeamPolicy(ORGANIZATION, [
+    defineTeam({
+      ...TEAM_DEFAULTS,
+      name: ADMIN_TEAM,
+      permissions: [
+        orgPermissions.all,
+        connectorResourceGrant({
+          connector: "gitHostGithub",
+          provider: "git-host",
+          resourceType: "repository",
+          module: "repositories",
+          instance: "*",
+          maybeImmutableId: Option.none(),
+          permissions: ["read", "write"],
+        }),
+        connectorResourceGrant({
+          connector: "gitHostGithub",
+          provider: "git-host",
+          resourceType: "site",
+          module: "sites",
+          instance: "*",
+          maybeImmutableId: Option.none(),
+          permissions: ["read", "publish"],
+        }),
+      ],
+    }),
+    defineTeam({
+      ...TEAM_DEFAULTS,
+      name: "readers",
+      permissions: [
+        orgPermissions.connectors.read,
+        connectorResourceGrant({
+          connector: "gitHostGithub",
+          provider: "git-host",
+          resourceType: "repository",
+          module: "repositories",
+          instance: "jive-sh/site",
+          maybeImmutableId: Option.none(),
+          permissions: ["read"],
+        }),
+      ],
+    }),
+  ]),
+  repositoryGrants: [
+    defineRepositoryGrants({
+      ...REPOSITORY_GRANTS_DEFAULTS,
+      repositoryId: "42",
+      scope: "deploy",
+      permissions: [
+        connectorResourceGrant({
+          connector: "gitHostGithub",
+          provider: "git-host",
+          resourceType: "repository",
+          module: "repositories",
+          instance: "jive-sh/site",
+          maybeImmutableId: Option.none(),
+          permissions: ["read"],
+        }),
+        connectorResourceGrant({
+          connector: "gitHostGithub",
+          provider: "git-host",
+          resourceType: "site",
+          module: "sites",
+          instance: "jive-sh/site",
+          maybeImmutableId: Option.none(),
+          permissions: ["read", "publish"],
+        }),
+        connectorResourceGrant({
+          connector: "gitHostGithub",
+          provider: "package-registry",
+          resourceType: "package",
+          module: "packages",
+          instance: "jive-abstract-organization",
+          maybeImmutableId: Option.none(),
+          permissions: ["publish"],
+        }),
+      ],
+    }),
+  ],
+});
+
 const startServer = (input: {
   readonly connectorsList: ReadonlyArray<InstalledConnector>;
   readonly signInOf: Readonly<Record<string, (value: string) => string>>;
 }) => {
   const connectors = connectorFunctions({
     ...CONNECTOR_DEFAULTS,
+    ...organizationAuthz(defaultTestAuthzPolicy),
     organization: ORGANIZATION,
     installed: input.connectorsList,
     components: componentsGeneric(),
     signInOf: input.signInOf,
   });
   const compute = computeFunctions({
-    organization: ORGANIZATION,
-    installed: WITH_GITHUB,
     mount: "computeDigitalOcean",
     system: "digitalocean",
     components: componentsGeneric(),
@@ -274,9 +445,7 @@ const startServer = (input: {
         Promise.resolve(
           teamFunctions({
             organization: ORGANIZATION,
-            policy: createTeamPolicy(ORGANIZATION, []),
-            connectors: [],
-            components: {},
+            policy: defaultTestAuthzPolicy.teamPolicy,
           }),
         ),
       "./convex/http.ts": () => Promise.resolve({ default: http }),
@@ -329,12 +498,13 @@ const startServer = (input: {
   return { app, connectors, compute, as, ciPost };
 };
 
-const toComponents = () => calls.filter(({ function: name }) => !name.endsWith(".types") && !name.endsWith(".forOrganization"));
+const toComponents = () => calls.filter(({ function: name }) => !name.endsWith(".types") && !name.endsWith(".forOrganization") && !name.endsWith(".schema"));
 
 beforeEach(() => {
   calls = [];
   process.env[GITHUB_OWNER_ID_VARIABLE] = OWNER;
   process.env["CONVEX_SITE_URL"] = "https://happy-otter-123.convex.site";
+  process.env[SESSION_SYNC_SECRET_VARIABLE] = "test-ci-session-secret";
   held = {
     gitHostGithub: { [ORGANIZATION]: ["g1"], other: ["g9"] },
     computeDigitalOcean: { [ORGANIZATION]: ["d1"] },
@@ -343,6 +513,7 @@ beforeEach(() => {
 afterEach(() => {
   delete process.env[GITHUB_OWNER_ID_VARIABLE];
   delete process.env["CONVEX_SITE_URL"];
+  delete process.env[SESSION_SYNC_SECRET_VARIABLE];
 });
 
 describe("installing the organization's connectors", () => {
@@ -578,7 +749,7 @@ describe("installing the organization's connectors", () => {
     expect(used).toEqual([]);
   });
 
-  test("moves a connection, and its grants, only into a connector that replaces one", async () => {
+  test("moves a connection only into a connector that replaces one (without legacy allowMovedConnection)", async () => {
     const replacingList: ReadonlyArray<InstalledConnector> = [
       ...installed,
       {
@@ -588,7 +759,8 @@ describe("installing the organization's connectors", () => {
         movesFrom: [{ mount: "gitHostGithub", covers: [] }],
       },
     ];
-    const { app: server } = startServer({ connectorsList: replacingList, signInOf: {} });
+    const { app: server, connectors } = startServer({ connectorsList: replacingList, signInOf: {} });
+    expect("allowMovedConnection" in connectors).toBe(false);
     const moved = {
       organization: ORGANIZATION,
       fromSystem: "github",
@@ -604,29 +776,10 @@ describe("installing the organization's connectors", () => {
       await expect(server.action(actionRef("connectors:importMovedConnection"), { mount, connection: moved })).rejects.toThrow(
         `${mount} replaces no installed connector`,
       );
-      await expect(
-        server.mutation(makeFunctionReference<"mutation">("connectors:allowMovedConnection"), {
-          mount,
-          connection: "c",
-          organization: ORGANIZATION,
-          holder: "h",
-          grants: [],
-        }),
-      ).rejects.toThrow(`${mount} replaces no installed connector`);
     }
     expect(calls).toEqual([]);
     await server.action(actionRef("connectors:importMovedConnection"), { mount: "github", connection: moved });
-    await server.mutation(makeFunctionReference<"mutation">("connectors:allowMovedConnection"), {
-      mount: "github",
-      connection: "c",
-      organization: ORGANIZATION,
-      holder: "h",
-      grants: [],
-    });
-    expect(calls).toEqual([
-      { function: "github.connection.importSealed", args: moved },
-      { function: "github.connection.allow", args: { connection: "c", organization: ORGANIZATION, holder: "h", grants: [] } },
-    ]);
+    expect(calls).toEqual([{ function: "github.connection.importSealed", args: moved }]);
   });
 
   test("refuses lists that disagree or name one connector twice, installing nothing", () => {
@@ -702,25 +855,47 @@ describe("calling a connector through the CI gate", () => {
       .as(maybeIdentity)
       .action(actionRef("connectors:call"), { connection: "gitHostGithub:g1", module: "repositories", function: "get", args: { id: "jive-sh/site" }, ...args });
 
-  test("hands the connector the connection, and the job's repository as the holder its grant must name, in this organization", async () => {
+  test("hands the connector { connection, organization, ... } after in-code org authorization (zero caller)", async () => {
     const server = startServer({ connectorsList: installed, signInOf: {} });
     expect(await callAs(server, Option.some(job), {})).toEqual({ status: "answered" });
     expect(toComponents()).toEqual([
       {
         function: "gitHostGithub.repositories.get",
-        args: { id: "jive-sh/site", connection: "g1", caller: { holder: "repository:42", organization: ORGANIZATION } },
+        args: { id: "jive-sh/site", connection: "g1", organization: ORGANIZATION },
+      },
+    ]);
+
+    // Session-only connectors:call using a CI session minted by POST /ci/session.
+    calls = [];
+    const sessionRes = await server.ciPost(CI_SESSION_PATH, {}, await signJobToken());
+    expect(sessionRes.status).toBe(200);
+    const { sessionToken } = Schema.decodeUnknownSync(Schema.Struct({ sessionToken: Schema.String }))(sessionRes.body);
+    expect(
+      await server.app.action(actionRef("connectors:call"), {
+        connection: "gitHostGithub:g1",
+        module: "repositories",
+        function: "get",
+        args: { id: "jive-sh/site" },
+        sessionToken,
+      }),
+    ).toEqual({ status: "answered" });
+    expect(toComponents()).toEqual([
+      {
+        function: "gitHostGithub.repositories.get",
+        args: { id: "jive-sh/site", connection: "g1", organization: ORGANIZATION },
       },
     ]);
   });
 
-  test("hands a person's call to the connector as their account", async () => {
+  test("hands an authorized person's call to the connector with { connection, organization } and zero caller", async () => {
     const server = startServer({ connectorsList: installed, signInOf: {} });
-    await callAs(server, Option.some(member), {});
-    const first = Option.getOrThrow(Arr.head(toComponents()));
-    expect(first.args["caller"]).toEqual({
-      holder: "account:account-member",
-      organization: ORGANIZATION,
-    });
+    expect(await callAs(server, Option.some(member), {})).toEqual({ status: "answered" });
+    expect(toComponents()).toEqual([
+      {
+        function: "gitHostGithub.repositories.get",
+        args: { id: "jive-sh/site", connection: "g1", organization: ORGANIZATION },
+      },
+    ]);
   });
 
   test.each([
@@ -760,9 +935,9 @@ describe("calling a connector through the CI gate", () => {
     expect(toComponents()).toEqual([]);
   });
 
-  test("refuses arguments that name the connection or the caller, which only this server sets", async () => {
+  test("refuses arguments that name the connection, organization, or caller, which only this server sets", async () => {
     const server = startServer({ connectorsList: installed, signInOf: {} });
-    for (const args of [{ caller: { holder: "account:root", organization: ORGANIZATION } }, { connection: "g9" }, [1], "x"]) {
+    for (const args of [{ caller: { holder: "account:root", organization: ORGANIZATION } }, { connection: "g9" }, { organization: "other" }, [1], "x"]) {
       expect(decodeRefused(await callAs(server, Option.some(job), { args })).status).toBe("refused");
     }
     expect(toComponents()).toEqual([]);
@@ -807,7 +982,7 @@ describe("calling a connector through the CI gate", () => {
     expect(toComponents()).toEqual([
       {
         function: "gitHostGithub.sites.publication",
-        args: { id: "jive-sh/site", revision: "rev-1", connection: "g1", caller: { holder: "repository:42", organization: ORGANIZATION } },
+        args: { id: "jive-sh/site", revision: "rev-1", connection: "g1", organization: ORGANIZATION },
       },
       {
         function: "gitHostGithub.sites.publication",
@@ -815,7 +990,7 @@ describe("calling a connector through the CI gate", () => {
           id: "jive-sh/site",
           revision: "rev-1",
           connection: "g1",
-          caller: { holder: "repository:42", organization: ORGANIZATION },
+          organization: ORGANIZATION,
         },
       },
       {
@@ -823,7 +998,7 @@ describe("calling a connector through the CI gate", () => {
         args: {
           id: "jive-sh/site",
           connection: "g1",
-          caller: { holder: "repository:42", organization: ORGANIZATION },
+          organization: ORGANIZATION,
         },
       },
     ]);
@@ -880,49 +1055,17 @@ describe("calling a connector through the CI gate", () => {
   });
 });
 
-describe("an owner's grants, a deploy's connect and an import", () => {
-  const grants = [{ resourceType: "site", instance: "jive-sh/docs", permission: "publish" }];
+describe("a deploy's connect, an import, and removal of legacy connector grant APIs", () => {
   const startConfigured = () =>
     startServer({
       connectorsList: installedWithNpm,
       signInOf: { packageRegistryNpm: (token) => JSON.stringify({ token, endable: false }) },
     });
 
-  test("an owner replaces a holder's grants on one of the organization's connections", async () => {
+  test("removes legacy connectors:allow and connectors:caller endpoints", () => {
     const server = startConfigured();
-    expect(
-      await server.as(Option.some(owner)).action(actionRef("connectors:allow"), { connection: "gitHostGithub:g1", holder: { repository: "42" }, grants }),
-    ).toEqual({ status: "allowed", holder: "repository:42" });
-    expect(toComponents()).toContainEqual({
-      function: "gitHostGithub.connection.allow",
-      args: { connection: "g1", organization: ORGANIZATION, holder: "repository:42", grants },
-    });
-  });
-
-  test("nobody else grants, and no connection outside the organization's is granted on", async () => {
-    const server = startConfigured();
-    for (const identity of [member, job, { ...owner, organization: "other" }]) {
-      expect(
-        decodeRefused(
-          await server
-            .as(Option.some(identity))
-            .action(actionRef("connectors:allow"), { connection: "gitHostGithub:g1", holder: { repository: "42" }, grants }),
-        ).status,
-      ).toBe("refused");
-    }
-    expect(
-      decodeRefused(
-        await server.as(Option.some(owner)).action(actionRef("connectors:allow"), { connection: "gitHostGithub:g9", holder: { repository: "42" }, grants }),
-      ).reason,
-    ).toBe("that is no connection of this organization's");
-    expect(
-      decodeRefused(
-        await server
-          .as(Option.some(owner))
-          .action(actionRef("connectors:allow"), { connection: "gitHostGithub:g1", holder: { repository: "jive-sh/docs" }, grants }),
-      ).status,
-    ).toBe("refused");
-    expect(toComponents().filter(({ function: name }) => name.endsWith(".allow"))).toEqual([]);
+    expect("allow" in server.connectors).toBe(false);
+    expect("caller" in server.connectors).toBe(false);
   });
 
   test("the deploy connects npm from its token, as the app's own sign-in for it, under this organization", async () => {
@@ -973,7 +1116,7 @@ describe("an owner's grants, a deploy's connect and an import", () => {
 describe("a job's credential", () => {
   const grant = { resourceType: "package", instance: "jive-abstract-organization", permission: "publish" };
 
-  test("is made by the connector for the job's repository, environment and token, for one grant", async () => {
+  test("is made by the connector for the job's repository, environment and token with { connection, organization, grant, job } and zero caller", async () => {
     const server = startServer({ connectorsList: installed, signInOf: {} });
     expect(
       await server.as(Option.some(job)).action(actionRef("connectors:issue"), { connection: "gitHostGithub:g1", grant, idToken: "npm-audience-token" }),
@@ -983,12 +1126,48 @@ describe("a job's credential", () => {
         function: "gitHostGithub.connection.issue",
         args: {
           connection: "g1",
-          caller: { holder: "repository:42", organization: ORGANIZATION },
+          organization: ORGANIZATION,
           grant,
           job: { repository: { id: "42", owner: "jive-sh", name: "site" }, environment: "Production", step: "deploy", idToken: "npm-audience-token" },
         },
       },
     ]);
+
+    calls = [];
+    const sessionRes = await server.ciPost(CI_SESSION_PATH, {}, await signJobToken());
+    const { sessionToken } = Schema.decodeUnknownSync(Schema.Struct({ sessionToken: Schema.String }))(sessionRes.body);
+    expect(
+      await server.app.action(actionRef("connectors:issue"), {
+        connection: "gitHostGithub:g1",
+        grant,
+        idToken: "session-aud-token",
+        sessionToken,
+      }),
+    ).toEqual({ status: "answered" });
+    expect(toComponents()).toEqual([
+      {
+        function: "gitHostGithub.connection.issue",
+        args: {
+          connection: "g1",
+          organization: ORGANIZATION,
+          grant,
+          job: { repository: { id: "42", owner: "jive-sh", name: "site" }, environment: "Production", step: "deploy", idToken: "session-aud-token" },
+        },
+      },
+    ]);
+  });
+
+  test("refuses issue when the repository has no matching deploy grant in org policy", async () => {
+    const server = startServer({ connectorsList: installed, signInOf: {} });
+    expect(
+      decodeRefused(
+        await server.as(Option.some(job)).action(actionRef("connectors:issue"), {
+          connection: "gitHostGithub:g1",
+          grant: { resourceType: "package", instance: "ungranted-pkg", permission: "publish" },
+        }),
+      ).status,
+    ).toBe("refused");
+    expect(toComponents()).toEqual([]);
   });
 
   test("is never made for a person, or for a job the gate refuses, or from another organization's connection", async () => {
@@ -1018,14 +1197,15 @@ describe("a job's credential", () => {
 
 describe("compute", () => {
   test("is never over a connector the app doesn't mount", () => {
-    expect(() =>
-      computeFunctions({ organization: ORGANIZATION, installed: WITH_GITHUB, mount: "computeDigitalOcean", system: "digitalocean", components: {} }),
-    ).toThrow("the compute connector computeDigitalOcean has no component");
+    expect(() => computeFunctions({ mount: "computeDigitalOcean", system: "digitalocean", components: {} })).toThrow(
+      "the compute connector computeDigitalOcean has no component",
+    );
   });
 
-  test("keeps only an owner's allow and the worker report: workers and filesystems run through connectors:on", async () => {
+  test("keeps only the worker report (compute:allow is removed; workers and filesystems run through connectors:on)", async () => {
     const server = startServer({ connectorsList: installed, signInOf: {} });
-    expect(Object.keys(server.compute).sort()).toEqual(["allow", "workerReport", "workerReportPath"]);
+    expect("allow" in server.compute).toBe(false);
+    expect(Object.keys(server.compute).sort()).toEqual(["workerReport", "workerReportPath"]);
     const bearer = await signJobToken();
     for (const path of ["run", "get", "remove", "create-filesystem", "remove-filesystem", "create-volume", "remove-volume"]) {
       const response = await server.app.fetch(`/ci/compute/${path}`, {
@@ -1035,55 +1215,6 @@ describe("compute", () => {
       });
       expect(response.status).toBe(404);
     }
-    expect(toComponents()).toEqual([]);
-  });
-
-  test("only an owner grants, to a repository by its GitHub id or to their own account", async () => {
-    const server = startServer({ connectorsList: installed, signInOf: {} });
-    const grants = [{ resourceType: "worker", instance: "decomp", permission: "run" }];
-    expect(await server.as(Option.some(owner)).action(actionRef("compute:allow"), { holder: { repository: "42" }, grants })).toEqual({
-      status: "allowed",
-      holder: "repository:42",
-    });
-    expect(await server.as(Option.some(owner)).action(actionRef("compute:allow"), { holder: { account: "self" }, grants })).toEqual({
-      status: "allowed",
-      holder: "account:account-7",
-    });
-    expect(toComponents()).toEqual([
-      { function: "computeDigitalOcean.connection.allow", args: { connection: "d1", organization: ORGANIZATION, holder: "repository:42", grants } },
-      { function: "computeDigitalOcean.connection.allow", args: { connection: "d1", organization: ORGANIZATION, holder: "account:account-7", grants } },
-    ]);
-    calls = [];
-    expect(
-      decodeRefused(
-        await server.as(Option.some(member)).action(actionRef("compute:allow"), {
-          holder: { repository: "42" },
-          grants,
-        }),
-      ).reason,
-    ).toBe("Only an owner of this organization may grant compute.");
-    expect(
-      decodeRefused(
-        await server.as(Option.some(job)).action(actionRef("compute:allow"), {
-          holder: { repository: "42" },
-          grants,
-        }),
-      ).status,
-    ).toBe("refused");
-    expect(
-      decodeRefused(
-        await server.as(Option.some(owner)).action(actionRef("compute:allow"), {
-          holder: { repository: "jive-sh/site" },
-          grants,
-        }),
-      ).status,
-    ).toBe("refused");
-    const firstGrant = Option.getOrThrow(Arr.head(grants));
-    expect(
-      decodeRefused(
-        await server.as(Option.some(owner)).action(actionRef("compute:allow"), { holder: { repository: "42" }, grants: [{ ...firstGrant, immutableId: "x" }] }),
-      ).status,
-    ).toBe("refused");
     expect(toComponents()).toEqual([]);
   });
 

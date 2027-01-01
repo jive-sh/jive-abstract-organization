@@ -68,10 +68,9 @@ describe("organization deploy to a self-hosted server (the local backend)", () =
       await expect(newClient().query(makeFunctionReference<"query">(`connectors:${name}`), {})).rejects.toThrow("Could not find public function");
       await expect(newClient().action(makeFunctionReference<"action">(`connectors:${name}`), {})).rejects.toThrow("Could not find public function");
     }
-    // The CI gate's functions are public, and answer a caller with an unknown session only that it may not.
+    // Session-only connector functions refuse callers with an unknown session token.
     const sessionToken = "jive_org_unrecognized";
     const refused = { status: "refused" };
-    expect(await newClient().query(makeFunctionReference<"query">("connectors:caller"), { sessionToken })).toMatchObject(refused);
     const call = { sessionToken, connection: "x:1", module: "repositories", function: "get" };
     expect(await newClient().action(makeFunctionReference<"action">("connectors:call"), call)).toMatchObject(refused);
     expect(await Bun.file(new URL("../dist/.env.local", import.meta.url)).text()).toBe(envBefore);

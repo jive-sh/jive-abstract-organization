@@ -11,7 +11,6 @@ import { readCliState, type CliState } from "../connectors/cli-state";
 import { findComponentFunction } from "../connectors/component-function";
 import { AttachedConnections, ProvidedTypes } from "../connectors/connection-answers";
 import type { InstalledConnector } from "../connectors/inventory";
-import { withSingleGrant } from "../connectors/single-grant";
 
 export interface ObservabilityStepTelemetryInput {
   readonly organization: string;
@@ -144,9 +143,9 @@ const readActiveObservabilityConnections = async (
 };
 
 /**
- * Emits a workflow step telemetry batch through the organization's connected `observability.metric` connector
- * (`ingestBatch`) using an ephemeral single-call grant. Strictly vendor-agnostic and fail-open: missing connectors,
- * disconnected accounts, or upstream errors never throw or affect workflow steps.
+ * Emits a workflow step telemetry batch directly through the organization's connected `observability.metric` connector
+ * (`ingestBatch`) with zero connector-side grants or `caller`. Strictly vendor-agnostic and fail-open: missing
+ * connectors, disconnected accounts, or upstream errors never throw or affect workflow steps.
  */
 export const createObservabilityStepTelemetryEmitter =
   (input: ObservabilityStepTelemetryInput): EmitStepTelemetry =>
@@ -165,27 +164,12 @@ export const createObservabilityStepTelemetryEmitter =
         name: OBSERVABILITY_INGEST_BATCH_ACTION,
       });
       if (Option.isNone(maybeIngestAction)) return;
-      await withSingleGrant(
-        ctx,
-        {
-          organization: input.organization,
-          components: input.components,
-          connection: { connector: chosen.connector, componentConnection: chosen.componentConnection },
-          holderPrefix: "organization:workflow-telemetry",
-          grant: {
-            resourceType: OBSERVABILITY_METRIC_RESOURCE,
-            instance: batch.namespace,
-            permission: chosen.requiresPermission,
-          },
-        },
-        (caller) =>
-          ctx.runAction(maybeIngestAction.value, {
-            connection: chosen.componentConnection,
-            caller,
-            id: batch.namespace,
-            metrics: batch.metrics,
-          }),
-      );
+      await ctx.runAction(maybeIngestAction.value, {
+        connection: chosen.componentConnection,
+        organization: input.organization,
+        id: batch.namespace,
+        metrics: batch.metrics,
+      });
     } catch {
       // Observability emission must always fail open so connector or backend issues never impact workflows.
     }

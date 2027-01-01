@@ -12,7 +12,6 @@ import {
 import { v, type Infer } from "convex/values";
 import { accountStatus, flatSetupStepDescriptor, setupStepState, type SetupStepDescriptor } from "jive-abstract-connector";
 import { Array, Option, Record, Result, Schema } from "effect";
-import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { sourceRepositoryOf } from "../dependencies/source-repository";
 import type { keyTables } from "../keys/index";
 import type { SessionSyncAuthCtx, sessionSyncTables } from "../session-sync/index";
@@ -314,7 +313,6 @@ export const signInFunctions = (
   emitTelemetry: ConnectorTelemetryEmitter = NOOP_CONNECTOR_TELEMETRY_EMITTER,
 ) => {
   const { organization, components, maybeRepositoryAccounts } = input;
-  const pipelineIdentities = pipelineIdentitiesOf(input.installed);
   const connection = (mount: string, name: "types" | "forOrganization" | "request") =>
     componentFunction<"query">(components, {
       mount,
@@ -327,7 +325,6 @@ export const signInFunctions = (
   const ownerOf = async (ctx: TeamAuthCtx & SessionSyncAuthCtx, sessionToken: string): Promise<Result.Result<string, SignInRefused>> => {
     const who = await callerOfCall(ctx, {
       organization,
-      pipelineIdentities,
       credential: { sessionToken },
     });
     if (who.status !== "allowed") return Result.fail(refused(who.reason));
@@ -345,7 +342,6 @@ export const signInFunctions = (
   const refuseAnyoneButMembers = async (ctx: TeamAuthCtx & SessionSyncAuthCtx, sessionToken: string) => {
     const who = await callerOfCall(ctx, {
       organization,
-      pipelineIdentities,
       credential: { sessionToken },
     });
     if (who.status !== "allowed" || who.caller.kind !== "person") throw new Error("Only a member of this organization may read its connectors.");

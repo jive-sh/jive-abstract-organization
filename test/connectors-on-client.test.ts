@@ -11,6 +11,7 @@ import * as onServer from "../app/connectors/on";
 import * as onClient from "../app/connectors/on-client";
 import * as appIndex from "../app/index";
 import {
+  ADMIN_TEAM,
   CONNECTORS_ON_ACTION,
   CONNECTORS_ON_CLIENT_DEFAULTS,
   CONNECTOR_ACTION_CALL_DEFAULTS,
@@ -21,19 +22,24 @@ import {
   OnActionArgsSchema,
   OnResultSchema,
   REQUIRE_2FA_DEFAULTS,
+  TEAM_DEFAULTS,
   TWO_FACTOR_FUNCTIONS_DEFAULTS,
   connector,
   connectorCliTables,
   connectorFunctions,
+  connectorResourceGrant,
   connectorsOn,
   connectorsOnReference,
   createConnectorsOnClient,
   createOrganization,
+  defineTeam,
   encodeOnActionArgs,
   invokeConnectorAction,
   onActionArgsFields,
   onActionArgsValidator,
   onResultValidator,
+  orgPermissions,
+  organizationAuthz,
   require2FA,
   resolvedConnectionValidator,
   resourceProvider,
@@ -138,18 +144,45 @@ const makeTestOrganization = async () => {
     human: [git.permissions.repository["write-source"](apiRepo)],
     maybeDescription: Option.some("Confirm source commits"),
   });
+  const adminTeam = defineTeam({
+    ...TEAM_DEFAULTS,
+    name: ADMIN_TEAM,
+    permissions: [
+      orgPermissions.all,
+      git.permissions.repository["write-source"](apiRepo),
+      connectorResourceGrant({
+        connector: primaryClassifier,
+        provider: "classifier",
+        resourceType: "classifier",
+        module: "classifiers",
+        instance: "*",
+        maybeImmutableId: Option.none(),
+        permissions: ["read", "run"],
+      }),
+      connectorResourceGrant({
+        connector: backupClassifier,
+        provider: "classifier",
+        resourceType: "classifier",
+        module: "classifiers",
+        instance: "*",
+        maybeImmutableId: Option.none(),
+        permissions: ["read", "run"],
+      }),
+    ],
+  });
   const orgDef = createOrganization({
     ...ORGANIZATION_DEFAULTS,
     name: ORGANIZATION,
     connectors: [github, primaryClassifier, backupClassifier],
     resources: [apiRepo],
+    teams: [adminTeam],
     twoFactor: twoFactorRules,
   });
 
   const installed = [github, primaryClassifier, backupClassifier];
   const baseConnectorInput = {
     ...CONNECTOR_DEFAULTS,
-    ...teamAuth(orgDef.policy),
+    ...organizationAuthz(orgDef.authzPolicy),
     ...twoFactorAuth(orgDef.twoFactorPolicy),
     organization: ORGANIZATION,
     installed,
@@ -178,7 +211,7 @@ const makeTestOrganization = async () => {
     "./convex/_generated/api.ts": async () => ({}),
     "./convex/schema.ts": async () => ({ default: schema }),
     "./convex/sessionSync.ts": async () => sessionSyncFunctions({ organization: ORGANIZATION }),
-    "./convex/teams.ts": async () => teamFunctions({ organization: orgDef, components: componentsGeneric() }),
+    "./convex/teams.ts": async () => teamFunctions({ organization: orgDef }),
     "./convex/twoFactor.ts": async () => twoFactorApi,
     "./convex/connectors.ts": async () => connectorsApi,
     "./convex/customConnectors.ts": async () => customConnectorsApi,
@@ -616,6 +649,10 @@ describe("typed connectors:on client against a convex-test organization", () => 
     });
 
     expect(calls).toHaveLength(5);
+    for (const recorded of calls) {
+      expect(recorded.args["organization"]).toBe(ORGANIZATION);
+      expect("caller" in recorded.args).toBe(false);
+    }
   });
 
   test("decodes refused outcomes both before connection resolution and when the connector refuses", async () => {

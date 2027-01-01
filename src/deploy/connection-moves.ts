@@ -1,4 +1,4 @@
-import { Array, Data, Effect, Option, Record, Schema, Struct } from "effect";
+import { Array, Data, Effect, Option, Record, Schema } from "effect";
 import { WORKFLOW_FUNCTIONS_MODULE } from "../shared/organization-workflows";
 
 export class ConnectionMoveFailed extends Data.TaggedError("ConnectionMoveFailed")<{ readonly step: string; readonly cause: unknown }> {
@@ -39,30 +39,10 @@ const SealedConnection = Schema.Struct({ sealed: Schema.String, keyVersion: Sche
 const OldUse = Schema.Struct({ connection: Schema.String, organization: Schema.String, reach: Schema.Array(Schema.String) });
 type OldUse = typeof OldUse.Type;
 
-/** What a grant lets its holder do, as `connectors:allowMovedConnection` takes it. */
-const Granted = Schema.Struct({
-  resourceType: Schema.String,
-  instance: Schema.String,
-  permission: Schema.String,
-  immutableId: Schema.OptionFromOptionalKey(Schema.String),
-});
-type Granted = typeof Granted.Type;
-const sameGranted = Schema.toEquivalence(Granted);
-
-/** A row of its `grants` table. */
-const OldGrant = Schema.Struct({
-  connection: Schema.String,
-  holder: Schema.String,
-  organization: Schema.OptionFromOptionalKey(Schema.String),
-  ...Granted.fields,
-});
-type OldGrant = typeof OldGrant.Type;
-
-/** What an old connector component holds for the organization: its connections, their uses and their grants. */
+/** What an old connector component holds for the organization: its connections and their uses (no connector grants). */
 export interface OldConnectorData {
   readonly connections: ReadonlyArray<OldConnection>;
   readonly uses: ReadonlyArray<OldUse>;
-  readonly grants: ReadonlyArray<OldGrant>;
 }
 
 /** One old connection the import stands for, and the resource types its old connector provided that the import lacks. */
@@ -72,8 +52,8 @@ interface ImportMember {
 }
 
 /**
- * One credential imported into a replacing connector: the old connection it is read from (`keeper`), every old
- * connection of the same account it stands for (`members`, the keeper among them), and the grants they held, per holder.
+ * One credential imported into a replacing connector: the old connection it is read from (`keeper`), and every old
+ * connection of the same account it stands for (`members`, the keeper among them).
  */
 export interface ConnectionImport {
   readonly to: { readonly mount: string; readonly system: string };
@@ -83,7 +63,6 @@ export interface ConnectionImport {
   readonly uses: ReadonlyArray<{ readonly organization: string; readonly reach: ReadonlyArray<string> }>;
   readonly resources: ReadonlyArray<ProvidedResource>;
   readonly members: ReadonlyArray<ImportMember>;
-  readonly grants: ReadonlyArray<{ readonly organization: string; readonly holder: string; readonly grants: ReadonlyArray<Granted> }>;
 }
 
 const sameResource = (a: ProvidedResource, b: ProvidedResource) => a.provider === b.provider && a.resourceType === b.resourceType;
@@ -130,16 +109,6 @@ export const planConnectionImports = (input: {
       Array.findFirst(group, (one) => group.every((other) => coversAll(one.step.covers, other.step.covers))),
       () => Array.headNonEmpty(group),
     );
-    const held = group.flatMap((member) =>
-      member.held.grants.filter(
-        (grant) => grant.connection === member.connection._id && Option.getOrElse(grant.organization, () => input.organization) === input.organization,
-      ),
-    );
-    const grants = groupInOrder(held, ({ holder }) => holder).map((ofHolder) => ({
-      organization: input.organization,
-      holder: Array.headNonEmpty(ofHolder).holder,
-      grants: Array.dedupeWith(ofHolder.map(Struct.pick(["resourceType", "instance", "permission", "immutableId"])), sameGranted),
-    }));
     return {
       to: keeper.step.to,
       fromMount: keeper.step.from.mount,
@@ -151,7 +120,6 @@ export const planConnectionImports = (input: {
         from: `${member.step.from.mount}:${member.connection._id}`,
         lacks: member.step.from.provides.filter((provided) => !keeper.step.covers.some((covered) => sameResource(covered, provided))),
       })),
-      grants,
     };
   });
 };
@@ -184,7 +152,6 @@ const ConnectionMoveResult = Schema.Struct({
 export type ConnectionMoveResult = typeof ConnectionMoveResult.Type;
 
 const encodeMoveResults = Schema.encodeSync(Schema.Array(ConnectionMoveResult));
-const encodeGranted = Schema.encodeSync(Schema.Array(Granted));
 const encodeExpiry = Schema.encodeSync(Schema.Struct({ expiresAt: OldConnection.fields.expiresAt }));
 
 const failed = (step: string) => (cause: unknown) => new ConnectionMoveFailed({ step, cause });
@@ -193,8 +160,8 @@ const failed = (step: string) => (cause: unknown) => new ConnectionMoveFailed({ 
  * Moves every connection of a connector the organization replaces into the connector replacing it, as the server's own
  * `connectionMovePlan` says, without the credential leaving sealed form: each is read sealed from the old component,
  * imported by the new one through the app (`connectors:importMovedConnection`, which calls its `connection:importSealed`
- * to re-seal it for its own system), given the grants the old connections held (`connectors:allowMovedConnection`),
- * recorded, and its bindings moved. The deploy's key runs only the app's internal functions and reads tables: the
+ * to re-seal it for its own system), recorded, and its bindings moved. (Authorization lives in organization code, so no
+ * connector grants are read or copied.) The deploy's key runs only the app's internal functions and reads tables: the
  * replacing connector's own functions are the app's to call. A connection the new connector refuses is recorded as refused
  * and stays where it was; the next deploy tries it again. Answers every result.
  */
@@ -237,10 +204,7 @@ export const moveConnections = function* (input: {
             failed(`reading ${mount}'s ${table}`)("the connector returned an unexpected row"),
           ),
       );
-    reading.push([
-      mount,
-      { connections: yield* read("connections", OldConnection), uses: yield* read("connectionUses", OldUse), grants: yield* read("grants", OldGrant) },
-    ]);
+    reading.push([mount, { connections: yield* read("connections", OldConnection), uses: yield* read("connectionUses", OldUse) }]);
   }
   const held = Object.fromEntries(reading);
   const results: Array<ConnectionMoveResult> = [];
@@ -294,20 +258,6 @@ export const moveConnections = function* (input: {
             lacks: member.lacks,
             reason: Option.none(),
           }));
-    if (imported.status === "connected") {
-      for (const { organization, holder, grants } of one.grants) {
-        yield* Effect.mapError(
-          Effect.gen(() =>
-            access.call({
-              maybeComponent: Option.none(),
-              name: "connectors:allowMovedConnection",
-              args: { mount: one.to.mount, connection: imported.connection, organization, holder, grants: encodeGranted(grants) },
-            }),
-          ),
-          failed(`copying ${holder}'s grants into ${one.to.mount}`),
-        );
-      }
-    }
     yield* Effect.mapError(
       Effect.gen(() =>
         access.call({

@@ -8,7 +8,6 @@ import { componentFunction } from "./component-function";
 import { ListedConnection } from "./connection-answers";
 import type { InstalledConnector } from "./inventory";
 import type { RepositoryAccounts } from "./repository-accounts";
-import { withSingleGrant } from "./single-grant";
 import { NOOP_CONNECTOR_TELEMETRY_EMITTER, type ConnectorTelemetryEmitter } from "./telemetry";
 
 const internalAction: ActionBuilder<GenericDataModel, "internal"> = internalActionGeneric;
@@ -53,31 +52,21 @@ export const reconcileDeclaredResources = (
   const repositories = input.declaredResources.filter((resource) => isRepository(resource) && resource.id !== "*");
 
   const reconcile = async (ctx: GenericActionCtx<GenericDataModel>, resource: OrganizationResource, connections: Connections): Promise<Outcome> => {
-    const { connector, id, resourceType, maybeImmutableId } = resource;
+    const { connector, id, maybeImmutableId } = resource;
     const { mount } = connector;
-    const call = (connection: string, name: "get" | "update") =>
-      withSingleGrant(
-        ctx,
-        {
-          organization,
-          components,
-          connection: { connector, componentConnection: connection },
-          holderPrefix: "organization:repository-signatures",
-          grant: { resourceType, instance: id, permission: repository.requires[name] },
-        },
-        (caller) =>
-          ctx.runAction(componentFunction<"action">(components, { mount, module: repository.module, name }), {
-            caller,
-            connection,
-            id,
-            ...(name === "update" ? { changes: { requireSignedCommits: true } } : {}),
-          }),
-      );
+    const call = (connection: string, name: "get" | "update", targetId: string) =>
+      ctx.runAction(componentFunction<"action">(components, { mount, module: repository.module, name }), {
+        connection,
+        organization,
+        id: targetId,
+        ...(name === "update" ? { changes: { requireSignedCommits: true } } : {}),
+      });
 
+    const lookupId = Option.getOrElse(maybeImmutableId, () => id);
     for (const reader of connections) {
       let maybeFound: ReturnType<typeof readRepository>;
       try {
-        maybeFound = readRepository(await call(reader.connection, "get"));
+        maybeFound = readRepository(await call(reader.connection, "get", lookupId));
       } catch {
         continue;
       }
@@ -96,7 +85,7 @@ export const reconcileDeclaredResources = (
       }
       if (Option.exists(writer.setup, (steps) => steps.some((step) => step._tag === "OrganizationSshKey" && Option.isNone(step.completedAt)))) return "sshKey";
       try {
-        const answer = await call(writer.connection, "update");
+        const answer = await call(writer.connection, "update", current.immutableId);
         if (refused(answer)) return "refused";
         return enabled(answer) ? "applied" : "update";
       } catch {

@@ -1,11 +1,22 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { componentsGeneric, defineSchema, makeFunctionReference, queryGeneric } from "convex/server";
 import { convexTest } from "convex-test";
-import { Option } from "effect";
+import { Option, Schema } from "effect";
 import { GITHUB_OWNER_ID_VARIABLE } from "../app/ci-gate/claims";
+import { CI_SESSION_PATH } from "../app/ci-gate/http";
+import { organizationAuthz } from "../app/connectors/authorization";
 import { CONNECTOR_DEFAULTS, connectorFunctions } from "../app/connectors/functions";
 import type { InstalledConnector } from "../app/connectors/inventory";
 import type { RepositoryAccounts } from "../app/connectors/repository-accounts";
+import { SESSION_SYNC_SECRET_VARIABLE } from "../app/session-sync/crypto";
+import {
+  ORGANIZATION_AUTHZ_POLICY_DEFAULTS,
+  REPOSITORY_GRANTS_DEFAULTS,
+  connectorResourceGrant,
+  createOrganizationAuthzPolicy,
+  createTeamPolicy,
+  defineRepositoryGrants,
+} from "../app/teams/index";
 import { buildJob, deployJob, GITHUB_OWNER_ID, NULL, ORGANIZATION } from "./callers";
 import { alias, DATADOG, GITHUB, JIRA, MAPLE, NO_ROWS, refusal, SERVER, start, tokenOf, type Server } from "./connector-server";
 import { PLAIN } from "./github-pipeline";
@@ -15,10 +26,12 @@ const ADDRESS = "CONVEX_SITE_URL";
 beforeEach(() => {
   process.env[GITHUB_OWNER_ID_VARIABLE] = GITHUB_OWNER_ID;
   process.env[ADDRESS] = "https://happy-otter-123.convex.site/";
+  process.env[SESSION_SYNC_SECRET_VARIABLE] = "test-ci-session-secret";
 });
 afterEach(() => {
   delete process.env[GITHUB_OWNER_ID_VARIABLE];
   delete process.env[ADDRESS];
+  delete process.env[SESSION_SYNC_SECRET_VARIABLE];
 });
 const { observabilityMaple: maple, observabilityDatadog: datadog, taskBoardJira: jira } = SERVER.connectors;
 const asDeploy = async (server: Server, name: string, args: object = {}): Promise<unknown> =>
@@ -206,26 +219,78 @@ test("a connector's sign-in attempts are listed for the deployment's admin, this
 
 describe("the route that makes a deploy job a credential", () => {
   const grant = { resourceType: "metric", instance: "prod", permission: "write" };
-  const post = async (body: object, identity = deployJob) => {
-    const { app, calls } = await start(SERVER);
+  const issuePolicy = createOrganizationAuthzPolicy({
+    ...ORGANIZATION_AUTHZ_POLICY_DEFAULTS,
+    organization: ORGANIZATION,
+    teamPolicy: createTeamPolicy(ORGANIZATION, []),
+    repositoryGrants: [
+      defineRepositoryGrants({
+        ...REPOSITORY_GRANTS_DEFAULTS,
+        repositoryId: "42",
+        scope: "deploy",
+        permissions: [
+          connectorResourceGrant({
+            connector: "observabilityMaple",
+            provider: "observability",
+            resourceType: "metric",
+            module: "metrics",
+            instance: "prod",
+            maybeImmutableId: Option.none(),
+            permissions: ["write"],
+          }),
+        ],
+      }),
+    ],
+  });
+  const ISSUE_SERVER: Server = {
+    ...SERVER,
+    settings: { ...SERVER.settings, ...organizationAuthz(issuePolicy) },
+  };
+  const post = async (body: object, identity = deployJob, server = ISSUE_SERVER) => {
+    const { app, calls } = await start(server);
     const response = await app.fetch("/ci/connectors/issue", {
       method: "POST",
       headers: { Authorization: `Bearer ${await tokenOf(identity)}`, "Content-Type": "application/json" },
       body: JSON.stringify({ connection: "observabilityMaple:m-1", grant, ...body }),
     });
-    await response.text();
-    return { status: response.status, calls };
+    const payload: unknown = await response.json();
+    return { status: response.status, body: payload, calls };
   };
   const asked = (idToken: unknown) => ({
     connection: "m-1",
-    caller: { holder: "repository:42", organization: ORGANIZATION },
+    organization: ORGANIZATION,
     grant,
     job: { repository: { id: "42", owner: "jive-sh", name: "jive" }, environment: "Production", step: "deploy", idToken },
   });
 
-  test("tells the connector which job asks, for which grant, and passes on the token it gives", async () => {
-    expect(await post({ idToken: "a-token" })).toEqual({ status: 200, calls: [{ mount: "observabilityMaple", name: "issue", args: asked("a-token") }] });
-    expect(await post({})).toEqual({ status: 200, calls: [{ mount: "observabilityMaple", name: "issue", args: asked(NULL) }] });
+  test("tells the connector which job asks, for which target, and passes on the token it gives (both session-only and deprecated /ci/connectors/issue)", async () => {
+    const { app, calls } = await start(ISSUE_SERVER);
+    const sessionResp = await app.fetch(CI_SESSION_PATH, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${await tokenOf(deployJob)}`, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    expect(sessionResp.status).toBe(200);
+    const sessionBody = Schema.decodeUnknownSync(Schema.Struct({ sessionToken: Schema.String }))(await sessionResp.json());
+    expect(
+      await app.action(makeFunctionReference<"action">("connectors:issue"), {
+        connection: "observabilityMaple:m-1",
+        grant,
+        idToken: "session-token-aud",
+        sessionToken: sessionBody.sessionToken,
+      }),
+    ).toEqual({ status: "issued", credential: "one-use" });
+    expect(calls).toEqual([{ mount: "observabilityMaple", name: "issue", args: asked("session-token-aud") }]);
+
+    expect(await post({ idToken: "a-token" })).toMatchObject({ status: 200, calls: [{ mount: "observabilityMaple", name: "issue", args: asked("a-token") }] });
+    expect(await post({})).toMatchObject({ status: 200, calls: [{ mount: "observabilityMaple", name: "issue", args: asked(NULL) }] });
+  });
+
+  test("refuses issue in org code when the repository has no matching deploy grant", async () => {
+    const result = await post({}, deployJob, SERVER);
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({ status: "refused" });
+    expect(result.calls).toEqual([]);
   });
 
   test.each([
@@ -238,11 +303,11 @@ describe("the route that makes a deploy job a credential", () => {
     { idToken: 1 },
     { organization: ORGANIZATION },
   ])("takes nothing else: %p", async (wrong) => {
-    expect(await post(wrong)).toEqual({ status: 400, calls: [] });
+    expect(await post(wrong)).toMatchObject({ status: 400, calls: [] });
   });
 
   test("is closed to a job that deploys nothing", async () => {
-    expect(await post({}, { ...buildJob, environment: "" })).toEqual({ status: 403, calls: [] });
+    expect(await post({}, { ...buildJob, environment: "" })).toMatchObject({ status: 403, calls: [] });
   });
 });
 
@@ -252,15 +317,10 @@ describe("an owner", () => {
     maybeRows: Option.some({ ...NO_ROWS, connectorConnectionAliases: [alias(MAPLE, "prod", "m-1"), alias(DATADOG, "main", "dd-1")] }),
   };
 
-  test("grants to their own account, as who they are", async () => {
-    const { owner, calls } = await start(SERVER);
-    expect(await owner.act("allow", { connection: "observabilityMaple:m-1", holder: { account: "self" }, grants: [] })).toEqual({
-      status: "allowed",
-      holder: "account:account-owner",
-    });
-    expect(calls).toEqual([
-      { mount: "observabilityMaple", name: "allow", args: { organization: ORGANIZATION, connection: "m-1", holder: "account:account-owner", grants: [] } },
-    ]);
+  test("has no legacy connectors:allow or connectors:caller export", async () => {
+    const { functions } = await start(SERVER);
+    expect("allow" in functions).toBe(false);
+    expect("caller" in functions).toBe(false);
   });
 
   test("disconnects an account whose credential can't be read only by saying so", async () => {

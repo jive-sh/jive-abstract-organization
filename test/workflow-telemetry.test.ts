@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
 import { v } from "convex/values";
 import { convexTest } from "convex-test";
-import { Array as Arr, Option, Schema } from "effect";
+import { Array as Arr, Option } from "effect";
 import {
   WORKFLOW_STEP_DURATION_METRIC,
   WORKFLOW_STEP_RUNS_METRIC,
@@ -135,10 +135,6 @@ describe("selectObservabilityConnection", () => {
 });
 
 describe("createObservabilityStepTelemetryEmitter", () => {
-  const CallerSchema = Schema.Struct({
-    caller: Schema.Struct({ holder: Schema.String, organization: Schema.String }),
-  });
-
   const HARNESS_DEFAULTS = {
     maybeAttached: Option.none<ReadonlyArray<{ readonly connection: string }>>(),
     maybeState: Option.none<CliState>(),
@@ -214,7 +210,7 @@ describe("createObservabilityStepTelemetryEmitter", () => {
       }),
       "/convex/metrics.ts": async () => ({
         ingestBatch: actionGeneric({
-          args: { connection: v.string(), caller: v.any(), id: v.string(), metrics: v.array(v.any()) },
+          args: { connection: v.string(), organization: v.string(), id: v.string(), metrics: v.array(v.any()) },
           handler: async (_ctx, args) => {
             ingested.push(args);
             if (Option.isSome(maybeIngestResult)) return await maybeIngestResult.value();
@@ -228,29 +224,23 @@ describe("createObservabilityStepTelemetryEmitter", () => {
     return { runEmit, grants, ingested };
   };
 
-  test("grants ephemeral ingest permission on workflows namespace, invokes metrics:ingestBatch, and revokes grant", async () => {
+  test("invokes metrics:ingestBatch directly with { connection, organization, id, metrics } and zero connector grants or caller", async () => {
     const { runEmit, grants, ingested } = startHarness(HARNESS_DEFAULTS);
 
     await runEmit();
 
     expect(ingested).toHaveLength(1);
     const first = Option.getOrThrow(Arr.head(ingested));
-    expect(first).toMatchObject({
+    expect(first).toEqual({
       connection: "c1",
+      organization: "jive-sh",
       id: "workflows",
       metrics: SAMPLE_BATCH.metrics,
-      caller: { organization: "jive-sh" },
     });
-    const decoded = Schema.decodeUnknownSync(CallerSchema)(first);
-    const holder = decoded.caller.holder;
-    expect(holder.startsWith("organization:workflow-telemetry:")).toBe(true);
-    expect(grants).toEqual([
-      { holder, grants: [{ resourceType: "metric", instance: "workflows", permission: "ingest" }] },
-      { holder, grants: [] },
-    ]);
+    expect(grants).toEqual([]);
   });
 
-  test("fails open when upstream observability ingest throws and still revokes ephemeral grant", async () => {
+  test("fails open when upstream observability ingest throws with zero connector grants", async () => {
     const { runEmit, grants, ingested } = startHarness({
       ...HARNESS_DEFAULTS,
       maybeIngestResult: Option.some(async () => {
@@ -260,8 +250,7 @@ describe("createObservabilityStepTelemetryEmitter", () => {
 
     await expect(runEmit()).resolves.toBeNull();
     expect(ingested).toHaveLength(1);
-    expect(grants).toHaveLength(2);
-    expect(Option.getOrThrow(Arr.get(grants, 1)).grants).toEqual([]);
+    expect(grants).toEqual([]);
   });
 
   test("fails open with zero grant mutations when no active observability connection exists", async () => {

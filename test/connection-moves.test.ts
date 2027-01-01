@@ -69,7 +69,7 @@ test("a fresh import goes through the app's internal functions and never calls t
         ];
       if (input.name === "connection:sealedOf") return { sealed: "sealed-value", keyVersion: 1 };
       if (input.name === "connectors:importMovedConnection") return { status: "connected", connection: "new" };
-      if (["connectors:allowMovedConnection", "connectors:recordConnectionMove", "workflows:moveBindings"].includes(input.name)) return 1;
+      if (["connectors:recordConnectionMove", "workflows:moveBindings"].includes(input.name)) return 1;
       return yield* Effect.fail(new Error(`Unexpected call ${input.name}`));
     },
   };
@@ -91,13 +91,6 @@ test("a fresh import goes through the app's internal functions and never calls t
         reach: ["*"],
         resources: [{ provider: "git-host", resourceType: "repository" }],
       },
-    }),
-    onTheApp("connectors:allowMovedConnection", {
-      mount: "github",
-      connection: "new",
-      organization: "example",
-      holder: "repository:42",
-      grants: [{ resourceType: "repository", instance: "example/site", permission: "read" }],
     }),
     onTheApp("connectors:recordConnectionMove", { moves: [{ from: "gitHostGithub:old", to: "github:new", status: "moved", lacks: [] }] }),
     onTheApp("workflows:moveBindings", { from: "gitHostGithub:old", to: "github:new" }),
@@ -181,28 +174,12 @@ test("a shared sign-in moves where the organization uses it, and with that use a
   ]);
 });
 
-test("a connection's grants move with it: its own, of this organization, each once", async () => {
+test("moves connections without copying legacy connector grants (authorization lives in org code)", async () => {
   const { allowed } = await callsMoving({
     ...OLD,
-    grants: [
-      grant({ organization: "example" }),
-      grant({}),
-      grant({ immutableId: "7" }),
-      grant({ organization: "another", instance: "another/site" }),
-      grant({ connection: "gone", instance: "gone/site" }),
-      grant({ holder: "workflow:review", permission: "write" }),
-    ],
+    grants: [grant({ organization: "example" }), grant({}), grant({ immutableId: "7" }), grant({ holder: "workflow:review", permission: "write" })],
   });
-  expect(allowed).toEqual([
-    {
-      mount: "new",
-      connection: "moved",
-      organization: "example",
-      holder: "repository:42",
-      grants: [REPOSITORY_GRANT, { ...REPOSITORY_GRANT, immutableId: "7" }],
-    },
-    { mount: "new", connection: "moved", organization: "example", holder: "workflow:review", grants: [{ ...REPOSITORY_GRANT, permission: "write" }] },
-  ]);
+  expect(allowed).toEqual([]);
 });
 
 test("of two connections of one account, the one that covers the other's resources is kept", async () => {

@@ -1,18 +1,18 @@
 import { internalActionGeneric, type ActionBuilder, type GenericActionCtx, type GenericDataModel } from "convex/server";
 import { v, type Infer } from "convex/values";
 import { Array, Option, pipe, Predicate, Record, Result, Schema } from "effect";
+import { resolveConnectorImmutableId } from "./authorization";
 import { findNamed, nameConnections, readCliState, type NamedConnection } from "./cli-state";
 import { isValidProviderName } from "./cli-tables";
 import { findComponentFunction, type ComponentFunction } from "./component-function";
 import { ProvidedTypes } from "./connection-answers";
 import type { InstalledConnector } from "./inventory";
-import { withSingleGrant } from "./single-grant";
 
 /** Connector component modules reserved for connection/auth management, never callable as resource `setup`. */
 const RESERVED_MODULES: ReadonlySet<string> = new Set(["connection", "deviceSignIn", "passkeyReference"]);
 
 /** Call arguments supplied by the organization server, never accepted from manifest `setup.args`. */
-const RESERVED_CALL_ARGS: ReadonlySet<string> = new Set(["connection", "caller", "id", "__proto__", "constructor", "prototype"]);
+const RESERVED_CALL_ARGS: ReadonlySet<string> = new Set(["connection", "organization", "caller", "id", "__proto__", "constructor", "prototype"]);
 
 const UNSAFE_PROPERTY_NAMES: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 const RESOURCE_TYPE_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
@@ -595,34 +595,53 @@ export const deploySetupFunctions = (input: {
   };
 
   /**
-   * Reads a linked resource's authoritative `immutableId` from its own connector under a fresh single-call holder
-   * granted only `requires.get` on that resource. Fails closed on miss, refusal, invalid immutableId, or error without leaking error text.
+   * Reads a linked resource's authoritative `immutableId` from its own connector directly (no connector-side grants),
+   * preferring the resource module's optional `resolve({ connection, organization, name })` action and falling back to
+   * `get` when `resolve` is not exposed. Fails closed on miss, refusal, invalid immutableId, or error without leaking
+   * error text.
    */
   const resolveLinkedImmutableId = async (
     ctx: GenericActionCtx<GenericDataModel>,
     lookup: LinkedResourceLookup,
   ): Promise<Result.Result<Option.Option<string>, string>> => {
+    const { system } = lookup.connection.connector.identity;
+    const linkedKind = `${lookup.provider}.${lookup.resourceType}`;
+    const dynamicResolved = await resolveConnectorImmutableId(ctx, components, {
+      mount: lookup.connection.connector.mount,
+      module: lookup.module,
+      connection: lookup.connection.componentConnection,
+      organization,
+      name: lookup.id,
+    });
+    switch (dynamicResolved.status) {
+      case "resolved":
+        return Result.succeed(Option.some(dynamicResolved.immutableId));
+      case "not_found":
+        return Result.fail(`Linked resource "${lookup.argument}" (${linkedKind} "${lookup.id}") was not found on ${system}.`);
+      case "refused":
+        return Result.fail(
+          dynamicResolved.reason.trim().length > 0
+            ? `Connector ${system} refused resolving linked resource "${lookup.argument}": ${dynamicResolved.reason}`
+            : `Connector ${system} refused resolving linked resource "${lookup.argument}".`,
+        );
+      case "unsupported":
+        break;
+    }
     try {
-      const answer = await withSingleGrant(
-        ctx,
-        {
-          organization,
-          components,
-          connection: lookup.connection,
-          holderPrefix: "organization:deploy-setup-lookup",
-          grant: { resourceType: lookup.resourceType, instance: lookup.id, permission: lookup.permission },
-        },
-        (caller) => ctx.runAction(lookup.get, { connection: lookup.connection.componentConnection, caller, id: lookup.id }),
-      );
+      const answer = await ctx.runAction(lookup.get, {
+        connection: lookup.connection.componentConnection,
+        organization,
+        id: lookup.id,
+      });
       return readLinkedImmutableId(answer, lookup);
     } catch {
-      return Result.fail(`Reading linked resource "${lookup.argument}" via ${lookup.module}:get on ${lookup.connection.connector.identity.system} failed.`);
+      return Result.fail(`Reading linked resource "${lookup.argument}" via ${lookup.module}:get on ${system} failed.`);
     }
   };
 
   /**
-   * Calls a connector's `setup` as a holder made for this one call, which may do one thing to one resource while it
-   * runs and nothing afterwards. An error's text may repeat what the connector was given, so none is passed on.
+   * Calls a connector's `setup` directly as the organization server (no connector-side grants or `caller`).
+   * An error's text may repeat what the connector was given, so none is passed on.
    */
   const runSetupCall = async (
     ctx: GenericActionCtx<GenericDataModel>,
@@ -631,31 +650,50 @@ export const deploySetupFunctions = (input: {
     connection: ActiveConnection,
     answered: SetupEntry["identity"] & { readonly connection: DeploySetupConnection },
   ): Promise<DeploySetupItemResult> => {
-    const { resourceType, id } = answered;
+    const { id } = answered;
+    const dynamicTarget = await resolveConnectorImmutableId(ctx, components, {
+      mount: connection.connector.mount,
+      module: call.module,
+      connection: connection.componentConnection,
+      organization,
+      name: id,
+    });
+    let targetId = id;
+    switch (dynamicTarget.status) {
+      case "resolved":
+        targetId = dynamicTarget.immutableId;
+        break;
+      case "unsupported":
+        break;
+      case "not_found":
+        return {
+          ...answered,
+          status: "refused",
+          reason: `${answered.provider}.${answered.resourceType} "${id}" was not found on ${answered.connection.connector}.`,
+        };
+      case "refused":
+        return {
+          ...answered,
+          status: "refused",
+          reason:
+            dynamicTarget.reason.trim().length > 0
+              ? dynamicTarget.reason
+              : `Connector ${answered.connection.connector} refused resolving ${answered.provider}.${answered.resourceType} "${id}".`,
+        };
+    }
     const resolvedResources = Object.fromEntries(
       Object.entries(call.resources).map(([name, reference]) => [name, encodeResourceRef(reference, Option.fromUndefinedOr(immutableIds.get(name)))]),
     );
     try {
-      return await withSingleGrant(
-        ctx,
-        {
+      return readAnswer(
+        await ctx.runAction(call.setup, {
+          ...call.args,
+          ...resolvedResources,
+          connection: connection.componentConnection,
           organization,
-          components,
-          connection,
-          holderPrefix: "organization:deploy-setup",
-          grant: { resourceType, instance: id, permission: call.permission },
-        },
-        async (caller) =>
-          readAnswer(
-            await ctx.runAction(call.setup, {
-              ...call.args,
-              ...resolvedResources,
-              connection: connection.componentConnection,
-              caller,
-              id,
-            }),
-            answered,
-          ),
+          id: targetId,
+        }),
+        answered,
       );
     } catch {
       return { ...answered, status: "refused", reason: `Running ${call.module}:setup on ${answered.connection.connector} failed.` };

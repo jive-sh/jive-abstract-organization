@@ -7,13 +7,6 @@ import type { SourceRepository } from "./source-repository";
 import type { DependencyModel } from "./tables";
 import { withoutReplacedWriters, type ReplacingConnector, type RepositoryWriter } from "./writers";
 
-/**
- * The holder whose grants the organization's server uses to commit to its own repository. It gets them at the moment an
- * owner adds a package, and only on that repository: read (for its archive) and write-source, both pinned to the
- * repository's GitHub id.
- */
-export const DEPENDENCIES_HOLDER = "organization-server:dependencies";
-
 export interface GitHostInput {
   readonly organization: string;
   /**
@@ -54,11 +47,11 @@ export interface SourceAccess {
 
 /**
  * The organization's own git host connectors: jive-connector-github's connection functions, which every connector has,
- * and the repository operations of `jive-resource-provider-git-host`. The git host's token never leaves its connector:
- * this server holds only a grant on its own repository.
+ * and the repository operations of `jive-resource-provider-git-host`. Authorization is enforced in organization code
+ * (`dependencies:manage` / internal `proveLockPreparation`), and calls pass the repository's immutable ID directly with
+ * zero connector-side grants or `caller`.
  */
 export const gitHosts = ({ organization, connectors, components, maybeRepositoryAccounts, checkWriteAccess }: GitHostInput) => {
-  const allow = (mount: string) => componentFunction<"mutation">(components, { mount, module: "connection", name: "allow" });
   const pinOf = ({ immutableId, ownerImmutableId }: SourceRepository) => ({ repositoryImmutableId: immutableId, ownerImmutableId });
 
   /** Every connection of every installed connector that provides git-host repositories. */
@@ -80,24 +73,14 @@ export const gitHosts = ({ organization, connectors, components, maybeRepository
     return found;
   };
 
-  /** Whether an account can write to the repository, asked under a grant that is made for the question and taken back after it. */
+  /** Whether an account can write to the repository, asked directly with the repository's immutable ID. */
   const canWrite = async (ctx: DependencyContext, { mount, connection }: RepositoryWriter, repository: SourceRepository): Promise<boolean> => {
     const maybeProbe = findComponentFunction<"action">(components, { mount, module: "repositories", name: "sourceWriteAccess" });
     if (Option.isNone(maybeProbe)) return false;
-    const holder = `${DEPENDENCIES_HOLDER}:access:${crypto.randomUUID()}`;
-    const { id, immutableId } = repository;
     try {
-      await ctx.runMutation(allow(mount), {
-        connection,
-        organization,
-        holder,
-        grants: [{ resourceType: "repository", instance: id, permission: "read", immutableId }],
-      });
-      return isWritable(await ctx.runAction(maybeProbe.value, { connection, caller: { organization, holder }, id, ...pinOf(repository) }));
+      return isWritable(await ctx.runAction(maybeProbe.value, { connection, organization, id: repository.immutableId, ...pinOf(repository) }));
     } catch {
       return false;
-    } finally {
-      await ctx.runMutation(allow(mount), { connection, organization, holder, grants: [] }).catch(() => {});
     }
   };
 
@@ -118,22 +101,9 @@ export const gitHosts = ({ organization, connectors, components, maybeRepository
       );
       return withoutReplacedWriters({ writers: writers.flat(), connectors });
     },
-    /** Gives this server its two grants on the repository, through the connection that commits. */
-    grantCommit: async (ctx: DependencyContext, { mount, connection }: RepositoryWriter, { id, immutableId }: SourceRepository): Promise<void> => {
-      const pin = { instance: id, resourceType: "repository", immutableId };
-      await ctx.runMutation(allow(mount), {
-        connection,
-        organization,
-        holder: DEPENDENCIES_HOLDER,
-        grants: [
-          { ...pin, permission: "read" },
-          { ...pin, permission: "write-source" },
-        ],
-      });
-    },
     accessThrough: ({ mount, connection }: RepositoryWriter, repository: SourceRepository): SourceAccess => {
-      const { id, branch } = repository;
-      const common = { connection, caller: { holder: DEPENDENCIES_HOLDER, organization }, id };
+      const { immutableId, branch } = repository;
+      const common = { connection, organization, id: immutableId };
       const operation = (name: string) => componentFunction<"action">(components, { mount, module: "repositories", name });
       return {
         archiveLink: async (ctx, { ref, isPinned }) =>

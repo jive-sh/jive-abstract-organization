@@ -60,9 +60,12 @@ const OrganizationConnection = Schema.Struct({
   system: Schema.String,
   types: Schema.Array(Schema.Struct({ provider: Schema.String, type: Schema.String })),
 });
-const ConnectorTypeInfo = Schema.Struct({
-  type: Schema.String,
-  permissions: Schema.Array(Schema.String),
+const CiSessionResponse = Schema.Struct({
+  status: Schema.Literal("authenticated"),
+  sessionToken: Schema.String,
+  expiresAt: Schema.Number,
+  kind: Schema.Literals(["job", "ci-job"]),
+  holder: Schema.String,
 });
 const ForOrganizationRow = Schema.Struct({
   connection: Schema.String,
@@ -96,10 +99,10 @@ const decodeRefused = Schema.decodeUnknownSync(Refused);
 const decodeStoredConnection = Schema.decodeUnknownSync(StoredConnection);
 const decodeSealed = Schema.decodeUnknownSync(SealedCredential);
 const decodeOrgConnections = Schema.decodeUnknownSync(Schema.Array(OrganizationConnection));
-const decodeConnectorTypes = Schema.decodeUnknownSync(Schema.Array(ConnectorTypeInfo));
+const decodeCiSession = Schema.decodeUnknownSync(CiSessionResponse);
 const decodeForOrgRows = Schema.decodeUnknownSync(Schema.Array(ForOrganizationRow));
 const decodeGroups = Schema.decodeUnknownSync(GroupsResponse);
-const decodeJwtPayload = Schema.decodeUnknownSync(JwtPayload);
+const decodeJwtPayloadOption = Schema.decodeUnknownOption(JwtPayload);
 
 // ---- the run's own GitHub and Jive -------------------------------------------------------------------------------
 
@@ -291,8 +294,13 @@ beforeAll(async () => {
   await cli(["env", "set", "GITHUB_API_URL"], Option.some(githubApi.url.origin));
   await cli(["env", "set", "CI_FIXTURE_JWKS"], Option.some(githubApi.url.origin + "/fixture-jwks"));
   await cli(["env", "set", "SIGNER_CUSTOM_TAG"], Option.some("fixture-custom-env-value"));
+  await cli(["env", "set", "JIVE_SESSION_SYNC_SECRET"], Option.some("fixture-ci-session-secret-0123456789"));
   await deploy();
-  await sessions.bootstrap();
+  const adminToken = await sessions.bootstrap();
+  await client(Option.some(adminToken)).mutation(makeFunctionReference<"mutation">("teams:setMemberTeams"), {
+    account: "account-member",
+    teams: ["member"],
+  });
 });
 
 afterAll(async () => {
@@ -336,18 +344,36 @@ const ci = async (
   return { status: response.status, body: JSON.parse(body) };
 };
 const callerAs = async (maybeToken: Option.Option<string>) => (await ci(maybeToken, "/ci/caller")).body;
+const exchangeCiSession = async (maybeToken: Option.Option<string>) => {
+  const response = await ci(maybeToken, "/ci/session", {});
+  if (response.status !== 200) throw new Error(`POST /ci/session failed (${response.status}): ${JSON.stringify(response.body)}`);
+  return decodeCiSession(response.body);
+};
+const ungrantedJobToken = () =>
+  jobToken({
+    sub: "repo:fixture-gh/ungranted:environment:Production",
+    repository_id: "99",
+    repository: "fixture-gh/ungranted",
+    workflow_ref: "fixture-gh/ungranted/.github/workflows/pipeline.yml@refs/heads/main",
+  });
 const CI_ROUTES: Readonly<Record<string, string>> = {
   "connectors:call": "/ci/connectors/call",
   "connectors:issue": "/ci/connectors/issue",
   "connectors:on": "/ci/connectors/on",
 };
-const isGitHubToken = (token: string): boolean =>
-  token.split(".").length === 3 &&
-  pipe(
-    Arr.get(token.split("."), 1),
-    Option.map((part) => decodeJwtPayload(JSON.parse(Buffer.from(part, "base64url").toString())).iss === "https://token.actions.githubusercontent.com"),
-    Option.getOrElse(() => false),
-  );
+const isGitHubToken = (token: string): boolean => {
+  if (token.startsWith("jive_org_")) return false;
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+  return Option.exists(Arr.get(parts, 1), (part) => {
+    try {
+      const parsed: unknown = JSON.parse(Buffer.from(part, "base64url").toString());
+      return Option.exists(decodeJwtPayloadOption(parsed), (payload) => payload.iss === "https://token.actions.githubusercontent.com");
+    } catch {
+      return false;
+    }
+  });
+};
 const action = async (maybeToken: Option.Option<string>, name: string, args: Record<string, unknown>): Promise<unknown> => {
   const maybeRoute = Rec.get(CI_ROUTES, name);
   if (Option.isSome(maybeRoute) && Option.isSome(maybeToken) && isGitHubToken(maybeToken.value)) {
@@ -469,7 +495,36 @@ describe("the CI gate", () => {
     { name: "an expired token", token: async () => Option.some(await jobToken({ iat: now() - 600, nbf: now() - 600, exp: now() - 60 })) },
     { name: "no token", token: async () => Option.none<string>() },
   ])("refuses $name before anything reads it", async ({ token }) => {
-    expect((await ci(await token(), "/ci/caller")).status).toBe(401);
+    const maybePresented = await token();
+    expect((await ci(maybePresented, "/ci/caller")).status).toBe(401);
+    expect((await ci(maybePresented, "/ci/session", {})).status).toBe(401);
+  });
+
+  test("POST /ci/session exchanges verified deploy and narrow CI OIDC tokens for stateless jive_org_ci. sessions with strict domain isolation", async () => {
+    const deploySession = await exchangeCiSession(Option.some(await jobToken()));
+    expect(deploySession.kind).toBe("job");
+    expect(deploySession.holder).toBe("repository:42");
+    expect(deploySession.sessionToken.startsWith("jive_org_ci.")).toBe(true);
+    expect(deploySession.expiresAt).toBeGreaterThan(Date.now());
+
+    const narrowSession = await exchangeCiSession(Option.some(await jobToken({}, github.privateKey, true)));
+    expect(narrowSession.kind).toBe("ci-job");
+    expect(narrowSession.holder).toBe("ci-job:42");
+    expect(narrowSession.sessionToken.startsWith("jive_org_ci.")).toBe(true);
+
+    const prTarget = await ci(
+      Option.some(await jobToken({ event_name: "pull_request_target", ref: "refs/heads/main" }, github.privateKey, true)),
+      "/ci/session",
+      {},
+    );
+    expect(prTarget.status).toBe(403);
+
+    // Strict domain isolation: a CI session token is refused on every human-only endpoint.
+    expect(
+      decodeRefused(await answer(() => client(Option.some(deploySession.sessionToken)).query(makeFunctionReference<"query">("connectors:groups"), {}))).status,
+    ).toBe("refused");
+    await expect(client(Option.some(deploySession.sessionToken)).query(makeFunctionReference<"query">("teams:myTeams"), {})).rejects.toThrow();
+    await expect(client(Option.some(deploySession.sessionToken)).query(makeFunctionReference<"query">("workflows:list"), {})).rejects.toThrow();
   });
 });
 
@@ -592,7 +647,6 @@ const organizationConnections = async () => decodeOrgConnections(await runAdmin(
 describe("the organization's connectors", () => {
   let own = "";
   let others = "";
-  let readPermission = "";
   beforeAll(async () => {
     own = await storeConnection({
       mount: "github",
@@ -612,9 +666,6 @@ describe("the organization's connectors", () => {
       resources: GITHUB_RESOURCES,
       blob: JSON.stringify({ accessToken: "gho_otherOrganizationsToken", refreshToken: NULL }),
     });
-    const types = decodeConnectorTypes(await runAdmin("connection:types", {}, Option.some("github")));
-    const repoType = Option.getOrThrow(Arr.findFirst(types, ({ type }) => type === "repository"));
-    readPermission = Option.getOrThrow(Arr.findFirst(repoType.permissions, (permission) => permission === "read"));
   });
 
   test("the inventory lists this organization's connections with their system and provider/type pairs, and no other organization's", async () => {
@@ -625,45 +676,46 @@ describe("the organization's connectors", () => {
     expect(JSON.stringify(connections)).not.toContain(GITHUB_ACCESS_TOKEN);
   });
 
-  test("the inventory and the connection-reading functions are no caller's", async () => {
+  test("the inventory, connection-reading functions, and removed grant/caller endpoints are no caller's", async () => {
+    const owner = client(Option.some(await personToken()));
     await expect(client(Option.some(await jobToken())).query(makeFunctionReference<"query">("connectors:connections"), {})).rejects.toThrow(
       "Could not find public function",
     );
-    await expect(client(Option.some(await personToken())).query(makeFunctionReference<"query">("connectors:serverEnvironment"), {})).rejects.toThrow(
-      "Could not find public function",
-    );
+    await expect(owner.query(makeFunctionReference<"query">("connectors:serverEnvironment"), {})).rejects.toThrow("Could not find public function");
+    await expect(owner.query(makeFunctionReference<"query">("connectors:caller"), {})).rejects.toThrow("Could not find public function");
+    await expect(owner.action(makeFunctionReference<"action">("connectors:allow"), {})).rejects.toThrow("Could not find public function");
+    await expect(owner.action(makeFunctionReference<"action">("compute:allow"), {})).rejects.toThrow("Could not find public function");
   });
 
   const get = (maybeToken: Option.Option<string>, connection = `github:${own}`) =>
     action(maybeToken, "connectors:call", { connection, module: "repositories", function: "get", args: { id: "fixture-gh/site" } });
 
-  test("a job of the organization with no grant gets nothing, and GitHub is never asked", async () => {
+  test("a job of the organization with no in-code grant gets nothing, and GitHub is never asked", async () => {
     const before = githubCalls.length;
-    const refused = decodeRefused(await get(Option.some(await jobToken())));
-    expect(refused.status).toBe("refused");
-    expect(refused.reason).toContain("repository:42 has no grant");
+    const ungrantedOidc = await ungrantedJobToken();
+    const ungrantedSession = await exchangeCiSession(Option.some(ungrantedOidc));
+    for (const maybeToken of [Option.some(ungrantedSession.sessionToken), Option.some(ungrantedOidc)]) {
+      const refused = decodeRefused(await get(maybeToken));
+      expect(refused.status).toBe("refused");
+      expect(refused.reason).toContain("repository:99 is not authorized");
+    }
     expect(githubCalls.length).toBe(before);
   });
 
-  test("once its repository holds a grant, the job's call reaches GitHub with the connection's token, which no answer holds", async () => {
-    await runAdmin(
-      "connection:allow",
-      {
-        connection: own,
-        organization: ORGANIZATION,
-        holder: "repository:42",
-        grants: [{ resourceType: "repository", instance: "fixture-gh/site", permission: readPermission }],
-      },
-      Option.some("github"),
-    );
-    const before = githubCalls.length;
-    const answered = await get(Option.some(await jobToken()));
-    expect(answered).toEqual({ status: "missing" });
-    expect(githubCalls.slice(before).map(({ path }) => path)).toContain("/repos/fixture-gh/site");
-    expect(githubCalls.slice(before).every(({ maybeAuthorization }) => Option.exists(maybeAuthorization, (value) => value.includes(GITHUB_ACCESS_TOKEN)))).toBe(
-      true,
-    );
-    expect(JSON.stringify(answered)).not.toContain(GITHUB_ACCESS_TOKEN);
+  test("when its repository holds an in-code grant, the job reaches GitHub via /ci/session and /ci/connectors/call without leaking the token", async () => {
+    const oidc = await jobToken();
+    const ciSession = await exchangeCiSession(Option.some(oidc));
+    for (const maybeToken of [Option.some(ciSession.sessionToken), Option.some(oidc)]) {
+      const before = githubCalls.length;
+      const answered = await get(maybeToken);
+      expect(answered).toEqual({ status: "missing" });
+      expect(githubCalls.slice(before).map(({ path }) => path)).toContain("/repos/fixture-gh/site");
+      const sentAuth = githubCalls
+        .slice(before)
+        .every(({ maybeAuthorization }) => Option.exists(maybeAuthorization, (value) => value.includes(GITHUB_ACCESS_TOKEN)));
+      expect(sentAuth).toBe(true);
+      expect(JSON.stringify(answered)).not.toContain(GITHUB_ACCESS_TOKEN);
+    }
   });
 
   test("the grant is the repository's: another organization's job, another branch or a person without a grant of their own gets nothing", async () => {
@@ -680,40 +732,36 @@ describe("the organization's connectors", () => {
 
   test("the grant covers only what it names", async () => {
     const before = githubCalls.length;
+    const ciSession = await exchangeCiSession(Option.some(await jobToken()));
     const refused = decodeRefused(
-      await action(Option.some(await jobToken()), "connectors:call", {
+      await action(Option.some(ciSession.sessionToken), "connectors:call", {
         connection: `github:${own}`,
         module: "repositories",
         function: "get",
         args: { id: "fixture-gh/other" },
       }),
     );
-    expect(refused.reason).toContain("has no grant");
+    expect(refused.reason).toContain("is not authorized");
     expect(githubCalls.length).toBe(before);
   });
 
   test("another organization's connection in the same connector is reached by no one here", async () => {
-    await runAdmin(
-      "connection:allow",
-      {
-        connection: others,
-        organization: "other",
-        holder: "repository:42",
-        grants: [{ resourceType: "repository", instance: "*", permission: readPermission }],
-      },
-      Option.some("github"),
-    );
+    const ciSession = await exchangeCiSession(Option.some(await jobToken()));
     const before = githubCalls.length;
-    expect(await get(Option.some(await jobToken()), `github:${others}`)).toEqual({ status: "refused", reason: "that is no connection of this organization's" });
+    expect(await get(Option.some(ciSession.sessionToken), `github:${others}`)).toEqual({
+      status: "refused",
+      reason: "that is no connection of this organization's",
+    });
     expect(githubCalls.length).toBe(before);
   });
 
-  test("no caller grants itself, connects, disconnects or opens a connection through the gate", async () => {
+  test("no caller grants itself, connects, disconnects, spoofs organization/caller, or opens a connection through the gate", async () => {
     for (const target of [
       { module: "connection", function: "allow", args: { organization: ORGANIZATION, holder: "repository:42", grants: [] } },
       { module: "connection", function: "disconnect", args: { organization: ORGANIZATION } },
       { module: "connection", function: "sealedOf", args: { organization: ORGANIZATION } },
       { module: "deviceSignIn", function: "start", args: {} },
+      { module: "repositories", function: "get", args: { id: "fixture-gh/site", organization: "other" } },
       { module: "repositories", function: "get", args: { id: "fixture-gh/site", caller: { holder: "account:root", organization: ORGANIZATION } } },
     ]) {
       expect(decodeRefused(await action(Option.some(await personToken()), "connectors:call", { connection: `github:${own}`, ...target })).status).toBe(
@@ -723,41 +771,39 @@ describe("the organization's connectors", () => {
     expect(await runAdmin("connection:status", { connection: own, organization: ORGANIZATION }, Option.some("github"))).toMatchObject({ status: "connected" });
   });
 
-  test("invalid sessions cannot call connectors or identify a person", async () => {
+  test("invalid sessions cannot call connectors", async () => {
     expect(decodeRefused(await get(Option.some("invalid"))).status).toBe("refused");
-    expect(await client(Option.some("jive_org_unknown")).query(makeFunctionReference<"query">("connectors:caller"), {})).toMatchObject({ status: "refused" });
+    expect(decodeRefused(await get(Option.some("jive_org_unknown"))).status).toBe("refused");
+    expect(decodeRefused(await get(Option.some("jive_org_ci.tampered.sig"))).status).toBe("refused");
   });
 
-  test("only an owner grants on a connection, and a verified job can call sites.publication and sites.get through /ci/connectors/call once granted", async () => {
-    const grants = [
-      { resourceType: "repository", instance: "fixture-gh/site", permission: readPermission },
-      { resourceType: "site", instance: "fixture-gh/site", permission: "publish" },
-    ];
-    for (const token of [await personToken({ role: "member" }), await jobToken()]) {
-      expect(await action(Option.some(token), "connectors:allow", { connection: `github:${own}`, holder: { repository: "42" }, grants })).toMatchObject({
-        status: "refused",
-      });
-    }
-    const callSite = async (fn: "publication" | "get", args: Record<string, unknown>) =>
-      action(Option.some(await jobToken()), "connectors:call", { connection: `github:${own}`, module: "sites", function: fn, args });
+  test("a verified job calls sites.publication and sites.get through connectors:call and /ci/connectors/call only when granted in org code", async () => {
+    const callSite = async (maybeToken: Option.Option<string>, fn: "publication" | "get", args: Record<string, unknown>) =>
+      action(maybeToken, "connectors:call", { connection: `github:${own}`, module: "sites", function: fn, args });
+    const ungrantedSession = await exchangeCiSession(Option.some(await ungrantedJobToken()));
     const beforeDenied = githubCalls.length;
-    expect(decodeRefused(await callSite("publication", { id: "fixture-gh/site", revision: "rev-1" })).reason).toContain("repository:42 has no grant");
-    expect(decodeRefused(await callSite("get", { id: "fixture-gh/site" })).reason).toContain("repository:42 has no grant");
+    const refusedPublication = decodeRefused(
+      await callSite(Option.some(ungrantedSession.sessionToken), "publication", { id: "fixture-gh/site", revision: "rev-1" }),
+    );
+    expect(refusedPublication.reason).toContain("repository:99 is not authorized");
+    expect(decodeRefused(await callSite(Option.some(ungrantedSession.sessionToken), "get", { id: "fixture-gh/site" })).reason).toContain(
+      "repository:99 is not authorized",
+    );
     expect(githubCalls.length).toBe(beforeDenied);
 
-    expect(await action(Option.some(await personToken()), "connectors:allow", { connection: `github:${own}`, holder: { repository: "42" }, grants })).toEqual({
-      status: "allowed",
-      holder: "repository:42",
-    });
-    const beforeGranted = githubCalls.length;
-    const publicationAnswer = await callSite("publication", { id: "fixture-gh/site", revision: "rev-1" });
-    const getAnswer = await callSite("get", { id: "fixture-gh/site" });
-    expect(publicationAnswer).toEqual({ status: "missing" });
-    expect(getAnswer).toEqual({ status: "missing" });
-    const siteCalls = githubCalls.slice(beforeGranted);
-    expect(siteCalls.map(({ path }) => path)).toEqual(["/repos/fixture-gh/site/pages", "/repos/fixture-gh/site/pages"]);
-    expect(siteCalls.every(({ maybeAuthorization }) => Option.exists(maybeAuthorization, (value) => value.includes(GITHUB_ACCESS_TOKEN)))).toBe(true);
-    expect(JSON.stringify({ publicationAnswer, getAnswer })).not.toContain(GITHUB_ACCESS_TOKEN);
+    const grantedOidc = await jobToken();
+    const grantedSession = await exchangeCiSession(Option.some(grantedOidc));
+    for (const maybeToken of [Option.some(grantedSession.sessionToken), Option.some(grantedOidc)]) {
+      const beforeGranted = githubCalls.length;
+      const publicationAnswer = await callSite(maybeToken, "publication", { id: "fixture-gh/site", revision: "rev-1" });
+      const getAnswer = await callSite(maybeToken, "get", { id: "fixture-gh/site" });
+      expect(publicationAnswer).toEqual({ status: "missing" });
+      expect(getAnswer).toEqual({ status: "missing" });
+      const siteCalls = githubCalls.slice(beforeGranted);
+      expect(siteCalls.map(({ path }) => path)).toEqual(["/repos/fixture-gh/site/pages", "/repos/fixture-gh/site/pages"]);
+      expect(siteCalls.every(({ maybeAuthorization }) => Option.exists(maybeAuthorization, (value) => value.includes(GITHUB_ACCESS_TOKEN)))).toBe(true);
+      expect(JSON.stringify({ publicationAnswer, getAnswer })).not.toContain(GITHUB_ACCESS_TOKEN);
+    }
   });
 });
 
@@ -791,7 +837,7 @@ describe("compute", () => {
       expect(response.status).toBe(404);
     }
     const caller = client(Option.some(await personToken()));
-    for (const name of ["run", "get", "remove", "createFilesystem", "removeFilesystem", "createVolume", "removeVolume"]) {
+    for (const name of ["allow", "run", "get", "remove", "createFilesystem", "removeFilesystem", "createVolume", "removeVolume"]) {
       await expect(caller.action(makeFunctionReference<"action">(`compute:${name}`), {})).rejects.toThrow("Could not find public function");
     }
   });
@@ -843,30 +889,20 @@ describe("compute", () => {
         expect((await ci(Option.none(), "/ci/connectors/on", asked)).status).toBe(401);
         const injected = { ...asked, args: { ...data, caller: { holder: "account:owner" } } };
         expect(decodeRefused((await ci(maybeJob, "/ci/connectors/on", injected)).body).status).toBe("refused");
+        const injectedOrg = { ...asked, args: { ...data, organization: "other" } };
+        expect(decodeRefused((await ci(maybeJob, "/ci/connectors/on", injectedOrg)).body).status).toBe("refused");
       }
     });
 
-    test("only an owner grants it, and the grant names the repository by its GitHub id", async () => {
-      const grants = [{ resourceType: "worker", instance: "jive-compute-test", permission: "run" }];
-      expect(await action(Option.some(await personToken({ role: "member" })), "compute:allow", { holder: { repository: "42" }, grants })).toEqual({
-        status: "refused",
-        reason: "Only an owner of this organization may grant compute.",
-      });
-      // A job reaches compute only through the CI gate's routes, and `allow` has none. Called directly, its token's issue
-      // time is one Convex doesn't hand the function, so the gate refuses the job before any role is read.
-      expect(await action(Option.some(await jobToken()), "compute:allow", { holder: { repository: "42" }, grants })).toMatchObject({ status: "refused" });
-      expect(await action(Option.some(await personToken()), "compute:allow", { holder: { repository: "42" }, grants })).toEqual({
-        status: "allowed",
-        holder: "repository:42",
-      });
-      expect(connection).not.toBe("");
-    });
-
-    test("a job reads only a worker it holds a grant on, and DigitalOcean is asked nothing else", async () => {
+    test("a job reads only a worker it holds an in-code grant on, and DigitalOcean is asked nothing else", async () => {
+      const oidc = await jobToken();
+      const ciSession = await exchangeCiSession(Option.some(oidc));
       const asked = onCompute("worker", "get", { id: "jive-compute-test/build" }, Option.none());
-      const refused = decodeRefused(await action(Option.some(await jobToken()), "connectors:on", asked));
-      expect(refused.status).toBe("refused");
-      expect(refused.reason).toContain("has no grant");
+      for (const maybeToken of [Option.some(ciSession.sessionToken), Option.some(oidc)]) {
+        const refused = decodeRefused(await action(maybeToken, "connectors:on", asked));
+        expect(refused.status).toBe("refused");
+        expect(refused.reason).toContain("is not authorized");
+      }
     });
 
     test("a job of another organization runs nothing", async () => {
@@ -910,19 +946,10 @@ describe("importing a connection", () => {
         Option.some("github"),
       ),
     );
-    await runAdmin(
-      "connection:allow",
-      {
-        connection,
-        organization: ORGANIZATION,
-        holder: "repository:42",
-        grants: [{ resourceType: "repository", instance: "imported-gh/site", permission: "read" }],
-      },
-      Option.some("github"),
-    );
+    const ciSession = await exchangeCiSession(Option.some(await jobToken()));
     const before = githubCalls.length;
     expect(
-      await action(Option.some(await jobToken()), "connectors:call", {
+      await action(Option.some(ciSession.sessionToken), "connectors:call", {
         connection: `github:${connection}`,
         module: "repositories",
         function: "get",
@@ -1010,10 +1037,12 @@ describe("workflow app endpoints", () => {
     ]);
     await expect(member.mutation(bind, args)).rejects.toThrow("Only an owner");
     await expect(owner.mutation(bind, args)).rejects.toThrow("not installed in this organization");
+    const ciSession = await exchangeCiSession(Option.some(await jobToken()));
     for (const maybeToken of [
       Option.none<string>(),
       Option.some("invalid"),
       Option.some(await jobToken()),
+      Option.some(ciSession.sessionToken),
       Option.some(await personToken({ organization: "other" })),
     ]) {
       await expect(client(maybeToken).query(list, {})).rejects.toThrow();
@@ -1054,6 +1083,7 @@ describe("the app's access token", () => {
     { name: "expired", token: () => personToken({ expired: true }) },
     { name: "malformed", token: async () => "invalid" },
     { name: "a job's token", token: () => jobToken() },
+    { name: "a CI session token", token: async () => (await exchangeCiSession(Option.some(await jobToken()))).sessionToken },
   ])("refuses a token $name", async ({ token }) => {
     expect(decodeRefused(await groupsAs(Option.some(await token()))).status).toBe("refused");
   });

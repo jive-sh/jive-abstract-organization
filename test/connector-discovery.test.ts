@@ -1,8 +1,24 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { Option } from "effect";
+import { makeFunctionReference } from "convex/server";
+import { Option, Schema } from "effect";
 import { githubIdentity } from "jive-connector-github";
 import { gitHost } from "jive-resource-provider-git-host";
 import { GITHUB_OWNER_ID_VARIABLE, GITHUB_OWNER_LOGIN_VARIABLE } from "../app/ci-gate/claims";
+import { SOURCE_REPOSITORY_ID_VARIABLE, SOURCE_REPOSITORY_VARIABLE } from "../app/dependencies/source-repository";
+import {
+  ADMIN_TEAM,
+  ORGANIZATION_AUTHZ_POLICY_DEFAULTS,
+  REPOSITORY_GRANTS_DEFAULTS,
+  SESSION_SYNC_SECRET_VARIABLE,
+  TEAM_DEFAULTS,
+  connectorResourceGrant,
+  createOrganizationAuthzPolicy,
+  createTeamPolicy,
+  defineRepositoryGrants,
+  defineTeam,
+  orgPermissions,
+  organizationAuthz,
+} from "../app/index";
 import { connector, RESOURCE_METADATA_DEFAULTS, resourceProvider } from "../app/teams/index";
 import { buildJob, deployJob, GITHUB_OWNER_ID, JOBS, member, NULL, ORGANIZATION, pullRequestJob, STRANGERS } from "./callers";
 import {
@@ -26,10 +42,14 @@ import {
 beforeEach(() => {
   process.env[GITHUB_OWNER_ID_VARIABLE] = GITHUB_OWNER_ID;
   process.env[GITHUB_OWNER_LOGIN_VARIABLE] = "jive-sh";
+  process.env[SESSION_SYNC_SECRET_VARIABLE] = "test-ci-session-secret";
 });
 afterEach(() => {
   delete process.env[GITHUB_OWNER_ID_VARIABLE];
   delete process.env[GITHUB_OWNER_LOGIN_VARIABLE];
+  delete process.env[SESSION_SYNC_SECRET_VARIABLE];
+  delete process.env[SOURCE_REPOSITORY_VARIABLE];
+  delete process.env[SOURCE_REPOSITORY_ID_VARIABLE];
 });
 
 const named = [alias(MAPLE, "prod", "m-1"), alias(DATADOG, "main", "dd-1")];
@@ -457,42 +477,32 @@ describe("a connection's name", () => {
   });
 
   test.each([...STRANGERS, ...JOBS, { name: "a member", maybeIdentity: Option.some(member) }])(
-    "lets $name neither disconnect it nor grant on it",
+    "lets $name neither disconnect it nor call protected connector operations on it",
     async ({ maybeIdentity }) => {
       const { as, calls } = await start(withRows({ ...NO_ROWS, connectorConnectionAliases: named }));
       expect(await as(maybeIdentity).act("disconnect", { connection: "maple.prod" })).toEqual({ status: "refused", reason: expect.any(String) });
-      expect(await as(maybeIdentity).act("allow", { connection: "maple.prod", holder: { ciRepository: "42" }, grants: [] })).toEqual({
-        status: "refused",
-        reason: expect.any(String),
-      });
+      expect(
+        await as(maybeIdentity).act("on", {
+          provider: "observability",
+          resource: "metric",
+          action: "get",
+          connector: "maple.prod",
+          args: { id: "prod" },
+        }),
+      ).toMatchObject({ status: "refused", reason: expect.any(String) });
       expect(calls).toEqual([]);
     },
   );
 
-  test("is granted on only to a repository named by its id", async () => {
-    const { owner: person, calls } = await start(SERVER);
-    for (const holder of [{ ciRepository: "jive-sh/jive" }, { repository: "jive-sh/jive" }]) {
-      expect(await person.act("allow", { connection: "observabilityMaple:m-1", holder, grants: [] })).toEqual(
-        refusal("A repository is named by its GitHub repository id."),
-      );
-    }
-    expect(calls).toEqual([]);
-  });
-
-  test("is what an owner disconnects it by, and grants a holder on it by", async () => {
+  test("is what an owner disconnects it by", async () => {
     const { owner: person, calls } = await start(withRows({ ...NO_ROWS, connectorConnectionAliases: named }));
-    const grants = [{ resourceType: "metric", instance: "prod", permission: "write" }];
-    expect(await person.act("allow", { connection: "maple.prod", holder: { ciRepository: "42" }, grants })).toEqual({ status: "allowed", holder: "ci-job:42" });
     expect(await person.act("disconnect", { connection: "maple.prod" })).toEqual({
       status: "disconnected",
       connectionId: "observabilityMaple:m-1",
       ref: "maple.prod",
     });
     expect(await person.act("disconnect", { connection: "maple.prod" })).toEqual(refusal("That account is not connected."));
-    expect(calls).toEqual([
-      { mount: "observabilityMaple", name: "allow", args: { organization: ORGANIZATION, connection: "m-1", holder: "ci-job:42", grants } },
-      { mount: "observabilityMaple", name: "disconnect", args: { organization: ORGANIZATION, connection: "m-1" } },
-    ]);
+    expect(calls).toEqual([{ mount: "observabilityMaple", name: "disconnect", args: { organization: ORGANIZATION, connection: "m-1" } }]);
   });
 });
 
@@ -591,12 +601,19 @@ describe("the bindings a caller is told", () => {
     { name: "a deploy job", identity: deployJob },
     { name: "a build job", identity: buildJob },
     { name: "a pull request's job", identity: pullRequestJob },
-  ])("are its own repository's alone for $name, which manages nothing", async ({ identity }) => {
-    expect(await (await start(server)).as(Option.some(identity)).discover()).toMatchObject({
+  ])("are its own repository's alone (preserving unavailable bindings) for $name, which manages nothing", async ({ identity }) => {
+    const discovered = await (await start(server)).as(Option.some(identity)).discover();
+    expect(discovered).toMatchObject({
       status: "discovered",
       canManage: false,
-      bindings: [told("repository", "42"), told("repository", "Jive-sh/Jive", { resource: "metric" })],
+      bindings: [
+        told("repository", "42"),
+        told("repository", "Jive-sh/Jive", { resource: "metric" }),
+        told("repository", "42", { ref: "observabilityMaple:m-9", connectionId: "observabilityMaple:m-9", unavailable: true }),
+      ],
     });
+    expect(discovered).not.toHaveProperty("bindings.0.unavailable");
+    expect(discovered).not.toHaveProperty("bindings.1.unavailable");
   });
 });
 
@@ -669,5 +686,501 @@ describe("the connector a sign-in names", () => {
 
   test("is none for a package's name without a connector's", async () => {
     expect(await signIn("jive-connector-")).toEqual(refusal('"jive-connector-" is not a valid connector name.'));
+  });
+});
+
+const CiSessionResponse = Schema.Struct({
+  status: Schema.Literal("authenticated"),
+  sessionToken: Schema.String,
+  expiresAt: Schema.Number,
+  kind: Schema.Literals(["job", "ci-job"]),
+  holder: Schema.String,
+});
+
+const discoverViaCiSession = async (running: Awaited<ReturnType<typeof start>>, identity: object): Promise<unknown> => {
+  const exchanged = Schema.decodeUnknownSync(CiSessionResponse)(await running.as(Option.some(identity)).exchangeCiSession());
+  return await running.app.query(makeFunctionReference<"query">("connectors:discover"), {
+    sessionToken: exchanged.sessionToken,
+  });
+};
+
+describe("cross-repository isolation in connectors:discover", () => {
+  const githubConnector = connector(GITHUB);
+  const git = resourceProvider(gitHost);
+  const secretRepoResource = git.resource("repository", { connector: githubConnector, id: "jive-sh/secret-other" }, RESOURCE_METADATA_DEFAULTS);
+
+  const makeIsolationServer = async () => {
+    process.env[SOURCE_REPOSITORY_VARIABLE] = "jive-sh/organization";
+    process.env[SOURCE_REPOSITORY_ID_VARIABLE] = "9901";
+
+    const running = await start({
+      ...SERVER,
+      installed: [GITHUB, MAPLE],
+      settings: {
+        ...SERVER.settings,
+        declaredResources: [secretRepoResource],
+      },
+      maybeAdditionalAccountMounts: Option.some([GITHUB.mount, MAPLE.mount]),
+      maybeRows: Option.some({
+        ...NO_ROWS,
+        connectorConnectionAliases: [alias(MAPLE, "prod", "m-1"), alias(MAPLE, "staging", "m-2")],
+        connectorRepositoryBindings: [
+          {
+            organization: ORGANIZATION,
+            scopeKind: "repository",
+            scopeId: "42",
+            provider: "observability",
+            connectionId: "observabilityMaple:m-1",
+            updatedAt: 0,
+          },
+          {
+            organization: ORGANIZATION,
+            scopeKind: "repository",
+            scopeId: "99",
+            provider: "observability",
+            connectionId: "observabilityMaple:m-2",
+            updatedAt: 0,
+          },
+          {
+            organization: ORGANIZATION,
+            scopeKind: "workflow",
+            scopeId: "auditWorkflow",
+            provider: "observability",
+            connectionId: "observabilityMaple:m-2",
+            updatedAt: 0,
+          },
+        ],
+        resourceBindings: [
+          {
+            workflow: "skillRefinement",
+            resource: "metrics",
+            connection: "observabilityMaple:m-2",
+            provider: "observability",
+            type: "metric",
+            instance: "prod",
+          },
+        ],
+      }),
+    });
+    await running.app.run(async ({ db }) => {
+      await db.insert("automationRepositories", { id: "42", name: "jive-sh/jive" });
+      await db.insert("automationRepositories", { id: "99", name: "jive-sh/secret-other" });
+      await db.insert("repositoryConnectorAccounts", { mount: MAPLE.mount, repositoryId: "99", connection: "m-2" });
+    });
+    return running;
+  };
+
+  test.each([
+    { name: "a deploy job (job)", identity: deployJob },
+    { name: "a build job (ci-job)", identity: buildJob },
+    { name: "a pull request job (ci-job)", identity: pullRequestJob },
+  ])("exposes only repo A's own usage and zero repo B or workflow usage metadata for $name", async ({ identity }) => {
+    const running = await makeIsolationServer();
+
+    for (const discovered of [await discoverViaCiSession(running, identity), await running.as(Option.some(identity)).discover()]) {
+      const serialized = JSON.stringify(discovered);
+      expect(serialized).not.toContain("jive-sh/secret-other");
+      expect(serialized).not.toContain('"99"');
+      expect(serialized).not.toContain("jive-sh/organization");
+      expect(serialized).not.toContain("9901");
+      expect(serialized).not.toContain("skillRefinement");
+      expect(serialized).not.toContain("auditWorkflow");
+      expect(discovered).toMatchObject({
+        status: "discovered",
+        canManage: false,
+        declaredResources: [],
+        connectors: [
+          {
+            mount: "github",
+            connections: [{ connectionId: "github:gh-1", usedBy: [] }],
+          },
+          {
+            mount: "observabilityMaple",
+            connections: [
+              { connectionId: "observabilityMaple:m-1", usedBy: ["jive-sh/jive"] },
+              { connectionId: "observabilityMaple:m-2", usedBy: [] },
+            ],
+          },
+        ],
+      });
+    }
+  });
+
+  test("keeps full organization usage and pins visible for human person callers unchanged", async () => {
+    const running = await makeIsolationServer();
+    for (const discovered of [await running.owner.discover(), await running.member.discover()]) {
+      expect(discovered).toMatchObject({
+        status: "discovered",
+        connectors: [
+          { mount: "github" },
+          {
+            mount: "observabilityMaple",
+            connections: [
+              { connectionId: "observabilityMaple:m-1", usedBy: ["jive-sh/jive"] },
+              { connectionId: "observabilityMaple:m-2", usedBy: ["auditWorkflow", "jive-sh/secret-other", "skillRefinement"] },
+            ],
+          },
+        ],
+      });
+    }
+  });
+});
+
+describe("effective repository selection in discovery.bindings matches connectors:on", () => {
+  const obsGrants = [
+    connectorResourceGrant({
+      connector: "observabilityMaple",
+      provider: "observability",
+      resourceType: "monitor",
+      module: "monitors",
+      instance: "*",
+      maybeImmutableId: Option.none(),
+      permissions: ["read", "write"],
+    }),
+    connectorResourceGrant({
+      connector: "observabilityMaple",
+      provider: "observability",
+      resourceType: "metric",
+      module: "metrics",
+      instance: "*",
+      maybeImmutableId: Option.none(),
+      permissions: ["read", "write"],
+    }),
+    connectorResourceGrant({
+      connector: "observabilityDatadog",
+      provider: "observability",
+      resourceType: "monitor",
+      module: "monitors",
+      instance: "*",
+      maybeImmutableId: Option.none(),
+      permissions: ["read", "write"],
+    }),
+    connectorResourceGrant({
+      connector: "observabilityDatadog",
+      provider: "observability",
+      resourceType: "metric",
+      module: "metrics",
+      instance: "*",
+      maybeImmutableId: Option.none(),
+      permissions: ["read", "write"],
+    }),
+  ];
+  const authzPolicy = createOrganizationAuthzPolicy({
+    ...ORGANIZATION_AUTHZ_POLICY_DEFAULTS,
+    organization: ORGANIZATION,
+    teamPolicy: createTeamPolicy(ORGANIZATION, [
+      defineTeam({ ...TEAM_DEFAULTS, name: ADMIN_TEAM, permissions: [orgPermissions.all, ...obsGrants] }),
+      defineTeam({ ...TEAM_DEFAULTS, name: "readers", permissions: [orgPermissions.connectors.read] }),
+    ]),
+    repositoryGrants: [
+      defineRepositoryGrants({ ...REPOSITORY_GRANTS_DEFAULTS, repositoryId: "42", scope: "deploy", permissions: obsGrants }),
+      defineRepositoryGrants({ ...REPOSITORY_GRANTS_DEFAULTS, repositoryId: "42", scope: "ci", permissions: obsGrants }),
+    ],
+  });
+  const selectionAliases = [alias(MAPLE, "prod", "m-1"), alias(MAPLE, "staging", "m-2"), alias(DATADOG, "main", "dd-1"), alias(DATADOG, "backup", "dd-2")];
+
+  const startSelectionServer = async (options: {
+    readonly bindings: ReadonlyArray<object>;
+    readonly pins: ReadonlyArray<{ readonly mount: string; readonly repositoryId: string; readonly connection: string }>;
+    readonly maybeMapleAccounts: Option.Option<ReadonlyArray<object>>;
+  }) => {
+    const running = await start({
+      ...SERVER,
+      installed: [GITHUB, MAPLE, DATADOG],
+      settings: { ...SERVER.settings, ...organizationAuthz(authzPolicy) },
+      connectors: {
+        ...SERVER.connectors,
+        github: { ...SERVER.connectors.github, accounts: [] },
+        observabilityMaple: {
+          ...SERVER.connectors.observabilityMaple,
+          accounts: Option.getOrElse(options.maybeMapleAccounts, () => [account("m-1"), account("m-2")]),
+        },
+        observabilityDatadog: {
+          ...SERVER.connectors.observabilityDatadog,
+          accounts: [account("dd-1"), account("dd-2")],
+        },
+      },
+      maybeAdditionalAccountMounts: Option.some([MAPLE.mount, DATADOG.mount]),
+      maybeRows: Option.some({
+        ...NO_ROWS,
+        connectorConnectionAliases: selectionAliases,
+        connectorProviderDefaults: [chosenDefault("observability", "observabilityDatadog:dd-1")],
+        connectorRepositoryBindings: options.bindings,
+      }),
+    });
+    await running.app.run(async ({ db }) => {
+      await db.insert("organizationTeamMemberships", {
+        organization: ORGANIZATION,
+        account: member.accountId,
+        team: "readers",
+        addedBy: "account-owner",
+        addedAt: 0,
+      });
+      await db.insert("automationRepositories", { id: "42", name: "jive-sh/jive" });
+      await db.insert("automationRepositories", { id: "99", name: "jive-sh/secret-other" });
+      for (const pin of options.pins) await db.insert("repositoryConnectorAccounts", pin);
+    });
+    return running;
+  };
+
+  test("(a) explicit binding takes precedence over repository account pin and org default in both discovery.bindings and connectors:on", async () => {
+    const running = await startSelectionServer({
+      bindings: [
+        {
+          organization: ORGANIZATION,
+          scopeKind: "repository",
+          scopeId: "42",
+          provider: "observability",
+          connectionId: "observabilityMaple:m-1",
+          updatedAt: 0,
+        },
+      ],
+      pins: [{ mount: MAPLE.mount, repositoryId: "42", connection: "m-2" }],
+      maybeMapleAccounts: Option.none(),
+    });
+    const expectedBindings = [{ scopeKind: "repository", scopeId: "42", provider: "observability", ref: "maple.prod", connectionId: "observabilityMaple:m-1" }];
+    for (const identity of [deployJob, buildJob]) {
+      expect(await discoverViaCiSession(running, identity)).toMatchObject({ bindings: expectedBindings });
+      expect(await running.as(Option.some(identity)).discover()).toMatchObject({ bindings: expectedBindings });
+      expect(await running.as(Option.some(identity)).act("on", { provider: "observability", resource: "monitor", action: "list" })).toMatchObject({
+        status: "answered",
+        connection: { ref: "maple.prod", connectionId: "observabilityMaple:m-1", source: "binding" },
+      });
+    }
+  });
+
+  test("(b) unique repository account selected ahead of default appears in discovery.bindings and agrees with connectors:on", async () => {
+    const running = await startSelectionServer({
+      bindings: [],
+      pins: [{ mount: MAPLE.mount, repositoryId: "42", connection: "m-2" }],
+      maybeMapleAccounts: Option.none(),
+    });
+    const expectedBindings = [
+      { scopeKind: "repository", scopeId: "42", provider: "observability", resource: "monitor", ref: "maple.staging", connectionId: "observabilityMaple:m-2" },
+      { scopeKind: "repository", scopeId: "42", provider: "observability", resource: "metric", ref: "maple.staging", connectionId: "observabilityMaple:m-2" },
+    ];
+    for (const identity of [deployJob, buildJob]) {
+      expect(await discoverViaCiSession(running, identity)).toMatchObject({
+        bindings: expectedBindings,
+        defaults: { observability: { ref: "datadog.main", connectionId: "observabilityDatadog:dd-1" } },
+      });
+      expect(await running.as(Option.some(identity)).discover()).toMatchObject({ bindings: expectedBindings });
+      expect(await running.as(Option.some(identity)).act("on", { provider: "observability", resource: "monitor", action: "list" })).toMatchObject({
+        status: "answered",
+        connection: { ref: "maple.staging", connectionId: "observabilityMaple:m-2", source: "binding" },
+      });
+      expect(await running.as(Option.some(identity)).act("on", { provider: "observability", resource: "metric", action: "list" })).toMatchObject({
+        status: "answered",
+        connection: { ref: "maple.staging", connectionId: "observabilityMaple:m-2", source: "binding" },
+      });
+    }
+  });
+
+  test.each([
+    {
+      name: "two connectors both have pins (ambiguous)",
+      pins: [
+        { mount: MAPLE.mount, repositoryId: "42", connection: "m-2" },
+        { mount: DATADOG.mount, repositoryId: "42", connection: "dd-2" },
+      ],
+      mapleAccounts: [account("m-1"), account("m-2")],
+    },
+    {
+      name: "no connector has a pin on multi-account connectors",
+      pins: [],
+      mapleAccounts: [account("m-1"), account("m-2")],
+    },
+    {
+      name: "the saved pin points to a disconnected account (never falls through to sole active account)",
+      pins: [{ mount: MAPLE.mount, repositoryId: "42", connection: "m-9" }],
+      mapleAccounts: [account("m-1")],
+    },
+  ])("(c) default fallback agrees with connectors:on when $name", async ({ pins, mapleAccounts }) => {
+    const running = await startSelectionServer({ bindings: [], pins, maybeMapleAccounts: Option.some(mapleAccounts) });
+    for (const identity of [deployJob, buildJob]) {
+      expect(await discoverViaCiSession(running, identity)).toMatchObject({
+        bindings: [],
+        defaults: { observability: { ref: "datadog.main", connectionId: "observabilityDatadog:dd-1" } },
+      });
+      expect(await running.as(Option.some(identity)).discover()).toMatchObject({ bindings: [] });
+      expect(await running.as(Option.some(identity)).act("on", { provider: "observability", resource: "monitor", action: "list" })).toMatchObject({
+        status: "answered",
+        connection: { ref: "datadog.main", connectionId: "observabilityDatadog:dd-1", source: "default" },
+      });
+    }
+  });
+
+  test("(d) cross-repo isolation: repo B's account selection is never leaked to repo A's job or ci-job", async () => {
+    const running = await startSelectionServer({
+      bindings: [],
+      pins: [{ mount: MAPLE.mount, repositoryId: "99", connection: "m-2" }],
+      maybeMapleAccounts: Option.none(),
+    });
+    for (const identity of [deployJob, buildJob, pullRequestJob]) {
+      const viaSession = await discoverViaCiSession(running, identity);
+      const viaAction = await running.as(Option.some(identity)).discover();
+      for (const discovered of [viaSession, viaAction]) {
+        expect(discovered).toMatchObject({
+          bindings: [],
+          defaults: { observability: { ref: "datadog.main", connectionId: "observabilityDatadog:dd-1" } },
+        });
+        expect(JSON.stringify(discovered)).not.toContain("jive-sh/secret-other");
+        expect(JSON.stringify(discovered)).not.toContain('"99"');
+      }
+      expect(await running.as(Option.some(identity)).act("on", { provider: "observability", resource: "monitor", action: "list" })).toMatchObject({
+        status: "answered",
+        connection: { ref: "datadog.main", connectionId: "observabilityDatadog:dd-1", source: "default" },
+      });
+    }
+  });
+
+  test("(e) disconnected provider-wide binding is preserved as unavailable for jobs despite active default and reused alias", async () => {
+    const running = await startSelectionServer({
+      bindings: [
+        {
+          organization: ORGANIZATION,
+          scopeKind: "repository",
+          scopeId: "42",
+          provider: "observability",
+          connectionId: "observabilityMaple:m-9",
+          updatedAt: 0,
+        },
+      ],
+      pins: [{ mount: MAPLE.mount, repositoryId: "42", connection: "m-2" }],
+      maybeMapleAccounts: Option.none(),
+    });
+    // m-9 previously held the "prod" nickname; active m-1 now reuses "prod", and datadog.main is the org default.
+    await running.app.run(async ({ db }) => {
+      await db.insert("connectorConnectionAliases", alias(MAPLE, "prod", "m-9"));
+    });
+    const expectedBindings = [
+      {
+        scopeKind: "repository",
+        scopeId: "42",
+        provider: "observability",
+        ref: "observabilityMaple:m-9",
+        connectionId: "observabilityMaple:m-9",
+        unavailable: true,
+      },
+    ];
+    for (const identity of [deployJob, buildJob, pullRequestJob]) {
+      for (const discovered of [await discoverViaCiSession(running, identity), await running.as(Option.some(identity)).discover()]) {
+        expect(discovered).toMatchObject({
+          bindings: expectedBindings,
+          defaults: { observability: { ref: "datadog.main", connectionId: "observabilityDatadog:dd-1" } },
+        });
+        expect(discovered).toHaveProperty("bindings", expectedBindings);
+      }
+      expect(await running.as(Option.some(identity)).act("on", { provider: "observability", resource: "monitor", action: "list" })).toEqual(
+        refusal("The bound connection observabilityMaple:m-9 for repository jive-sh/jive is no longer connected."),
+      );
+    }
+    expect(await running.owner.discover()).toHaveProperty("bindings", []);
+    expect(await running.member.discover()).toHaveProperty("bindings", []);
+  });
+
+  test("(f) disconnected resource-scoped explicit binding is preserved as unavailable while active bindings omit unavailable", async () => {
+    const running = await startSelectionServer({
+      bindings: [
+        {
+          organization: ORGANIZATION,
+          scopeKind: "repository",
+          scopeId: "42",
+          provider: "observability",
+          resource: "monitor",
+          connectionId: "observabilityMaple:m-1",
+          updatedAt: 0,
+        },
+        {
+          organization: ORGANIZATION,
+          scopeKind: "repository",
+          scopeId: "Jive-sh/Jive",
+          provider: "observability",
+          resource: "metric",
+          connectionId: "observabilityMaple:m-9",
+          updatedAt: 0,
+        },
+      ],
+      pins: [{ mount: MAPLE.mount, repositoryId: "42", connection: "m-2" }],
+      maybeMapleAccounts: Option.none(),
+    });
+    const expectedActive = {
+      scopeKind: "repository",
+      scopeId: "42",
+      provider: "observability",
+      resource: "monitor",
+      ref: "maple.prod",
+      connectionId: "observabilityMaple:m-1",
+    };
+    const expectedUnavailable = {
+      scopeKind: "repository",
+      scopeId: "Jive-sh/Jive",
+      provider: "observability",
+      resource: "metric",
+      ref: "observabilityMaple:m-9",
+      connectionId: "observabilityMaple:m-9",
+      unavailable: true,
+    };
+    const expectedBindings = [expectedActive, expectedUnavailable];
+    for (const identity of [deployJob, buildJob, pullRequestJob]) {
+      for (const discovered of [await discoverViaCiSession(running, identity), await running.as(Option.some(identity)).discover()]) {
+        expect(discovered).toMatchObject({
+          bindings: expectedBindings,
+          defaults: { observability: { ref: "datadog.main", connectionId: "observabilityDatadog:dd-1" } },
+        });
+        expect(discovered).toHaveProperty("bindings", expectedBindings);
+        expect(discovered).not.toHaveProperty("bindings.0.unavailable");
+      }
+      expect(await running.as(Option.some(identity)).act("on", { provider: "observability", resource: "monitor", action: "list" })).toMatchObject({
+        status: "answered",
+        connection: { ref: "maple.prod", connectionId: "observabilityMaple:m-1", source: "binding" },
+      });
+      expect(await running.as(Option.some(identity)).act("on", { provider: "observability", resource: "metric", action: "list" })).toEqual(
+        refusal("The bound connection observabilityMaple:m-9 for repository jive-sh/jive is no longer connected."),
+      );
+    }
+    const memberDiscovered = await running.member.discover();
+    expect(memberDiscovered).toHaveProperty("bindings", [expectedActive]);
+    expect(memberDiscovered).not.toHaveProperty("bindings.0.unavailable");
+  });
+
+  test("(g) cross-repo isolation: repo B's disconnected explicit bindings are never shown to repo A's job or ci-job", async () => {
+    const running = await startSelectionServer({
+      bindings: [
+        {
+          organization: ORGANIZATION,
+          scopeKind: "repository",
+          scopeId: "99",
+          provider: "observability",
+          connectionId: "observabilityMaple:m-9",
+          updatedAt: 0,
+        },
+        {
+          organization: ORGANIZATION,
+          scopeKind: "repository",
+          scopeId: "jive-sh/secret-other",
+          provider: "observability",
+          resource: "metric",
+          connectionId: "observabilityMaple:m-8",
+          updatedAt: 0,
+        },
+      ],
+      pins: [],
+      maybeMapleAccounts: Option.none(),
+    });
+    for (const identity of [deployJob, buildJob, pullRequestJob]) {
+      for (const discovered of [await discoverViaCiSession(running, identity), await running.as(Option.some(identity)).discover()]) {
+        expect(discovered).toMatchObject({
+          bindings: [],
+          defaults: { observability: { ref: "datadog.main", connectionId: "observabilityDatadog:dd-1" } },
+        });
+        expect(discovered).toHaveProperty("bindings", []);
+        const serialized = JSON.stringify(discovered);
+        expect(serialized).not.toContain("observabilityMaple:m-9");
+        expect(serialized).not.toContain("observabilityMaple:m-8");
+        expect(serialized).not.toContain("jive-sh/secret-other");
+        expect(serialized).not.toContain('"99"');
+      }
+    }
   });
 });

@@ -16,4 +16,4 @@ export const ORGANIZATION_BOUND_CALL_PROVIDERS: BoundCallProviders = {
   dataOnlyProviders: [classifier.kind, objectStore.kind, skillFiles.kind],
 };
 
-export const { canonicalBindingId, findBoundArguments, pinnedPermissionsOf } = boundCallResolver(ORGANIZATION_BOUND_CALL_PROVIDERS);
+export const { canonicalBindingId, findBoundArguments, pinnedPermissionsOf, requiresImmutableId } = boundCallResolver(ORGANIZATION_BOUND_CALL_PROVIDERS);

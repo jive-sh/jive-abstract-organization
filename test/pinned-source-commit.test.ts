@@ -12,12 +12,10 @@ import { workflowReferences } from "./workflow-references";
 
 /**
  * A step's source commit, from the deploy that binds the repository to the GitHub connector that takes the commit:
- * `workflows:bindingImmutableIds` reads the repository's immutable id, `workflows:bindResource` pins the workflow's
- * `write-source` grant to it, and the step commits through `workers:resourceCall`. The GitHub connector here keeps its
- * grants and checks them as `jive-abstract-connector` 0.23.0 and `jive-connector-github` 0.14.0 do: a call's pins are the ids of
- * every grant of its permission, none as soon as one grant pins none (`connector.ts` `authorized`), and `commitSource`
- * refuses unless those pins include the repository id it names, then answers `missing` where the repository of that name
- * now has another id (`sourceCommit.ts` `commitSource`).
+ * `workflows:bindingImmutableIds` reads the repository's immutable id directly with `{ connection, organization, id }`
+ * (zero `caller` or connector `grants`), `workflows:bindResource` stores the pin on `resourceBindings`, and
+ * `workers:resourceCall` -> `workflows:callResource` rewrites `id` to the binding's immutable id when pinned before
+ * invoking `repositories:commitSource` with `{ connection, organization, id, ... }`.
  */
 signAsServer();
 
@@ -34,26 +32,12 @@ const declaresCode: Server = {
   runs: { r1: running },
 };
 
-const Grant = Schema.Struct({
-  resourceType: Schema.String,
-  instance: Schema.String,
-  permission: Schema.String,
-  immutableId: Schema.optionalKey(Schema.String),
-});
-type Grant = typeof Grant.Type;
-const Allowed = Schema.Struct({ holder: Schema.String, grants: Schema.Array(Grant) });
-const Caller = Schema.Struct({ caller: Schema.Struct({ holder: Schema.String }), id: Schema.String });
-const Commit = Schema.Struct({ ...Caller.fields, repositoryImmutableId: Schema.String });
+const GetArgs = Schema.Struct({ connection: Schema.String, organization: Schema.String, id: Schema.String });
+const Commit = Schema.Struct({ ...GetArgs.fields, repositoryImmutableId: Schema.String });
 
 const start = async () => {
-  /** What GitHub has under each name, by its immutable id, and every grant the connector keeps, by its holder. */
-  const github = { repositories: new Map([[REPOSITORY, FIRST]]), grants: new Map<string, ReadonlyArray<Grant>>() };
-  const grantsOf = (holder: string, id: string, permission: string): ReadonlyArray<Grant> =>
-    Option.getOrElse(Option.fromUndefinedOr(github.grants.get(holder)), () => []).filter(
-      (grant) => grant.resourceType === "repository" && grant.instance === id && grant.permission === permission,
-    );
-  const pinsOf = (granted: ReadonlyArray<Grant>): Option.Option<ReadonlyArray<string>> =>
-    Option.all(granted.map((grant) => Option.fromUndefinedOr(grant.immutableId)));
+  /** What GitHub has under each name, by its immutable id, plus any legacy `connection:allow` calls (must stay empty). */
+  const github = { repositories: new Map([[REPOSITORY, FIRST]]), allowCalls: 0 };
   const refused = (reason: string) => ({ status: "refused", reason });
 
   const access = {
@@ -93,33 +77,34 @@ const start = async () => {
         forOrganization: queryGeneric((_ctx, { organization }: { organization: string }) =>
           organization === ORGANIZATION ? [{ connection: "g1", account: { id: "team", name: "Team" } }] : [],
         ),
-        allow: mutationGeneric((_ctx: unknown, args: Readonly<Record<string, unknown>>) => {
-          const { holder, grants } = Schema.decodeUnknownSync(Allowed)(args);
-          github.grants.set(holder, grants);
+        allow: mutationGeneric(() => {
+          github.allowCalls += 1;
           return NULL;
         }),
       }),
     "./github/repositories.ts": () =>
       Promise.resolve({
         get: actionGeneric((_ctx: unknown, args: Readonly<Record<string, unknown>>) => {
-          const { caller, id } = Schema.decodeUnknownSync(Caller)(args);
-          if (grantsOf(caller.holder, id, "read").length === 0) return refused(`${caller.holder} has no grant of "read" on the repository "${id}"`);
-          // Under a pinned grant a read names the pin, so a read without one is refused, as `byName` refuses it.
-          if (Option.isSome(pinsOf(grantsOf(caller.holder, id, "read"))))
-            return refused("This GitHub connector cannot perform resource operations using an immutable ID grant");
-          return Option.match(Option.fromUndefinedOr(github.repositories.get(id)), {
-            onNone: () => ({ status: "missing" }),
-            onSome: (immutableId) => ({ status: "found", resource: { id, immutableId, ownerImmutableId: OWNER } }),
-          });
+          if ("caller" in args) return refused("unexpected caller argument");
+          const { organization, id } = Schema.decodeUnknownSync(GetArgs)(args);
+          if (organization !== ORGANIZATION) return refused("wrong organization");
+          const maybeByName = Option.fromUndefinedOr(github.repositories.get(id));
+          if (Option.isSome(maybeByName)) {
+            return { status: "found", resource: { id, immutableId: maybeByName.value, ownerImmutableId: OWNER } };
+          }
+          for (const [name, immutableId] of github.repositories.entries()) {
+            if (immutableId === id) return { status: "found", resource: { id: name, immutableId, ownerImmutableId: OWNER } };
+          }
+          return { status: "missing" };
         }),
         commitSource: actionGeneric((_ctx: unknown, args: Readonly<Record<string, unknown>>) => {
-          const { caller, id, repositoryImmutableId } = Schema.decodeUnknownSync(Commit)(args);
-          const granted = grantsOf(caller.holder, id, "write-source");
-          if (granted.length === 0) return refused(`${caller.holder} has no grant of "write-source" on the repository "${id}"`);
-          if (!Option.exists(pinsOf(granted), (pins) => pins.includes(repositoryImmutableId))) {
+          if ("caller" in args) return refused("unexpected caller argument");
+          const { organization, id, repositoryImmutableId } = Schema.decodeUnknownSync(Commit)(args);
+          if (organization !== ORGANIZATION) return refused("wrong organization");
+          if (id !== repositoryImmutableId) {
             return refused("Writing source requires a grant pinned to this GitHub repository");
           }
-          return Option.contains(Option.fromUndefinedOr(github.repositories.get(id)), repositoryImmutableId)
+          return Option.contains(Option.fromUndefinedOr(github.repositories.get(REPOSITORY)), repositoryImmutableId)
             ? { status: "committed", commit: "b".repeat(40) }
             : { status: "missing" };
         }),
@@ -160,29 +145,25 @@ describe("a step's source commit on a repository the deploy pinned", () => {
     const { github, act, bind, call } = await start();
     const answers = await act("bindingImmutableIds", { bindings: [manifest] });
     expect(answers).toEqual([{ workflow: "review", resource: "code", status: "read", provider: "git-host", immutableId: FIRST }]);
-    // The holder made to read the id was granted `read` on the repository only, and has nothing left.
-    const lookups = [...github.grants.entries()].filter(([holder]) => holder.startsWith("organization:binding-pin-lookup:"));
-    expect(lookups.map(([, grants]) => grants)).toEqual([[]]);
+    expect(github.allowCalls).toBe(0);
     await bind({ ...manifest, immutableId: FIRST });
-    expect(Option.fromUndefinedOr(github.grants.get("workflow:review"))).toEqual(
-      Option.some([
-        { resourceType: "repository", instance: REPOSITORY, permission: "read" },
-        { resourceType: "repository", instance: REPOSITORY, permission: "write-source", immutableId: FIRST },
-      ]),
-    );
+    expect(github.allowCalls).toBe(0);
     expect(await call({ function: "get" })).toMatchObject({ status: "found", resource: { immutableId: FIRST } });
     expect(await call(commit(FIRST))).toEqual({ status: "committed", commit: "b".repeat(40) });
 
     github.repositories.set(REPOSITORY, "999");
-    expect(await call({ function: "get" })).toMatchObject({ status: "found", resource: { immutableId: "999" } });
+    expect(await call({ function: "get" })).toEqual({ status: "missing" });
     expect(await call(commit("999"))).toEqual({ status: "refused", reason: "Writing source requires a grant pinned to this GitHub repository" });
     expect(await call(commit(FIRST))).toEqual({ status: "missing" });
   });
 
-  test("is refused by the GitHub connector where the binding was made without the id", async () => {
+  test("is refused before reaching the GitHub connector where the binding was made without the immutable id", async () => {
     const { call, bind } = await start();
     await bind(manifest);
-    expect(await call(commit(FIRST))).toEqual({ status: "refused", reason: "Writing source requires a grant pinned to this GitHub repository" });
+    expect(await call(commit(FIRST))).toEqual({
+      status: "refused",
+      reason: "resource code of review is unbound: its connector names it by an immutable id, and none is stored: deploy the organization, which reads it",
+    });
   });
 
   test("never gets as far as binding where the repository isn't there, or isn't the one the manifest pins", async () => {
@@ -194,6 +175,6 @@ describe("a step's source commit on a repository the deploy pinned", () => {
     expect(await act("bindingImmutableIds", { bindings: [manifest] })).toEqual([
       { workflow: "review", resource: "code", status: "refused", reason: `github has no repository ${REPOSITORY}` },
     ]);
-    expect(Option.fromUndefinedOr(github.grants.get("workflow:review"))).toEqual(Option.none());
+    expect(github.allowCalls).toBe(0);
   });
 });

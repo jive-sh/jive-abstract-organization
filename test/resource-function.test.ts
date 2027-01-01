@@ -109,4 +109,27 @@ describe("resourceFunctionOf", () => {
       expect(result.args).toEqual(args);
     }
   });
+
+  test.each([
+    { label: "connection", args: { id: "w-1", connection: "c2" } },
+    { label: "organization", args: { id: "w-1", organization: "other-org" } },
+    { label: "caller", args: { id: "w-1", caller: { holder: "account:root" } } },
+  ])("refuses caller-supplied server argument $label before reading the connection", async ({ args }) => {
+    let lookedUp = false;
+    const result = await resourceFunctionOf({
+      findAddress: async () => {
+        lookedUp = true;
+        return Option.some(addressOf("customWidgets", "custom"));
+      },
+      components,
+      module: "widgets",
+      function: "get",
+      args,
+    });
+    expect(result).toEqual({
+      status: "refused",
+      reason: "a call's arguments are an object, and never name the connection, organization, or caller: this server does",
+    });
+    expect(lookedUp).toBe(false);
+  });
 });
