@@ -497,11 +497,12 @@ describe("updateLoopbackEnvironmentVariables", () => {
         onNone: () => new Headers(),
         onSome: (value) => new Headers(value),
       });
+      const maybeBody = Option.filter(Option.fromNullishOr(init.body), (value): value is string => typeof value === "string");
       seen.push({
         url,
         redirect: Option.getOrElse(Option.fromUndefinedOr(init.redirect), () => ""),
         auth: Option.getOrElse(Option.fromNullOr(headers.get("Authorization")), () => ""),
-        body: Option.getOrElse(Option.filter(Option.fromNullishOr(init.body), (value): value is string => typeof value === "string"), () => ""),
+        body: Option.getOrElse(maybeBody, () => ""),
       });
       return Response.json({});
     });
