@@ -97,6 +97,7 @@ describe("what a person is told", () => {
               account: { id: "id-gh-1", name: "name-gh-1" },
               expiresAt: 1_900_000_000_000,
               enabled: [repository],
+              enabledRestricted: true,
               usedBy: [],
             },
           ],
@@ -127,11 +128,40 @@ describe("what a person is told", () => {
         {},
         {
           connections: [
-            { id: "m-1", expiresAt: NULL, enabled: [] },
-            { id: "m-2", expiresAt: NULL, enabled: [] },
+            { id: "m-1", expiresAt: NULL, enabled: [], enabledRestricted: false },
+            { id: "m-2", expiresAt: NULL, enabled: [], enabledRestricted: false },
           ],
         },
         {},
+      ],
+    });
+  });
+
+  test("distinguishes all four enabledRestricted discovery states for git-host connections", async () => {
+    const organizationResource = { provider: "git-host", resourceType: "organization" };
+    const accounts = [
+      account("gh-unrestricted"),
+      { ...account("gh-empty"), resources: [] },
+      { ...account("gh-org"), resources: [{ ...organizationResource, since: "jive-sh" }] },
+      { ...account("gh-repo-only"), resources: [{ ...repository, since: "jive-sh" }] },
+    ];
+    const server = await start({
+      ...SERVER,
+      installed: [GITHUB],
+      connectors: { ...SERVER.connectors, github: { ...SERVER.connectors.github, accounts } },
+    });
+    expect(await server.owner.discover()).toMatchObject({
+      status: "discovered",
+      connectors: [
+        {
+          mount: "github",
+          connections: [
+            { id: "gh-unrestricted", enabled: [], enabledRestricted: false },
+            { id: "gh-empty", enabled: [], enabledRestricted: true },
+            { id: "gh-org", enabled: [organizationResource], enabledRestricted: true },
+            { id: "gh-repo-only", enabled: [repository], enabledRestricted: true },
+          ],
+        },
       ],
     });
   });

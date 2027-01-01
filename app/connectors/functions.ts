@@ -39,6 +39,7 @@ import { ProvidedTypes } from "./connection-answers";
 import { connectionMoveFunctions } from "./connection-moves";
 import { reconcileDeclaredResources } from "./declared-resources";
 import { disconnectFunctions } from "./disconnect";
+import { gitAuthorFunctions } from "./git-author";
 import { handoffFunctions } from "./handoff";
 import { connectionValidator, ConnectorInventory, type ConnectionAddress, type InstalledConnector, type InventoryReader } from "./inventory";
 import type { InstallConnector } from "./missing-connector";
@@ -327,6 +328,7 @@ export const connectorFunctions = (
     ...deploySetupFunctions(input),
     reconcileDeclaredResources: reconcileDeclaredResources(input, emitTelemetry),
     ...cli.functions,
+    ...gitAuthorFunctions(input),
     ...disconnectFunctions({ ...input, records: cli.records }),
     /**
      * Every connection of the organization's installed connectors, with the provider and type pairs its connector
