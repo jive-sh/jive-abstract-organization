@@ -312,9 +312,7 @@ test("unified deploy-plan resolves JIVE_ORGANIZATION_URL and jive.organization.u
   });
   expect(fromEnv.exitCode).toBe(0);
   expect(decodeUnifiedDeployPlan(fromEnv.stdout)).toEqual({
-    tasks: [
-      { name: "Deploy to Production", environment: "Production", url: "https://direct-acme.convex.cloud", runsOn: "ubuntu-latest", requiredSecrets: [] },
-    ],
+    tasks: [{ name: "Deploy to Production", environment: "Production", url: "https://direct-acme.convex.cloud", runsOn: "ubuntu-latest", requiredSecrets: [] }],
     ordering: "sequential",
   });
 
