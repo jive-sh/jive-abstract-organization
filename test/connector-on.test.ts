@@ -393,6 +393,13 @@ describe("what runs", () => {
     expect(calls).toEqual([]);
   });
 
+  test("accepts camelCase resource names such as recordSet and pullRequest", async () => {
+    for (const resource of ["recordSet", "pullRequest"]) {
+      const { answer } = await on(NAMED, owner, { ...MONITORS, resource });
+      expect(answer).not.toEqual(refusal("Expected valid provider, resource, and action names."));
+    }
+  });
+
   test("is answered as the connector answered it, and its refusal is one", async () => {
     for (const result of [NULL, "text", { status: "refused" }, { status: "missing" }]) {
       expect((await on(withMaple({ ...maple, answer: result }), buildJob, INGEST)).answer).toEqual({ ...answered(PROD, "default"), result });
