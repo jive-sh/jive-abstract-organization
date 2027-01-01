@@ -87,15 +87,7 @@ const decodeUnifiedDeployPlan = Schema.decodeUnknownSync(Schema.fromJsonString(U
 
 beforeAll(() => {
   rmSync(scratch, { recursive: true, force: true });
-  for (const directory of [
-    withPlanManifest,
-    withUrlManifest,
-    withLegacyManifest,
-    withLegacyNoPrManifest,
-    withConnector,
-    withoutOrganization,
-    withoutManifest,
-  ]) {
+  for (const directory of [withPlanManifest, withUrlManifest, withLegacyManifest, withLegacyNoPrManifest, withConnector, withoutOrganization, withoutManifest]) {
     mkdirSync(directory, { recursive: true });
   }
   writeFileSync(
