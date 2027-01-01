@@ -16,7 +16,7 @@ import { COMPUTE_PROVIDER, workerReportPath, type OrganizationWorkflow } from "@
 import { pipelineIdentitiesOf } from "../ci-gate/claims";
 import { ciArguments, ciOperation, ciPipelineOperation } from "../ci-gate/http";
 import { DEFAULT_KEYS_MODULE } from "../keys/index";
-import { authorizePersonCapability, type OrganizationResource } from "../teams/index";
+import type { OrganizationResource } from "../teams/index";
 import { TWO_FACTOR_DEFAULTS, enforceKnownActionTwoFactor, permissionForSchemaAction, type TwoFactorSettings } from "../two-factor/index";
 import {
   ORGANIZATION_AUTHZ_DEFAULTS,
@@ -38,6 +38,7 @@ import { componentFunction, findComponentFunction } from "./component-function";
 import { ProvidedTypes } from "./connection-answers";
 import { connectionMoveFunctions } from "./connection-moves";
 import { reconcileDeclaredResources } from "./declared-resources";
+import { disconnectFunctions } from "./disconnect";
 import { handoffFunctions } from "./handoff";
 import { connectionValidator, ConnectorInventory, type ConnectionAddress, type InstalledConnector, type InventoryReader } from "./inventory";
 import type { InstallConnector } from "./missing-connector";
@@ -47,6 +48,7 @@ import { invokeResourceFunction, resourceFunctionOf } from "./resource-function"
 import { deploySetupFunctions } from "./setup";
 import { signInFunctions } from "./sign-in";
 import { createConnectorTelemetryEmitter } from "./telemetry";
+import type { UninstallConnector } from "./uninstall-connector";
 
 const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric;
 const internalAction: ActionBuilder<GenericDataModel, "internal"> = internalActionGeneric;
@@ -94,6 +96,8 @@ export interface ConnectorSettings extends OrganizationAuthzSettings, TwoFactorS
   readonly dependenciesModule: string;
   /** The app's own way to add such a connector, in place of that module. */
   readonly maybeInstallConnector: Option.Option<InstallConnector>;
+  /** The app's own way to uninstall a connector during bare-connector disconnect, in place of `dependenciesModule`. */
+  readonly maybeUninstallConnector: Option.Option<UninstallConnector>;
   /** Resources declared in the organization's IaC, reconciled on deploy and surfaced on `connectors:discover`. */
   readonly declaredResources: ReadonlyArray<OrganizationResource>;
   /** Workflows installed in the organization (`organizationDefinition.workflows`), used to derive `neededFor`. */
@@ -108,6 +112,7 @@ export const CONNECTOR_DEFAULTS: ConnectorSettings = {
   module: DEFAULT_CONNECTORS_MODULE,
   dependenciesModule: DEFAULT_DEPENDENCIES_MODULE,
   maybeInstallConnector: Option.none(),
+  maybeUninstallConnector: Option.none(),
   declaredResources: [],
   workflows: [],
   ...ORGANIZATION_AUTHZ_DEFAULTS,
@@ -121,7 +126,6 @@ const Connected = Schema.Struct({
   previousNotEnded: Schema.OptionFromOptionalKey(Schema.String),
 });
 const Explained = Schema.Struct({ reason: Schema.String });
-const isDisconnected = Schema.is(Schema.Struct({ status: Schema.Literal("disconnected") }));
 
 /** One permission on one instance of a connector's resource type, which a credential is made for. */
 interface Grant {
@@ -320,6 +324,7 @@ export const connectorFunctions = (
     ...deploySetupFunctions(input),
     reconcileDeclaredResources: reconcileDeclaredResources(input, emitTelemetry),
     ...cli.functions,
+    ...disconnectFunctions({ ...input, records: cli.records }),
     /**
      * Every connection of the organization's installed connectors, with the provider and type pairs its connector
      * provides: what a workflow's resource may be bound to. Internal: the deploy and the organization's own functions
@@ -339,51 +344,6 @@ export const connectorFunctions = (
             rows: await ctx.runQuery(componentFunction<"query">(components, { mount, module: "deviceSignIn", name: "diagnostics" }), { organization }),
           })),
         ),
-    }),
-    disconnect: action({
-      args: {
-        connectionId: v.optional(v.string()),
-        connection: v.optional(v.string()),
-        forgetUnreadable: v.optional(v.boolean()),
-        sessionToken: v.string(),
-      },
-      handler: async (ctx, args) => {
-        const who = await callerOfCall(ctx, {
-          organization,
-          credential: { sessionToken: args.sessionToken },
-        });
-        if (who.status !== "allowed") return refused(who.reason);
-        if (who.caller.kind !== "person") return refused("Only an owner can disconnect an account.");
-        const canManage = await authorizePersonCapability(ctx, {
-          organization,
-          person: who.caller,
-          teams: input,
-          capability: "connectors:manage",
-          ownerOnlyFallback: true,
-        });
-        if (!canManage) return refused("Only an owner can disconnect an account.");
-        const maybeNamed = Option.filter(
-          Option.orElse(Option.fromUndefinedOr(args.connection), () => Option.fromUndefinedOr(args.connectionId)),
-          (name) => name.trim() !== "",
-        );
-        if (Option.isNone(maybeNamed)) return refused("That account is not connected.");
-        const maybeActive = await cli.findActive(ctx, maybeNamed.value);
-        const maybeAddress = Option.isSome(maybeActive) ? maybeActive : await findOwnConnection(ctx, maybeNamed.value);
-        if (Option.isNone(maybeAddress)) return refused("That account is not connected.");
-        const {
-          connector: { mount },
-          componentConnection,
-        } = maybeAddress.value;
-        const connectionId = `${mount}:${componentConnection}`;
-        const result = await ctx.runAction(connectionFunction<"action">(mount, "disconnect"), {
-          connection: componentConnection,
-          organization,
-          ...(Option.contains(Option.fromUndefinedOr(args.forgetUnreadable), true) ? { forgetUnreadable: true } : {}),
-        });
-        if (!isDisconnected(result)) return refused("Could not disconnect that account.");
-        await cli.forgetConnection(ctx, connectionId);
-        return { status: "disconnected" as const, connectionId, ...Record.getSomes({ ref: Option.map(maybeActive, ({ ref }) => ref) }) };
-      },
     }),
     /**
      * The variables the organization's connectors need from this server's own address, which its deploy sets after each
