@@ -50,9 +50,13 @@ interface Target {
 const matches = (desired: unknown, actual: unknown): boolean => {
   if (Arr.isArray(desired)) return Arr.isArray(actual) && desired.length === actual.length && desired.every((item, i) => matches(item, actual[i]));
   if (!Predicate.isObject(desired) || !Predicate.isObject(actual)) return Equal.equals(desired, actual);
+  const query = desired["kind"] === "metric" || desired["kind"] === "log";
   return Object.entries(desired).every(([key, value]) => {
-    if (key === "filter") return Equal.equals(value, actual[key]);
-    return Object.hasOwn(actual, key) && matches(value, actual[key]);
+    // Providers may omit empty query collections. A populated filter must still match in both directions.
+    const present = Object.hasOwn(actual, key);
+    if (query && key === "filter") return Equal.equals(value, present ? actual[key] : {});
+    if (query && key === "groupBy") return Equal.equals(value, present ? actual[key] : []);
+    return present && matches(value, actual[key]);
   });
 };
 

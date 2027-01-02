@@ -1,0 +1,89 @@
+{
+  "scope": "Synthetic comparison data for organization #67. No stream, subscription, identity, endpoint or production topic policy is selected.",
+  "sources": {
+    "requirement": "https://github.com/jive-sh/jive-abstract-organization/issues/67",
+    "webhookEnvelope": "https://github.com/convex/convex-backend/blob/6f16bbbaa49d22800e9f3b7b912c53a4de284211/crates/integrations/src/integrations/webhook.rs#L67-L85",
+    "wireFormats": "https://github.com/convex/convex-backend/blob/6f16bbbaa49d22800e9f3b7b912c53a4de284211/crates/integrations/src/integrations/webhook.rs#L185-L213",
+    "metadata": "https://github.com/convex/convex-backend/blob/6f16bbbaa49d22800e9f3b7b912c53a4de284211/crates/integrations/src/lib.rs#L246-L254",
+    "eventFields": "https://github.com/convex/convex-backend/blob/6f16bbbaa49d22800e9f3b7b912c53a4de284211/crates/common/src/log_streaming.rs#L941-L958",
+    "topicFiltering": "https://github.com/convex/convex-backend/blob/6f16bbbaa49d22800e9f3b7b912c53a4de284211/crates/integrations/src/integrations/utils.rs#L53-L75",
+    "severityAndTopic": "https://github.com/convex/convex-backend/blob/6f16bbbaa49d22800e9f3b7b912c53a4de284211/crates/integrations/src/integrations/posthog_logs.rs#L207-L250",
+    "entry": "https://github.com/jive-sh/jive-resource-provider-observability/blob/e107702c644a9f39f61569cc2415dac16c52b456/src/internal/public/logs.ts#L6-L15",
+    "mapleLogRecords": "https://github.com/jive-sh/jive-connector-maple/blob/6546b97e6223975687c0121183117911947a388b/src/component/maple/otlp.ts#L148-L181",
+    "mapleIngest": "https://maple.dev/docs/reference/ingest/"
+  },
+  "comparison": [
+    "Use the two decoded events in order for both JSON-array and newline-delimited inputs. These vectors start after authenticity checks and do not describe signature verification.",
+    "Compare the complete provider entries and OTLP log records. Compare JSON text inside each body as an object to avoid depending on key order.",
+    "Only selected scheduler fields appear in these bodies. The example follows Convex's numeric severity and topic convention but omits deployment metadata and any fields outside the selected schema.",
+    "The connector derives resource identity from its authorized input. No event field supplies a namespace or stream.",
+    "As a negative variant, add each extra field to both input events. The expected output stays unchanged. The extra fields simulate schema drift and are not claims about Convex's current schema."
+  ],
+  "events": [
+    {
+      "topic": "scheduler_stats",
+      "timestamp": 1767225600123,
+      "lag_seconds": 0,
+      "num_running_jobs": 2,
+      "convex": {
+        "deployment_name": "synthetic-do-not-export",
+        "deployment_type": null,
+        "deployment_ref": null,
+        "project_name": "synthetic-project-do-not-export",
+        "project_slug": null,
+        "deployment_region": null
+      }
+    },
+    {
+      "topic": "scheduled_job_lag",
+      "timestamp": 1767225600124,
+      "lag_seconds": 7,
+      "convex": {
+        "deployment_name": "synthetic-do-not-export",
+        "deployment_type": null,
+        "deployment_ref": null,
+        "project_name": "synthetic-project-do-not-export",
+        "project_slug": null,
+        "deployment_region": null
+      }
+    }
+  ],
+  "extraFields": {
+    "message": "synthetic-private-message",
+    "service.namespace": "untrusted-namespace",
+    "service.name": "untrusted-stream",
+    "future_field": { "raw": "synthetic-private-value" }
+  },
+  "expectedEntries": [
+    {
+      "timestamp": 1767225600123,
+      "severity": "info",
+      "body": "{\"topic\":\"scheduler_stats\",\"timestamp\":1767225600123,\"lag_seconds\":0,\"num_running_jobs\":2}",
+      "attributes": { "convex.topic": "scheduler_stats" }
+    },
+    {
+      "timestamp": 1767225600124,
+      "severity": "info",
+      "body": "{\"topic\":\"scheduled_job_lag\",\"timestamp\":1767225600124,\"lag_seconds\":7}",
+      "attributes": { "convex.topic": "scheduled_job_lag" }
+    }
+  ],
+  "expectedLogRecords": [
+    {
+      "timeUnixNano": "1767225600123000000",
+      "observedTimeUnixNano": "1767225600123000000",
+      "severityNumber": 9,
+      "severityText": "INFO",
+      "body": { "stringValue": "{\"topic\":\"scheduler_stats\",\"timestamp\":1767225600123,\"lag_seconds\":0,\"num_running_jobs\":2}" },
+      "attributes": [{ "key": "convex.topic", "value": { "stringValue": "scheduler_stats" } }]
+    },
+    {
+      "timeUnixNano": "1767225600124000000",
+      "observedTimeUnixNano": "1767225600124000000",
+      "severityNumber": 9,
+      "severityText": "INFO",
+      "body": { "stringValue": "{\"topic\":\"scheduled_job_lag\",\"timestamp\":1767225600124,\"lag_seconds\":7}" },
+      "attributes": [{ "key": "convex.topic", "value": { "stringValue": "scheduled_job_lag" } }]
+    }
+  ]
+}
