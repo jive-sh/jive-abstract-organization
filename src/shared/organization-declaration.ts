@@ -1,4 +1,5 @@
 import { Option, Predicate, Record } from "effect";
+import { declaredObservability, type OrganizationObservabilityConfig, type SerializedObservability } from "./observability-declaration";
 import { isOrganizationDefinitionShape, REPOSITORY_ID_PATTERN, TEAM_NAME_PATTERN, validateOrganizationDefinition } from "./organization-definition";
 import type { ConnectionMoveSource, InstalledConnector } from "./connector-types";
 import type { OrganizationWorkflow } from "@jive-sh/workflow-platform";
@@ -1003,6 +1004,7 @@ export interface CreateOrganizationInput<
   readonly workflowNames: ReadonlyArray<string>;
   readonly workflows: Workflows;
   readonly resources: ReadonlyArray<OrganizationResource | OrganizationResourceGroup>;
+  readonly maybeObservability: Option.Option<OrganizationObservabilityConfig>;
   readonly teams: ReadonlyArray<TeamDefinition>;
   readonly repositoryGrants: ReadonlyArray<RepositoryGrantRule>;
   readonly workflowGrants: ReadonlyArray<WorkflowGrantRule>;
@@ -1022,6 +1024,7 @@ export const ORGANIZATION_DEFAULTS: Omit<CreateOrganizationInput, "name"> = {
   workflowNames: [],
   workflows: [],
   resources: [],
+  maybeObservability: Option.none(),
   teams: [],
   repositoryGrants: [],
   workflowGrants: [],
@@ -1041,6 +1044,7 @@ export interface OrganizationDefinition<
 > {
   readonly _tag: "OrganizationDefinition";
   readonly name: string;
+  readonly maybeObservability: Option.Option<OrganizationObservabilityConfig>;
   readonly connectors: Connectors;
   readonly workflowNames: ReadonlyArray<string>;
   readonly workflows: Workflows;
@@ -1073,7 +1077,7 @@ export const createOrganization = <
   const Connectors extends ReadonlyArray<InstalledConnector> = ReadonlyArray<InstalledConnector>,
   const Workflows extends ReadonlyArray<OrganizationWorkflow> = ReadonlyArray<OrganizationWorkflow>,
 >(
-  input: CreateOrganizationInput<Connectors, Workflows>,
+  input: CreateOrganizationInput<Connectors, Workflows> | Omit<CreateOrganizationInput<Connectors, Workflows>, "maybeObservability">,
 ): OrganizationDefinition<Connectors, Workflows> => {
   if (input.name.trim().length === 0) {
     throw new Error("An organization must declare a non-empty name.");
@@ -1173,6 +1177,7 @@ export const createOrganization = <
   return Object.freeze({
     _tag: "OrganizationDefinition" as const,
     name: input.name,
+    maybeObservability: "maybeObservability" in input ? declaredObservability(input.maybeObservability) : Option.none(),
     connectors: input.connectors,
     workflowNames: Object.freeze([...workflowNames]),
     workflows: input.workflows,
@@ -1265,7 +1270,7 @@ export interface SerializedWorkflowGrantRule {
   readonly resourceGrants: ReadonlyArray<SerializedResourceGrant>;
 }
 
-export interface SerializedOrganizationSnapshot {
+export interface SerializedOrganizationSnapshot extends SerializedObservability {
   readonly name: string;
   readonly workflowNames: ReadonlyArray<string>;
   readonly resources: ReadonlyArray<SerializedDeclaredResource>;
@@ -1365,6 +1370,7 @@ export const hydrateOrganizationDefinition = (input: {
   return createOrganization({
     ...ORGANIZATION_DEFAULTS,
     name: input.snapshot.name,
+    maybeObservability: Option.fromUndefinedOr(input.snapshot.observability),
     connectors: input.connectors,
     workflowNames: input.snapshot.workflowNames,
     workflows: input.workflows,

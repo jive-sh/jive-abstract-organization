@@ -192,6 +192,7 @@ const writeFixtureApp = (jwksUrl: string): void => {
       "  hasKeys: false,",
       "  hasTeams: false,",
       "  hasWorkflows: false,",
+      "  hasObservability: false,",
       "  maybeComputeLauncher: Option.none(),",
       "});",
       "",

@@ -109,6 +109,8 @@ describe("generateConvexApp", () => {
     expect(contentOf(files, "convex/connectors.ts")).toContain("connectConvexSelf");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  readback,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  reconcileDeclaredResources,");
+    expect(contentOf(files, "convex/connectors.ts")).not.toContain("reconcileObservability");
+    expect(contentOf(files, "convex/ciDeploy.ts")).toContain("hasObservability: false");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  startSetupStep,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  pollSetupStep,");
     expect(contentOf(files, "convex/connectors.ts")).toContain("  previewDisconnect,");
@@ -534,7 +536,57 @@ describe("buildOrganization", () => {
   test("returns generated=false for legacy organizations without src/index.ts", async () => {
     const legacy = mkdtempSync(join(scratch, "legacy-"));
     const result = await Effect.runPromise(build(legacy, Option.some("legacy-org")));
-    expect(result).toEqual({ generated: false, outputDirectory: legacy, fileCount: 0, connectors: [], workflows: [], maybeComputeLauncher: Option.none() });
+    expect(result).toEqual({
+      generated: false,
+      hasObservability: false,
+      outputDirectory: legacy,
+      fileCount: 0,
+      connectors: [],
+      workflows: [],
+      maybeComputeLauncher: Option.none(),
+    });
+  });
+
+  test("carries observability specs through extraction into the deployed definition and enables both deploy paths", async () => {
+    const appDir = await templateApp();
+    const declaration = {
+      dashboards: [{ namespace: "production", name: "Requests", widgets: [] }],
+      monitors: [
+        {
+          namespace: "production",
+          name: "Errors",
+          query: { kind: "log", search: "failed" },
+          message: "Check logs",
+          threshold: 5,
+          operator: "gt",
+          windowSeconds: 300,
+        },
+      ],
+    };
+    const entrypoint = [
+      'import { Option } from "effect";',
+      'import { CONNECTOR_SPEC_DEFAULTS, ORGANIZATION_DEFAULTS, connector, createOrganization } from "jive-abstract-organization";',
+      'import { convexIdentity } from "jive-connector-convex";',
+      'const backendHostConvex = connector({ ...CONNECTOR_SPEC_DEFAULTS, mount: "backendHostConvex", identity: convexIdentity });',
+      "export default createOrganization({",
+      "  ...ORGANIZATION_DEFAULTS,",
+      '  name: "example-jive-organization",',
+      "  connectors: [backendHostConvex],",
+      `  maybeObservability: Option.some(${JSON.stringify(declaration)}),`,
+      "});",
+      "",
+    ].join("\n");
+    await Bun.write(join(appDir, "src/index.ts"), entrypoint);
+    const built = await Effect.runPromise(build(appDir, Option.some("example-jive-organization")));
+    expect(built.hasObservability).toBe(true);
+    const generated = (file: string) => Bun.file(join(appDir, "dist/convex", file)).text();
+    expect(await generated("organizationDefinition.ts")).toContain('"observability"');
+    expect(await generated("organizationDefinition.ts")).toContain('"Check logs"');
+    expect(await generated("connectors.ts")).toContain("export const reconcileObservability = observabilityReconciler(");
+    expect(await generated("connectors.ts")).toContain("maybeObservability: organizationDefinition.maybeObservability");
+    expect(await generated("ciDeploy.ts")).toContain("hasObservability: true");
+    expect(await generated("schema.ts")).not.toContain("observability");
+    expect(await Bun.file(join(appDir, "dist/convex/crons.ts")).exists()).toBe(false);
   });
 
   test("builds the published template's src/index.ts into dist/convex/", async () => {

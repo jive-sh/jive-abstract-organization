@@ -1,4 +1,5 @@
 export { abstractCreate } from "./create/abstract-create";
+export type { OrganizationObservabilityConfig } from "./shared/observability-declaration";
 export {
   convexScansLintExtension,
   duplicateAbstractsAuditPhase,

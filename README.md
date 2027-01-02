@@ -53,6 +53,74 @@ export default organizationDefinition;
 - Organizations with custom Convex modules can pass `maybeExtensions: Option.some({ ...ORGANIZATION_EXTENSIONS_DEFAULTS, directory: "src/extensions", ... })`
   in `createOrganization(...)` without owning any of the generated core platform files.
 
+### Dashboards and monitors on deploy
+
+Add `maybeObservability` to `createOrganization` in `src/index.ts`. Use the
+[`DashboardSpec` and `MonitorSpec` types](https://www.npmjs.com/package/jive-resource-provider-observability)
+from the observability provider. For example, an organization with an installed observability connector can
+declare a dashboard and an alert for the same service.
+
+```ts
+import { Option } from "effect";
+import { ORGANIZATION_DEFAULTS, createOrganization } from "jive-abstract-organization";
+import { connectors } from "./connectors";
+
+export default createOrganization({
+  ...ORGANIZATION_DEFAULTS,
+  name: "my-org",
+  connectors,
+  maybeObservability: Option.some({
+    dashboards: [
+      {
+        namespace: "production",
+        name: "API health",
+        widgets: [
+          {
+            id: "errors",
+            title: "API errors",
+            panelType: "line",
+            layout: { x: 0, y: 0, w: 6, h: 4 },
+            query: { kind: "metric", metric: "api.errors", aggregation: "sum" },
+          },
+        ],
+      },
+    ],
+    monitors: [
+      {
+        namespace: "production",
+        name: "API errors",
+        query: { kind: "metric", metric: "api.errors", aggregation: "sum" },
+        operator: "gte",
+        threshold: 5,
+        windowSeconds: 300,
+        message: "Check the API error logs.",
+      },
+    ],
+  }),
+});
+```
+
+Here `./connectors` exports the organization's installed connectors. Before deploying the declaration, connect
+an account with access to the namespace and enable the resource types you declare. The organization owner selects
+that account with [`connectors:setProviderDefault`](#connectors) for `observability`. Deploys require that explicit
+default. A missing, expired or ambiguous connection stops the deploy. Keep credentials in the connector. The build
+includes the declaration in the deployed code, so never put secrets in queries, labels or messages.
+
+Give each widget a unique ID within its dashboard. Set each monitor window to a positive whole number of seconds.
+Each deploy matches resources by type, namespace and exact name. **A single existing match comes under management.**
+The deploy creates missing resources, updates changed fields and leaves matching resources alone. It checks the
+resource ID and immutable ID again before updating and sends the current dashboard version with each dashboard patch.
+Omitted optional fields accept provider defaults. Dashboard tags are additive, so existing tags stay in place.
+Removing or renaming a declaration leaves the old resource intact. Omit `maybeObservability`, use `Option.none()`,
+or supply two empty arrays to skip reconciliation entirely.
+
+Duplicate names in the same namespace and type, inconsistent IDs, connector refusals, version conflicts and
+responses that do not preserve the declared values stop deployment before workflow registration. Earlier writes
+remain in place. The deploy lists newly created resources again to catch duplicate names. Avoid concurrent deploys
+to the same namespace because creation and monitor updates have no version check. Resolve any conflicts or check
+the connector's support for the declared fields, then redeploy.
+Both keyless and CLI deploys use the same internal action. No polling jobs or additional tables are needed.
+
 ### Workflows changed in code (`src/workflows.ts`)
 
 By default the build keeps only each workflow's name, package and `maybeReview` from `src/index.ts`, and the generated
@@ -396,6 +464,7 @@ no function here.
 | `configurePasskeySigners` | internal action, `{}` | Gives each installed connector that declares a passkey site its signer and a new key (What a connector may sign, above), and answers `{ configured, skipped }`; run automatically during deploy right after `keys:initialize` |
 | `signPasskey` | internal action, `{ key, rpId, credentialId?, signedBytes }` | Signs for the connector the key belongs to, only for a site it declares. Connectors reach it through the handle they were given |
 | `reconcileDeclaredResources` | internal action, `{}` | Checks each named `git-host` repository in `organizationDefinition.resources` and enables signed commits where needed. Returns counts for `applied`, `alreadyEnabled` and `skipped`, plus `warnings` with the repository and a reason for each failed check or update. |
+| `reconcileObservability` | internal action, `{}` | Generated only for [declared dashboards and monitors](#dashboards-and-monitors-on-deploy). Returns `true` after reconciliation or fails the deploy. |
 | `runDeploySetup` | internal action, `{ resources }` | Generic deploy-time cross-resource `setup` runner: resolves each declared resource's connection (`<connector>.<id>` or configured/unique `<provider>` default), validates its `setup` contract from the connector's live `connection.schema`, reads each bound linked resource's authoritative `immutableId` via `<linkedMount>:<linkedModule>:get` under a single-resource ephemeral `requires.get` grant revoked in `finally` (failing closed on miss, refusal, invalid `immutableId`, or error; omitting `immutableId` only when the found resource carries no `immutableId` field), constructs `ResourceRef` arguments (`{ provider, resourceType, id, system?, parts?, immutableId? }`), grants and revokes a single-resource ephemeral `setup.requires` permission, and invokes `<mount>:<module>:setup` returning per-resource results (`ready`, `inProgress`, `personNeeded`, `passkeyApproval`, `refused`, or `skipped`) |
 | `removeResource` | internal action, `{ connection, provider, resourceType, id }` | Removes one resource through one of the organization's connections (`<connector>.<id>` or `<mount>:<id>`), as the organization: a holder made for this one call is granted the permission the connector's live `connection.schema` names in `requires.remove`, on that one resource, then `<mount>:<module>:remove` runs with `{ id }`, and the grant is revoked in `finally`. It answers what the connector answers, unchanged (npm's `packages.remove`: `removed`, `missing`, `personNeeded` or `refused`). Refused before any grant for a connection that isn't the organization's, a connector without `connection.schema`, or a type it doesn't provide |
 | `call` | public action, `{ connection, module, function, args? }` | One resource function of one of the organization's connections (`repositories.get`, `workers.create`), for a CI-gate job or a person, as the caller's holder; never `setup` (which runs only through `connectors:runDeploySetup`) or the connection's, sign-in's or `passkeyReference`'s own functions, and the caller never names the connection or the caller in `args` |
@@ -1416,7 +1485,8 @@ An organization package names its Jive organization in `jive.organization.name`,
      If the connector reports an incomplete `OrganizationSshKey` step for that account, the deploy logs a warning
      and skips the update. Finish SSH key setup and redeploy. Otherwise, the action requests `requireSignedCommits: true`.
      If the host refuses or the connector lacks support, the deploy logs a warning and continues. The next deploy
-     checks the repository again.
+     checks the repository again. If the organization [declares dashboards or monitors](#dashboards-and-monitors-on-deploy),
+     the deploy next runs `connectors:reconcileObservability` and requires confirmation before continuing.
   9. it reads, through `workflows:bindingImmutableIds` if exported, the immutable id of each binding whose provider pins a
      permission the workflow declares, and fails naming each binding it can't read
      ([below](#a-binding-pinned-to-its-resources-immutable-id-0790)); then it prepares compute if installed,

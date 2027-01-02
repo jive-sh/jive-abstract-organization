@@ -40,6 +40,7 @@ export type DeploymentTarget =
 
 /** What a deploy sets up on the server besides pushing it. */
 export interface DeploySetup {
+  readonly hasObservability: boolean;
   /** The organization, the name its connectors keep its connections under. */
   readonly organization: string;
   /**
@@ -67,6 +68,7 @@ export interface DeploySetup {
 
 /** A deploy that sets up nothing the manifest could ask for. A caller spreads it before what it does set up. */
 export const DEPLOY_SETUP_DEFAULTS: Omit<DeploySetup, "organization" | "githubOwner"> = {
+  hasObservability: false,
   maybeSource: Option.none(),
   setupResources: [],
   bindings: [],
@@ -561,6 +563,13 @@ export class ConvexCliDeployer implements IConvexDeployer {
           yield* Effect.logInfo(`Signed commit requirements applied to ${applied}, already enabled on ${alreadyEnabled}, skipped ${skipped}.`);
           for (const { repository, reason } of warnings) yield* Effect.logWarning(`${repository}: ${reason}`);
         }
+      }
+      if (setup.hasObservability) {
+        if (!exportsInternal({ identifier: "connectors.js:reconcileObservability", functionType: "Action" })) {
+          return yield* Effect.fail(new Error("Export connectors:reconcileObservability as an internal Action to deploy dashboards and monitors."));
+        }
+        const reply = yield* convex(["run", "connectors:reconcileObservability", "{}"]);
+        if (reply.stdout.trim() !== "true") return yield* Effect.fail(new Error("The organization did not confirm observability reconciliation."));
       }
       const bindings: ReadonlyArray<PinnedBinding> = exportsInternal({
         identifier: `${WORKFLOW_FUNCTIONS_MODULE}.js:bindingImmutableIds`,

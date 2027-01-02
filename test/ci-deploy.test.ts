@@ -841,6 +841,7 @@ describe("ciDeployFunctions finalize orchestration", () => {
     readonly convexSelfStatus: "ready" | "alreadyConnected";
     readonly convexSelfConnectResult: Record<string, unknown>;
     readonly registerShouldThrow: boolean;
+    readonly observabilityConfirmed: boolean;
     readonly connectorReadbackResult: ReadonlyArray<Record<string, unknown>>;
     readonly workflowReadbackResult: unknown;
     readonly computeReadbackResult: Record<string, unknown>;
@@ -854,6 +855,7 @@ describe("ciDeployFunctions finalize orchestration", () => {
       hasKeys: true,
       hasTeams: true,
       hasWorkflows: true,
+      hasObservability: false,
       maybeComputeLauncher: Option.some(LAUNCHER),
     },
     serverEnv: [{ name: "WORKER_REPORT_URL", value: "https://acme-org.convex.site/report" }],
@@ -861,6 +863,7 @@ describe("ciDeployFunctions finalize orchestration", () => {
     convexSelfStatus: "ready",
     convexSelfConnectResult: { status: "connected", connection: "deployment" },
     registerShouldThrow: false,
+    observabilityConfirmed: true,
     connectorReadbackResult: [{ status: "ok", mount: "github", system: "github", types: [{ provider: "git-host", type: "repository" }] }],
     workflowReadbackResult: { graph: { name: "deployFlow" }, version: "v1", package: { name: "wf-pkg", version: "1.2.3" } },
     computeReadbackResult: {
@@ -969,6 +972,13 @@ describe("ciDeployFunctions finalize orchestration", () => {
               return { applied: 1, alreadyEnabled: 0, skipped: 0, warnings: [] };
             },
           }),
+          reconcileObservability: internalActionGeneric({
+            args: {},
+            handler: (_ctx, args) => {
+              callLog.push({ fn: "connectors:reconcileObservability", args });
+              return opts.observabilityConfirmed;
+            },
+          }),
           readback: internalActionGeneric({
             args: {},
             handler: async () => {
@@ -1059,6 +1069,20 @@ describe("ciDeployFunctions finalize orchestration", () => {
     return { app, envUpdates, callLog, finalize: (args: Record<string, unknown>) => app.action(finalizeRef, args) };
   };
 
+  test("runs declared observability before registration and stops on an unconfirmed result", async () => {
+    const configured = (usual: HarnessOptions) => ({ ...usual, config: { ...usual.config, hasObservability: true } });
+    const success = makeHarness(configured);
+    const args = { verifiedRepository: "jive-sh/jive-org" };
+    await success.finalize(args);
+    expect(success.callLog.filter(({ fn }) => fn === "connectors:reconcileObservability" || fn === "workflows:register")).toEqual([
+      { fn: "connectors:reconcileObservability", args: {} },
+      { fn: "workflows:register", args: {} },
+    ]);
+    const failure = makeHarness((usual) => ({ ...configured(usual), observabilityConfirmed: false }));
+    await expect(failure.finalize(args)).rejects.toThrow("did not confirm observability");
+    expect(failure.callLog.some(({ fn }) => fn === "workflows:register")).toBe(false);
+  });
+
   test("runs full Phase A + Phase B orchestration, server-side connectConvexSelf, compute hold/activate, and readback", async () => {
     const { envUpdates, callLog, finalize } = makeHarness();
     const result = await finalize({
@@ -1138,6 +1162,7 @@ describe("ciDeployFunctions finalize orchestration", () => {
       ],
     });
 
+    expect(callLog.some(({ fn }) => fn === "connectors:reconcileObservability")).toBe(false);
     // Compute launcher prepare hold ran before bindResources/register, then activate ran after.
     const sequence = callLog
       .filter(({ fn }) => ["computeLauncher:prepare", "workflows:bindResources", "workflows:register", "computeLauncher:readback"].includes(fn))
@@ -1275,6 +1300,7 @@ describe("ciDeployFunctions finalize orchestration", () => {
         hasKeys: false,
         hasTeams: false,
         hasWorkflows: true,
+        hasObservability: false,
         maybeComputeLauncher: Option.none(),
       },
     }));
